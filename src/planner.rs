@@ -1742,7 +1742,7 @@ pub fn plan_select(db: &Database, select: &Select) -> Result<PlannedSelect, Quer
     resolve_group_by_refs(db, &mut select_owned);
     prune_redundant_constant_group_keys(&mut select_owned);
     prune_redundant_functional_group_keys(db, &mut select_owned);
-    resolve_order_by_output_refs(db, &mut select_owned)?;
+    resolve_order_by_output_refs_deep(db, &mut select_owned)?;
     bind_rollup_expressions(db, &mut select_owned)?;
     validate_select_column_references(db, &select_owned)?;
     rewrite_enum_set_numeric_semantics(db, &mut select_owned);
@@ -3049,6 +3049,45 @@ pub(crate) fn resolve_wildcard_order_ordinals(
     Ok(())
 }
 
+/// Bind ORDER BY output references in this block and in every nested query
+/// block it contains.
+///
+/// Column validation walks derived tables, JOIN subqueries, scalar/IN/EXISTS
+/// subqueries and CTE bodies, and each of those is its own name-resolution
+/// scope. A bare ORDER BY name in a nested block must therefore bind to that
+/// block's select-list output first, exactly as it does at the top level;
+/// otherwise validation sees only the block's FROM sources and rejects a
+/// query MySQL accepts (`ORDER BY photo_code` over `SELECT a.*, ... LEFT JOIN
+/// (...) b`, where both `a` and `b` expose `photo_code`, binds to the
+/// projected `a.photo_code`).
+///
+/// Children bind before their parent: describing a parent's wildcard/derived
+/// scope validates the child, so the child must already hold bound keys.
+/// Genuine ambiguity is preserved: a select list with two different output
+/// columns of the requested name, or a bare name with no output binding in an
+/// ambiguous FROM scope, still raises 1052.
+pub(crate) fn resolve_order_by_output_refs_deep(
+    db: &Database,
+    select: &mut Select,
+) -> Result<(), QueryError> {
+    struct Binder<'a> {
+        db: &'a Database,
+        error: Option<QueryError>,
+    }
+    impl crate::parser::visit::AstVisitorMut for Binder<'_> {
+        fn exit_select(&mut self, select: &mut Select) {
+            if self.error.is_none() {
+                if let Err(err) = resolve_order_by_output_refs(self.db, select) {
+                    self.error = Some(err);
+                }
+            }
+        }
+    }
+    let mut binder = Binder { db, error: None };
+    crate::parser::visit::visit_select_mut(&mut binder, select);
+    binder.error.map_or(Ok(()), Err)
+}
+
 /// Bind ORDER BY names once, before execution paths choose their sort keys.
 /// A bare name prefers the output; names inside an expression prefer FROM.
 pub(crate) fn resolve_order_by_output_refs(
@@ -3190,7 +3229,11 @@ pub(crate) fn resolve_order_by_output_refs(
         }
         if let Expr::Identifier(name) = &order.expr {
             if let Some(target) = output.get(&name.to_ascii_lowercase()) {
-                order.expr = clone_target(target.as_ref().ok_or_else(|| ambiguous(name))?)?;
+                let mut target = clone_target(target.as_ref().ok_or_else(|| ambiguous(name))?)?;
+                if let Some(scope) = &scope {
+                    qualify_scope_column(&mut target, scope);
+                }
+                order.expr = target;
             }
             order.names_bound = true;
             continue;
@@ -3205,7 +3248,12 @@ pub(crate) fn resolve_order_by_output_refs(
                 }
                 if matches == 0 {
                     if let Some(target) = output.get(&name.to_ascii_lowercase()) {
-                        *node = clone_target(target.as_ref().ok_or_else(|| ambiguous(name))?)?;
+                        let mut target =
+                            clone_target(target.as_ref().ok_or_else(|| ambiguous(name))?)?;
+                        if let Some(scope) = &scope {
+                            qualify_scope_column(&mut target, scope);
+                        }
+                        *node = target;
                     }
                 }
                 // The source expression of an alias belongs to the SELECT
