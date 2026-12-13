@@ -88,7 +88,15 @@ def train(binaries, work, env):
                        env=runtime, cwd=work, check=True, stdout=subprocess.DEVNULL)
     finally:
         if server.poll() is None:
-            server.terminate()
+            # TerminateProcess on Windows bypasses LLVM's exit-time counters.
+            # SQL shutdown follows the server's graceful drain on every host.
+            try:
+                sql('SHUTDOWN')
+            except subprocess.CalledProcessError:
+                if server.poll() is None:
+                    server.kill()
+                    server.wait()
+                    raise
             try:
                 server.wait(timeout=90)
             except subprocess.TimeoutExpired:
