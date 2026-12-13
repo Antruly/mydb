@@ -6,6 +6,16 @@ See [the namespace boundary](wodenbase-renaming.md) and
 [current formats](storage-format-versions.md). The comparisons between MyDB
 versions below describe historical releases before the rename.
 
+The current development catalog is version 80. It stores the creation settings
+for [functional indexes](statement/ddl/create-index.md). For catalog 79 or earlier, use the
+matching source binary to export logically. Before creating each functional
+unique index in a fresh directory, check for duplicate non-NULL keys using the
+target time zone, week mode, collation and SQL settings. Resolve conflicts
+before switching writers. Run [CHECK TABLE ... EXTENDED](statement/admin/check-table.md)
+on the imported tables and compare row counts and application totals. Preserve
+the original directory and binary for rollback. A physical copy retains the old
+format.
+
 The current development collation-key semantics version is 7. JSON_UNQUOTE and
 `->>` now derive `utf8mb4_bin` results independently of their inputs and session.
 Version 7 also includes exact mainstream native and ASCII weights and virtual
@@ -14,7 +24,7 @@ these semantics;
 directories, physical backups and native replication peers using the preceding
 semantics are rejected. Transfer logical schema and data into a fresh directory.
 
-The development catalog is now version 79. FULLTEXT uses lossless counter
+Catalog version 79 introduced FULLTEXT changes. FULLTEXT uses lossless counter
 keys, segmented position lists and per-index tokenizer settings. Directories
 with catalog 78 or earlier are rejected even if they contain no FULLTEXT
 indexes. Export with the matching source binary and import into a fresh

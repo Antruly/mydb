@@ -129,3 +129,53 @@ fn audit_config() -> StorageConfig {
         startup_validate_indexes: true,
     }
 }
+
+#[test]
+fn btree_extended_check_detects_content_drift_in_a_valid_tree() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine =
+        crate::engine::StorageQueryEngine::open_with_storage_config_without_background_workers(
+            dir.path(),
+            audit_config(),
+        )
+        .unwrap();
+    engine.execute("CREATE TABLE drift(id INT PRIMARY KEY,v VARCHAR(20) COLLATE utf8mb4_0900_ai_ci, KEY k(v))").unwrap();
+    engine
+        .execute("INSERT INTO drift VALUES (1,'hello')")
+        .unwrap();
+    let db = engine.database();
+    let table = db.table("test.drift").unwrap();
+    let handle = db.index_handle(table.id, "k").unwrap();
+    let mut cursor = IndexRangeCursor::new(handle.clone(), true, None, None).unwrap();
+    let (mut key, row_id) = cursor.next_chunk(1).unwrap().pop().unwrap();
+    drop(cursor);
+    let check = |sql| {
+        let crate::engine::api::QueryResponse::ResultSet(result) = engine.execute(sql).unwrap()
+        else {
+            panic!()
+        };
+        result.rows[0][3].to_display_string()
+    };
+    assert_eq!(check("CHECK TABLE drift EXTENDED"), "OK");
+    let writer = db.begin_dml_txn().unwrap();
+    db.insert_rows(
+        writer,
+        "test.drift",
+        vec![vec![Value::Int(2), Value::String("world".into())]],
+    )
+    .unwrap();
+    assert_eq!(check("CHECK TABLE drift EXTENDED"), "OK");
+    handle.write().delete(key.clone(), row_id).unwrap();
+    assert_eq!(check("CHECK TABLE drift"), "OK");
+    assert!(check("CHECK TABLE drift EXTENDED").contains("missing index entry"));
+    db.rollback_txn(writer.txn_id).unwrap();
+    assert!(check("CHECK TABLE drift EXTENDED").contains("missing index entry"));
+    match &mut key.0[0] {
+        KeyPart::String(value) | KeyPart::CollatedString { value, .. } => {
+            value.make_ascii_uppercase()
+        }
+        other => panic!("{other:?}"),
+    }
+    handle.write().insert(key, row_id, false).unwrap();
+    assert!(check("CHECK TABLE drift EXTENDED").contains("stored value mismatch"));
+}

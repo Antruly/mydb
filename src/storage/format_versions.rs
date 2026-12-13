@@ -40,7 +40,8 @@
 /// v78: lossless FULLTEXT counter keys and collation-aware stopword matching.
 /// Older counters may have been silently truncated in non-strict sessions.
 /// v79: segmented FULLTEXT position streams and mixed tokenization.
-pub const CATALOG_VERSION: u32 = 79;
+/// v80 persists the creation environment of every functional index part.
+pub const CATALOG_VERSION: u32 = 80;
 /// v27: adds `AutoIncrementAdvance` and the AUTO_INCREMENT coverage fence in
 /// `CheckpointEnd`.
 /// v29: CRC covers the WAL frame header and payload.

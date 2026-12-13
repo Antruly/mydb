@@ -5017,7 +5017,7 @@ pub(crate) fn execute_index_merge_row_ids(
     table: &TableSchema,
     node: &crate::planner::IndexMergeNode,
 ) -> Result<Vec<RowId>, QueryError> {
-    let (ids, candidate_rowids, duplicates_removed) =
+    let (ids, candidate_rowids, duplicates_removed, _charge) =
         execute_index_merge_row_ids_inner(db, txn, table, node)?;
     crate::engine::executor::select::analyze_stats::add_index_merge_work(
         node.leaf_count() as u64,
@@ -5027,109 +5027,102 @@ pub(crate) fn execute_index_merge_row_ids(
     Ok(ids)
 }
 
-pub(super) fn execute_index_merge_row_ids_inner(
+/// Keep child reservations alive until the parent has consumed their buffers.
+/// The result owner installs its own materialization or spill charge.
+fn execute_index_merge_row_ids_inner(
     db: &Arc<Database>,
     txn: TxnView,
     table: &TableSchema,
     node: &crate::planner::IndexMergeNode,
-) -> Result<(Vec<RowId>, u64, u64), QueryError> {
+) -> Result<(Vec<RowId>, u64, u64, mem_budget::ScopedCharge), QueryError> {
     use crate::planner::{IndexAccessKind, IndexMergeNode};
-
-    let (mut ids, candidate_rowids, mut duplicates_removed) = match node {
+    let mut charge = mem_budget::ScopedCharge::new(0);
+    let mut ids = Vec::new();
+    let mut candidates = 0u64;
+    let mut duplicates = 0u64;
+    match node {
         IndexMergeNode::Leaf(leaf) => {
-            let ids = match &leaf.access {
-                IndexAccessKind::Lookup { key, exact } => {
-                    if *exact {
-                        db.lookup_index_visible(table, &leaf.index, key.clone(), txn)?
-                    } else {
-                        db.prefix_index_visible(table, &leaf.index, key.clone(), txn)?
+            db.check_index_read_view(table, &leaf.index, txn)?;
+            const CHUNK: usize = 256;
+            let mut scratch = mem_budget::ScopedCharge::new(0);
+            scratch.add_force(CHUNK * std::mem::size_of::<RowId>())?;
+            let mut scan = |low, high| -> Result<(), QueryError> {
+                let mut cursor =
+                    db.range_index_snapshot_cursor(table, &leaf.index, low, high, txn)?;
+                while !cursor.is_finished() {
+                    crate::engine::cancel::check_cancelled()?;
+                    let batch = cursor.next_chunk_row_ids(CHUNK)?;
+                    append_merge_ids(&mut ids, &batch, &mut charge)?;
+                }
+                Ok(())
+            };
+            let mut point = |key: &IndexKey| {
+                let bound = IndexBound {
+                    key: key.clone(),
+                    inclusive: true,
+                };
+                scan(Some(bound.clone()), Some(bound))
+            };
+            match &leaf.access {
+                IndexAccessKind::Lookup { key, .. } => point(key)?,
+                IndexAccessKind::MultiLookup { keys, .. } => {
+                    for key in runtime_ordered_multi_lookup_keys(keys)?.as_ref() {
+                        point(key)?;
                     }
                 }
-                IndexAccessKind::MultiLookup { keys, exact } => {
-                    execute_index_multi_lookup_ids(db, txn, table, &leaf.index, keys, *exact)?
-                }
-                IndexAccessKind::Range { low, high } => db.range_index_bounds_visible(
-                    table,
-                    &leaf.index,
-                    low.clone(),
-                    high.clone(),
-                    txn,
-                )?,
-            };
-            crate::engine::executor::select::analyze_stats::add_range_scan_work(
-                ids.len() as u64,
-                0,
-                0,
-            );
-            let candidates = ids.len() as u64;
-            (ids, candidates, 0u64)
-        }
-        IndexMergeNode::Union { children, .. } => {
-            let mut merged = Vec::new();
-            let mut memory = crate::engine::executor::mem_budget::ScopedCharge::new(0);
-            let mut candidates = 0u64;
-            let mut duplicates = 0u64;
-            for child in children {
-                crate::engine::cancel::check_cancelled()?;
-                let (child_ids, child_candidates, child_duplicates) =
-                    execute_index_merge_row_ids_inner(db, txn, table, child)?;
-                candidates = candidates.saturating_add(child_candidates);
-                duplicates = duplicates.saturating_add(child_duplicates);
-                let _child_memory = crate::engine::executor::mem_budget::force_charge_scoped(
-                    child_ids
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<RowId>()),
-                )?;
-                crate::engine::executor::mem_budget::try_reserve_vec_hard(
-                    &mut merged,
-                    child_ids.len(),
-                    &mut memory,
-                    "index merge union",
-                )?;
-                merged.extend(child_ids);
+                IndexAccessKind::Range { low, high } => scan(low.clone(), high.clone())?,
             }
-            let before = merged.len();
-            merged.sort_unstable();
-            merged.dedup();
-            duplicates = duplicates.saturating_add((before - merged.len()) as u64);
-            return Ok((merged, candidates, duplicates));
+            candidates = ids.len() as u64;
+            super::super::analyze_stats::add_range_scan_work(candidates, 0, 0);
         }
-        IndexMergeNode::Intersection { children } => {
-            let mut children = children.iter();
-            let Some(first) = children.next() else {
-                return Ok((Vec::new(), 0, 0));
-            };
-            let (mut intersection, mut candidates, mut duplicates) =
-                execute_index_merge_row_ids_inner(db, txn, table, first)?;
-            let _intersection_memory = crate::engine::executor::mem_budget::force_charge_scoped(
-                intersection
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<RowId>()),
-            )?;
-            for child in children {
+        IndexMergeNode::Union { children, .. } | IndexMergeNode::Intersection { children } => {
+            let union = matches!(node, IndexMergeNode::Union { .. });
+            for (position, child) in children.iter().enumerate() {
                 crate::engine::cancel::check_cancelled()?;
-                let (other, child_candidates, child_duplicates) =
+                let (other, count, removed, other_charge) =
                     execute_index_merge_row_ids_inner(db, txn, table, child)?;
-                candidates = candidates.saturating_add(child_candidates);
-                duplicates = duplicates.saturating_add(child_duplicates);
-                let _other_memory = crate::engine::executor::mem_budget::force_charge_scoped(
-                    other
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<RowId>()),
-                )?;
-                intersection.retain(|row_id| other.binary_search(row_id).is_ok());
-                if intersection.is_empty() {
+                candidates = candidates.saturating_add(count);
+                duplicates = duplicates.saturating_add(removed);
+                if position == 0 {
+                    ids = other;
+                    charge = other_charge;
+                } else if union {
+                    append_merge_ids(&mut ids, &other, &mut charge)?;
+                } else {
+                    ids.retain(|id| other.binary_search(id).is_ok());
+                }
+                if !union && ids.is_empty() {
                     break;
                 }
             }
-            return Ok((intersection, candidates, duplicates));
+            if !union {
+                return Ok((ids, candidates, duplicates, charge));
+            }
         }
-    };
+    }
     let before = ids.len();
     ids.sort_unstable();
     ids.dedup();
-    duplicates_removed = duplicates_removed.saturating_add((before - ids.len()) as u64);
-    Ok((ids, candidate_rowids, duplicates_removed))
+    duplicates = duplicates.saturating_add((before - ids.len()) as u64);
+    Ok((ids, candidates, duplicates, charge))
+}
+
+fn append_merge_ids(
+    ids: &mut Vec<RowId>,
+    batch: &[RowId],
+    charge: &mut mem_budget::ScopedCharge,
+) -> Result<(), QueryError> {
+    let needed = ids
+        .len()
+        .checked_add(batch.len())
+        .ok_or_else(|| mem_budget::allocation_error("index merge row identifier overflow"))?;
+    if needed > ids.capacity() {
+        let capacity = needed.max(ids.capacity().saturating_mul(2));
+        let additional = capacity - ids.len();
+        mem_budget::try_reserve_vec_hard(ids, additional, charge, "index merge candidates")?;
+    }
+    ids.extend_from_slice(batch);
+    Ok(())
 }
 
 pub(in crate::engine::executor::select) fn execute_index_multi_lookup_entries(

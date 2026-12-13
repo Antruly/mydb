@@ -4889,7 +4889,7 @@ impl Database {
 
     /// Validate published indexes without holding the handle exclusively.
     /// Vector graphs have their own storage format and are not B-trees.
-    pub(crate) fn check_table_index_integrity(&self, table: &TableSchema) -> Vec<String> {
+    pub(crate) fn check_table_index_integrity(&self, table: &TableSchema, extended: bool) -> Vec<String> {
         let mut problems = Vec::new();
         let mut storage_ids = table.storage_ids();
         if table.indexes.iter().any(IndexSchema::is_global) {
@@ -4912,7 +4912,7 @@ impl Database {
                         self.pause_ddl_backfill_for_test();
                     })?;
                     drop(file);
-                    if index.is_global() {
+                    if index.is_global() && !extended {
                         self.check_global_index_online(table, index)?;
                     }
                     Ok::<_, QueryError>(())
@@ -4924,6 +4924,15 @@ impl Database {
                         err.message()
                     ));
                 }
+            }
+        }
+        // The extended pass also checks global keys, under the same
+        // snapshot and generation fence as all local trees.
+        if extended && problems.is_empty()
+            && table.iter_public_indexes().any(|i| !i.is_fulltext() && !i.is_vector())
+        {
+            if let Err(err) = self.check_storage_contents(table, &table.storage_ids(), true, false) {
+                problems.push(err.message().to_owned());
             }
         }
         problems

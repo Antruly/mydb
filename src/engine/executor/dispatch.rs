@@ -3253,6 +3253,7 @@ fn create_index_schema_from_parts(
             .enumerate()
             .map(|(position, expression)| {
                 expression.map(|expr_sql| crate::storage::IndexExpression {
+                    context: crate::storage::schema::IndexExpressionContext::capture(),
                     expr_sql,
                     data_type: crate::storage::DataTypeKind::VarChar { len: None },
                     nullable: true,
@@ -6661,9 +6662,9 @@ fn execute_table_maintenance_status(
                 // table still returns `status = OK`.
                 if op == "check" {
                     let mut problems = db.check_table_lob_integrity(&schema);
-                    problems.extend(db.check_table_index_integrity(&schema));
+                    let _all = extended.then(super::partition_router::suspend_pruned_partitions);
+                    problems.extend(db.check_table_index_integrity(&schema, extended));
                     if extended && problems.is_empty() {
-                        let _all = super::partition_router::suspend_pruned_partitions();
                         if let Err(error) = db.check_fulltext_contents(&schema) {
                             problems.push(error.message().to_string());
                         }
