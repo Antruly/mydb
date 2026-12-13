@@ -8,9 +8,10 @@ see [Server Limits](limits.md) and [Startup Configuration](configuration.md).
 
 The [generated format registry](storage-format-versions.md) lists the current
 catalog, WAL, heap, index, undo, replication, and backup versions. Physical
-compatibility and automatic migration between development formats are not
-guaranteed. Unsupported versions or required features are rejected before
-writable recovery; use a compatible server or rebuild the data directory.
+formats define which binaries can open a directory or backup. The server checks
+versions and required features before writable recovery. For a format change,
+use the [logical migration procedure](changing-versions.md) to load a fresh
+directory with the destination build.
 
 Check physical compatibility before reusing a data directory, restoring a
 backup, or connecting native replication nodes. The product version alone does

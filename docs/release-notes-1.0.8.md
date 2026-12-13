@@ -1,4 +1,4 @@
-# MyDB 1.0.8 — Public Preview
+# MyDB 1.0.8
 
 > Historical release: this page describes MyDB before the wodenbase rename.
 > Its commands, configuration names and physical formats apply to that release.
@@ -27,9 +27,7 @@ clearer startup diagnostics, and faster native prime factorization paths.
 SQL, character-set, index, replication, backup, and recovery fixes accompany
 these changes.
 
-This release remains a public preview for feature validation, compatibility
-testing, and evaluation in controlled environments. The MySQL compatibility
-baseline remains **8.0.46**.
+The MySQL compatibility baseline remains **8.0.46**.
 
 These notes cover changes since `v1.0.7`. See the
 [1.0.7 release notes](release-notes-1.0.7.md) for the preceding release.

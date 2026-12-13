@@ -1,4 +1,4 @@
-# MyDB 1.0.7 — Public Preview
+# MyDB 1.0.7
 
 > Historical release: this page describes MyDB before the wodenbase rename.
 > Its commands, configuration names and physical formats apply to that release.
@@ -25,9 +25,7 @@ functions. It expands AI expressions and lateral `generate_series`, adds live
 slow-statement diagnostics, improves large-document FULLTEXT handling, and
 fixes SQL, protocol, transaction, and recovery defects.
 
-This release remains a public preview for feature validation, compatibility
-testing, and evaluation in controlled environments. The MySQL compatibility
-baseline remains **8.0.46**.
+The MySQL compatibility baseline remains **8.0.46**.
 
 See the [source changes since 1.0.6](https://github.com/yzsind/wodenbase/compare/v1.0.6...v1.0.7)
 and the [1.0.6 release notes](release-notes-1.0.6.md).

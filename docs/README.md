@@ -13,6 +13,7 @@ the matching Git tag's documentation. For upgrades, follow
 | Document | Contents |
 | --- | --- |
 | [Project README](../README.md) | Downloads, quick start, building, and client examples |
+| [wodenbase 1.1.0 Release Notes](release-notes-1.1.0.md) | Graph and search updates, parallel MySQL replication, resource governance, and migration from 1.0.9 |
 | [wodenbase 1.0.9 Release Notes](release-notes-1.0.9.md) | Online graph DDL, atomic compound ALTER, ShangMi SQL, and upgrade instructions |
 | [Why wodenbase](why-wodenbase.md) | HTAP mixed workloads, AI capabilities, application benefits, and performance evidence |
 | [Feature Overview](feature-overview.md) | Product capabilities, architecture, and deployment planning |
@@ -54,7 +55,7 @@ the matching Git tag's documentation. For upgrades, follow
 | --- | --- |
 | [Vector Search Guide](vector-search.md) | Vector storage, similarity queries, index selection, and recall validation |
 | [Vector Index Reference](vector-indexes.md) | HNSW/IVF options, quantization, training, and diagnostics |
-| [Full-Text Search](fulltext-search.md) | MATCH, search modes, BM25, ngram, and limits |
+| [Full-Text Search](fulltext-search.md) | BM25/BM25F, boolean search, query expansion, mixed tokenization, highlighting and diagnostics |
 | [Hybrid Search](hybrid-search.md) | Reciprocal rank fusion, branch windows, and relational semantics |
 | [Property Graphs and GraphRAG](graph-rag.md) | GQL, GRAPH_TABLE, online graph indexes/projections, transactions, and offline import |
 | [Property graph queries and operations](graph-queries.md) | SQL seeds, weighted paths, MERGE, composite keys, edge ranges, statistics and logical archives |
@@ -109,8 +110,8 @@ redirects to the November 24 report; it does not establish a separate measuremen
 ## Historical Releases
 
 These notes describe the MyDB releases preceding the wodenbase rename. Each
-retains its original release status, interfaces, and migration requirements.
-For the current version, start with the [1.0.9 release notes](release-notes-1.0.9.md).
+records its version-specific capabilities, interfaces and migration requirements.
+For the current version, start with the [1.1.0 release notes](release-notes-1.1.0.md).
 
 | Release | Highlights |
 | --- | --- |

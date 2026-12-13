@@ -194,7 +194,10 @@ Before promotion, complete replicated undo frames beyond missing source physical
 
 Promotion reserves the replication listener before changing the durable role. A listener bind failure leaves the node in its previous role.
 
-Native promotion does not yet guarantee GTID or file-position continuity for existing MySQL binlog downstream consumers; the downstream must be reconfigured.
+After native promotion, reconfigure MySQL binlog downstream consumers from a
+verified baseline on the new primary. Native role changes use WAL timelines;
+existing downstream GTID and file-position coordinates require separate
+reconciliation.
 
 ### Connection Recovery and Wait Cancellation
 

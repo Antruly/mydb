@@ -423,7 +423,7 @@ Keep in mind:
 - Window frames support `ROWS`, `RANGE`, `GROUPS`, and the corresponding bound/exclusion
   clauses, but individual functions may still restrict frames, argument constancy, or the
   number of ordering keys.
-- Unregistered functions, or recognized but not yet implemented ones, return explicit errors
+- Functions outside the supported scope return explicit errors
   of the 1305 or 1235 family.
 
 Full-text search with `MATCH (column, ...) AGAINST (query [mode])` is also an expression and

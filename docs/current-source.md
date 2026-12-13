@@ -1,6 +1,8 @@
 # Current Source Changes
 
-This checkout builds wodenbase `1.0.9`. See the [1.0.9 release notes](release-notes-1.0.9.md).
+This checkout builds wodenbase **1.1.0**. See the
+[1.1.0 release notes](release-notes-1.1.0.md) for changes since `v1.0.9`,
+including features and migration requirements.
 For upgrades from MyDB, use logical migration into a fresh data directory and
 backup repository; see the [migration guide](wodenbase-renaming.md). Physical
 compatibility is determined by the format versions below. For a downloaded
@@ -8,12 +10,12 @@ package, use the documentation at its matching Git tag.
 
 ## Physical compatibility
 
-The current development catalog is **80**. It records functional index
+The current catalog is **80**. It records functional index
 evaluation settings. Catalog 79 and older directories require logical export
 with their matching binary and a fresh import. Check for conflicting functional
 unique keys under the target settings before switching writers. See
 [changing versions](changing-versions.md) and the earlier
-[FULLTEXT migration](fulltext-search.md#development-format-change).
+[FULLTEXT migration](fulltext-search.md#storage-format-migration).
 
 The wodenbase rename introduced catalog/WAL formats 77/45, storage control
 format 3, B-tree index file/page formats 27/18 and owner-proof format 2. Native
@@ -34,7 +36,7 @@ of CJK keys and PAD SPACE KEY partition routing, see the historical
 Keep the original binary, data and keys for recovery, and validate the transfer
 before switching writers. See [changing versions](changing-versions.md) and the
 [generated format registry](storage-format-versions.md). Release notes describe
-the release's migration requirements, rather than later development formats.
+the formats and migration requirements of their identified release.
 
 Mainstream legacy comparison keys include latin1 byte ordering and GBK and
 GB18030 Chinese weights. See [Character sets and collations](character-sets.md).

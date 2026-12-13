@@ -23,7 +23,7 @@ before reusing a data volume across image versions.
 ## Highlights
 
 - **Built for AI agents:** SQL functions for text generation and embeddings,
-  native vectors, BM25 full-text search, and reciprocal rank fusion (RRF) for
+  native vectors, BM25/BM25F full-text search, and reciprocal rank fusion (RRF) for
   hybrid retrieval, with model access controls and execution budgets.
 - **High-performance HTAP:** a cost-based optimizer, parallel hash joins,
   vectorized execution, SIMD, and automatic zone maps support analytical
@@ -34,8 +34,9 @@ before reusing a data volume across image versions.
   HNSW and IVF indexes with memory or paged storage; optional quantization; and
   exact nearest-neighbor scans. Numeric indexes support SQ8, SQ4, PQ, and BQ
   quantization.
-- **Property graphs and GraphRAG:** GQL pattern matching, bounded traversals,
-  and graph updates over the same MySQL connection and SQL transaction.
+- **Property graphs and GraphRAG:** GQL pattern matching, bounded weighted paths,
+  unique-key node and edge merges, composite property indexes and graph updates
+  over the same MySQL connection and SQL transaction.
   `GRAPH_TABLE` joins read-only graph results with SQL for vector retrieval,
   graph expansion, and document lookups. Graph writes require session binary
   logging to be off. See the
@@ -54,10 +55,13 @@ before reusing a data volume across image versions.
 - **Optional agent interfaces:** REST SQL and an MCP server share an optional
   HTTP listener. The quick start below exposes only the MySQL protocol port.
 
-AI inference runs outside wodenbase. Model calls support configured Ollama, OpenAI
-Responses, Chat Completions-compatible, and Embeddings-compatible services.
-Calls require autocommit outside explicit transactions and cannot run in DML,
-predicates, or persistent schema expressions.
+AI inference runs in configured external services, including Ollama, OpenAI
+Responses, Chat Completions-compatible and Embeddings-compatible providers.
+AI functions work in queries, write expressions and explicit transactions.
+Privileges and execution budgets govern each call. Database rollback and local
+cancellation cannot undo work already received by a provider. See
+[AI execution rules](https://github.com/yzsind/wodenbase/blob/main/docs/ai.md#execution-boundaries)
+for supported contexts and provider effects.
 
 ## Architecture
 

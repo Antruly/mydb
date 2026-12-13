@@ -4,7 +4,7 @@
 This table describes this source checkout; use the matching tag for release binaries.
 See [changing versions](changing-versions.md) before reusing existing data.
 
-The current development format is incompatible with earlier versions. If versions do not match, use a new `WB_DATA_DIR` or rebuild the data directory; wodenbase does not migrate it silently.
+These versions define physical compatibility for this source revision. When a source uses incompatible formats, export with its matching binary and import into a fresh `WB_DATA_DIR` using the destination build. The server validates formats before recovery.
 
 | Format | Version |
 | --- | --- |

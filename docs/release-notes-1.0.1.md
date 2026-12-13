@@ -1,4 +1,4 @@
-# MyDB 1.0.1 — Public Preview
+# MyDB 1.0.1
 
 > Historical release: this page describes MyDB before the wodenbase rename.
 > Its commands, configuration names and physical formats apply to that release.
@@ -28,9 +28,6 @@ HTTPS, and low disk space protection for persistent instances on Linux and
 macOS. It also improves query planning, scans, vector processing, and prepared
 writes. These notes cover changes since
 [MyDB 1.0.0](https://github.com/yzsind/wodenbase/releases/tag/v1.0.0).
-
-**Release maturity** — 1.0.1 is a public preview for feature validation,
-compatibility testing, and evaluation in controlled environments.
 
 ## MySQL compatibility
 
@@ -211,7 +208,9 @@ See [backup and recovery](backup-and-recovery.md),
 [native replication](native-replication.md), and
 [MySQL 8.0 compatibility](mysql80-compatibility.md).
 
-## Compatibility and evaluation boundaries
+<a id="compatibility-and-evaluation-boundaries"></a>
+
+## Compatibility and deployment
 
 - The default isolation level is `READ COMMITTED`. `REPEATABLE READ` uses
   snapshot isolation without InnoDB gap or next-key locks. Evaluate application
@@ -221,8 +220,8 @@ See [backup and recovery](backup-and-recovery.md),
 - MySQL statement-based and mixed replication, `MINIMAL` row images, and MySQL
   multithreaded replica apply remain unsupported. The MySQL X Protocol, Group
   Replication, Router, Shell/X, plugin ABI, `HANDLER`, `RESOURCE GROUP`, and
-  `TABLESPACE` are outside the preview's supported scope.
-- Windows evaluation targets foreground operation on local NTFS. See the
+  `TABLESPACE` are outside this release's supported scope.
+- Windows supports foreground operation on local NTFS within the verified platform scope. See the
   [platform requirements](hardware-and-os-requirements.md) for details.
 - The reported intermittent stalls during sustained single-connection bulk
   inserts on Linux remain under investigation. Follow

@@ -29,8 +29,8 @@ wodenbase 是使用 Rust 构建的通用数据库，面向 **HTAP（混合事务
 应用可以复用 MySQL 客户端和驱动，原生 REST 和 MCP 接口则让服务与智能体直接访问同一个引擎。
 自动 Zone Maps、在线模式变更和可直接查询的备份，减少了访问调优、数据结构演进以及历史数据检查所需的工作。
 
-当前源码构建的 wodenbase 版本为 1.0.9，详见 [1.0.9 发布说明](docs/release-notes-1.0.9.md)。
-从更名前的版本升级时，请参照[迁移清单](docs/wodenbase-renaming.md#migration-checklist)和[当前源码变更](docs/current-source.md)。运行发布包时，请使用对应 Git 标签的文档。
+当前源码构建 wodenbase **1.1.0**，新增能力与升级步骤见 [1.1.0 发布说明](docs/release-notes-1.1.0.md)。下方下载区保留已发布的 1.0.9 安装包入口。
+源码构建与已有数据迁移请参照[当前源码变更](docs/current-source.md)和[版本迁移指南](docs/changing-versions.md)。运行发布包时，请使用对应 Git 标签的文档。
 
 | 核心优势 | 带来的能力 |
 | --- | --- |
@@ -241,7 +241,7 @@ ORDER BY revenue_rank, region;
 
 ### Docker
 
-先从当前源码构建镜像，再使用新配置启动。示例使用本地标签 `wodenbase:local`，历史 Docker Hub 镜像仍使用其原有配置和存储格式（先停止占用 `8738` 端口的本地实例）：
+使用已发布镜像时，可按 [Docker Hub 快速开始](docs/dockerhub.md#quick-start)操作。下面的命令从当前源码构建本地镜像，标签为 `wodenbase:local`。请先停止占用 `8738` 端口的本地实例。
 
 ```bash
 docker build -t wodenbase:local .
@@ -264,9 +264,9 @@ docker exec -it wodenbase mysql -h127.0.0.1 -P8738 -uroot -p --ssl
 
 ### 平台与发行范围
 
-支持的操作系统包括 macOS（arm64 和 Intel）、Linux（x86_64 和 aarch64），
-以及在本地 NTFS 上以前台方式运行的 Windows 11。
-验证详情、Windows 限制和发行范围见[硬件与操作系统要求](docs/hardware-and-os-requirements.md)。
+预编译安装包覆盖 macOS Apple Silicon、Linux x86_64、Linux ARM64 和 Windows x64，Intel Mac 也支持原生源码构建。
+Windows 11 和 Windows Server 2022 已完成本地 NTFS 上的前台运行验证。
+运行库、CPU 要求与平台验证详情见[硬件与操作系统要求](docs/hardware-and-os-requirements.md)。
 
 ## 架构
 
@@ -294,8 +294,8 @@ wodenbase 将事务数据、检索和通过 SQL 访问外部模型的能力结�
 - **本地和远程服务**：通过 SQL 连接对象和模型对象配置 Ollama、OpenAI Responses、兼容 Chat Completions 的服务以及兼容 Embeddings 的服务、DashScope 多模态嵌入和 vLLM Chat Embeddings。模型权重和推理运行在 wodenbase 外部。
 - **结构化结果**：配置的部署支持时，可请求符合 JSON Schema 的生成输出；wodenbase 在本地解析并验证结果。`_DETAIL` 函数提供模型修订版本、服务方报告的 token 用量、耗时和明确的调用错误。
 
-普通过滤、连接、排序和 `LIMIT` 会在最终 SELECT 投影中的模型调用之前执行，
-因此应用可以先选定需要补充信息的行，再联系模型。调用也支持单条 `SET @variable = AI_...` 赋值。
+对于符合条件、仅在最终投影中调用 AI 的自动提交查询，过滤、连接、排序和 `LIMIT` 会先选定行，再联系模型。
+AI 函数也支持变量赋值、写入表达式和显式事务。过滤或排序中的模型调用遵循对应表达式的执行规则，可能处理最终结果之外的行。
 配置方法和支持的 SQL 上下文见 [LLM 与嵌入调用](docs/ai.md)和 [AI 函数参考](docs/function/ai/README.md)。
 
 ### 在线 DDL：随任务演进的表结构
@@ -314,6 +314,12 @@ wodenbase 的堆表将行存储与索引分离，因此添加主键无需将堆�
 [在线列类型变更](docs/online-column-type-change.md)和
 [DDL 兼容性边界](docs/mysql80-compatibility.md#table-ddl)。
 
+### 面向 GraphRAG 的属性图
+
+通过现有 MySQL 连接使用 GQL 模式匹配、图更新和有界路径遍历。向量检索、图扩展与文档查询可以共享同一个 SQL 事务，`GRAPH_TABLE` 将只读图结果直接用于 SQL 连接与混合检索。
+复合属性索引、唯一键节点与边合并、在线方向范围索引，以及按跳数或权重排序的路径查询，为实体关联和 GraphRAG 提供直接支持。
+图写入需要关闭会话二进制日志。详见[属性图与 GraphRAG](docs/graph-rag.md)和[图查询指南](docs/graph-queries.md)。
+
 ### 原生向量：从存储到大规模相似性检索
 
 - **原生 `VECTOR(n, datatype)` 类型**：FLOAT32（默认）、FLOAT16、BFLOAT16、INT8 和 BINARY 保留各自的原生数据表示。数值向量支持 L2、余弦和点积距离；BINARY 支持 Hamming 和 Jaccard。维度上限随数据类型而异，从 FLOAT32 的 16,383 维到 BINARY 的 524,256 位。
@@ -327,7 +333,7 @@ wodenbase 的堆表将行存储与索引分离，因此添加主键无需将堆�
 
 ### 混合检索：关键词相关性与语义相似性
 
-wodenbase 将 [BM25 全文检索](docs/fulltext-search.md)、布尔检索和 `ngram` 解析器与原生向量检索结合起来。
+wodenbase 将 [BM25 与 BM25F 全文检索](docs/fulltext-search.md)、布尔检索、查询扩展，以及词语、`ngram` 和混合分词，与原生向量检索结合。分词检查、评分解释和高亮帮助应用调优关键词相关性。
 SQL `RRF` 表达式通过倒数排名融合，将两到八个独立排序列表合并，支持配置权重和可选的分支得分解释。
 其结果可以继续用于普通连接、CTE、聚合和窗口函数。
 

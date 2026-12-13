@@ -1,4 +1,4 @@
-# MyDB 1.0.2 — Public Preview
+# MyDB 1.0.2
 
 > Historical release: this page describes MyDB before the wodenbase rename.
 > Its commands, configuration names and physical formats apply to that release.
@@ -35,9 +35,6 @@ since [MyDB 1.0.1](https://github.com/yzsind/wodenbase/releases/tag/v1.0.1).
 
 The release groups changes into **6 enhancements, 61 bug-fix groups, and 24
 performance optimizations**; fixes and performance improvements can overlap.
-
-**Release maturity** — 1.0.2 remains a public preview for feature validation,
-compatibility testing, and controlled-environment evaluation.
 
 ## MySQL compatibility and SQL correctness
 
@@ -137,12 +134,14 @@ See [MVCC and locking](mvcc-and-locking.md),
 See [full-text search](fulltext-search.md) and
 [security deployment](security-deployment.md).
 
-## Compatibility and evaluation boundaries
+<a id="compatibility-and-evaluation-boundaries"></a>
+
+## Compatibility and deployment
 
 The default isolation level remains READ COMMITTED. REPEATABLE READ uses snapshot
 isolation without InnoDB gap or next-key locks. MySQL replication requires ROW/FULL;
-native promotion requires external fencing. Other existing preview boundaries
-remain documented in [MySQL compatibility](mysql80-compatibility.md) and
+native promotion requires external fencing. Supported SQL and deployment
+requirements are documented in [MySQL compatibility](mysql80-compatibility.md) and
 [feature scope](feature-overview.md).
 
 ## Release validation

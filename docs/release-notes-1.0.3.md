@@ -1,4 +1,4 @@
-# MyDB 1.0.3 — Public Preview
+# MyDB 1.0.3
 
 > Historical release: this page describes MyDB before the wodenbase rename.
 > Its commands, configuration names and physical formats apply to that release.
@@ -26,9 +26,7 @@ and replication security. These notes cover source changes since
 - **Operations:** strengthen replication credential protection, replica recovery,
   physical backup handling, and REST session cleanup.
 
-**Release maturity:** 1.0.3 remains a public preview for feature validation,
-compatibility testing, and evaluation in controlled environments. The MySQL
-compatibility baseline remains **8.0.46**. Upgrading from 1.0.2 requires logical
+The MySQL compatibility baseline remains **8.0.46**. Upgrading from 1.0.2 requires logical
 migration to a fresh data directory; see the upgrade instructions below.
 
 ## Partial indexes

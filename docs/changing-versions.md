@@ -6,7 +6,7 @@ See [the namespace boundary](wodenbase-renaming.md) and
 [current formats](storage-format-versions.md). The comparisons between MyDB
 versions below describe historical releases before the rename.
 
-The current development catalog is version 80. It stores the creation settings
+The current catalog is version 80. It stores the creation settings
 for [functional indexes](statement/ddl/create-index.md). For catalog 79 or earlier, use the
 matching source binary to export logically. Before creating each functional
 unique index in a fresh directory, check for duplicate non-NULL keys using the
@@ -16,7 +16,7 @@ on the imported tables and compare row counts and application totals. Preserve
 the original directory and binary for rollback. A physical copy retains the old
 format.
 
-The current development collation-key semantics version is 7. JSON_UNQUOTE and
+The current collation-key semantics version is 7. JSON_UNQUOTE and
 `->>` now derive `utf8mb4_bin` results independently of their inputs and session.
 Version 7 also includes exact mainstream native and ASCII weights and virtual
 PAD SPACE ordering. Functional keys and partial-index membership can depend on
@@ -29,9 +29,9 @@ keys, segmented position lists and per-index tokenizer settings. Directories
 with catalog 78 or earlier are rejected even if they contain no FULLTEXT
 indexes. Export with the matching source binary and import into a fresh
 directory. Recreate physical backups and native replicas with the new build.
-See [FULLTEXT migration](fulltext-search.md#development-format-change).
+See [FULLTEXT migration](fulltext-search.md#storage-format-migration).
 
-The development vector state format is now version 3. Index definitions
+The vector state format is version 3. Index definitions
 persist the build population, calibration exceptions and initial raw-record
 state. The core format fingerprint changes for every data directory,
 including directories without vector indexes. Use a compatible source

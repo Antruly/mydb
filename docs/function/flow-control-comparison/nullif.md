@@ -40,7 +40,7 @@ a column declared with `utf8mb4_bin` distinguishes `'A'` from `'a'`
 in `NULLIF(s,'a')` even with an accent-insensitive connection collation.
 The first expression can be evaluated twice when the operands differ.
 
-When upgrading a development database that used this expression in stored
+When migrating a database that used the preceding expression semantics in stored
 generated columns, CHECK constraints or functional keys, validate existing
 rows against the base columns on a copy. Check for duplicate computed keys
 before rebuilding affected columns and indexes. Reopening an existing

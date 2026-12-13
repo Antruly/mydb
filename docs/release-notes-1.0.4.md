@@ -1,4 +1,4 @@
-# MyDB 1.0.4 — Public Preview
+# MyDB 1.0.4
 
 > Historical release: this page describes MyDB before the wodenbase rename.
 > Its commands, configuration names and physical formats apply to that release.
@@ -44,9 +44,7 @@ The release groups the changes described here into **7 enhancements, 56 bug-fix
 groups, and 20 performance optimizations**. Counts are by change theme rather
 than commits or test cases; enhancements and performance improvements can overlap.
 
-**Release maturity:** 1.0.4 remains a public preview for feature validation,
-compatibility testing, and evaluation in controlled environments. The MySQL
-compatibility baseline remains **8.0.46**. Upgrading from 1.0.3 requires logical
+The MySQL compatibility baseline remains **8.0.46**. Upgrading from 1.0.3 requires logical
 migration to a fresh data directory because the WAL format changes; see the
 upgrade instructions below.
 

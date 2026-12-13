@@ -1,7 +1,7 @@
 # wodenbase Product Namespace and Migration
 
 This checkout uses **wodenbase** for the product, executables and owned Cargo
-packages. The product version is 1.0.9 and the MySQL compatibility version is
+packages. The product version is 1.1.0 and the MySQL compatibility version is
 8.0.46.
 
 | Surface | Current name | Previous name |
@@ -73,7 +73,7 @@ SHOW WB MEMORY;
 SELECT * FROM information_schema.WB_CACHES;
 ```
 
-`VERSION()` has the form `8.0.46-wodenbase-1.0.9-<build-date>` and
+`VERSION()` has the form `8.0.46-wodenbase-1.1.0-<build-date>` and
 `@@version_comment` is `wodenbase`. Record the source revision and executable
 checksum as well. Check the [format registry](storage-format-versions.md) for
 physical compatibility.
@@ -88,17 +88,18 @@ be reviewed and imported using the new namespace.
 
 Historical release notes and performance reports describe the versions that
 were actually measured. The GitHub repository is now
-[`yzsind/wodenbase`](https://github.com/yzsind/wodenbase). Image-repository and
-community coordinates are unchanged. Existing download links use the new
-repository address and retain the original asset names; they do not imply
-that wodenbase binaries have been uploaded.
+[`yzsind/wodenbase`](https://github.com/yzsind/wodenbase).
+[wodenbase 1.0.9 packages](release-notes-1.0.9.md#downloads) use the wodenbase
+executable and archive names. The Docker Hub repository is
+[`ninedata/wodenbase`](https://hub.docker.com/r/ninedata/wodenbase).
+Earlier release links retain their original asset names and physical formats.
 
 ## References that retain the old name
 
-- Historical release asset names, mirror URLs, Docker Hub and community
-  coordinates retain their existing names. Renaming the source and GitHub
-  repository does not publish renamed binaries or images. Current Docker
-  examples build the local tag `wodenbase:local`.
+- Historical release asset names and mirror URLs retain their existing names.
+  Use the [Docker guide](docker.md) for current image instructions. Volumes
+  created by pre-rename images at `ninedata/mydb` require logical migration
+  into a fresh wodenbase directory.
 - Historical release notes, benchmark reports and captured result fixtures keep
   the names and versions of the builds they describe. They are not current
   configuration examples.

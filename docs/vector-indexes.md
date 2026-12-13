@@ -285,8 +285,9 @@ state is recoverable; a failed replacement preserves the valid previous graph.
 
 Datatype changes and dimension changes require COPY rewriting and index
 reconstruction. Invalid conversions fail atomically, including under IGNORE;
-vectors are not repaired by truncating or padding. This development format
-rejects older persistent databases; there is no automatic historical migration.
+vectors retain their declared dimensions. For databases with incompatible
+physical formats, use [logical migration](changing-versions.md) into a fresh
+directory so the destination rebuilds indexes with its recorded state format.
 
 The existing MySQL vector wire type and array text output are retained.
 `VECTOR_TO_BINARY` and `VECTOR_FROM_BINARY` expose explicit native payload

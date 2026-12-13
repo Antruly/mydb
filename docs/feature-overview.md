@@ -94,7 +94,7 @@ a conservative proof that the query implies the predicate; hints cannot bypass i
 | B-tree | Primary key, unique, composite, covering with INCLUDE, prefix, descending declarations, invisible, functional/expression indexes |
 | Zone Map | Table/partition-level typed min/max, NULL, string-prefix, and selective-membership summaries; serial/parallel/vectorized scans all retain the heap residual |
 | JSON MVI | Multi-valued keys via `CAST(json_expr AS ... ARRAY)`; one MVI part can combine with a regular part to form a composite key |
-| [FULLTEXT](fulltext-search.md) | BM25, BM25F, score details, token preview, highlighting, query expansion, boolean groups, weights and proximity, mixed tokenization, ngram LIKE prefiltering, [immutable backup queries](backup-and-recovery.md#51-fulltext-queries) |
+| [FULLTEXT](fulltext-search.md) | BM25, BM25F, score details, token inspection, highlighting, query expansion, boolean groups, weights and proximity, mixed tokenization, ngram LIKE prefiltering, [immutable backup queries](backup-and-recovery.md#51-fulltext-queries) |
 | SPATIAL | Page-backed persistent R-tree, with WAL recovery, physical replication, partition-local searches, and final heap predicate rechecks |
 | HNSW | Graph-based ANN over native numeric/BINARY vectors; explicit none/SQ8/SQ4/PQ/BQ payloads, visible heap re-ranking, memory/paged backends |
 | IVF | Inverted-file ANN over native numeric/BINARY vectors; nlist/nprobe, explicit none/SQ8/SQ4/PQ/BQ payloads, retraining, memory/paged backends |
@@ -179,7 +179,7 @@ cargo build --release
 
 Deployment planning:
 
-- The current release focuses on feature validation, application compatibility testing, and workload evaluation. Validate representative transactions, recovery procedures, and operational requirements in a controlled environment before deployment.
+- Choose a deployment around the application's transaction, retrieval and analytical workloads. The [deployment requirements](hardware-and-os-requirements.md), [security guide](security-deployment.md) and [recovery procedures](backup-and-recovery.md) cover platform selection, access controls, capacity planning and recovery rehearsals.
 - MySQL compatibility covers the classic protocol, common SQL, and tooling. Native storage and locking use wodenbase's own implementation; the [compatibility reference](mysql80-compatibility.md) documents differences from InnoDB and supported ecosystem components.
 - Metadata compatibility options retain their documented declarations and emit warnings where required; use the owning reference to check their physical effects.
 - Unsupported syntax, protocols, replication formats, and function shapes return explicit errors.

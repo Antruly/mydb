@@ -592,7 +592,9 @@ can rebuild the table and its FULLTEXT data online from a readable heap.
 Inspect the result rows and repeat [CHECK TABLE](statement/admin/check-table.md)
 with `EXTENDED` after repair.
 
-## Development format change
+<a id="development-format-change"></a>
+
+## Storage format migration
 
 Catalog 79 adds segmented position streams and the mixed parser. Catalog
 78 widened scoring keys and changed stopword normalization. Catalog 80 adds functional index settings. All catalogs

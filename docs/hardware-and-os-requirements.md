@@ -13,23 +13,22 @@ the Visual C++ runtime and Universal CRT.
 
 ## Operating systems
 
-The table below describes source-build support and platform verification.
-Build wodenbase from this checkout or package it locally. Existing MyDB
-release downloads predate the rename and retain their original binaries and
-physical formats; see the [namespace boundary](wodenbase-renaming.md).
-Portable Linux packaging targets glibc 2.17 or newer; Docker images can be built
-locally. Source-build support does not imply prebuilt packages are available. See
-[platforms and distribution](../README.md#platforms-and-distribution).
+Choose a prebuilt package or build from source for the platforms below.
+[wodenbase 1.0.9](release-notes-1.0.9.md#downloads) provides macOS Apple Silicon,
+Linux x86_64, Linux ARM64 and Windows x64 archives. Linux packages target glibc
+2.17 or newer. The [Docker guide](docker.md) covers published images and local
+builds. Use the documentation and format registry matching the selected release.
+See [platforms and distribution](../README.md#platforms-and-distribution).
 
 | Platform | Status | Notes |
 | --- | --- | --- |
 | Linux x86_64 | Supported | The release archive targets glibc 2.17 or newer; see below for kernel and filesystem notes |
-| Linux aarch64 | Supported | Source builds and Dockerfile support (`linux/arm64`); no renamed prebuilt package is implied |
+| Linux aarch64 | Supported | Linux ARM64 release archive, source builds and Dockerfile support (`linux/arm64`) |
 | macOS (Apple Silicon and Intel) | Supported | Development and regression platform; CI runs a compile and release smoke pass on macOS |
 | Windows 11 x64 | Native foreground operation verified | Local NTFS, ordinary account; startup, TLS, SQL, process crash recovery, replication tests, and backup/restore verified |
 | Windows Server 2022 x64 | Native release package verified | Standard Evaluation Server Core 20348.587 in QEMU TCG, local NTFS, Visual C++ x64 runtime 14.44.35211.0, and POPCNT exposed; 1.0.9 startup, TLS, SQL, rollback, process crash recovery, indexes, offline WAL backup/restore, and guest reboot persistence passed |
 | Windows 10 x64 / Windows Server 2016, 2019, and 2025 x64 | Expected compatible; not individually verified | Within the toolchain baseline; require compatible runtimes, CPU instructions, and local NTFS; this is a static compatibility assessment, not native acceptance |
-| Docker (`linux/amd64`, `linux/arm64`) | Supported | Local builds use `debian:bookworm-slim`; images are built locally; see [Docker](docker.md) |
+| Docker (`linux/amd64`, `linux/arm64`) | Supported source-build targets | Local builds use `debian:bookworm-slim`. Select a published tag's available architecture or build for the target using the [Docker guide](docker.md) |
 
 ### Linux
 
@@ -63,7 +62,8 @@ especially the data-directory and Windows-mounted filesystem requirements.
 
 ### macOS
 
-Both Apple Silicon and Intel Macs are supported for development and evaluation.
+Apple Silicon and Intel Macs support native source builds. Apple Silicon also
+has a prebuilt release archive.
 The macOS counterpart of the Direct I/O switch is `WB_DATA_FILE_NOCACHE`
 (off by default), which drops the page cache hint on data files without
 changing durability semantics.

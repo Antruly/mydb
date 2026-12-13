@@ -36,8 +36,9 @@ store.
 | Native `VECTOR` with FLOAT32, FLOAT16, BFLOAT16, INT8, and BINARY | Choose a representation for the precision and storage needs of the application |
 | Exact nearest-neighbor search plus HNSW and IVF | Select between exact results and approximate search, with tunable recall and cost |
 | SQ8, SQ4, PQ, and BQ index quantization for numeric vectors | Reduce numeric vector index payload size with explicit quantization choices |
-| Full-text search with BM25, boolean mode, and ngram | Retrieve by keywords as well as semantic similarity |
+| Full-text search with BM25/BM25F, boolean mode, query expansion and mixed tokenization | Tune keyword relevance with field weights, token inspection, score explanations and highlighting |
 | SQL RRF and weighted RRF | Combine independently ranked retrieval branches and inspect their score contributions |
+| Property graphs with SQL seeds, unique-key merges and bounded weighted paths | Expand retrieved entities through transactional relationships and join the results to business data |
 | `AI_GENERATE` and `AI_EMBED` | Call external generation and embedding services from SQL; embeddings return a native vector |
 
 SQL RRF supports two to eight ordered
@@ -57,6 +58,8 @@ See the [Vector Search Guide](vector-search.md),
 [Vector Index Reference](vector-indexes.md),
 [Full-Text Search](fulltext-search.md), [Hybrid Search](hybrid-search.md), and
 [LLM and Embedding Calls](ai.md).
+The [graph query guide](graph-queries.md) shows composite keys, online edge
+ranges, weighted paths and SQL-seeded traversal for GraphRAG workflows.
 
 ### Direct access with shared permissions
 
@@ -240,8 +243,8 @@ correctness checks, conditions, per-query timings, and limitations.
 ### Familiar tools and integration
 
 wodenbase targets MySQL classic-protocol clients, common SQL, prepared statements,
-stored programs, and ROW/FULL binlog integration. Applications can evaluate
-new capabilities through familiar tools and drivers.
+stored programs, and ROW/FULL binlog integration. Applications can adopt
+native retrieval and analytical capabilities through familiar tools and drivers.
 
 ### More expressive SQL
 
@@ -269,7 +272,7 @@ native replication rather than a MySQL receiver. The
 including extended TIMESTAMP replication limits and unsupported ecosystem
 components.
 
-### Evaluate with your application
+### Get started with your application
 
 Start with the [Quick Start](../README.md#quick-start), choose a representative
 application workload, and check its SQL and isolation requirements against the

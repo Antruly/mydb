@@ -20,8 +20,8 @@ together in one database.** Version 1.0.9 introduces the wodenbase product name,
 online graph indexes and transactional graph projections, atomic multi-action
 online `ALTER TABLE`, and ShangMi SQL functions.
 
-Teams can now begin validating wodenbase 1.0.9 as the database for business
-applications using representative data and workloads.
+Business applications can combine transactional SQL, analytical queries and AI
+retrieval over one dataset, using MySQL clients and native REST/MCP access.
 
 The MySQL compatibility baseline is **8.0.46**. wodenbase is the official
 product name of the database previously released as MyDB. See the

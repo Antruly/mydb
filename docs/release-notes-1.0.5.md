@@ -1,4 +1,4 @@
-# MyDB 1.0.5 — Public Preview
+# MyDB 1.0.5
 
 > Historical release: this page describes MyDB before the wodenbase rename.
 > Its commands, configuration names and physical formats apply to that release.
@@ -7,9 +7,7 @@
 
 MyDB 1.0.5 adds offline bulk import for property graphs, improves graph and SQL
 execution, and brings offline recovery commands into the `mydb` executable.
-This public preview is intended for feature validation, compatibility testing,
-and evaluation in controlled environments. The MySQL compatibility baseline
-remains **8.0.46**. See the [1.0.4 release notes](release-notes-1.0.4.md) for
+The MySQL compatibility baseline remains **8.0.46**. See the [1.0.4 release notes](release-notes-1.0.4.md) for
 features introduced in the previous release.
 
 **Upgrading from 1.0.4 requires logical migration to a fresh data directory.**

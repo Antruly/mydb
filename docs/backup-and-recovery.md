@@ -30,7 +30,7 @@ Persisted SQL variables are copied as a full-base configuration snapshot. WAL co
 
 Sequences retain their durable reservation high-water marks. With SQL `CACHE 1`, recovery may skip up to `WB_SEQUENCE_WAL_BATCH` additional values (32 by default). Larger session caches can cause further gaps. The WAL look-ahead is separate from SQL `CACHE`; sequence numbering is not gapless.
 
-Native images and their state pointers have separate format versions; earlier development formats are incompatible. Promotion of a restored image commits through a single state pointer replacement, leaving the completed manifest immutable. See [storage format versions](storage-format-versions.md) for the authoritative version list.
+Native images and their state pointers have separate format versions. Use a binary compatible with those versions to restore an image. Promotion of a restored image commits through a single state pointer replacement, leaving the completed manifest immutable. See [storage format versions](storage-format-versions.md) for the authoritative version list.
 
 **Completing a full backup does not automatically enable WAL archiving.** A full backup alone supports recovery to its base position. To recover subsequent business changes, first establish an archive policy and ensure that the required WAL has been archived successfully.
 
@@ -775,7 +775,7 @@ File generation leases and bounded reopening support more than 1024 files and 51
 
 `keys` lists key IDs, fingerprints, dependency counts/bytes, and key availability without exposing key material. The first version fixes one WAL key per repository. Rotation uses a new key, a new repository, and a new full backup. Retain the old repository and key until the old recovery window retires. In a handover window with business writes stopped, verify closure of the old stream, the new full backup, and continuation of the new stream. This procedure does not provide continuous PITR across repositories. For storage encryption key rotation without business downtime, use a verified filesystem encryption solution. Bases and bundles containing them may still be plaintext; WAL encryption does not encrypt full backups.
 
-The generated [storage format registry](storage-format-versions.md) lists repository, bundle, native image, image mode, catalog checkpoint, and lineage versions. No migration from historical development formats is provided.
+The generated [storage format registry](storage-format-versions.md) lists repository, bundle, native image, image mode, catalog checkpoint, and lineage versions. For incompatible formats, restore with the matching source binary and use [logical migration](changing-versions.md) into the destination build.
 
 ## 15. Command Reference and Related Documentation
 

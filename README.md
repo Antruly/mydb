@@ -34,8 +34,13 @@ interfaces give services and agents direct access to the same engine. Automatic
 Zone Maps, online schema changes, and directly queryable backups reduce the
 work needed to tune access, evolve data structures, and inspect earlier data.
 
-This source checkout builds wodenbase 1.0.9. See the [1.0.9 release notes](docs/release-notes-1.0.9.md).
-For upgrades from pre-rename releases, follow the [migration checklist](docs/wodenbase-renaming.md#migration-checklist) and [current source changes](docs/current-source.md).
+This checkout builds wodenbase **1.1.0**. See the
+[1.1.0 release notes](docs/release-notes-1.1.0.md) for features and upgrade steps.
+Previously published 1.0.9 packages remain linked in the
+[downloads](#quick-start) below.
+Use [current source changes](docs/current-source.md) and
+[changing versions](docs/changing-versions.md) when building from source or
+moving existing data. Release packages have matching Git-tag documentation.
 
 | Core advantage | What it gives you |
 | --- | --- |
@@ -277,7 +282,9 @@ ORDER BY revenue_rank, region;
 
 ### Docker
 
-Build the image from this checkout before using the renamed configuration. The examples use the local tag `wodenbase:local`; historical Docker Hub images retain their original configuration and formats. Stop any local instance using port `8738` first:
+Use the [Docker Hub quick start](docs/dockerhub.md#quick-start) for a published
+image, or build the current source with the commands below. The local build
+uses the tag `wodenbase:local`. Stop any local instance using port `8738` first.
 
 ```bash
 docker build -t wodenbase:local .
@@ -302,10 +309,11 @@ configuration, cross-architecture builds, and connecting from the host.
 
 ### Platforms and distribution
 
-Supported operating systems: macOS (arm64 and Intel) and Linux (x86_64 and
-aarch64), plus Windows 11 for foreground operation on local NTFS. See
-[hardware and OS requirements](docs/hardware-and-os-requirements.md) for
-verification details, Windows limitations, and distribution scope.
+Prebuilt archives cover macOS Apple Silicon, Linux x86_64, Linux ARM64 and
+Windows x64. Native source builds also support Intel Macs. Windows foreground
+operation on local NTFS has been verified on Windows 11 and Windows Server
+2022. See [hardware and OS requirements](docs/hardware-and-os-requirements.md)
+for runtime dependencies, CPU requirements and platform verification details.
 
 ## Architecture
 
@@ -337,10 +345,12 @@ An agent's data needs change with every task: add a column, build an index, writ
 - **Local and remote services**: configure SQL connection and model objects for Ollama, OpenAI Responses, Chat Completions-compatible services, Embeddings-compatible services, DashScope multimodal embeddings, and vLLM Chat Embeddings. Model weights and inference run outside wodenbase.
 - **Structured results**: generation can request JSON Schema output when the configured deployment supports it; wodenbase parses and validates the result locally. `_DETAIL` functions expose model revision, provider-reported token usage, timings, and explicit call errors.
 
-Ordinary filtering, joins, sorting, and `LIMIT` run before calls in the final
-SELECT projection, so applications can select the rows to enrich before
-contacting a model. Calls also support a single `SET @variable = AI_...`
-assignment. See [LLM and embedding calls](docs/ai.md) and the
+For eligible autocommit queries with AI only in the final projection,
+filtering, joins, sorting and `LIMIT` select the rows before contacting a model.
+AI functions also work in variable assignments, write expressions and explicit
+transactions. Calls in filters or sorting follow the expression's execution
+rules and can process rows outside the final result. See
+[LLM and embedding calls](docs/ai.md) and the
 [AI function reference](docs/function/ai/README.md) for setup and supported SQL contexts.
 
 ### Online DDL: schemas that evolve with the task
@@ -384,8 +394,10 @@ Combined with JSONB, full-text, and structured queries, this supports semantic s
 
 ### Hybrid retrieval: keyword relevance and semantic similarity
 
-wodenbase combines [BM25 full-text search](docs/fulltext-search.md), boolean search,
-and an `ngram` parser with native vector retrieval. The SQL `RRF` expression
+wodenbase combines [BM25 and BM25F full-text search](docs/fulltext-search.md),
+boolean search, query expansion, and word, `ngram` and mixed tokenization with
+native vector retrieval. Token inspection, score explanations and highlighting
+help tune keyword relevance. The SQL `RRF` expression
 fuses two to eight independently ranked lists using reciprocal rank fusion,
 with configurable weights and optional per-branch score explanations. Its
 results can feed ordinary joins, CTEs, aggregation, and window functions.

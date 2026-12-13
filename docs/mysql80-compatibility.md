@@ -1042,7 +1042,7 @@ Procedure bodies support the full procedural language: `BEGIN…END`, `DECLARE` 
 - SQL SECURITY DEFINER validates routine EXECUTE for both the caller and the DEFINER; the rejection code is 1370, and in-body table privilege denials remain 1142.
 - **sql_mode capture + replay** at CREATE/ALTER time (including the empty mode).
 - The parser consumes optional sqlparser AST fields explicitly: index/SHOW
-  modifiers not yet implemented return a clear Unsupported instead of degrading to the base statement; interior expression fragments must be fully consumed.
+  unsupported modifiers return an explicit error; interior expression fragments must be fully consumed.
 - Parser scratch memory and the bulk VALUES worker stack enter the unified governor's
   `ParserTransient` category; parallel workers use a process-level cap and fall back to serial parsing when the budget is insufficient.
 - The handshake, `@@version`, binlog, and `/*!MMmmrr ... */` share the 8.0.46 version source of truth; parse errors
@@ -1341,7 +1341,7 @@ Current format versions are listed in
 The current WAL uses generic PageDelta records. Physical backups, checkpoints,
 and native replication cover Zone Map pages.
 
-> Physical formats are version-checked at startup. Incompatible development
+> Physical formats are version-checked at startup. Incompatible physical
 > formats require logical migration into a fresh `WB_DATA_DIR`; see
 > [Changing Versions](changing-versions.md). File roles and recovery boundaries
 > are described in [Data Directory, Persistence, and Recovery](storage-format.md).
@@ -1487,7 +1487,7 @@ degenerate into no-ops.
 
 ## 14. Version and Runtime
 
-- **Product version** `1.0.9`. The MySQL handshake and SQL version string use the `8.0.46` compatibility baseline followed by the product version and build date.
+- **Product version** `1.1.0`. The MySQL handshake and SQL version string use the `8.0.46` compatibility baseline followed by the product version and build date.
 - **Default port**: 8738; **pre-created database**: `test` (`DATABASE()` is NULL when the connection specifies no database, and unqualified table names report 1046); **default data directory**: `./data`.
 - **Default account**: `'root'@'localhost'` / `root` (bootstrap only; changeable via `WB_ROOT_PASSWORD`);
   the local TCP loopback matches localhost, and no remote root account is created by default.

@@ -1,4 +1,4 @@
-# MyDB 1.0.6 — Public Preview
+# MyDB 1.0.6
 
 > Historical release: this page describes MyDB before the wodenbase rename.
 > Its commands, configuration names and physical formats apply to that release.
@@ -22,9 +22,7 @@ Verify the archive against `SHA256SUMS` before extracting it.
 MyDB 1.0.6 brings property graph results into SQL with `GRAPH_TABLE`, improves
 IVF and HNSW retrieval, reduces MySQL TLS and transactional read overhead, and
 fixes correctness issues across SQL, transactions, recovery, and replication.
-The release remains a public preview for feature validation, compatibility
-testing, and evaluation in controlled environments. The MySQL compatibility
-baseline remains **8.0.46**.
+The MySQL compatibility baseline remains **8.0.46**.
 
 See the [source changes since 1.0.5](https://github.com/yzsind/wodenbase/compare/v1.0.5...v1.0.6)
 and the [1.0.5 release notes](release-notes-1.0.5.md).

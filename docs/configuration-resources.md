@@ -820,7 +820,7 @@ BTREE/vector indexes and also accept `LOCK=NONE`; the private heap and bulk inde
 builds catch up with transactional changes afterwards, and only preparation and
 publication need an exclusive barrier. `LOCK=SHARED` allows reads and blocks
 writes, and `LOCK=EXCLUSIVE` retains an exclusive lock for the whole statement.
-Index types that cannot yet be replayed online default to a shared build, and
+Index types without online replay use a shared build by default, and
 explicitly specifying `LOCK=NONE` raises an error. RANGE/LIST ADD PARTITION also
 supports `LOCK=NONE`; the new empty leaves are initialized privately before
 publication, and failures are recovered through the intent log. TRUNCATE / REPAIR
@@ -1112,7 +1112,7 @@ event; the on-disk metadata publishes only IO positions already covered by a rel
 fsync, and crash recovery replays idempotently from an earlier safe position
 without skipping transactions.
 
-The local relay persists length-delimited binary frames. The reader validates the version and header CRC before reserving memory and checks the payload CRC before use. Raw row images, format descriptions and table maps are stored as bytes. Consecutive rows within a transaction can reuse matching metadata of up to 64 KiB. The first frame after each commit carries its own metadata. The `.relay.jsonl` name identifies a logical stream spanning one or more files. [Storage format versions](storage-format-versions.md) lists the required channel, relay and manifest versions. Earlier development versions require reinitialization from a consistent snapshot.
+The local relay persists length-delimited binary frames. The reader validates the version and header CRC before reserving memory and checks the payload CRC before use. Raw row images, format descriptions and table maps are stored as bytes. Consecutive rows within a transaction can reuse matching metadata of up to 64 KiB. The first frame after each commit carries its own metadata. The `.relay.jsonl` name identifies a logical stream spanning one or more files. [Storage format versions](storage-format-versions.md) lists the required channel, relay and manifest versions. Incompatible channel or relay formats require reinitialization from a consistent snapshot.
 
 Set `repl_relay_segment_bytes` / `WB_REPL_RELAY_SEGMENT_BYTES` to control rotation (default 32 MiB, range 4 KiB to 1 TiB). Rotation waits for a synchronized transaction boundary. A single large transaction can exceed the threshold. The first segment uses `.relay.jsonl` and later segments use `.relay.seg-<hex start>`. The channel records the ordered segment starts and the applied cursor together. Readers pin the retained range. Once SQL passes an entire segment and readers release it, the server durably advances that range before unlinking the consumed files. At 16,384 retained segments the active segment grows until reclamation makes room. Provision disk for the total backlog. A missing or truncated sealed segment stops recovery. Only an incomplete active tail can be repaired automatically.
 
