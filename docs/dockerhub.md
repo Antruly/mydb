@@ -71,19 +71,20 @@ and start a database with persistent storage.
 
 ### Download the image and start the database
 
-Replace `change-me` with your own password before starting the container.
-For local access only, replace `-p 8738:8738` with `-p 127.0.0.1:8738:8738`.
-Pull the image from Docker Hub, create a data volume, and start the container.
+The published Linux x86-64 image uses the tag `lastest` (spelled as shown).
+On ARM hosts, these commands require x86-64 emulation. Replace `change-me`
+with your own password before starting the container. For local access only,
+replace `-p 8738:8738` with `-p 127.0.0.1:8738:8738`.
 
 ```bash
-docker pull ninedata/wodenbase:latest
+docker pull --platform linux/amd64 ninedata/wodenbase:lastest
 docker volume create wodenbase-data
 
-docker run -d --name wodenbase \
+docker run -d --platform linux/amd64 --name wodenbase \
   -p 8738:8738 \
   -v wodenbase-data:/var/lib/wodenbase \
   -e WB_ROOT_PASSWORD='change-me' \
-  ninedata/wodenbase:latest
+  ninedata/wodenbase:lastest
 ```
 
 Check the container status and startup logs:
@@ -150,21 +151,18 @@ graceful shutdown through SIGTERM.
 
 ### Choose an image version
 
-The examples use `ninedata/wodenbase:latest`. Available version tags and
-platforms are listed on the
-[Docker Hub tags page](https://hub.docker.com/r/ninedata/wodenbase/tags).
-To select a release, replace `latest` with the same published version tag in
-both the `docker pull` and `docker run` commands.
+Check the [Docker Hub tags page](https://hub.docker.com/r/ninedata/wodenbase/tags)
+for available tags and platforms. To select another image, use the same tag
+and platform in both the `docker pull` and `docker run` commands.
 
-The `latest` tag can change. Record `SELECT VERSION()` and inspect the pulled
-image's digest:
+Tags can change. Record `SELECT VERSION()` and inspect the pulled image's digest.
 
 ```bash
-docker image inspect ninedata/wodenbase:latest --format '{{index .RepoDigests 0}}'
+docker image inspect ninedata/wodenbase:lastest --format '{{index .RepoDigests 0}}'
 ```
 
 Use the returned `ninedata/wodenbase@sha256:...` reference in place of
-`ninedata/wodenbase:latest` for repeatable deployments. Pulling a new image does
+`ninedata/wodenbase:lastest` for repeatable deployments. Pulling a new image does
 not update an existing container; recreate the container with the selected
 image and reuse its data volume. Before changing images, check physical-format
 compatibility and preserve a verified backup; see
@@ -230,13 +228,13 @@ durability = strict
 EOF
 chmod 0644 ./wodenbase.cnf
 
-docker run -d --name wodenbase-custom \
+docker run -d --platform linux/amd64 --name wodenbase-custom \
   -p 127.0.0.1:8739:8738 \
   -v wodenbase-custom-data:/var/lib/wodenbase \
   -v "$(pwd)/wodenbase.cnf:/etc/wodenbase/wodenbase.cnf:ro" \
   -e WB_ROOT_PASSWORD='change-me' \
   -e WB_MEMORY_TARGET=1G \
-  ninedata/wodenbase:latest
+  ninedata/wodenbase:lastest
 ```
 
 Keep `host = 0.0.0.0`, `port = 8738`, and `data_dir = /var/lib/wodenbase` in this
