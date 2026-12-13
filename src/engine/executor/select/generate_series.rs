@@ -187,6 +187,29 @@ pub(super) fn source(query: &SubQuery) -> Option<(&Select, &GenerateSeriesSpec)>
     Some((query, query.from[0].generate_series.as_deref()?))
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct InvocationStats {
+    pub(super) loops: u64,
+    pub(super) rows: u64,
+    pub(super) maximum: u64,
+}
+thread_local! {
+    static LATERAL_STATS:std::cell::Cell<Option<InvocationStats>>=const {std::cell::Cell::new(None)};
+}
+
+pub(super) fn measure_invocations<T>(
+    run: impl FnOnce() -> Result<T, QueryError>,
+) -> Result<(T, InvocationStats), QueryError> {
+    struct Restore(Option<InvocationStats>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LATERAL_STATS.set(self.0);
+        }
+    }
+    let _restore = Restore(LATERAL_STATS.replace(Some(InvocationStats::default())));
+    Ok((run()?, LATERAL_STATS.get().unwrap_or_default()))
+}
+
 /// A correlated function is evaluated in lexical FROM order. Each invocation
 /// streams its RHS batches; only joined rows are retained, with a query charge.
 /// One evaluator survives all invocations so independent scalar SQL is memoized
@@ -286,8 +309,10 @@ pub(super) fn lateral_join(
         let mut input =
             vec_bridge::try_build_generate_series_batch(db, txn, &plan)?.expect("native series");
         let mut matched = false;
+        let mut consumed = 0u64;
         'batches: while let Some(batch) = input.stream.next_batch()? {
             for index in batch.visible_indices() {
+                consumed += 1;
                 let mut fields = left.fields.clone();
                 fields.extend(
                     input
@@ -316,6 +341,12 @@ pub(super) fn lateral_join(
                     out.push(joined);
                 }
             }
+        }
+        if let Some(mut stats) = LATERAL_STATS.get() {
+            stats.loops += 1;
+            stats.rows = stats.rows.saturating_add(consumed);
+            stats.maximum = stats.maximum.max(consumed);
+            LATERAL_STATS.set(Some(stats));
         }
         if (join_type == JoinType::Left && !matched)
             || (join_type == JoinType::Semi && matched)

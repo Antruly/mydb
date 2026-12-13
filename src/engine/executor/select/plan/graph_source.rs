@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) struct GraphTableStream {
-    rows: std::vec::IntoIter<Vec<Value>>,
+    rows: crate::engine::executor::graph::GraphRows,
     metas: Vec<ColMetaRef>,
     filter: Option<Expr>,
     charge: crate::engine::executor::mem_budget::ScopedCharge,
@@ -15,6 +15,7 @@ pub(super) fn open(
 ) -> Result<GraphTableStream, QueryError> {
     let PhysicalPlan::GraphTableScan {
         source,
+        row_goal,
         descriptor,
         relation,
         columns,
@@ -24,10 +25,18 @@ pub(super) fn open(
     else {
         unreachable!("expected GraphTableScan");
     };
-    let (rows, charge) =
-        crate::engine::executor::graph::read_table(db, descriptor, &source.program, txn)?;
+    let (rows, charge) = crate::engine::executor::graph::read_table(
+        db,
+        descriptor,
+        &source.program,
+        txn,
+        filter.as_ref(),
+        columns,
+        row_goal.map(|g| g.resolve()),
+        crate::engine::executor::select::analyze_stats::plan_key(plan),
+    )?;
     Ok(GraphTableStream {
-        rows: rows.into_iter(),
+        rows,
         metas: synthetic_plan_metas(relation, columns),
         filter: filter.clone(),
         charge,
@@ -36,7 +45,7 @@ pub(super) fn open(
 
 impl PlanStream for GraphTableStream {
     fn next(&mut self) -> Result<Option<PlanRow>, QueryError> {
-        for values in self.rows.by_ref() {
+        while let Some(values) = self.rows.next_row()? {
             crate::engine::cancel::check_cancelled()?;
             let row_bytes = crate::engine::executor::mem_budget::estimate_row_bytes(&values);
             let row = PlanRow::from_fields(
@@ -47,8 +56,11 @@ impl PlanStream for GraphTableStream {
                     .map(|(meta, value)| PlanField { meta, value })
                     .collect(),
             );
-            self.charge
-                .release_bytes(row_bytes - std::mem::size_of::<Vec<Value>>());
+            self.charge.release_bytes(
+                self.charge
+                    .charged()
+                    .min(row_bytes - std::mem::size_of::<Vec<Value>>()),
+            );
             if self
                 .filter
                 .as_ref()

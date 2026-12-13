@@ -1445,6 +1445,18 @@ pub fn config_from_env_defaults() -> BinlogConfig {
 }
 
 pub fn init_global(data_dir: PathBuf, config: BinlogConfig) -> Result<(), QueryError> {
+    init_global_with_retention(data_dir, config, true)
+}
+
+pub(crate) fn init_for_admin(data_dir: PathBuf, config: BinlogConfig) -> Result<(), QueryError> {
+    init_global_with_retention(data_dir, config, false)
+}
+
+fn init_global_with_retention(
+    data_dir: PathBuf,
+    config: BinlogConfig,
+    background: bool,
+) -> Result<(), QueryError> {
     shutdown_retention();
     let mut retention_worker = None;
     let mut config = config.normalize();
@@ -1460,7 +1472,7 @@ pub fn init_global(data_dir: PathBuf, config: BinlogConfig) -> Result<(), QueryE
         // open() restores the durable UUID. Report the same identity that
         // subsequent GTID events actually use.
         config = manager.config.clone();
-        {
+        if background {
             let weak = Arc::downgrade(manager);
             let stop = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
             let thread_stop = Arc::clone(&stop);
@@ -2304,12 +2316,14 @@ fn show_binlog_events(sql: &str) -> Result<QueryResponse, QueryError> {
     // A disabled log has no events, matching MySQL 8.0 even for IN names.
     let Some(manager) = manager() else {
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: show_binlog_events_columns(),
             rows: Vec::new(),
         }));
     };
     if req.limit == Some(0) {
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: show_binlog_events_columns(),
             rows: Vec::new(),
         }));
@@ -2364,6 +2378,7 @@ fn show_binlog_events(sql: &str) -> Result<QueryResponse, QueryError> {
         ]);
     }
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: show_binlog_events_columns(),
         rows,
     }))
@@ -5263,6 +5278,7 @@ enum RowsPayload<'a> {
 fn show_master_status(session: &SessionContext) -> Result<QueryResponse, QueryError> {
     if !enabled() && session.binlog_snapshot_status.is_none() {
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: AdminCommand::MasterStatus.columns(),
             rows: Vec::new(),
         }));
@@ -5275,6 +5291,7 @@ fn show_master_status(session: &SessionContext) -> Result<QueryResponse, QueryEr
         .unwrap_or_else(current_status_snapshot)?;
     let position = snapshot.position;
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: AdminCommand::MasterStatus.columns(),
         rows: vec![vec![
             Value::String(position.file),
@@ -5289,6 +5306,7 @@ fn show_master_status(session: &SessionContext) -> Result<QueryResponse, QueryEr
 fn show_binary_logs() -> Result<QueryResponse, QueryError> {
     let logs = binary_logs()?;
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: AdminCommand::BinaryLogs.columns(),
         rows: logs
             .into_iter()
@@ -5314,6 +5332,7 @@ fn show_replicas() -> Result<QueryResponse, QueryError> {
         .map(|manager| manager.registered_replicas())
         .unwrap_or_default();
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: AdminCommand::Replicas.columns(),
         rows: entries
             .into_iter()
@@ -5408,6 +5427,20 @@ pub(crate) fn prepare_auth_ddl_transaction(
                 &context.account,
                 &context.sql,
             )?;
+        }
+        Ok(())
+    })
+}
+
+/// Bind a self-contained definition before the dictionary transaction
+/// stages a LIKE whose source only exists in the issuing session.
+pub(crate) fn bind_temporary_like_target(
+    table: &crate::storage::TableSchema,
+) -> Result<(), QueryError> {
+    DDL_TXN_CONTEXT.with(|slot| {
+        if let Some(context) = slot.borrow_mut().as_mut() {
+            context.sql = crate::engine::show::create_table_sql(table)?;
+            context.database.clone_from(&table.database);
         }
         Ok(())
     })

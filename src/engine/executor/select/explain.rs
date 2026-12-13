@@ -90,6 +90,7 @@ fn explain_source_free_select(
         ExplainFormat::Traditional => unreachable!(),
     };
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: vec![Column {
             source: Default::default(),
             name: "EXPLAIN".to_string(),
@@ -101,6 +102,7 @@ fn explain_source_free_select(
 
 fn explain_no_tables_used_result() -> QueryResponse {
     QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: planner::explain_result_columns(),
         rows: vec![vec![
             Value::Int(1),
@@ -169,12 +171,48 @@ pub(in crate::engine::executor) fn execute_explain(
     // Resolve before planning as well: a cached artifact may not bind again,
     // and concurrent policy publication must not expose an older expression.
     let protected = !details_allowed && explain_references_row_security(db, session, &target);
+    // Collect requested semantics before rewriting, but never display them
+    // outside the existing detailed-plan authorization boundary.
+    let mut locking = ExplainLocks::default();
+    if matches!(
+        target,
+        Statement::Select(_) | Statement::WithCte(_) | Statement::SetOperation(_)
+    ) {
+        crate::parser::visit::visit_statement(&mut locking, &target);
+    }
+    if analyze && !locking.0.is_empty() {
+        match &target {
+            Statement::Select(select)
+                if !is_source_free_select(select)
+                    && select.derived.is_none()
+                    && select.joins.iter().all(|j| j.derived.is_none())
+                    && !super::super::dispatch::select_has_window_functions(select) => {}
+            Statement::WithCte(with)
+                if matches!(
+                    &*with.body,
+                    Statement::Update(_) | Statement::Delete(_) | Statement::Insert(_)
+                ) => {}
+            _ => {
+                return Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
+                    .error("EXPLAIN ANALYZE cannot trace this locking query. Use static EXPLAIN"))
+            }
+        }
+    }
+    if analyze
+        && session.effective_isolation() == IsolationLevel::Serializable
+        && (session.explicit_txn || !session.autocommit || session.current_txn.is_some())
+        && super::super::dispatch::statement_is_pure_read(&target)
+    {
+        let txn = ensure_statement_txn(db, session)?;
+        acquire_serializable_select_table_locks(db, session, txn, &target)?;
+    }
     let workload_target = (format == ExplainFormat::Json).then(|| target.clone());
     let mut response = execute_explain_inner(db, session, target, format, analyze, registry)?;
     if details_allowed || !(protected || crate::engine::rls::policy_access_observed()) {
         if let Some(target) = workload_target {
             annotate_workload(db, session, &target, &mut response)?;
         }
+        locking.annotate(format, &mut response)?;
         return Ok(response);
     }
     // Rewritten SQL is part of the detailed plan and follows its security
@@ -219,6 +257,105 @@ pub(in crate::engine::executor) fn execute_explain(
             .collect()];
     }
     Ok(QueryResponse::ResultSet(result))
+}
+
+/// Static requests, not a claim that a particular row was granted. An
+/// empty predicate, SKIP LOCKED or an error can change the actual count.
+#[derive(Default)]
+struct ExplainLocks(Vec<ExplainLock>);
+
+#[derive(serde::Serialize)]
+struct ExplainLock {
+    target: String,
+    row_mode: &'static str,
+    table_intent: &'static str,
+    wait: &'static str,
+    scope: &'static str,
+}
+
+impl crate::parser::visit::AstVisitor for ExplainLocks {
+    fn enter_select(&mut self, select: &Select) {
+        use crate::parser::{LockClauseMode, LockWaitMode};
+        if !select.for_update {
+            return;
+        }
+        let scope = if super::super::locking_join::grouped_input(select)
+            || super::super::dispatch::select_has_window_functions(select)
+        {
+            "inputs_before_paging"
+        } else {
+            "matching_rows"
+        };
+        for table in select
+            .from
+            .iter()
+            .chain(select.joins.iter().map(|j| &j.table))
+        {
+            let (mode, wait) = if let Some(clause) = &select.lock_clause {
+                let Some(lock) = clause.for_reference(table) else {
+                    continue;
+                };
+                (lock.mode, lock.wait)
+            } else {
+                (LockClauseMode::ForUpdate, LockWaitMode::Default)
+            };
+            let (row, intent) = match mode {
+                LockClauseMode::ForShare => ("S", "IS"),
+                LockClauseMode::ForUpdate => ("X", "IX"),
+            };
+            let policy = match wait {
+                LockWaitMode::Default => "WAIT",
+                LockWaitMode::NoWait => "NOWAIT",
+                LockWaitMode::SkipLocked => "SKIP LOCKED",
+            };
+            self.0.push(ExplainLock {
+                target: table.alias.as_ref().unwrap_or(&table.name).clone(),
+                row_mode: row,
+                table_intent: intent,
+                wait: policy,
+                scope,
+            });
+        }
+    }
+}
+
+impl ExplainLocks {
+    fn annotate(
+        self,
+        format: ExplainFormat,
+        response: &mut QueryResponse,
+    ) -> Result<(), QueryError> {
+        if self.0.is_empty() || format == ExplainFormat::Traditional {
+            return Ok(());
+        }
+        let QueryResponse::ResultSet(result) = response else {
+            return Ok(());
+        };
+        let Some(Value::String(text)) = result.rows.first_mut().and_then(|row| row.first_mut())
+        else {
+            return Ok(());
+        };
+        match format {
+            ExplainFormat::Tree => {
+                for lock in self.0 {
+                    text.push_str(&format!(
+                        "\nLock request {:?} row={} intent={} wait={} scope={}",
+                        lock.target, lock.row_mode, lock.table_intent, lock.wait, lock.scope
+                    ));
+                }
+            }
+            ExplainFormat::Json => {
+                let mut json: serde_json::Value = serde_json::from_str(text)
+                    .map_err(|e| crate::error::catalog::ER_UNKNOWN_ERROR.error(e.to_string()))?;
+                if let Some(block) = json.get_mut("query_block").and_then(|b| b.as_object_mut()) {
+                    block.insert("locking_reads".into(), serde_json::json!(self.0));
+                    *text = json.to_string();
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 fn annotate_workload(
@@ -510,6 +647,7 @@ fn execute_explain_inner(
                 ExplainFormat::Traditional => unreachable!(),
             };
             return Ok(QueryResponse::ResultSet(ResultSet {
+                memory: Default::default(),
                 columns: vec![Column {
                     source: Default::default(),
                     name: "EXPLAIN".to_string(),
@@ -527,6 +665,7 @@ fn execute_explain_inner(
         let mut rows = explain_statement_body(db, &Statement::SetOperation(set))?;
         renumber_explain_rows(&mut rows);
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: planner::explain_result_columns(),
             rows: planner::explain_rows_to_values(rows),
         }));
@@ -538,16 +677,25 @@ fn execute_explain_inner(
         ));
     };
     prepare_select_for_planning(db, &mut select)?;
-    if select.joins.iter().any(|join| {
-        join.lateral
-            && join
+    if analyze
+        && select.joins.iter().any(|j| j.lateral)
+        && select.joins.iter().filter(|j| j.lateral).all(|j| {
+            matches!(
+                j.join_type,
+                crate::parser::JoinType::Inner
+                    | crate::parser::JoinType::Cross
+                    | crate::parser::JoinType::Left
+            ) && j
                 .derived
                 .as_ref()
                 .and_then(super::generate_series::source)
                 .is_some()
-    }) {
-        return Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
-            .error("EXPLAIN/ANALYZE for lateral generate_series joins is not supported"));
+        })
+    {
+        if select.for_update {
+            return Err(lateral::analyze_error());
+        }
+        return lateral::analyze_series(db, session, registry, select, format);
     }
     if !analyze && session.sysvars.sql_notes {
         crate::engine::api::push_statement_warning(
@@ -591,6 +739,7 @@ fn execute_explain_inner(
         tag_view_rows(db, &mut rows);
         renumber_explain_rows(&mut rows);
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: planner::explain_result_columns(),
             rows: planner::explain_rows_to_values(rows),
         }));
@@ -628,6 +777,7 @@ fn execute_explain_inner(
 
     if !analyze {
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: planner::explain_result_columns(),
             rows: planner::explain_rows_to_values(rows),
         }));
@@ -675,6 +825,7 @@ fn execute_explain_inner(
     renumber_explain_rows(&mut analyzed_rows);
     attach_hint_warnings(&mut analyzed_rows, &planned.hint_warnings);
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: explain_analyze_result_columns(),
         rows: explain_rows_to_analyze_values(analyzed_rows, exec_rows, elapsed_ms, &stats),
     }))
@@ -845,6 +996,7 @@ fn explain_analyze_with_cte(
         }
     }
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: explain_analyze_result_columns(),
         rows: out,
     }))
@@ -1086,6 +1238,7 @@ fn explain_analyze_with_cte_formatted(
         ExplainFormat::Traditional => unreachable!("traditional routed away"),
     };
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: vec![Column {
             source: Default::default(),
             name: "EXPLAIN".to_string(),
@@ -1216,6 +1369,24 @@ fn run_select_for_analyze_with_plan(
     select: &Select,
     registry: &SessionRegistry,
 ) -> Result<u64, QueryError> {
+    if super::super::tx::select_has_locking_read(select) {
+        // A compiled read-only plan does not acquire row locks. Keep the
+        // normal statement savepoint, timeout, and current-read recheck.
+        let started = std::time::Instant::now();
+        let io = db.buffer_stats_counts();
+        let response = super::super::tx::execute_select_in_transaction_borrowed(
+            db, session, select, registry,
+        )?;
+        let rows = count_response_rows(response)?;
+        analyze_stats::record_if_absent_with_io_snapshot(
+            db,
+            &compiled.physical,
+            started.elapsed().as_nanos(),
+            rows,
+            io,
+        );
+        return Ok(rows);
+    }
     let (txn, _snapshot_guard) = read_view_for_analyze(db, session)?;
     let started = std::time::Instant::now();
     let io_start = db.buffer_stats_counts();
@@ -1290,6 +1461,7 @@ fn explain_analyze_window_formatted(
         ExplainFormat::Traditional => unreachable!("traditional routed away"),
     };
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: vec![Column {
             source: Default::default(),
             name: "EXPLAIN".to_string(),
@@ -1621,6 +1793,7 @@ fn explain_with_cte(
         return Ok(lateral::result(rows, format));
     }
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: planner::explain_result_columns(),
         rows: planner::explain_rows_to_values(rows),
     }))
@@ -1786,6 +1959,7 @@ fn explain_with_cte_formatted(
         ExplainFormat::Traditional => unreachable!(),
     };
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: vec![Column {
             source: Default::default(),
             name: "EXPLAIN".to_string(),
@@ -2430,6 +2604,7 @@ fn explain_select_with_window(
     }
     renumber_explain_rows(&mut rows);
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: planner::explain_result_columns(),
         rows: planner::explain_rows_to_values(rows),
     }))
@@ -2505,7 +2680,7 @@ pub(super) fn execute_derived_explain(
     // unchanged.
     let recursed = derived.derived.is_some() || needs_multi_source_explain(derived);
     let mut rows = if let crate::parser::QueryExpr::Rrf(rrf) = sub {
-        planner::explain_rows(&super::hybrid::plan_for_explain(db, rrf)?)
+        planner::explain_rows(&super::hybrid::plan_fusion(db, rrf)?)
     } else if recursed {
         explain_select_node(db, derived)?
     } else {
@@ -2556,6 +2731,7 @@ pub(super) fn execute_derived_explain(
     }
     renumber_explain_rows(&mut rows);
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: planner::explain_result_columns(),
         rows: planner::explain_rows_to_values(rows),
     }))
@@ -3332,6 +3508,7 @@ fn execute_explain_formatted(
             ExplainFormat::Traditional => unreachable!("traditional routed away"),
         };
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: vec![Column {
                 source: Default::default(),
                 name: "EXPLAIN".to_string(),
@@ -3417,6 +3594,7 @@ fn execute_explain_formatted(
         ExplainFormat::Traditional => unreachable!(),
     };
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: vec![Column {
             source: Default::default(),
             name: "EXPLAIN".to_string(),
@@ -3460,7 +3638,6 @@ struct InlineDerivedSelect {
     /// ANALYZE materializes it through the ordinary CTE path, which yields
     /// exactly the column layout its consumer was planned against.
     body: Option<crate::parser::SubQuery>,
-    fusion: Option<std::sync::Arc<crate::parser::RrfFusion>>,
     window_topk: Option<(String, usize)>,
     rollup_topk: Option<super::plan::RollupWindowTopKHint>,
 }
@@ -3475,21 +3652,14 @@ fn materialize_analyzed_inline(
 ) -> Result<crate::engine::api::CteResult, QueryError> {
     let _window = super::super::dispatch::set_window_topk_hint(input.window_topk.clone());
     let _rollup = super::plan::set_rollup_window_topk_hint(input.rollup_topk.clone());
-    let run = || {
-        super::cte::materialize_inline_derived_for_analyze(
-            db,
-            txn,
-            alias,
-            &input.select,
-            plan,
-            registry,
-        )
-    };
-    if let Some(fusion) = &input.fusion {
-        super::hybrid::with_analyzed_sources(db, txn, fusion, plan, registry, run)
-    } else {
-        run()
-    }
+    super::cte::materialize_inline_derived_for_analyze(
+        db,
+        txn,
+        alias,
+        &input.select,
+        plan,
+        registry,
+    )
 }
 
 /// Recursive worker for formatted EXPLAIN of a SELECT that may carry inline
@@ -3516,15 +3686,7 @@ fn plan_select_with_inline_derived_for_explain(
 
     let stub_inner = |alias: String,
                       sub: &crate::parser::SubQuery|
-     -> Result<
-        (
-            String,
-            Select,
-            Option<planner::PhysicalPlan>,
-            Option<std::sync::Arc<crate::parser::RrfFusion>>,
-        ),
-        QueryError,
-    > {
+     -> Result<(String, Select, Option<planner::PhysicalPlan>), QueryError> {
         let inner = sub
             .leftmost_select()
             .ok_or_else(|| {
@@ -3544,7 +3706,7 @@ fn plan_select_with_inline_derived_for_explain(
         super::cte::set_cte_result(&key, Arc::new(CteResult::stub_for_explain(columns, 0.0)));
         let complete_plan = match sub {
             crate::parser::SubQuery::Rrf(rrf) => Some(planner::materialize_plan(
-                super::hybrid::plan_for_explain(db, rrf)?,
+                super::hybrid::plan_fusion(db, rrf)?,
                 format!("derived:{alias}"),
             )),
             query @ (crate::parser::SubQuery::SetOp(_) | crate::parser::SubQuery::WithCte(_)) => {
@@ -3553,12 +3715,7 @@ fn plan_select_with_inline_derived_for_explain(
             }
             crate::parser::SubQuery::Select(_) => None,
         };
-        let fusion = if let crate::parser::QueryExpr::Rrf(fusion) = sub {
-            Some(std::sync::Arc::new((**fusion).clone()))
-        } else {
-            None
-        };
-        Ok((key, inner, complete_plan, fusion))
+        Ok((key, inner, complete_plan))
     };
 
     let derived_window_topk = select.derived.as_ref().and_then(|source| {
@@ -3596,7 +3753,7 @@ fn plan_select_with_inline_derived_for_explain(
         if sub.as_select().is_none() && !matches!(sub, crate::parser::QueryExpr::Rrf(_)) {
             *is_lossy = true;
         }
-        let (key, inner, complete_plan, fusion) = stub_inner(alias.clone(), &sub)?;
+        let (key, inner, complete_plan) = stub_inner(alias.clone(), &sub)?;
         if let Some(t) = select.from.get_mut(0) {
             t.name = key.clone();
             t.alias = Some(alias);
@@ -3605,7 +3762,6 @@ fn plan_select_with_inline_derived_for_explain(
             key,
             inner,
             complete_plan,
-            fusion,
             derived_window_topk,
             derived_rollup_topk,
             sub,
@@ -3623,13 +3779,13 @@ fn plan_select_with_inline_derived_for_explain(
         if sub.as_select().is_none() && !matches!(sub, crate::parser::QueryExpr::Rrf(_)) {
             *is_lossy = true;
         }
-        let (key, inner, complete_plan, fusion) = stub_inner(alias.clone(), &sub)?;
+        let (key, inner, complete_plan) = stub_inner(alias.clone(), &sub)?;
         join.table.name = key.clone();
         join.table.alias = Some(alias);
-        local_inners.push((key, inner, complete_plan, fusion, None, None, sub));
+        local_inners.push((key, inner, complete_plan, None, None, sub));
     }
 
-    for (key, inner, complete_plan, fusion, window_topk, rollup_topk, sub) in local_inners {
+    for (key, inner, complete_plan, window_topk, rollup_topk, sub) in local_inners {
         let _window_hint = super::super::dispatch::set_window_topk_hint(window_topk.clone());
         if let Some(inner_plan) = complete_plan {
             let est = planner::estimated_rows(&inner_plan);
@@ -3639,9 +3795,8 @@ fn plan_select_with_inline_derived_for_explain(
                     Arc::new(CteResult::stub_for_explain(existing.columns.clone(), est)),
                 );
             }
-            // RRF fusion runs its analyzed sources around the physical plan;
-            // set-operation and WITH bodies materialize through the CTE path.
-            let body = fusion.is_none().then_some(sub);
+            // Fusion opens its own branch-local sources on the measured plan.
+            let body = (!matches!(sub, crate::parser::QueryExpr::Rrf(_))).then_some(sub);
             inline_derived.push((
                 key.clone(),
                 InlineDerivedSelect {
@@ -3652,7 +3807,6 @@ fn plan_select_with_inline_derived_for_explain(
                         ..Select::default()
                     },
                     body,
-                    fusion,
                     window_topk,
                     rollup_topk,
                 },
@@ -3661,23 +3815,17 @@ fn plan_select_with_inline_derived_for_explain(
             continue;
         }
         let mut prepared = inner;
-        if prepare_select_for_planning(db, &mut prepared).is_err() {
-            continue;
-        }
-        if prepared.table.is_none() {
-            continue;
-        }
-        let inner_plan = match plan_select_with_inline_derived_for_explain(
+        // VALUES and table functions also produce relations. Register
+        // their plan and materialization in the same scope as the stub.
+        prepare_select_for_planning(db, &mut prepared)?;
+        let inner_plan = plan_select_with_inline_derived_for_explain(
             db,
             &mut prepared,
             cte_plans,
             warnings,
             inline_derived,
             is_lossy,
-        ) {
-            Ok(plan) => plan,
-            Err(_) => continue,
-        };
+        )?;
         let est = planner::estimated_rows(&inner_plan);
         if let Some(existing) = super::cte::lookup_cte(&key) {
             super::cte::set_cte_result(
@@ -3695,7 +3843,6 @@ fn plan_select_with_inline_derived_for_explain(
             InlineDerivedSelect {
                 select: prepared,
                 body: None,
-                fusion: None,
                 window_topk,
                 rollup_topk,
             },
@@ -3843,6 +3990,7 @@ fn explain_analyze_join_derived_formatted(
         ExplainFormat::Traditional => unreachable!("traditional routed away"),
     };
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: vec![Column {
             source: Default::default(),
             name: "EXPLAIN".to_string(),
@@ -3897,6 +4045,7 @@ fn explain_join_derived_formatted(
         ExplainFormat::Traditional => unreachable!(),
     };
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: vec![Column {
             source: Default::default(),
             name: "EXPLAIN".to_string(),
@@ -4248,7 +4397,15 @@ fn format_plan_tree_nodes(
                 planner::PhysicalPlan::GraphTableScan {
                     source, relation, ..
                 } => {
-                    format!("GraphTableScan on {} as {relation}", source.name)
+                    format!(
+                        "GraphTableScan on {} as {relation} [{}]{}",
+                        source.name,
+                        source.program.explain_shape(),
+                        stats
+                            .and_then(|s| s.graph(plan))
+                            .map(|t| t.tree())
+                            .unwrap_or_default()
+                    )
                 }
                 _ => "System table scan".into(),
             };
@@ -4447,6 +4604,15 @@ fn format_plan_tree_nodes(
                         "match predicates",
                         (additional_matches.len() + 1).to_string(),
                     ),
+                    (
+                        "parser",
+                        index
+                            .fulltext
+                            .as_ref()
+                            .map(|m| m.parser.clone())
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or_else(|| "default".to_owned()),
+                    ),
                 ]
             };
             push_partition_tree_detail(&mut details, table, filter.as_ref());
@@ -4504,6 +4670,7 @@ fn format_plan_tree_nodes(
                 ("metric", metric.as_str().to_string()),
                 ("k", k.to_string()),
                 (effort_key, ef_search.to_string()),
+                ("max_scan_tuples", vector_row_budget(index).to_string()),
             ];
             details.push((
                 "quantization",
@@ -4528,6 +4695,8 @@ fn format_plan_tree_nodes(
             table,
             strategy,
             scalar_access,
+            index,
+            ef_search,
             metric,
             k,
             filter,
@@ -4544,6 +4713,12 @@ fn format_plan_tree_nodes(
                 if let Some(access) = IndexAccess::from_plan(scalar_access) {
                     details.push(("scalar index", access.index.name.clone()));
                 }
+            } else if let Some(index) = index {
+                let (algo, effort_key) = vector_access_labels(index);
+                details.push(("vector index", index.name.clone()));
+                details.push(("algorithm", algo.to_owned()));
+                details.push((effort_key, ef_search.to_string()));
+                details.push(("max_scan_tuples", vector_row_budget(index).to_string()));
             }
             push_partition_tree_detail(&mut details, table, filter.as_ref());
             push_scan_filter_and_hint(&mut details, filter.as_ref(), None);
@@ -4832,7 +5007,7 @@ fn format_plan_tree_nodes(
         } => {
             let name = table_display_name(table);
             let mut out = format!(
-                "{indent}{arrow}Index aggregate on {name} using {idx} (cost={cost:.2} rows={estimated_rows:.0}, workers=1)",
+                "{indent}{arrow}Index aggregate on {name} using {idx} (cost={cost:.2} rows={estimated_rows:.0}, workers=1) [aggregate_access=boundary]",
                 idx = index.name
             );
             if let Some(condition) = index_range_condition(index, low, high) {
@@ -4868,7 +5043,7 @@ fn format_plan_tree_nodes(
         } => {
             let name = table_display_name(table);
             let mut out = format!(
-                "{indent}{arrow}Index aggregate on {name} using {idx} (cost={cost:.2} rows={estimated_rows:.0}, workers=1)",
+                "{indent}{arrow}Index aggregate on {name} using {idx} (cost={cost:.2} rows={estimated_rows:.0}, workers=1) [aggregate_access=covering]",
                 idx = index.name
             );
             if let Some(condition) = index_range_condition(index, low, high) {
@@ -5120,6 +5295,14 @@ fn hash_join_keys_text(
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn vector_row_budget(index: &crate::storage::IndexSchema) -> u64 {
+    let cfg = crate::engine::vector::session::current_config();
+    match index.vector_algo() {
+        crate::storage::schema::VectorAlgo::Hnsw => cfg.max_scan_tuples,
+        crate::storage::schema::VectorAlgo::Ivf => cfg.ivf_max_scan_tuples,
+    }
 }
 
 fn append_tree_details(line: &mut String, details: Vec<(&'static str, String)>) {
@@ -5494,6 +5677,16 @@ fn json_close_node(
 
 fn json_close_node_with_actual(out: &mut String, indent: &str, actual: Option<NodeStats>) {
     if let Some(s) = actual {
+        if !s.fulltext.path.is_empty() {
+            let ft = s.fulltext;
+            let work = serde_json::json!({
+                "path": ft.path, "statistics": ft.statistics, "candidates": ft.candidates,
+                "scoring_terms": ft.scoring_terms, "scored_postings": ft.scored_postings,
+                "reserved_bytes": ft.reserved_bytes, "text_rows": ft.text_rows,
+                "rank_goal":ft.rank_goal, "rank_rows":ft.rank_rows,"spill_bytes":ft.spill_bytes
+            });
+            out.push_str(&format!(", \"fulltext_work\": {work}"));
+        }
         if s.source == analyze_stats::StatsSource::Included {
             let owner = s
                 .included_in
@@ -5536,17 +5729,17 @@ fn json_close_node_with_actual(out: &mut String, indent: &str, actual: Option<No
             s.cache_reads as f64 * 100.0 / total_reads as f64
         };
         let mut extra = String::new();
-        if s.filtered_vector.reranks > 0
+        if s.filtered_vector.fallbacks > 0
+            || s.filtered_vector.reranks > 0
             || s.filtered_vector.batches > 0
             || s.filtered_vector.predicate_evaluations > 0
         {
             let w = s.filtered_vector;
-            let work = serde_json::json!({"ann_candidates": w.ann_candidates, "quality_rounds": w.quality_rounds, "topk_updates": w.topk_updates, "predicate_evaluations": w.predicate_evaluations, "navigation_visits": w.navigation_visits, "navigation_distances": w.navigation_distances, "navigation_predicate_skips": w.navigation_predicate_skips, "navigation_connectors": w.navigation_connectors, "heap_reranks": w.reranks, "fused_reranks": w.fused_reranks, "materialized": w.materialized, "batches": w.batches, "exact_fallbacks": w.fallbacks});
+            let work = serde_json::json!({"lists_probed": w.lists_probed, "max_ef":w.max_ef, "training_fallbacks":w.training_fallbacks, "ann_candidates": w.ann_candidates, "quality_rounds": w.quality_rounds, "topk_updates": w.topk_updates, "predicate_evaluations": w.predicate_evaluations, "navigation_visits": w.navigation_visits, "navigation_distances": w.navigation_distances, "navigation_predicate_skips": w.navigation_predicate_skips, "navigation_connectors": w.navigation_connectors, "heap_reranks": w.reranks, "fused_reranks": w.fused_reranks, "materialized": w.materialized, "batches": w.batches, "exact_fallbacks": w.fallbacks, "secondary_preflights": w.secondary_preflights, "secondary_incomplete": w.secondary_incomplete});
             extra.push_str(&format!(", \"filtered_vector_work\": {work}"));
         }
-        if s.rrf_branches > 0 {
-            let n = usize::from(s.rrf_branches);
-            let work = serde_json::json!({"input_rows": &s.rrf_input_rows[..n], "unique_rows": &s.rrf_unique_rows[..n], "union_rows": s.rrf_union_rows, "overlap_rows": s.rrf_overlap_rows, "fusion_ms": s.rrf_fusion_ns as f64 / 1_000_000.0});
+        if s.rrf.branches > 0 {
+            let work = s.rrf.json();
             extra.push_str(&format!(", \"rrf\": {work}"));
         }
         if s.peak_memory_bytes > 0 {
@@ -5875,6 +6068,26 @@ fn format_plan_json_node(
             "{indent}  \"cost_info\": {{ \"total_cost\": \"{:.2}\" }},\n",
             cost.max(0.0)
         ));
+        use planner::PhysicalPlan as P;
+        let grouping = match plan {
+            P::StreamingRollupAggregate { .. } | P::StreamingGroupingSetsAggregate { .. } => {
+                Some(("ordered_prefix", 1, false))
+            }
+            P::HashRollupAggregate { .. } | P::HashGroupingSetsAggregate { .. } => {
+                Some(("hash", 1, true))
+            }
+            P::ParallelRollupAggregate { degree, .. }
+            | P::ParallelGroupingSetsAggregate { degree, .. } => {
+                Some(("parallel_hash", *degree, true))
+            }
+            _ => None,
+        };
+        if let Some((strategy, cap, blocking)) = grouping {
+            json_string_field(out, &indent, "grouping_strategy", strategy);
+            out.push_str(&format!(
+                "{indent}  \"worker_limit\": {cap}, \"blocking\": {blocking},\n"
+            ));
+        }
         append_child(out, "input", node.input, cte_plans, "");
         json_close_node(out, &indent, stats, plan);
         return;
@@ -6007,6 +6220,17 @@ fn format_plan_json_node(
             } = plan
             {
                 json_string_field(out, &indent, "graph", &source.name.to_string());
+                json_string_field(
+                    out,
+                    &indent,
+                    "graph_program",
+                    &source.program.explain_shape(),
+                );
+                if let Some(trace) = stats.and_then(|s| s.graph(plan)) {
+                    if let Ok(value) = serde_json::to_string(trace) {
+                        out.push_str(&format!("{indent}  \"graph_runtime\": {value},\n"));
+                    }
+                }
                 json_string_field(out, &indent, "table_name", relation);
             }
             out.push_str(&format!(
@@ -6162,6 +6386,7 @@ fn format_plan_json_node(
             json_scan_estimates(out, &indent, table, filter, *access_rows, *estimated_rows);
             json_attached_condition(out, &indent, filter.as_ref());
             let (algo, effort_key) = vector_access_labels(index);
+            let row_budget = vector_row_budget(index);
             let quant = index
                 .vector
                 .as_ref()
@@ -6169,7 +6394,7 @@ fn format_plan_json_node(
             let rerank =
                 crate::engine::vector::session::explained_rerank_pool(index, *k, *ef_search);
             out.push_str(&format!(
-                "{indent}  \"vector_scan\": {{\"algo\": \"{algo}\", \"metric\": \"{metric}\", \"k\": {k}, \"{effort_key}\": {ef_search}, \"quantization\": \"{quant}\", \"rerank_pool\": {rerank}}},\n"
+                "{indent}  \"vector_scan\": {{\"algo\": \"{algo}\", \"metric\": \"{metric}\", \"k\": {k}, \"{effort_key}\": {ef_search}, \"max_scan_tuples\": {row_budget}, \"quantization\": \"{quant}\", \"rerank_pool\": {rerank}}},\n"
             ));
             json_cost_info(out, &indent, plan, *cost);
             json_close_node(out, &indent, stats, plan);
@@ -6178,6 +6403,8 @@ fn format_plan_json_node(
             table,
             strategy,
             scalar_access,
+            index,
+            ef_search,
             metric,
             k,
             filter,
@@ -6204,6 +6431,13 @@ fn format_plan_json_node(
             json_possible_keys(out, possible_keys, &indent);
             if let Some(access) = scalar_index {
                 json_string_field(out, &indent, "key", &access.index.name);
+            } else if *strategy != planner::FilteredVectorStrategy::Exact {
+                if let Some(index) = index {
+                    let (algorithm, key) = vector_access_labels(index);
+                    json_string_field(out, &indent, "key", &index.name);
+                    let settings = serde_json::json!({"algorithm":algorithm,(key):ef_search,"max_scan_tuples":vector_row_budget(index)});
+                    out.push_str(&format!("{indent}  \"vector_settings\": {settings},\n"));
+                }
             }
             json_scan_estimates(out, &indent, table, filter, *access_rows, *estimated_rows);
             json_attached_condition(out, &indent, filter.as_ref());
@@ -6240,6 +6474,7 @@ fn format_plan_json_node(
         } => {
             let name = table_display_name(table);
             out.push_str(&format!("{indent}\"index_aggregate\": {{\n"));
+            json_string_field(out, &indent, "aggregate_access", "covering");
             out.push_str(&format!("{indent}  \"table_name\": \"{name}\",\n"));
             out.push_str(&format!("{indent}  \"access_type\": \"index\",\n"));
             out.push_str(&format!("{indent}  \"key\": \"{}\",\n", index.name));
@@ -6689,6 +6924,7 @@ fn format_plan_json_node(
         } => {
             let name = table_display_name(table);
             out.push_str(&format!("{indent}\"index_aggregate\": {{\n"));
+            json_string_field(out, &indent, "aggregate_access", "boundary");
             out.push_str(&format!("{indent}  \"table_name\": \"{name}\",\n"));
             out.push_str(&format!("{indent}  \"access_type\": \"index\",\n"));
             out.push_str(&format!(
@@ -6836,6 +7072,7 @@ fn format_plan_json_node(
         } => {
             let name = table_display_name(table);
             out.push_str(&format!("{indent}\"parallel_index_aggregate\": {{\n"));
+            json_string_field(out, &indent, "aggregate_access", "covering");
             out.push_str(&format!("{indent}  \"table_name\": \"{name}\",\n"));
             out.push_str(&format!("{indent}  \"access_type\": \"index\",\n"));
             out.push_str(&format!("{indent}  \"workers\": {degree},\n"));
@@ -7100,6 +7337,7 @@ fn explain_dml(
 
     match format {
         ExplainFormat::Traditional => Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: if analyze {
                 explain_analyze_result_columns()
             } else {
@@ -7108,6 +7346,7 @@ fn explain_dml(
             rows: plan.traditional_rows(stats.as_ref()),
         })),
         ExplainFormat::Tree | ExplainFormat::Json => Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: vec![Column {
                 source: Default::default(),
                 name: "EXPLAIN".to_string(),
@@ -7215,6 +7454,7 @@ fn explain_dml_with_cte(
             }
             rows.extend(values);
             Ok(QueryResponse::ResultSet(ResultSet {
+                memory: Default::default(),
                 columns: if analyze {
                     explain_analyze_result_columns()
                 } else {
@@ -7235,6 +7475,7 @@ fn explain_dml_with_cte(
                 }
             }
             Ok(QueryResponse::ResultSet(ResultSet {
+                memory: Default::default(),
                 columns: vec![Column {
                     source: Default::default(),
                     name: "EXPLAIN".to_string(),

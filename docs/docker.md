@@ -5,16 +5,15 @@
 [Releases](https://github.com/yzsind/wodenbase/releases)
 
 Build this checkout locally and tag the result `wodenbase:local` as shown below.
-Historical images at `ninedata/mydb` use the pre-rename configuration and formats;
-see the [namespace and storage boundary](wodenbase-renaming.md).
+For upgrades from images at `ninedata/mydb`, follow the
+[MyDB namespace and storage migration guide](wodenbase-renaming.md).
 The image enables TLS, `fast-alloc`, and `zstd-compression` by default, and the
 database process runs as the non-root user with UID/GID `10001:10001`. It contains
 the server, `wodenbase-backup`, the native Rust `wodenbase-cli`, a MySQL-compatible SQL
 client, timezone data, and third-party license/source notices.
 
-wodenbase is a public preview for feature validation and evaluation in
-controlled environments. See the [product introduction](../README.md) for
-current capabilities and published performance results. The `latest` image tag
+See the [product introduction](../README.md) for current capabilities and
+published performance results. The `latest` image tag
 can change; record `SELECT VERSION()` and pin an image digest for repeatable
 deployments. Check [physical-format compatibility](changing-versions.md) before
 reusing an existing volume with another image version.
@@ -55,6 +54,9 @@ docker exec wodenbase wodenbase-backup --help
 On a fresh volume, wodenbase creates the `test` database. `WB_ROOT_PASSWORD` sets
 the initial administrator password only; it does not change accounts in an
 existing volume. If omitted on first start, the initial password is `root`.
+For [offline password recovery](password-recovery.md), stop the database container
+and run the recovery command in a separate container with the same data volume
+and OS UID; do not run it alongside the database process.
 
 The SQL client bundled by Debian also supports `--ssl`; an external MySQL 8.0
 client negotiates TLS by default when the server offers it. These first-start

@@ -23,7 +23,7 @@ pub(in crate::parser) fn parse_role_statement(sql: &str) -> Result<Option<Statem
             Vec::new()
         };
         cursor.expect_keyword(b"TO")?;
-        let to = cursor.accounts()?;
+        let to = super::super::DefaultRoleTargets::Set(cursor.accounts()?);
         cursor.finish()?;
         return Ok(Some(Statement::SetDefaultRole(match kind {
             0 => SetDefaultRole::All { to },

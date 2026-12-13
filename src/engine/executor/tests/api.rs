@@ -467,6 +467,7 @@ fn select_one_returns_single_integer_row() {
     assert_eq!(
         result,
         QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: vec![Column {
                 source: crate::types::ColumnSource {
                     flags: crate::mysql::protocol::NOT_NULL_FLAG

@@ -67,6 +67,7 @@ fn retained_navigation_rows(
     effort: usize,
     pool: f64,
     survival: f64,
+    lists: f64,
 ) -> f64 {
     match index.vector_algo() {
         crate::storage::schema::VectorAlgo::Hnsw => {
@@ -74,14 +75,17 @@ fn retained_navigation_rows(
             (effort * (index.vector_meta().m as f64 + population.max(2.0).ln())).min(population)
         }
         crate::storage::schema::VectorAlgo::Ivf => {
-            let lists = index
-                .vector_meta()
-                .nlist
-                .map(f64::from)
-                .unwrap_or_else(|| population.sqrt())
-                .max(1.0);
             let needed = pool / (population / lists * survival).max(1.0 / population);
             lists + population * ((effort as f64).max(needed) / lists).min(1.0)
+        }
+    }
+}
+
+fn navigation_overhead(index: &IndexSchema) -> f64 {
+    match index.vector_algo() {
+        crate::storage::schema::VectorAlgo::Hnsw => index.vector_meta().m as f64 * 8.0,
+        crate::storage::schema::VectorAlgo::Ivf => {
+            crate::engine::vector::native_ivf::POSTING_METADATA_BYTES as f64
         }
     }
 }
@@ -131,10 +135,10 @@ mod retained_cursor_cost_tests {
         .unwrap();
         for algorithm in ["HNSW", "IVF"] {
             index.index_type = algorithm.into();
-            let all = retained_navigation_rows(&index, 100_000.0, 256, 80.0, 1.0);
-            let half = retained_navigation_rows(&index, 100_000.0, 256, 80.0, 0.5);
+            let all = retained_navigation_rows(&index, 100_000.0, 256, 80.0, 1.0, 316.0);
+            let half = retained_navigation_rows(&index, 100_000.0, 256, 80.0, 0.5, 316.0);
             assert_eq!(all, half, "a retained {algorithm} cursor shares base work");
-            let sparse = retained_navigation_rows(&index, 100_000.0, 256, 80.0, 0.0001);
+            let sparse = retained_navigation_rows(&index, 100_000.0, 256, 80.0, 0.0001, 316.0);
             assert!(
                 sparse > half,
                 "insufficient expected matches require more work"
@@ -183,6 +187,7 @@ pub(crate) fn filtered_vector_remaining_cost(
         effort,
         pool,
         (survivors / population).clamp(1.0 / population, 1.0),
+        estimate_ivf_lists(db, table, index, population),
     );
     let column = table.schema.column_index(&index.columns[0])?;
     let payload = match table.schema.columns[column].data_type {
@@ -194,7 +199,7 @@ pub(crate) fn filtered_vector_remaining_cost(
     };
     let graph_pages = operator_cost::estimated_heap_pages(
         population,
-        payload + index.vector_meta().m as f64 * 8.0 + 32.0,
+        payload + navigation_overhead(index) + 32.0,
     );
     let scored = predicate_navigation_distances(
         index,
@@ -353,6 +358,7 @@ pub(super) fn plan_filtered_vector(
             cfg.iterative_scan != crate::engine::vector::session::IterativeScan::Off
         }
     });
+    let lists = index.map_or(1.0, |idx| estimate_ivf_lists(db, table, idx, total_rows));
     let navigation_rows = index.map_or(0.0, |idx| {
         retained_navigation_rows(
             idx,
@@ -360,6 +366,7 @@ pub(super) fn plan_filtered_vector(
             ef,
             pool as f64,
             if widening { survival } else { 1.0 },
+            lists,
         )
     });
     let node_width = table.schema.columns[column_index].data_type.clone();
@@ -372,7 +379,7 @@ pub(super) fn plan_filtered_vector(
     };
     let graph_pages = crate::engine::cbo::operator_cost::estimated_heap_pages(
         total_rows,
-        payload + index.map_or(0.0, |i| i.vector_meta().m as f64 * 8.0) + 32.0,
+        payload + index.map_or(0.0, navigation_overhead) + 32.0,
     );
     let navigation_fetch = crate::engine::cbo::operator_cost::index_lookup(
         &context,
@@ -387,7 +394,7 @@ pub(super) fn plan_filtered_vector(
         navigation_fetch.total + navigation_rows * distance
     };
     let prefilter_navigation_rows = index.map_or(0.0, |idx| {
-        retained_navigation_rows(idx, total_rows.max(1.0), ef, pool as f64, survival)
+        retained_navigation_rows(idx, total_rows.max(1.0), ef, pool as f64, survival, lists)
     });
     let prefilter_navigation_fetch = crate::engine::cbo::operator_cost::index_lookup(
         &context,
@@ -434,7 +441,18 @@ pub(super) fn plan_filtered_vector(
             PhysicalPlan::SeqScan { .. } | PhysicalPlan::ZoneMapScan { .. }
         )
         && pilot < exact.min(prefilter);
-    let (strategy, total) = if probe_complex_filter {
+    // Without analyzed distribution statistics, automatic ANN selection can
+    // miss nearer filtered rows before metadata maintenance changes the plan.
+    // Keep the IVF bootstrap window exact; explicit effort hints and disabling
+    // brute fallback still opt in. HNSW keeps its existing cost policy.
+    let bootstrap_exact = hint.is_none()
+        && cfg.brute_threshold != 0
+        && index.is_some_and(|idx| idx.vector_algo() == crate::storage::schema::VectorAlgo::Ivf)
+        && (table.schema.stats.analyzed_at_unix_ms.is_none()
+            || table.schema.stats.columns.is_empty());
+    let (strategy, total) = if bootstrap_exact {
+        (FilteredVectorStrategy::Exact, exact)
+    } else if probe_complex_filter {
         (FilteredVectorStrategy::IterativeAnn, iterative)
     } else if index.is_none()
         || (hint.is_none() && cfg.brute_threshold != 0 && exact <= prefilter.min(iterative))

@@ -20,6 +20,8 @@ Release archives use `wodenbase-VERSION-macos-arm64.tar.gz`,
 Each archive contains a single directory matching its filename without the archive
 extension. `release_archive.py` shares naming and layout between native and portable
 Linux builds; `verify_release_package.py` checks this layout before extraction.
+The release workflows also prefix downloadable GitHub Actions artifact names
+with `wodenbase-`.
 Runtime archives contain the three executables, a short `README.md`, `LICENSE`,
 and `third-party/`; Linux archives also include `install-systemd.sh`. These are
 locally generated wodenbase packages; historical MyDB release assets retain their
@@ -34,8 +36,10 @@ archive; native execution checks remain enabled by default.
 | Purpose | Entry point |
 |---|---|
 | Portable Linux build and ABI contract | `build_linux_glibc217.py`, `check_elf_abi.py`, `verify_linux_compat.py` |
+| Optional profile-guided Linux x86_64 server build | `bash scripts/build_linux_pgo.sh --help` for isolated training, profile checks and the two build passes |
 | Host-native release packaging and licenses | `package_release.py`, `release_licenses.py` |
 | Extracted release package, version, TLS and crash recovery checks | `verify_release_package.py --package ARCHIVE --output /tmp/mydb/package-check` |
+| Account, role and grant reports over TLS and prepared statements | `test_auth_management.py --binary target/debug/wodenbase` |
 | Expression, JSON and authentication protocol release gates | `verify_expression_protocol.py`, `verify_json_protocol.py`, `auth_protocol_gate.py` |
 | MySQL 8.0 function, character set and ROLLUP oracles | `run_mysql80_function_oracle.sh`, `run_mysql80_charset_oracle.sh`, `run_mysql80_rollup_oracle.sh` |
 | Manual XML correctness and performance comparison | `xml_functions_compare.py` |

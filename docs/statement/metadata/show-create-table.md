@@ -19,7 +19,7 @@ Returns the canonical DDL to recreate a table, temporary table, or view.
 
 ## Result and Visibility Details
 
-Requires SELECT on the resolved object. Definitions are normalized and quoted; saved options are rendered as catalog DDL, not original input text. Views have the distinct four-column SHOW CREATE VIEW shape. Session temporary tables take precedence for table lookup; data is not copied by this statement.
+Requires SELECT on the resolved object. Definitions are normalized and quoted; saved options are rendered as catalog DDL, not original input text. Views have the distinct four-column SHOW CREATE VIEW shape. Session temporary tables take precedence for table lookup. Temporary definitions include an explicit ON COMMIT DELETE ROWS or ON COMMIT DROP policy when selected. Omission means PRESERVE ROWS. This statement copies no data.
 
 See [ordered columns and wire types](result-columns.md#show-create-table). Reading this metadata does not itself commit user DML.
 

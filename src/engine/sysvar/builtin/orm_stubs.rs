@@ -295,6 +295,31 @@ fn register_innodb_stubs(reg: &mut Registry) {
         ));
     }
 
+    // WAL durability is a startup policy. A writable compatibility cell
+    // would acknowledge changes that the commit barrier cannot honor.
+    reg.register(
+        SysVar::const_read_only(
+            SysVarDef::new(
+                "innodb_flush_log_at_trx_commit",
+                Scope::Global,
+                DataType::UInt { min: 0, max: 2 },
+            )
+            .with_doc(
+                "Read-only compatibility value for WB_DURABILITY (strict=1, relaxed=2, memory=0).",
+            ),
+            SysVarValue::UInt(1),
+        )
+        .with_fallible_read(|ctx| {
+            Ok(SysVarValue::UInt(
+                match ctx.db.map(|db| db.durability_mode()) {
+                    Some(crate::storage::DurabilityMode::Memory) => 0,
+                    Some(crate::storage::DurabilityMode::Relaxed) => 2,
+                    _ => 1,
+                },
+            ))
+        }),
+    );
+
     // Writeable u64 stubs — round-trip but no effect.
     let u64_stubs: &[(&'static str, u64)] = &[
         ("innodb_buffer_pool_size", 134_217_728),
@@ -324,7 +349,6 @@ fn register_innodb_stubs(reg: &mut Registry) {
         ("innodb_concurrency_tickets", 5000),
         ("innodb_change_buffer_max_size", 25),
         ("innodb_redo_log_capacity", 100 * 1024 * 1024),
-        ("innodb_flush_log_at_trx_commit", 1),
         ("innodb_page_size", 16384),
         ("innodb_undo_tablespaces", 2),
         ("innodb_max_undo_log_size", 1024 * 1024 * 1024),
@@ -463,9 +487,18 @@ fn register_misc_stubs(reg: &mut Registry) {
         SysVarValue::Bool(false),
     ));
 
+    reg.register(SysVar::runtime_read_only(
+        SysVarDef::new(
+            "default_authentication_plugin",
+            Scope::Global,
+            DataType::String { max_len: None },
+        )
+        .with_doc("Authentication plugin advertised at startup and used for new accounts."),
+        || SysVarValue::String(crate::engine::auth::default_auth_plugin()),
+    ));
+
     // Read-only "feature" strings probed by mysqldump/ORMs.
     let ro_str: &[(&'static str, &'static str)] = &[
-        ("default_authentication_plugin", "caching_sha2_password"),
         // password_history / password_reuse_interval / password_require_current
         // are registered for real in `replication::register` — they drive the
         // global password-reuse and require-current policy fallback.

@@ -1463,7 +1463,7 @@ pub struct Database {
     // P2 — table-level (IS/IX/S/SIX/X) lock store, sharded by table_id, split
     // out of the global `lock_manager` so the per-DML IX hot path stays off the
     // global latch. Single source of truth for table locks.
-    pub(crate) table_locks_sharded: ShardedTableLocks,
+    pub(crate) table_locks_sharded: Arc<ShardedTableLocks>,
     // P3 — row-lock store, sharded by (table_id,row_id), split out of the
     // global `lock_manager`. Active only when `row_lock_sharding_enabled()`
     // (WB_ROW_LOCK_SHARDS); otherwise the legacy single-latch path is used.
@@ -2349,7 +2349,7 @@ impl RowLockSignals {
 /// not fully woken) the parked thread re-checks within one slice.
 pub(crate) struct RowLockParkers {
     shards: Box<[Mutex<HashMap<u64, thread::Thread>>]>,
-    active: AtomicUsize,
+    active_rows: AtomicUsize,
 }
 
 impl std::fmt::Debug for RowLockParkers {
@@ -2368,7 +2368,7 @@ impl RowLockParkers {
         }
         Self {
             shards: shards.into_boxed_slice(),
-            active: AtomicUsize::new(0),
+            active_rows: AtomicUsize::new(0),
         }
     }
 
@@ -2381,27 +2381,27 @@ impl RowLockParkers {
     /// a row lock. The returned guard unregisters on drop, so every exit path
     /// (acquired, timed out, cancelled, error) is leak-free.
     pub(crate) fn register(&self, txn_id: u64) -> RowLockParkGuard<'_> {
+        let mut guard = self.register_target(txn_id);
+        self.active_rows.fetch_add(1, Ordering::SeqCst);
+        guard.row = true;
+        guard
+    }
+
+    // A unique-key waiter shares the transaction wake token. It never
+    // consumes a row generation, so unrelated row releases can skip it.
+    fn register_target(&self, txn_id: u64) -> RowLockParkGuard<'_> {
         if let Ok(mut map) = self.shard(txn_id).lock() {
-            if map.insert(txn_id, thread::current()).is_none() {
-                self.active.fetch_add(1, Ordering::SeqCst);
-            }
+            map.insert(txn_id, thread::current());
         }
         RowLockParkGuard {
             parkers: self,
             txn_id,
+            row: false,
         }
     }
 
-    fn unregister(&self, txn_id: u64) {
-        if let Ok(mut map) = self.shard(txn_id).lock() {
-            if map.remove(&txn_id).is_some() {
-                self.active.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
-    }
-
-    pub(crate) fn active_count(&self) -> usize {
-        self.active.load(Ordering::SeqCst)
+    fn registered_rows(&self) -> usize {
+        self.active_rows.load(Ordering::SeqCst)
     }
 
     /// Wake exactly the thread parked for `txn_id`, if any.
@@ -2432,11 +2432,17 @@ impl RowLockParkers {
 pub(crate) struct RowLockParkGuard<'a> {
     parkers: &'a RowLockParkers,
     txn_id: u64,
+    row: bool,
 }
 
 impl Drop for RowLockParkGuard<'_> {
     fn drop(&mut self) {
-        self.parkers.unregister(self.txn_id);
+        if let Ok(mut map) = self.parkers.shard(self.txn_id).lock() {
+            map.remove(&self.txn_id);
+        }
+        if self.row {
+            self.parkers.active_rows.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -2454,7 +2460,7 @@ const TABLE_LOCK_SHARDS: usize = 8;
 /// interactions (recording a wait edge on conflict, clearing a stale wait edge
 /// when a previously-blocked acquire finally succeeds) without ever touching
 /// the global `lock_manager` latch on the uncontended fast path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TableAcquireOutcome {
     /// Granted (fresh acquire or compatible promotion). `cleared_wait` is true
     /// when this txn had an outstanding table-lock wait that the grant just
@@ -2465,10 +2471,9 @@ pub(crate) enum TableAcquireOutcome {
     },
     /// The txn already holds this table at an equal-or-stronger mode — no-op.
     AlreadyHeld,
-    /// Blocked by `owner` (an incompatible holder). The caller records the
-    /// wait edge in the global deadlock graph and returns the lock-wait error.
+    /// The graph needs every incompatible holder, including on upgrade.
     Conflict {
-        owner: u64,
+        owners: LockBlockers,
         mode: TableLockMode,
     },
     SchemaChanged,
@@ -2498,6 +2503,7 @@ pub(crate) enum TableAcquireOutcome {
 /// global `lock_manager` to touch the cross-shard `waits_for` deadlock graph;
 /// the uncontended grant path never does.
 pub(crate) struct ShardedTableLocks {
+    grants: Box<[CachePadded<AtomicU64>]>,
     /// Per-table holder maps: `table_id -> {txn_id -> mode}`. Sharded by table.
     /// ahash, not std SipHash: these `u64`-keyed maps are probed on every
     /// table-lock acquire/release (i.e. every statement) — Time Profiler put
@@ -2533,20 +2539,63 @@ impl std::fmt::Debug for ShardedTableLocks {
 }
 
 impl ShardedTableLocks {
-    fn holds(&self, txn_id: u64, table_id: u64) -> bool {
-        self.table_shard(table_id)
-            .lock()
-            .get(&table_id)
-            .is_some_and(|state| state.holders.contains_key(&txn_id))
+    fn grant_count(&self) -> u64 {
+        self.grants.iter().map(|g| g.load(Ordering::Relaxed)).sum()
     }
 
-    fn try_holds(&self, txn_id: u64, table_id: u64) -> Option<bool> {
+    fn incompatible(
+        state: Option<&TableLockState>,
+        waiter: u64,
+        mode: TableLockMode,
+    ) -> LockBlockers {
+        state
+            .into_iter()
+            .flat_map(|state| state.holders.iter())
+            .filter_map(|(&owner, &held)| {
+                (owner != waiter && !TableLockMode::is_compatible(held, mode)).then_some(owner)
+            })
+            .collect()
+    }
+
+    pub(crate) fn blocks(&self, owner: u64, table: u64, mode: TableLockMode) -> bool {
+        self.table_shard(table)
+            .lock()
+            .get(&table)
+            .and_then(|s| s.holders.get(&owner))
+            .is_some_and(|&held| !TableLockMode::is_compatible(held, mode))
+    }
+
+    fn try_blocks(&self, owner: u64, table: u64, mode: TableLockMode) -> Option<bool> {
         Some(
-            self.table_shard(table_id)
+            self.table_shard(table)
                 .try_lock()?
-                .get(&table_id)
-                .is_some_and(|state| state.holders.contains_key(&txn_id)),
+                .get(&table)
+                .and_then(|s| s.holders.get(&owner))
+                .is_some_and(|&held| !TableLockMode::is_compatible(held, mode)),
         )
+    }
+
+    /// Only after a suspected cycle, pin the relevant table shards in
+    /// ascending order under the graph latch, before the row shard snapshot.
+    /// Grant/release paths drop their shard before entering the graph.
+    pub(crate) fn deadlock_probe(
+        &self,
+        tables: impl Iterator<Item = u64>,
+    ) -> impl Fn(u64, u64, TableLockMode) -> LockBlockers + '_ {
+        let indices = tables
+            .map(|id| id as usize % TABLE_LOCK_SHARDS)
+            .collect::<BTreeSet<_>>();
+        let shards = indices
+            .into_iter()
+            .map(|i| (i, self.table_shards[i].lock()))
+            .collect::<BTreeMap<_, _>>();
+        move |waiter, table, mode| {
+            Self::incompatible(
+                shards[&(table as usize % TABLE_LOCK_SHARDS)].get(&table),
+                waiter,
+                mode,
+            )
+        }
     }
 
     fn try_diagnostic_blocker(
@@ -2629,6 +2678,9 @@ impl ShardedTableLocks {
             txn_shards.push(parking_lot::Mutex::new(hashbrown::HashMap::default()));
         }
         Self {
+            grants: (0..TABLE_LOCK_SHARDS)
+                .map(|_| CachePadded::new(AtomicU64::new(0)))
+                .collect(),
             table_shards: table_shards.into_boxed_slice(),
             txn_shards: txn_shards.into_boxed_slice(),
         }
@@ -2697,25 +2749,25 @@ impl ShardedTableLocks {
             if mode == existing {
                 return TableAcquireOutcome::AlreadyHeld;
             }
-            if let Some(owner) = state.holders.iter().find_map(|(owner, held)| {
-                (*owner != txn_id && !TableLockMode::is_compatible(*held, mode)).then_some(*owner)
-            }) {
+            let owners = Self::incompatible(Some(state), txn_id, mode);
+            if !owners.is_empty() {
                 tentry.waiting = true;
-                return TableAcquireOutcome::Conflict { owner, mode };
+                return TableAcquireOutcome::Conflict { owners, mode };
             }
             state.holders.insert(txn_id, mode);
+            self.grants[table_id as usize % TABLE_LOCK_SHARDS].fetch_add(1, Ordering::Relaxed);
             let cleared_wait = std::mem::take(&mut tentry.waiting);
             return TableAcquireOutcome::Acquired { cleared_wait };
         }
 
         // Fresh acquire: conflict if any (other) holder is incompatible.
-        if let Some(owner) = state.holders.iter().find_map(|(owner, held)| {
-            (!TableLockMode::is_compatible(*held, mode)).then_some(*owner)
-        }) {
+        let owners = Self::incompatible(Some(state), txn_id, mode);
+        if !owners.is_empty() {
             tentry.waiting = true;
-            return TableAcquireOutcome::Conflict { owner, mode };
+            return TableAcquireOutcome::Conflict { owners, mode };
         }
         state.holders.insert(txn_id, mode);
+        self.grants[table_id as usize % TABLE_LOCK_SHARDS].fetch_add(1, Ordering::Relaxed);
         if !tentry.tables.contains(&table_id) {
             tentry.tables.push(table_id);
         }
@@ -3636,6 +3688,8 @@ struct BufferPoolShard {
     /// guard. Pattern matches the file_cache conversion in M-2 commit
     /// `2d8c7f5` — read path no longer serialises on a global mutex.
     frames: RwLock<BufferFrameMap>,
+    /// Changed under the map write lock on heap admission or single-page invalidation.
+    heap_scan_epoch: AtomicU64,
     clock: Mutex<BufferClock>,
     /// Append-only weak candidates for O(1)-amortized cold recycling.
     /// Stale entries are intentionally discarded lazily by the evictor.
@@ -4841,6 +4895,7 @@ include!("core/database/index_build_fulltext.rs");
 include!("core/database/index_maintenance.rs");
 include!("core/database/shadow_generation.rs");
 include!("core/database/fulltext_statistics.rs");
+include!("core/database/fulltext_check.rs");
 include!("core/database/vector_index.rs");
 include!("core/database/vector_recovery.rs");
 include!("core/database/vector_replication.rs");

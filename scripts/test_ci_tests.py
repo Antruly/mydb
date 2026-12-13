@@ -4,6 +4,7 @@ import copy
 import json
 from pathlib import Path
 import shlex
+import shutil
 import tempfile
 import tomllib
 import unittest
@@ -104,27 +105,31 @@ class BalancedShardTests(unittest.TestCase):
         self.assertEqual(shards[0]['universe_digest'], test_digest(
             [test for shard in shards for test in shard['tests']]))
 
+    def write_reports(self, root):
+        plans = balanced_shards(self.metadata(), {}, 3)
+        for plan in plans:
+            report = root / f"test-results-{plan['shard']}-attempt-1"
+            report.mkdir()
+            (report / 'shard-plan.json').write_text(json.dumps(plan))
+            suites = ET.Element('testsuites')
+            setup = ET.SubElement(suites, 'testsuite', name='@setup-script:seed')
+            ET.SubElement(setup, 'testcase', name='seed', time='0.01')
+            for binary, name in plan['tests']:
+                suite = ET.SubElement(suites, 'testsuite', name=binary)
+                ET.SubElement(suite, 'testcase', name=name, time='1.25')
+            ET.ElementTree(suites).write(report / 'junit.xml')
+        return plans
+
     def test_completed_union_rejects_missing_duplicate_or_unexpected_results(self):
         Path('/tmp/mydb/ci-optimization').mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir='/tmp/mydb/ci-optimization') as directory:
             root = Path(directory)
-            plans = balanced_shards(self.metadata(), {}, 3)
-            for plan in plans:
-                report = root / str(plan['shard'])
-                report.mkdir()
-                (report / 'shard-plan.json').write_text(json.dumps(plan))
-                suites = ET.Element('testsuites')
-                setup = ET.SubElement(suites, 'testsuite', name='@setup-script:seed')
-                ET.SubElement(setup, 'testcase', name='seed', time='0.01')
-                for binary, name in plan['tests']:
-                    suite = ET.SubElement(suites, 'testsuite', name=binary)
-                    ET.SubElement(suite, 'testcase', name=name, time='1.25')
-                ET.ElementTree(suites).write(report / 'junit.xml')
+            plans = self.write_reports(root)
             output = root / 'timings.json'
             collect_timings(root, output)
             self.assertEqual(set(load_timings(output)), {
                 tuple(test) for plan in plans for test in plan['tests']})
-            path = root / '1/junit.xml'
+            path = root / 'test-results-1-attempt-1/junit.xml'
             original = path.read_text()
             path.write_text('<testsuites/>')
             with self.assertRaisesRegex(ValueError, 'coverage mismatch'):
@@ -134,11 +139,50 @@ class BalancedShardTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'coverage mismatch'):
                 collect_timings(root, output)
             path.write_text(original)
-            plan_path = root / '2/shard-plan.json'
+            plan_path = root / 'test-results-2-attempt-1/shard-plan.json'
             duplicate = json.loads(plan_path.read_text())
             duplicate['shard'] = 1
             plan_path.write_text(json.dumps(duplicate))
             with self.assertRaisesRegex(ValueError, 'duplicate shard'):
+                collect_timings(root, output)
+
+    def test_partial_rerun_uses_latest_attempt_even_if_it_failed(self):
+        Path('/tmp/mydb/ci-optimization').mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir='/tmp/mydb/ci-optimization') as directory:
+            root = Path(directory)
+            output = root / 'timings.json'
+            plans = self.write_reports(root)
+            original = root / 'test-results-2-attempt-1'
+            failed = shutil.copytree(original, root / 'test-results-2-attempt-2')
+            xml = ET.parse(failed / 'junit.xml')
+            ET.SubElement(xml.findall('.//testcase')[-1], 'failure')
+            xml.write(failed / 'junit.xml')
+            with self.assertRaisesRegex(ValueError, 'non-passing test'):
+                collect_timings(root, output)
+            latest = shutil.copytree(original, root / 'test-results-2-attempt-10')
+            collect_timings(root, output)
+            self.assertEqual(set(load_timings(output)), {
+                tuple(test) for plan in plans for test in plan['tests']})
+            (latest / 'shard-plan.json').unlink()
+            with self.assertRaisesRegex(ValueError, 'missing shard plan'):
+                collect_timings(root, output)
+
+    def test_rejects_missing_or_invalid_shard_attempts(self):
+        Path('/tmp/mydb/ci-optimization').mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir='/tmp/mydb/ci-optimization') as directory:
+            root = Path(directory)
+            self.write_reports(root)
+            output = root / 'timings.json'
+            report = root / 'test-results-3-attempt-1'
+            for name, error in [('test-results-4-attempt-1', 'invalid shard number'),
+                                ('test-results-3-attempt-0', 'invalid shard report directory')]:
+                with self.subTest(name=name):
+                    renamed = report.rename(root / name)
+                    with self.assertRaisesRegex(ValueError, error):
+                        collect_timings(root, output)
+                    renamed.rename(report)
+            shutil.rmtree(report)
+            with self.assertRaisesRegex(ValueError, 'expected 3 shard plans'):
                 collect_timings(root, output)
 
     def test_history_separates_runner_speed_from_real_test_cost_changes(self):
@@ -151,7 +195,7 @@ class BalancedShardTests(unittest.TestCase):
             root = Path(directory)
             changed = tuple(plans[0]['tests'][0])
             for plan, speed in zip(plans, (0.6, 1.0, 1.4)):
-                report = root / str(plan['shard'])
+                report = root / f"test-results-{plan['shard']}-attempt-1"
                 report.mkdir()
                 (report / 'shard-plan.json').write_text(json.dumps(plan))
                 (report / 'prior-timings.json').write_text(json.dumps({

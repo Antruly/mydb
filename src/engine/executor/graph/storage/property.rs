@@ -1,5 +1,5 @@
 //! Independent MVCC rows for property indexes. Building entries never lock or
-//! rewrite a business node, and become usable only through a Public descriptor.
+//! rewrite a business element, and become usable only through a Public descriptor.
 use super::*;
 
 pub(super) const PROPERTY_KEY: &str = "g_property_key";
@@ -13,6 +13,45 @@ pub(super) fn ordered_property_token(kind: IndexType, value: &Json) -> Result<Ve
     Ok(key)
 }
 
+// Fixed-width signed integers and escaped, terminated byte strings keep
+// component boundaries unambiguous even for embedded NULs and empty strings.
+pub(super) fn index_key(
+    spec: &PropertyIndex,
+    props: &Map<String, Json>,
+) -> Result<Option<Vec<u8>>, QueryError> {
+    if spec.kind != IndexType::Composite {
+        return props
+            .get(&spec.property)
+            .filter(|v| !v.is_null())
+            .map(|v| ordered_property_token(spec.kind, v))
+            .transpose();
+    }
+    let mut key = Vec::new();
+    let mut complete = true;
+    for (name, kind) in &spec.parts {
+        let Some(value) = props.get(name).filter(|v| !v.is_null()) else {
+            complete = false;
+            continue;
+        };
+        let bytes = ordered_property_token(*kind, value)?;
+        if *kind == IndexType::String {
+            for b in bytes {
+                key.push(b);
+                if b == 0 {
+                    key.push(255);
+                }
+            }
+            key.extend_from_slice(&[0, 0]);
+        } else {
+            key.extend_from_slice(&bytes);
+        }
+        if key.len() > MAX_KEY_BYTES {
+            return Err(invalid("Composite graph index key exceeds 512 bytes"));
+        }
+    }
+    Ok(complete.then_some(key))
+}
+
 pub(super) fn property_entry_value(
     node: ElementRef,
     spec: &PropertyIndex,
@@ -21,28 +60,42 @@ pub(super) fn property_entry_value(
     let Value::Json(bytes) = payload else {
         return Ok(None);
     };
-    let object = crate::engine::json::JsonbRef::new(bytes)?;
-    let Some(value) = object.get(&spec.property).filter(|value| !value.is_null()) else {
-        return Ok(None);
-    };
-    let key = match spec.kind {
-        IndexType::String => value
-            .as_str()
-            .ok_or_else(|| invalid("Graph index expects a STRING property"))
-            .and_then(token),
-        IndexType::Int64 => {
-            let integer = match value.type_name() {
-                "INTEGER" | "UNSIGNED INTEGER" => value.as_i64(),
-                "DECIMAL" => value.to_serde()?.as_i64(),
-                _ => None,
-            };
-            integer
-                .ok_or_else(|| invalid("Graph index expects an INT64 property"))
-                .map(|value| {
-                    let mut bytes = value.to_be_bytes();
-                    bytes[0] ^= 0x80;
-                    bytes.to_vec()
-                })
+    let key = if spec.kind == IndexType::Composite {
+        let object = crate::engine::json::to_serde(bytes)?;
+        match index_key(
+            spec,
+            object
+                .as_object()
+                .ok_or_else(|| invalid("Invalid graph property map"))?,
+        ) {
+            Ok(None) => return Ok(None),
+            other => other.map(Option::unwrap),
+        }
+    } else {
+        let object = crate::engine::json::JsonbRef::new(bytes)?;
+        let Some(value) = object.get(&spec.property).filter(|value| !value.is_null()) else {
+            return Ok(None);
+        };
+        match spec.kind {
+            IndexType::Composite => unreachable!(),
+            IndexType::String => value
+                .as_str()
+                .ok_or_else(|| invalid("Graph index expects a STRING property"))
+                .and_then(token),
+            IndexType::Int64 => {
+                let integer = match value.type_name() {
+                    "INTEGER" | "UNSIGNED INTEGER" => value.as_i64(),
+                    "DECIMAL" => value.to_serde()?.as_i64(),
+                    _ => None,
+                };
+                integer
+                    .ok_or_else(|| invalid("Graph index expects an INT64 property"))
+                    .map(|value| {
+                        let mut bytes = value.to_be_bytes();
+                        bytes[0] ^= 0x80;
+                        bytes.to_vec()
+                    })
+            }
         }
     };
     Ok(Some(match key {
@@ -75,7 +128,141 @@ pub(super) struct PropertyValidation {
     duplicates: i64,
 }
 
+// The first 17 bytes distinguish parallel business keys in different endpoint scopes.
+// The write binding already canonicalizes undirected endpoints, including loops.
+fn scoped_key(role: u64, a: u64, b: u64, key: &[u8]) -> Result<Vec<u8>, QueryError> {
+    if key.len() + 17 > MAX_KEY_BYTES {
+        return Err(invalid("Edge index key exceeds 495 bytes"));
+    }
+    let mut scoped = Vec::with_capacity(key.len() + 17);
+    scoped.push(role as u8);
+    scoped.extend_from_slice(&a.to_be_bytes());
+    scoped.extend_from_slice(&b.to_be_bytes());
+    scoped.extend_from_slice(key);
+    Ok(scoped)
+}
+
 impl GraphStore<'_> {
+    // Only called after acquiring the table write binding, which excludes
+    // descriptor publication and retirement through the end of the write.
+    fn write_indexes(&mut self) -> Result<Arc<[Definition]>, QueryError> {
+        if let Some(defs) = &self.write_definitions {
+            return Ok(defs.clone());
+        }
+        let defs: Arc<[Definition]> = self.definitions_at(self.current())?.into();
+        self.charge(
+            std::mem::size_of_val(defs.as_ref())
+                + defs
+                    .iter()
+                    .map(|def| {
+                        def.spec.label.capacity()
+                            + def.spec.property.capacity()
+                            + def.spec.parts.capacity() * std::mem::size_of::<(String, IndexType)>()
+                            + def
+                                .spec
+                                .parts
+                                .iter()
+                                .map(|(s, _)| s.capacity())
+                                .sum::<usize>()
+                    })
+                    .sum::<usize>(),
+        )?;
+        self.write_definitions = Some(defs.clone());
+        Ok(defs)
+    }
+
+    pub(in crate::engine::executor::graph) fn merge_node(
+        &mut self,
+        labels: &[String],
+        props: Map<String, Json>,
+    ) -> Result<(ElementRef, bool), QueryError> {
+        self.db
+            .acquire_table_write_binding(self.txn.txn_id, &self.table)?;
+        let found = self.merge_target(labels, &props, None)?;
+        match found {
+            None => Ok((self.insert_node(labels, props)?, true)),
+            Some(entry) => Ok((entry, false)),
+        }
+    }
+
+    pub(in crate::engine::executor::graph) fn merge_edge(
+        &mut self,
+        src: ElementRef,
+        dst: ElementRef,
+        direction: Direction,
+        labels: &[String],
+        props: Map<String, Json>,
+    ) -> Result<(ElementRef, bool), QueryError> {
+        let scope = self.lock_endpoints(src, dst, direction)?;
+        match self.merge_target(labels, &props, Some(scope))? {
+            None => Ok((
+                self.insert_locked_edge(scope.0, scope.1, scope.2, labels, props)?,
+                true,
+            )),
+            Some(entry) => Ok((entry, false)),
+        }
+    }
+
+    fn merge_target(
+        &mut self,
+        labels: &[String],
+        props: &Map<String, Json>,
+        scope: Option<(u64, u64, u64)>,
+    ) -> Result<Option<ElementRef>, QueryError> {
+        let definitions = self.write_indexes()?;
+        let def = definitions
+            .iter()
+            .find(|d| {
+                d.spec.edge == scope.is_some()
+                    && d.spec.unique
+                    && labels.first() == Some(&d.spec.label)
+                    && if d.spec.parts.is_empty() {
+                        props.len() == 1 && props.contains_key(&d.spec.property)
+                    } else {
+                        props.len() == d.spec.parts.len()
+                            && d.spec
+                                .parts
+                                .iter()
+                                .all(|(name, _)| props.contains_key(name))
+                    }
+            })
+            .ok_or_else(|| {
+                invalid("MERGE requires exactly the properties of a published UNIQUE graph index")
+            })?;
+        let key =
+            index_key(&def.spec, props)?.ok_or_else(|| invalid("MERGE requires a non-NULL key"))?;
+        let key = if let Some((role, a, b)) = scope {
+            scoped_key(role, a, b, &key)?
+        } else {
+            key
+        };
+        // Use exactly the same logical locks as INSERT, SET and DELETE. Probe
+        // after acquiring the lock so two concurrent misses cannot both insert.
+        self.db.lock_unique_keys_nonblocking(
+            self.txn.txn_id,
+            vec![(
+                self.table.id,
+                PROPERTY_KEY,
+                IndexKey(smallvec![
+                    KeyPart::UInt(def.element.id),
+                    KeyPart::Bytes(key.clone())
+                ]),
+            )],
+        )?;
+        let mut found = self.property_nodes(def.element.id, &key, self.current())?;
+        match found.as_mut_slice() {
+            [] => Ok(None),
+            [node] => {
+                if let Some((role, _, _)) = scope {
+                    node.role = role;
+                }
+                self.lock_targets(std::slice::from_ref(node), false)?;
+                Ok(Some(*node))
+            }
+            _ => Err(self.duplicate_property_error(def)),
+        }
+    }
+
     pub(super) fn snapshot_label_members(&self, label: &str) -> Result<LabelMembers, QueryError> {
         let mut members = LabelMembers {
             bits: ah_hash_map(),
@@ -224,6 +411,17 @@ impl GraphStore<'_> {
         validation: &mut PropertyValidation,
     ) -> Result<(), QueryError> {
         let old = self.property_record(owner, id)?;
+        self.apply_property_entry(owner, id, old, new, validation)
+    }
+
+    fn apply_property_entry(
+        &self,
+        owner: u64,
+        id: u64,
+        old: Option<StoredRow>,
+        new: Option<(Value, Value)>,
+        validation: &mut PropertyValidation,
+    ) -> Result<(), QueryError> {
         if match (&old, &new) {
             (None, None) => true,
             (Some(old), Some((key, location))) => {
@@ -290,11 +488,59 @@ impl GraphStore<'_> {
         Ok(())
     }
 
+    // Both the online scan and live writes supply PAYLOAD, LABELS, A, B.
+    pub(super) fn edge_property_value(
+        &self,
+        edge: ElementRef,
+        spec: &PropertyIndex,
+        values: &[Value],
+    ) -> Result<Option<(Value, Value)>, QueryError> {
+        let Some(code) = self.edge_label_code(&spec.label)? else {
+            return Ok(None);
+        };
+        let mut matched = false;
+        for label in edge_label_codes(&values[1])? {
+            if label? == code {
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return Ok(None);
+        }
+        let value = property_entry_value(edge, spec, &values[0])?;
+        match value {
+            Some((Value::Bytes(key), location)) => Ok(Some(
+                match scoped_key(edge.role, uint(&values[2])?, uint(&values[3])?, &key) {
+                    Ok(bytes) => (Value::Bytes(bytes), location),
+                    Err(e) => (Value::Null, json(Json::String(e.message().to_owned()))),
+                },
+            )),
+            other => Ok(other),
+        }
+    }
+
     pub(super) fn candidate_property_value(
         &self,
         node: ElementRef,
         spec: &PropertyIndex,
     ) -> Result<Option<(Value, Value)>, QueryError> {
+        if spec.edge {
+            if !matches!(node.role, DIRECTED | UNDIRECTED) {
+                return Ok(None);
+            }
+            let Some(values) = self.db.read_row_columns_at(
+                self.table.id,
+                &self.table,
+                node.row,
+                self.txn,
+                &[PAYLOAD, LABELS, A, B],
+            )?
+            else {
+                return Ok(None);
+            };
+            return self.edge_property_value(node, spec, &values);
+        }
         if !node.node()
             || !self
                 .node_labels(node, self.txn)?
@@ -438,14 +684,36 @@ impl GraphStore<'_> {
         node: ElementRef,
         deleted: bool,
     ) -> Result<(), QueryError> {
-        if !node.node() {
+        self.sync_property_change(node, deleted, None)
+    }
+
+    pub(super) fn sync_property_change(
+        &mut self,
+        node: ElementRef,
+        deleted: bool,
+        changed: Option<(&str, bool)>,
+    ) -> Result<(), QueryError> {
+        let definitions = self.write_indexes()?;
+        if !definitions.iter().any(|d| d.spec.edge != node.node()) {
             return Ok(());
         }
-        let definitions = self.definitions_at(self.current())?;
         let mut changes = Vec::with_capacity(definitions.len());
         let mut locks = Vec::new();
         let source = GraphStore::new_internal(self.db, self.table.clone(), self.current())?;
-        for def in definitions {
+        for def in definitions
+            .iter()
+            .filter(|def| def.spec.edge != node.node())
+        {
+            if changed.is_some_and(|(field, label)| {
+                if label {
+                    def.spec.label != field
+                } else {
+                    def.spec.property != field
+                        && !def.spec.parts.iter().any(|(name, _)| name == field)
+                }
+            }) {
+                continue;
+            }
             let value = if deleted {
                 None
             } else {
@@ -487,11 +755,11 @@ impl GraphStore<'_> {
                     }
                 }
             }
-            changes.push((def, value));
+            changes.push((def, old, value));
         }
         self.db
             .lock_unique_keys_nonblocking(self.txn.txn_id, locks)?;
-        for (def, value) in changes {
+        for (def, old, value) in changes {
             if def.spec.unique {
                 if let Some((Value::Bytes(key), _)) = &value {
                     if self
@@ -499,13 +767,16 @@ impl GraphStore<'_> {
                         .iter()
                         .any(|owner| owner.id != node.id)
                     {
-                        return Err(self.duplicate_property_error(&def));
+                        return Err(self.duplicate_property_error(def));
                     }
                 }
             }
-            self.replace_property_entry(
+            // The caller holds the node X lock. No other DML can replace
+            // this owner's old entry during unique-key admission.
+            self.apply_property_entry(
                 def.element.id,
                 node.id,
+                old,
                 value,
                 &mut PropertyValidation::default(),
             )?;

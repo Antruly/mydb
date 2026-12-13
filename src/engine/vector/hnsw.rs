@@ -4081,9 +4081,19 @@ impl HnswIndex {
         cursor.resume_work = cursor.hnsw.expanded < effort && !cursor.hnsw.frontier.is_empty();
         Ok(epoch == self.mutation_epoch.load(Ordering::Acquire))
     }
+    #[cfg(test)]
     pub(crate) fn search(&self, query: &[f32], k: usize, ef_search: usize) -> Vec<(RowId, f64)> {
+        self.try_search(query, k, ef_search).unwrap()
+    }
+
+    pub(crate) fn try_search(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef_search: usize,
+    ) -> Result<Vec<(RowId, f64)>, crate::types::QueryError> {
         if k == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         // Shared for the whole search so a concurrent compaction can't free a
         // node we are about to index. Lock-free `get`s run inside it.
@@ -4094,19 +4104,19 @@ impl HnswIndex {
             let topo = self.topology.lock();
             match topo.entry_point {
                 Some(e) => (e, topo.max_level),
-                None => return Vec::new(),
+                None => return Ok(Vec::new()),
             }
         };
         // Defensive: if the slab is empty, return immediately. Should not
         // happen if `entry_point` is Some, but guards against any topology /
         // slab desynchronisation under future refactors.
         if self.nodes.len() == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let node_count = self.nodes.len();
         let live = self.len();
         if live == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let ef = ef_search.max(k).min(node_count).max(1);
         let cmp =
@@ -4115,25 +4125,27 @@ impl HnswIndex {
             // Exhaustive effort must cover every component. When too few live
             // nodes can fill the frontier, a linear pass also avoids costing
             // tombstones and traversing their edges.
-            let mut out = Vec::with_capacity(live);
-            if self.nodes.published_len() < node_count {
-                self.score_initialized_nodes(query, node_count, &mut out);
-            } else {
-                for id in 0..node_count as u32 {
-                    let node = self.node_at(id);
-                    if !node.deleted.load(Ordering::Acquire) {
-                        let distance =
-                            self.with_node_vector(id, |v| ordering_distance(query, v, self.metric));
-                        out.push((node.row_id, distance));
-                    }
+            let mut best = super::hnsw_core::ExactCandidates::new(k.min(node_count))?;
+            let published = self.nodes.published_len().min(node_count) as u32;
+            for id in 0..node_count as u32 {
+                if id % 1024 == 0 {
+                    crate::engine::cancel::check_cancelled()?;
+                }
+                let node = if id < published {
+                    self.node_at(id)
+                } else if let Some(n) = self.nodes.get_initialized(id) {
+                    n
+                } else {
+                    continue;
+                };
+                if !node.deleted.load(Ordering::Acquire) {
+                    best.offer(
+                        node.row_id,
+                        self.with_node_vector(id, |v| ordering_distance(query, v, self.metric)),
+                    );
                 }
             }
-            if out.len() > k {
-                out.select_nth_unstable_by(k, cmp);
-                out.truncate(k);
-            }
-            out.sort_unstable_by(cmp);
-            return out;
+            return Ok(best.finish());
         }
         // Build/refresh the SQ8 navigation arena (L2 only; no-op otherwise) and
         // quantize the query once. Both outlive the search closure below. The
@@ -4200,37 +4212,7 @@ impl HnswIndex {
             out.truncate(k);
         }
         out.sort_unstable_by(cmp);
-        out
-    }
-
-    /// Score an incomplete publication range without adding another live loop
-    /// bound or per-node flag checks to the fully published fast path.
-    #[cold]
-    fn score_initialized_nodes(
-        &self,
-        query: &[f32],
-        node_count: usize,
-        out: &mut Vec<(RowId, f64)>,
-    ) {
-        let initialized = self.nodes.published_len().min(node_count);
-        for id in 0..initialized as u32 {
-            let node = self.node_at(id);
-            if !node.deleted.load(Ordering::Acquire) {
-                let distance =
-                    self.with_node_vector(id, |v| ordering_distance(query, v, self.metric));
-                out.push((node.row_id, distance));
-            }
-        }
-        for id in initialized as u32..node_count as u32 {
-            let Some(node) = self.nodes.get_initialized(id) else {
-                continue;
-            };
-            if !node.deleted.load(Ordering::Acquire) {
-                let distance =
-                    self.with_node_vector(id, |v| ordering_distance(query, v, self.metric));
-                out.push((node.row_id, distance));
-            }
-        }
+        Ok(out)
     }
 
     // ---- serialization ----

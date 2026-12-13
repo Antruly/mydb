@@ -10,16 +10,16 @@ use crate::planner::{
 };
 use crate::storage::schema::KeyPart;
 use crate::storage::{HeapHandle, IndexHandle};
-use crate::util::fast_hash::{
-    ah_hash_map, ah_hash_map_with_capacity, ah_hash_set, AhHashMap, AhHashSet,
-};
+use crate::util::fast_hash::{ah_hash_map, ah_hash_set, AhHashMap, AhHashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 mod window;
 #[cfg(test)]
 pub(in crate::engine::executor) use window::WINDOW_RANK_PREFILTER_REJECTED;
 pub(super) use window::*;
+mod fulltext_expression;
 mod fulltext_source;
+mod fulltext_spill;
 mod fulltext_stream;
 mod graph_source;
 pub(super) use fulltext_stream::FULLTEXT_BATCH_ROWS;
@@ -1064,6 +1064,7 @@ pub(crate) fn execute_compiled_select(
         })
     {
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: empty_result_columns(stmt, &compiled.physical)?,
             rows: Vec::new(),
         }));
@@ -1131,6 +1132,14 @@ pub(crate) fn execute_compiled_select(
     // uses the same MVCC/storage primitives, so this changes only the
     // execution envelope, not the chosen access path or SQL semantics.
     if !force_batch {
+        if let CompiledOperator::ProjectedPointJoin(join) = operator {
+            if !super::analyze_stats::is_recording()
+                && crate::engine::api::shared_result_metadata_allowed()
+                && join.matches_presentation(stmt, &compiled.semantic_select)
+            {
+                return join.execute(db, txn, stmt);
+            }
+        }
         if let CompiledOperator::ProjectedUniquePointLookup(operator) = operator {
             if !super::analyze_stats::is_recording()
                 && crate::engine::api::shared_result_metadata_allowed()
@@ -1138,6 +1147,7 @@ pub(crate) fn execute_compiled_select(
                 let rows = execute_compiled_projected_point_lookup_rows(db, txn, stmt, operator)?;
                 return Ok(QueryResponse::SharedResultSet(
                     crate::engine::api::SharedResultSet {
+                        memory: Default::default(),
                         columns: super::simple::projected_point_result_columns(stmt, operator)?,
                         rows,
                     },
@@ -1336,12 +1346,8 @@ fn execute_physical_select_inner(
     crate::engine::cancel::check_cancelled()?;
     let ordered_limit_window =
         !stmt.order_by.is_empty() && (stmt.limit.is_some() || stmt.offset.is_some());
-    // Phase A/C: install a per-query memory budget. Operators consult
-    // this via `crate::engine::executor::mem_budget::try_charge` to
-    // fail fast (with `MemoryLimitExceeded`) before OOM-killing the
-    // process. If the caller (e.g. a test or an outer query) has
-    // already set a budget on this thread, inherit it rather than
-    // replacing — this lets tests assert tight limits.
+    // Install a per-query budget unless the caller already supplied one.
+    // Nested operators share the same spill and hard admission boundaries.
     let body = || -> Result<QueryResponse, QueryError> {
         let _grouping = (!stmt.group_by.is_empty()).then(|| {
             crate::engine::cancel::enter_process_stage(
@@ -1394,7 +1400,7 @@ fn execute_physical_select_inner(
                 for row in &mut rows {
                     normalizer.apply(row);
                 }
-                return Ok(QueryResponse::ResultSet(ResultSet { columns, rows }));
+                return Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)));
             }
         }
         // A semantic LIMIT 0/1 over a native batch graph is also safe to
@@ -1419,7 +1425,7 @@ fn execute_physical_select_inner(
                 for row in &mut rows {
                     normalizer.apply(row);
                 }
-                return Ok(QueryResponse::ResultSet(ResultSet { columns, rows }));
+                return Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)));
             }
         }
         // Preserve the native batch implementation for a nested result when
@@ -1436,7 +1442,7 @@ fn execute_physical_select_inner(
                 for row in &mut rows {
                     normalizer.apply(row);
                 }
-                return Ok(QueryResponse::ResultSet(ResultSet { columns, rows }));
+                return Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)));
             }
         }
         // A fully preflighted native result pipeline owns projection and the
@@ -1445,6 +1451,7 @@ fn execute_physical_select_inner(
         // in a cursor must not force a PlanRow materialization.  The legacy
         // eager guards below apply only when no end-to-end batch graph exists.
         if !nested_stream_consumer
+            && !super::fulltext_functions::active()
             && !eager_bounded_result
             && (native_batch_result || (!requires_eager && !ordered_limit_window))
         {
@@ -1477,7 +1484,7 @@ fn execute_physical_select_inner(
                             for row in &mut rows {
                                 normalizer.apply(row);
                             }
-                            return Ok(QueryResponse::ResultSet(ResultSet { columns, rows }));
+                            return Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)));
                         }
                         crate::engine::api::truncate_statement_warnings(warnings);
                     }
@@ -1578,6 +1585,7 @@ fn execute_physical_select_inner(
             projected_rows.push(projected);
         }
         Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns,
             rows: projected_rows,
         }))
@@ -1875,10 +1883,13 @@ fn scalar_aggregate_result_plan(plan: &PhysicalPlan) -> bool {
 }
 
 fn select_requires_eager_response(stmt: &Select, plan: &PhysicalPlan) -> bool {
-    // A FULLTEXT scan injects a hidden relevance pseudo-column that
-    // downstream clauses resolve by fingerprint; that resolution only
-    // runs on the eager path, so it always forces eager.
-    if plan_contains_fulltext_scan(plan) {
+    // Only scored scans carry hidden relevance columns. Membership-only
+    // scans can use the same delivery rules as other streaming scans.
+    if plan.any(|node| {
+        matches!(node, PhysicalPlan::FulltextScan {
+        needs_score, additional_matches, ..
+    } if *needs_score || additional_matches.iter().any(|spec| spec.needs_score))
+    }) {
         return true;
     }
     // TopWindow is itself a blocking, page-sized operator: it must read
@@ -1933,14 +1944,6 @@ fn select_requires_eager_response(stmt: &Select, plan: &PhysicalPlan) -> bool {
 
 fn plan_contains_top_window(plan: &PhysicalPlan) -> bool {
     plan.any(|node| matches!(node, PhysicalPlan::TopWindow { .. }))
-}
-
-/// Whether `plan` contains a `FulltextScan` anywhere. Such plans are
-/// materialised eagerly: the scan injects a hidden relevance pseudo-column
-/// that downstream WHERE / SELECT / ORDER BY resolve by fingerprint, and
-/// eager execution keeps that resolution on the simple, well-tested path.
-fn plan_contains_fulltext_scan(plan: &PhysicalPlan) -> bool {
-    plan.any(|node| matches!(node, PhysicalPlan::FulltextScan { .. }))
 }
 
 pub(super) fn plan_contains_cte_scan(plan: &PhysicalPlan) -> bool {
@@ -2525,25 +2528,52 @@ pub(super) fn execute_plan_rows_inner(
             all,
             ..
         } => {
-            let left_rows = execute_plan_rows(db, txn, left)?;
-            let right_rows = execute_plan_rows(db, txn, right)?;
+            if let Some(mut stream) = super::vec_bridge::try_setop_row_stream(db, txn, plan)? {
+                let mut out = Vec::new();
+                while let Some(row) = stream.next()? {
+                    crate::engine::cancel::check_cancelled()?;
+                    charge_transient_materialization(estimate_row_bytes(&row) as usize)?;
+                    out.push(row);
+                }
+                return Ok(out);
+            }
             let mut metas = Vec::new();
             collect_plan_fields(left, &mut metas);
-            let left_values = left_rows
-                .into_iter()
-                .map(|row| row.fields.into_iter().map(|field| field.value).collect())
-                .collect::<Vec<Vec<Value>>>();
-            let right_values = right_rows
-                .into_iter()
-                .map(|row| row.fields.into_iter().map(|field| field.value).collect())
-                .collect::<Vec<Vec<Value>>>();
+            let mut rhs = Vec::new();
+            collect_plan_fields(right, &mut rhs);
             let width = metas.len();
-            if right_values.first().is_some_and(|row| row.len() != width) {
+            if rhs.len() != width {
                 return Err(crate::storage::error(
                     crate::error::catalog::ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT,
                     "the used SELECT statements have a different number of columns",
                 ));
             }
+            // For a scalar-only child, retain just its cells under a shared
+            // reservation. Never hold both PlanRow vectors plus their copies.
+            let mut charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+            let mut collect = |child: &PhysicalPlan| -> Result<Vec<Vec<Value>>, QueryError> {
+                let mut source = execute_plan_stream(db, txn, child)?;
+                let mut values = Vec::new();
+                while let Some(row) = source.next()? {
+                    crate::engine::cancel::check_cancelled()?;
+                    if row.fields.len() != width {
+                        return Err(crate::error::catalog::ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+                            .error(
+                                "the used SELECT statements have a different number of columns",
+                            ));
+                    }
+                    let cells: Vec<Value> =
+                        row.fields.into_iter().map(|field| field.value).collect();
+                    charge.add_non_spillable(
+                        crate::engine::executor::mem_budget::estimate_row_bytes(&cells),
+                    )?;
+                    values.push(cells);
+                }
+                Ok(values)
+            };
+            let left_values = collect(left)?;
+            let right_values = collect(right)?;
+            drop(charge);
             let (rows, _rows_charge) =
                 crate::engine::executor::dispatch::combine_set_rows_spillable_charged(
                     &metas
@@ -2622,36 +2652,27 @@ pub(super) fn execute_plan_rows_inner(
             ..
         } => {
             let metas = synthetic_plan_metas(relation, columns);
-            let value = crate::engine::expr::eval_const(&source.expr)?;
-            let roots = if matches!(value, Value::Null) {
-                Vec::new()
-            } else {
-                let doc = super::json_table_doc_arg(&value)?;
-                super::json_table_eval_path(&doc, &source.path)?
-            };
+            let mut cursor = super::JsonTableRows::new(source)?;
             let mut out = Vec::new();
-            for (index, root) in roots.iter().enumerate() {
-                for values in
-                    super::json_table_rows_for_columns(root, &source.columns, (index + 1) as u64)?
-                {
-                    let row = PlanRow {
-                        fields: metas
-                            .iter()
-                            .zip(values)
-                            .map(|(meta, value)| PlanField {
-                                meta: meta.clone(),
-                                value,
-                            })
-                            .collect(),
-                        ..Default::default()
-                    };
-                    let keep = match filter {
-                        Some(predicate) => super::eval::eval_plan_bool(predicate, &row)?,
-                        None => true,
-                    };
-                    if keep {
-                        out.push(row);
-                    }
+            while let Some(values) = cursor.next()? {
+                let row = PlanRow {
+                    fields: metas
+                        .iter()
+                        .zip(values)
+                        .map(|(meta, value)| PlanField {
+                            meta: meta.clone(),
+                            value,
+                        })
+                        .collect(),
+                    ..Default::default()
+                };
+                let keep = match filter {
+                    Some(predicate) => super::eval::eval_plan_bool(predicate, &row)?,
+                    None => true,
+                };
+                if keep {
+                    charge_transient_materialization(estimate_row_bytes(&row) as usize)?;
+                    out.push(row);
                 }
             }
             Ok(out)
@@ -3008,7 +3029,7 @@ pub(super) fn execute_plan_rows_inner(
             }
         }
         PhysicalPlan::FulltextScan { .. } => {
-            let mut stream = fulltext_stream::open(db, txn, plan)?;
+            let mut stream = fulltext_stream::open(db, txn, plan, None)?;
             let mut rows = Vec::new();
             while let Some(row) = stream.next()? {
                 rows.push(row);
@@ -3071,7 +3092,7 @@ pub(super) fn execute_plan_rows_inner(
             let Some(query_vector) =
                 resolve_knn_query_vector(table, vector_col, query_vector, query_vector_expr)?
             else {
-                return scan::execute_ordered_vector_fallback(
+                return scan::execute_null_vector_fallback(
                     db,
                     txn,
                     table,
@@ -3086,6 +3107,7 @@ pub(super) fn execute_plan_rows_inner(
             let metric = crate::engine::vector::Metric::parse(metric).unwrap_or_default();
             validate_knn_query_vector(&query_vector, metric)?;
             execute_vector_index_scan(
+                plan,
                 db,
                 txn,
                 table,
@@ -3129,7 +3151,7 @@ pub(super) fn execute_plan_rows_inner(
             let Some(query_vector) =
                 resolve_knn_query_vector(table, *column_index, query_vector, query_vector_expr)?
             else {
-                return scan::execute_ordered_vector_fallback(
+                return scan::execute_null_vector_fallback(
                     db, txn, table, &None, order_by, k, None,
                 );
             };
@@ -3302,6 +3324,7 @@ pub(super) fn execute_plan_rows_inner(
             grouping_sets,
             having.as_ref(),
             aggregates,
+            1,
         ),
         PhysicalPlan::ParallelHashAggregate {
             input,
@@ -3342,6 +3365,7 @@ pub(super) fn execute_plan_rows_inner(
             grouping_sets,
             having,
             aggregates,
+            degree,
             ..
         } => execute_hash_grouping_sets_aggregate(
             db,
@@ -3351,6 +3375,7 @@ pub(super) fn execute_plan_rows_inner(
             grouping_sets,
             having.as_ref(),
             aggregates,
+            *degree as usize,
         ),
         PhysicalPlan::ParallelSort {
             input,
@@ -3658,36 +3683,15 @@ pub(super) fn execute_plan_rows_inner(
             aggregates,
             ..
         } => execute_streaming_aggregate(db, txn, input, group_by, having.as_ref(), aggregates),
-        PhysicalPlan::StreamingRollupAggregate {
-            input,
-            group_by,
-            having,
-            aggregates,
-            ..
-        } => execute_streaming_rollup_aggregate(
-            db,
-            txn,
-            input,
-            group_by,
-            having.as_ref(),
-            aggregates,
-        ),
-        PhysicalPlan::StreamingGroupingSetsAggregate {
-            input,
-            group_by,
-            grouping_sets,
-            having,
-            aggregates,
-            ..
-        } => execute_hash_grouping_sets_aggregate(
-            db,
-            txn,
-            input,
-            group_by,
-            grouping_sets,
-            having.as_ref(),
-            aggregates,
-        ),
+        PhysicalPlan::StreamingRollupAggregate { .. }
+        | PhysicalPlan::StreamingGroupingSetsAggregate { .. } => {
+            let mut stream = ordered_group_stream(db, txn, plan)?;
+            let mut rows = Vec::new();
+            while let Some(row) = stream.next()? {
+                rows.push(row);
+            }
+            Ok(rows)
+        }
         PhysicalPlan::StreamingDistinct {
             input, projection, ..
         } => execute_streaming_distinct(db, txn, input, projection),
@@ -4472,6 +4476,15 @@ pub(super) fn execute_plan_stream(
     txn: TxnView,
     plan: &PhysicalPlan,
 ) -> Result<Box<dyn PlanStream>, QueryError> {
+    execute_plan_stream_ranked(db, txn, plan, None)
+}
+
+fn execute_plan_stream_ranked(
+    db: &Arc<Database>,
+    txn: TxnView,
+    plan: &PhysicalPlan,
+    rank: Option<fulltext_stream::Rank>,
+) -> Result<Box<dyn PlanStream>, QueryError> {
     // Register the complete immutable tree before any constructor can open a
     // child worker. This fixes IDs to deterministic preorder independent of
     // which operator happens to publish its first runtime observation.
@@ -4526,7 +4539,7 @@ pub(super) fn execute_plan_stream(
             partition_visits
                 .as_ref()
                 .map(|(_, counter)| counter.clone()),
-            || execute_plan_stream_inner(db, txn, plan),
+            || execute_plan_stream_inner(db, txn, plan, rank),
         )
     };
     let stream = crate::storage::with_shared_operator_buffer_stats_if_present(
@@ -4764,12 +4777,17 @@ fn execute_plan_stream_inner(
     db: &Arc<Database>,
     txn: TxnView,
     plan: &PhysicalPlan,
+    rank: Option<fulltext_stream::Rank>,
 ) -> Result<Box<dyn PlanStream>, QueryError> {
     let _sample_consumer = super::sampling::full_percent_consumer_scope(plan);
     if let Some(stream) = sql_rowid::open(db, txn, plan)? {
         return Ok(stream);
     }
     match plan {
+        PhysicalPlan::StreamingRollupAggregate { .. }
+        | PhysicalPlan::StreamingGroupingSetsAggregate { .. } => {
+            ordered_group_stream(db, txn, plan)
+        }
         PhysicalPlan::SampleScan { .. } | PhysicalPlan::ParallelSampleScan { .. } => {
             super::sampling::open(db, txn, plan)
         }
@@ -4780,7 +4798,7 @@ fn execute_plan_stream_inner(
             filter,
             ..
         } => open_spatial_scan(db, txn, table, index, query_probe, filter),
-        PhysicalPlan::FulltextScan { .. } => fulltext_stream::open(db, txn, plan),
+        PhysicalPlan::FulltextScan { .. } => fulltext_stream::open(db, txn, plan, rank),
         PhysicalPlan::GraphTableScan { .. } => Ok(Box::new(graph_source::open(db, txn, plan)?)),
         PhysicalPlan::RrfFusion { .. } => super::hybrid::open_plan(db, txn, plan),
         PhysicalPlan::CteScan { .. } => open_cte_scan_stream(plan),

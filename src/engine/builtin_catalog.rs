@@ -551,7 +551,7 @@ scalar_catalog! {
             [("PI", "pi")] => (IntegerArith, Double, None, true);
             [("BIN", "bin")] => (CheapString, VarString, (Bin, 1, 1, Immutable, fixed_string_result(None, true)), true);
             [("OCT", "oct")] => (CheapString, VarString, None, true);
-            [("UNHEX", "unhex")] => (CheapString, Blob, None, false);
+            [("UNHEX", "unhex")] => (CheapString, Blob, None, true);
             [("FIND_IN_SET", "find_in_set"), ("BIT_LENGTH", "bit_length")] => (CheapString, LongLong, None, false);
             [("ELT", "elt"), ("FORMAT", "format"), ("QUOTE", "quote")] => (CheapString, VarString, None, false);
             [("EXTRACT", "extract"), ("TIME_TO_SEC", "time_to_sec")] => (DateTimeImmutable, LongLong, None, false);
@@ -617,6 +617,9 @@ scalar_catalog! {
             [("GET_LOCK", "get_lock"), ("RELEASE_LOCK", "release_lock"), ("IS_FREE_LOCK", "is_free_lock"), ("IS_USED_LOCK", "is_used_lock"), ("RELEASE_ALL_LOCKS", "release_all_locks")] => (Volatile, LongLong, None, true);
             [("LOAD_FILE", "load_file")] => (Volatile, Blob, None, false);
             [("KEYRING_KEY_FETCH", "keyring_key_fetch")] => (Volatile, Blob, None, false);
+            [("BM25F", "bm25f")] => (Unknown, Double, None, false);
+            [("FT_TOKEN_TRACE", "ft_token_trace"), ("FT_TOKENS", "ft_tokens"), ("FT_EXPLAIN", "ft_explain")] => (Unknown, Json, None, false);
+            [("FT_HIGHLIGHT", "ft_highlight")] => (Unknown, VarString, None, false);
             [("__MATCH_AGAINST", "__match_against")] => (Unknown, Double, None, false);
             [("EXTRACT_COMPOUND", "extract_compound"), ("TO_SECONDS", "to_seconds"), ("KEYRING_KEY_GENERATE", "keyring_key_generate"), ("KEYRING_KEY_STORE", "keyring_key_store"), ("KEYRING_KEY_REMOVE", "keyring_key_remove"), ("KEYRING_KEY_LENGTH", "keyring_key_length"), ("KEYRING_KEY_LENGTH_FETCH", "keyring_key_length_fetch"), ("UNCOMPRESSED_LENGTH", "uncompressed_length")] => (Unknown, LongLong, None, false);
             [("SYSDATE", "sysdate")] => (Unknown, DateTime, ( CurrentTemporal, 0, 1, Stable, fixed_temporal_result(DateTime, false)), false);

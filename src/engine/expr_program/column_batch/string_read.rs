@@ -552,7 +552,7 @@ impl<'a> StringRead<'a> {
         let input = args.first()?;
         let domain = input_domain(input, schema)?;
         let binary = matches!(domain, Domain::Binary);
-        if matches!(kind, Unary::Base64Encode) && !binary {
+        if matches!(kind, Unary::Base64Encode | Unary::Insert(..)) && !binary {
             let ExprNode::Column(i) = input else {
                 return None;
             };

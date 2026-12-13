@@ -3749,6 +3749,16 @@ impl VectorIndexFile {
         &self,
         mut f: impl FnMut(VecId, RowId, bool),
     ) -> Result<(), QueryError> {
+        self.visit_node_records(|vid, row, deleted, _| {
+            f(vid, row, deleted);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn visit_node_records(
+        &self,
+        mut f: impl FnMut(VecId, RowId, bool, &[u8]) -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
         let next = self.meta_state.lock().meta.node_next_page_id;
         let require_checksum = !self.build_mode.load(Ordering::Acquire);
         for page_id in 1..next {
@@ -3774,7 +3784,10 @@ impl VectorIndexFile {
                                 vid_make(page_id, slot),
                                 vec_unpack_row(read_u64(bytes, offset + 2)),
                                 flags & REC_FLAG_TOMBSTONE != 0,
-                            );
+                                bytes
+                                    .get(offset + 10..)
+                                    .ok_or_else(crate::engine::vector::persistence::corrupt)?,
+                            )?;
                         }
                     }
                     Ok(())
@@ -4689,8 +4702,17 @@ mod vector_page_tests {
             assert!(cache.slots_per_page <= usize::from(NODE_ID_SLOTS_PER_PAGE));
             let first = vid_make(1, 0);
             assert_eq!(cache.get(first), None);
-            cache.remember(first, 100);
-            assert_eq!(cache.get(first), Some(100));
+            for (flags, coded) in [
+                (0, false),
+                (REC_FLAG_INITIALIZED, false),
+                (REC_FLAG_NAV_CODE, false),
+                (REC_FLAG_INITIALIZED | REC_FLAG_NAV_CODE, true),
+            ] {
+                let offset = PAGE_SIZE - 1;
+                cache.remember(first, MappedRecordLocation::new(offset, flags));
+                assert_eq!(cache.get(first), Some(offset));
+                assert_eq!(cache.location(first).unwrap().coded(), coded);
+            }
             // A slot outside this page's geometric bound must not alias the
             // next page in the flat array, even for a malformed VecId.
             let invalid = vid_make(1, cache.slots_per_page as u16);

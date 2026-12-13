@@ -136,8 +136,10 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-results-${{ matrix.shard }}
+          # Keep retries distinct so downloads cannot select an older same-name report.
+          name: test-results-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
           path: /tmp/mydb/test-results
+          if-no-files-found: error
           retention-days: 7
 
   # Retain the aggregate status check, including when a build/shard fails.
@@ -191,6 +193,7 @@ jobs:
         run: WB_BIN=target/debug/wodenbase python scripts/test_json_unquote_collation.py
       - run: cargo build --locked --manifest-path clients/wodenbase-cli/Cargo.toml
       - run: python scripts/test_documentation_examples.py --binary target/debug/wodenbase --output /tmp/mydb/documentation-examples-ci
+      - run: python scripts/test_auth_management.py --binary target/debug/wodenbase
       - run: python clients/wodenbase-cli/tests/acceptance.py --cli clients/wodenbase-cli/target/debug/wodenbase-cli --server-binary target/debug/wodenbase --output /tmp/mydb/cli-acceptance-ci
       - run: python scripts/test_native_readiness.py --binary target/debug/wodenbase --output /tmp/mydb/native-readiness-ci
       - run: python scripts/test_backup_recovery.py --profile debug --rows 1000 --pairs 1

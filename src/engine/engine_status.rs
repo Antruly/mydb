@@ -469,6 +469,7 @@ pub(crate) fn show(
     }
     writeln!(out, "{RULE}\nEND OF WB MONITOR OUTPUT").unwrap();
     QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: crate::engine::show::show_engine_wb_status_columns(),
         rows: vec![vec![
             Value::String(

@@ -8,7 +8,7 @@
 
 支持事务与分析混合负载，内置 AI 检索能力。
 
-[English](README.md) · [简体中文](readme_cn.md)
+[官网](https://wodenbase.com) · [English](README.md) · [简体中文](readme_cn.md)
 
 <p>
   <a href="https://discord.gg/9GQBxkDRr" target="_blank" rel="noopener noreferrer"><img src="assets/community/discord.svg" alt="加入 wodenbase Discord 社区" width="224" height="40"></a>
@@ -29,13 +29,8 @@ wodenbase 是使用 Rust 构建的通用数据库，面向 **HTAP（混合事务
 应用可以复用 MySQL 客户端和驱动，原生 REST 和 MCP 接口则让服务与智能体直接访问同一个引擎。
 自动 Zone Maps、在线模式变更和可直接查询的备份，减少了访问调优、数据结构演进以及历史数据检查所需的工作。
 
-当前源码构建的 wodenbase 版本为 1.0.8，属于公开预览阶段，用于功能验证和受控环境下的评估。
-使用更名前的配置或数据前，请阅读[当前源码变更](docs/current-source.md)及[更名迁移清单](docs/wodenbase-renaming.md#migration-checklist)。[历史 MyDB 1.0.8 发布说明](docs/release-notes-1.0.8.md)描述的是更名前的版本。
-
-当前检出的产品文档以源码为准，包含 1.0.4 之后的功能与存储格式变更。
-参见[当前源码变更](docs/current-source.md)；运行发布包时，请使用对应 Git 标签的文档。
-部分索引、自动扫描裁剪与历史读取分别见[部分索引](docs/partial-indexes.md)、
-[Zone Maps](docs/zone-maps.md)和[时间旅行](docs/time-travel.md)。
+当前源码构建的 wodenbase 版本为 1.0.9，详见 [1.0.9 发布说明](docs/release-notes-1.0.9.md)。
+从更名前的版本升级时，请参照[迁移清单](docs/wodenbase-renaming.md#migration-checklist)和[当前源码变更](docs/current-source.md)。运行发布包时，请使用对应 Git 标签的文档。
 
 | 核心优势 | 带来的能力 |
 | --- | --- |
@@ -47,17 +42,16 @@ wodenbase 是使用 Rust 构建的通用数据库，面向 **HTAP（混合事务
 各能力的支持范围见对应参考文档。
 
 ## 性能评测
-以下性能数据及 CI 记录来自历史 MyDB 构建，不代表本次更名后的重新测量。
 
-
+以下结果对更名前的构建统一使用 wodenbase 产品名称，各报告保留实际测试的 MyDB 构建版本、日期、负载、环境和测量范围。
 
 **16 核 CPU 上超过 100 万 QPS**——2026 年 11 月 16 日 sysbench 测试：
 
-| 负载 | MyDB QPS | P95 延迟 |
+| 负载 | wodenbase QPS | P95 延迟 |
 | --- | ---: | ---: |
 | `oltp_point_select` | **1,327,407.37** | **0.55 ms** |
 
-2026 年 11 月 16 日的 MyDB 快照在一台 16 核 CPU 虚拟机上运行，10 张表共 1 亿行数据，
+2026 年 11 月 16 日的 wodenbase 快照在一台 16 核 CPU 虚拟机上运行，10 张表共 1 亿行数据，
 另一台主机通过内网运行 300 个客户端线程，使用 sysbench 的 `special` 访问分布进行了一次 300 秒测试。
 测试未记录到错误或重连。配置、方法和完整结果见[完整基准报告](docs/sysbench-100m-300clients-2026-11-16.md)。
 
@@ -69,22 +63,22 @@ wodenbase 默认在持久化用户表上启用自动 **Zone Maps（分段地图�
 串行、并行和向量化扫描都会保留最终查询条件检查；摘要缺失或不可信时会回退到普通扫描。
 
 在 **TPC-H SF=10 的 1,500 万行订单数据**上，两库均未创建用户索引，
-MyDB 1.0.3 与 MySQL 8.0.46 的查询结果如下：
+wodenbase 1.0.3 与 MySQL 8.0.46 的查询结果如下：
 
-| 查询条件 | MyDB 耗时中位数（毫秒） | MySQL 耗时中位数（毫秒） | 加速倍数 |
+| 查询条件 | wodenbase 耗时中位数（毫秒） | MySQL 耗时中位数（毫秒） | 加速倍数 |
 | --- | ---: | ---: | ---: |
 | 订单编号（有序字段） | **1.206** | 7,577.824 | **6,281.8 倍** |
 | 客户编号（分散字段） | **32.466** | 7,678.232 | **236.5 倍** |
 
 测试采用单线程、热缓存，每类查询随机选取 5 个编号，每个编号执行 3 次，取全部 15 次执行的耗时中位数；
-加速倍数为 MySQL 耗时除以 MyDB 耗时。表结构、SQL、扫描页数、磁盘占用和完整测试条件见
+加速倍数为 MySQL 耗时除以 wodenbase 耗时。表结构、SQL、扫描页数、磁盘占用和完整测试条件见
 [无索引查询对比测试](docs/zone-map-no-index-benchmark.md)。
 
 收益取决于数据布局和选择性。机制与回退行为见[功能概览](docs/feature-overview.md)。
 
-**MyDB 1.0.5 与 MySQL 8.0.46 对比 · 2026 年 12 月 1 日**
+**wodenbase 1.0.5 与 MySQL 8.0.46 对比 · 2026 年 12 月 1 日**
 
-| 负载 | MyDB | MySQL | MyDB 吞吐量倍数或加速比 |
+| 负载 | wodenbase | MySQL | wodenbase 吞吐量倍数或加速比 |
 | --- | --- | --- | --- |
 | 点查询 · 1 亿行，20 个客户端 | 362,229 次查询/秒 | 209,711 次查询/秒 | **1.73 倍吞吐量** |
 | 只读事务 · 1 亿行，20 个客户端 | 15,422 个事务/秒 | 7,951 个事务/秒 | **1.94 倍吞吐量** |
@@ -98,9 +92,9 @@ MyDB 1.0.3 与 MySQL 8.0.46 的查询结果如下：
 两个数据规模的比较、读写事务和 TPC-C 结果、逐条查询耗时和测试条件见
 [详细对比](docs/performance-comparison.md)。
 
-**Cohere 100 万向量 HNSW**，2026 年 11 月 24 日：768 维 FLOAT32，余弦距离 Top-100，关闭 MyDB 查询候选缓存。
+**Cohere 100 万向量 HNSW**，2026 年 11 月 24 日：768 维 FLOAT32，余弦距离 Top-100，关闭 wodenbase 查询候选缓存。
 
-| 数据库内存限制 | MyDB，16 个客户端 | PostgreSQL 18.6 + pgvector 0.8.7 | MyDB 吞吐量 |
+| 数据库内存限制 | wodenbase，16 个客户端 | PostgreSQL 18.6 + pgvector 0.8.7 | wodenbase 吞吐量 |
 | --- | ---: | ---: | ---: |
 | 32 GiB | 5,121 次查询/秒 | 2,142 次查询/秒 | **2.39 倍** |
 | 2 GiB | 458 次查询/秒 | 139 次查询/秒 | **3.29 倍** |
@@ -126,30 +120,29 @@ MyDB 1.0.3 与 MySQL 8.0.46 的查询结果如下：
 这些测试使用本地进程，并注入网络或 I/O 故障。测试范围和复现方法见
 [Jepsen](tests/jepsen/README.md) 和[模糊测试](tests/fuzz/README.md)指南。
 
-这些数量是某一时点的快照，不代表行覆盖率或分支覆盖率。函数用例已包含在回归套件中；模糊测试执行次数不等于独立测试用例数。
-这次短时模糊测试未包含 `sql_execution_differential`，该目标在
-[11 月 17 日前身仓库的另一次定时运行](https://github.com/yzsind/mydb-archive/actions/runs/43998686452)中失败。
+这些数量对应上述运行记录：函数用例已包含在回归套件中，模糊测试按输入执行次数统计。
+覆盖范围、未纳入的差分测试目标及其独立运行记录，见[测试范围与历史 CI 记录](tests/fuzz/README.md#published-ci-snapshot)。
 
 ## 快速开始
 
-下列链接保留历史 MyDB 1.0.8 发布包的实际名称和格式，不包含本次 wodenbase 更名。请从当前源码构建，或使用 `scripts/package_release.py` 生成本机发布包。
+下载 [wodenbase 1.0.9](https://github.com/yzsind/wodenbase/releases/tag/v1.0.9)。每个发布包包含 `wodenbase`、`wodenbase-cli`、`wodenbase-backup` 和许可材料；Linux 发布包还包含 systemd 安装脚本。请使用 `SHA256SUMS` 校验下载文件。
 
-[历史 MyDB 1.0.8 发布页](https://github.com/yzsind/wodenbase/releases/tag/v1.0.8)。
+如需自行构建，请按照[从源码构建并连接](#从源码构建并连接)操作，或使用 `scripts/package_release.py` 生成本机发布包。
 
-| 平台或文件 | GitHub | 中国加速下载|
+| 平台或文件 | GitHub | 中国加速下载 |
 | --- | --- | --- |
-| macOS Apple Silicon | [tar.gz](https://github.com/yzsind/wodenbase/releases/download/v1.0.8/mydb-1.0.8-macos-arm64.tar.gz) | [tar.gz](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.8/mydb-1.0.8-macos-arm64.tar.gz) |
-| Linux x86_64 (glibc 2.17+) | [tar.gz](https://github.com/yzsind/wodenbase/releases/download/v1.0.8/mydb-1.0.8-linux-x86_64.tar.gz) | [tar.gz](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.8/mydb-1.0.8-linux-x86_64.tar.gz) |
-| Linux ARM64 (glibc 2.17+) | [tar.gz](https://github.com/yzsind/wodenbase/releases/download/v1.0.8/mydb-1.0.8-linux-arm64.tar.gz) | [tar.gz](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.8/mydb-1.0.8-linux-arm64.tar.gz) |
-| Windows x64 | [zip](https://github.com/yzsind/wodenbase/releases/download/v1.0.8/mydb-1.0.8-windows-x86_64.zip) | [zip](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.8/mydb-1.0.8-windows-x86_64.zip) |
-| SHA-256 校验和 | [SHA256SUMS](https://github.com/yzsind/wodenbase/releases/download/v1.0.8/SHA256SUMS) | [SHA256SUMS](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.8/SHA256SUMS) |
+| macOS Apple Silicon | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/wodenbase-1.0.9-macos-arm64.tar.gz) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/wodenbase-1.0.9-macos-arm64.tar.gz) |
+| Linux x86_64 (glibc 2.17+) | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/wodenbase-1.0.9-linux-x86_64.tar.gz) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/wodenbase-1.0.9-linux-x86_64.tar.gz) |
+| Linux ARM64 (glibc 2.17+) | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/wodenbase-1.0.9-linux-arm64.tar.gz) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/wodenbase-1.0.9-linux-arm64.tar.gz) |
+| Windows x64 | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/wodenbase-1.0.9-windows-x86_64.zip) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/wodenbase-1.0.9-windows-x86_64.zip) |
+| 构建信息 | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/wodenbase-1.0.9-build-info.json) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/wodenbase-1.0.9-build-info.json) |
+| SHA-256 校验和 | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/SHA256SUMS) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/SHA256SUMS) |
 
 ### 运行本机构建的 wodenbase
 
 构建当前源码或解压新生成的 wodenbase 发布包，在可执行文件所在目录打开终端。macOS 或 Linux 上使用以下命令启动：
 
 ```bash
-chmod +x ./wodenbase
 ./wodenbase --data-dir ./data
 ```
 
@@ -172,7 +165,7 @@ mysql -h127.0.0.1 -P8738 -uroot -proot test
 
 ### Linux systemd 服务
 
-从当前源码生成的 Linux 发布包包含 Bash 安装脚本，可将包内的 wodenbase 安装为服务：
+Linux 发布包包含 Bash 安装脚本，无需 Rust 工具链即可将包内的 wodenbase 安装为服务：
 
 ```bash
 sudo bash ./install-systemd.sh
@@ -184,7 +177,7 @@ sudo bash ./install-systemd.sh
 `scripts/install-systemd.sh` 使用，详见 [systemd 安装指南](docs/systemd.md)。
 
 使用 `sudo bash ./install-systemd.sh --uninstall` 卸载，配置、数据和服务账户会保留。
-从旧 MyDB 服务迁移时，需按[迁移清单](docs/wodenbase-renaming.md#migration-checklist)
+从更名前的服务迁移时，需按[迁移清单](docs/wodenbase-renaming.md#migration-checklist)
 准备新数据目录并逻辑导入；安装脚本不转换旧数据。
 
 ### 原生 Rust 客户端
@@ -210,7 +203,7 @@ git clone https://github.com/yzsind/wodenbase.git wodenbase
 cd wodenbase
 cargo build --release --locked --bin wodenbase
 
-WB_DATA_DIR=/tmp/mydb/data \
+WB_DATA_DIR=/tmp/wodenbase/data \
   ./target/release/wodenbase --port 8738
 ```
 
@@ -330,8 +323,7 @@ wodenbase 的堆表将行存储与索引分离，因此添加主键无需将堆�
 
 结合 JSONB、全文检索和结构化查询，这些能力可用于语义搜索、知识检索和智能体记忆。
 可先阅读[向量数据与相似性搜索指南](docs/vector-search.md)，
-再通过[向量类型与索引](docs/vector-indexes.md)了解选项、训练、限制和恢复，以及[向量函数参考](docs/function/vector/README.md)。
-当前实现为 HNSW / IVF；索引驻留磁盘并不意味着实现了完整的 DiskANN。
+再通过[向量类型与索引](docs/vector-indexes.md)了解 HNSW/IVF 存储选项、训练、限制和恢复，以及[向量函数参考](docs/function/vector/README.md)。
 
 ### 混合检索：关键词相关性与语义相似性
 

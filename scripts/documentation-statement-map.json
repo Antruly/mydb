@@ -557,6 +557,12 @@
     ],
     "kind": "statement-family"
   },
+  "ShowWbAuth": {
+    "references": [
+      "docs/statement/account/show-wb-auth.md"
+    ],
+    "kind": "statement-family"
+  },
   "ShowWbMemory": {
     "references": [
       "docs/statement/metadata/show-wb-memory.md"

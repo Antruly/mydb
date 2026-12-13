@@ -8,7 +8,7 @@
 
 Mixed transactional and analytical workloads, with native AI retrieval.
 
-[English](README.md) · [简体中文](readme_cn.md)
+[Official website](https://wodenbase.com) · [English](README.md) · [简体中文](readme_cn.md)
 
 <p>
   <a href="https://discord.gg/9GQBxkDRr" target="_blank" rel="noopener noreferrer"><img src="assets/community/discord.svg" alt="Join wodenbase on Discord" width="224" height="40"></a>
@@ -34,8 +34,8 @@ interfaces give services and agents direct access to the same engine. Automatic
 Zone Maps, online schema changes, and directly queryable backups reduce the
 work needed to tune access, evolve data structures, and inspect earlier data.
 
-This source checkout builds wodenbase 1.0.8, a public preview for feature validation and controlled-environment evaluation.
-Read [current source changes](docs/current-source.md) and the [rename migration checklist](docs/wodenbase-renaming.md#migration-checklist) before using pre-rename configurations or data. The [historical MyDB 1.0.8 release notes](docs/release-notes-1.0.8.md) describe the earlier release.
+This source checkout builds wodenbase 1.0.9. See the [1.0.9 release notes](docs/release-notes-1.0.9.md).
+For upgrades from pre-rename releases, follow the [migration checklist](docs/wodenbase-renaming.md#migration-checklist) and [current source changes](docs/current-source.md).
 
 | Core advantage | What it gives you |
 | --- | --- |
@@ -48,15 +48,18 @@ and published evidence behind these advantages. The linked references describe
 each capability's supported scope.
 
 ## Performance evaluation
-The following measurements and CI records describe historical MyDB builds; they have not been rerun under the wodenbase name.
+
+The results below use wodenbase as the product label for pre-rename builds.
+Each linked report identifies the original MyDB build, test date, workload,
+environment, and measurement scope.
 
 **Over 1 million QPS on 16 CPU cores** — sysbench, November 16, 2026:
 
-| Workload | MyDB QPS | P95 latency |
+| Workload | wodenbase QPS | P95 latency |
 | --- | ---: | ---: |
 | `oltp_point_select` | **1,327,407.37** | **0.55 ms** |
 
-The November 16, 2026 MyDB snapshot ran on a 16-core CPU VM, with 100M rows
+The November 16, 2026 wodenbase snapshot ran on a 16-core CPU VM, with 100M rows
 across 10 tables, 300 client threads on a separate host over the private network, and one
 300-second run using sysbench's `special` access distribution. No errors or
 reconnects were recorded. See the [full benchmark report](docs/sysbench-100m-300clients-2026-11-16.md)
@@ -72,15 +75,15 @@ filtering pattern. Serial, parallel, and vectorized scans retain final
 predicate checks; missing or untrusted summaries fall back to a regular scan.
 
 On **15 million TPC-H SF=10 orders**, with no user-created indexes in either
-database, MyDB 1.0.3 and MySQL 8.0.46 produced these lookup results:
+database, wodenbase 1.0.3 and MySQL 8.0.46 produced these lookup results:
 
-| Lookup | MyDB median (ms) | MySQL median (ms) | Speedup |
+| Lookup | wodenbase median (ms) | MySQL median (ms) | Speedup |
 | --- | ---: | ---: | ---: |
 | Order ID (ordered column) | **1.206** | 7,577.824 | **6,281.8x** |
 | Customer ID (scattered column) | **32.466** | 7,678.232 | **236.5x** |
 
 Single-threaded, warm-cache medians cover five random values with three
-executions per value; speedup is MySQL time / MyDB time. See the
+executions per value; speedup is MySQL time / wodenbase time. See the
 [no-index lookup benchmark](docs/zone-map-no-index-benchmark.md) for the schema,
 SQL, scanned pages, disk space, and full test conditions.
 
@@ -88,9 +91,9 @@ The benefit depends on data layout and selectivity. See the
 [feature overview](docs/feature-overview.md) for the mechanism and fallbacks.
 
 
-**MyDB 1.0.5 vs. MySQL 8.0.46 · December 1, 2026**
+**wodenbase 1.0.5 vs. MySQL 8.0.46 · December 1, 2026**
 
-| Workload | MyDB | MySQL | Throughput ratio or speedup |
+| Workload | wodenbase | MySQL | Throughput ratio or speedup |
 | --- | --- | --- | --- |
 | Point queries · 100M rows, 20 clients | 362,229 queries/s | 209,711 queries/s | **1.73x throughput** |
 | Read-only transactions · 100M rows, 20 clients | 15,422 transactions/s | 7,951 transactions/s | **1.94x throughput** |
@@ -106,9 +109,9 @@ results, per-query timings, and test conditions, see the
 [detailed comparison](docs/performance-comparison.md).
 
 **Cohere 1M HNSW**, November 24, 2026: 768-dimensional FLOAT32 cosine Top-100,
-with MyDB query-candidate memoization disabled.
+with wodenbase query-candidate memoization disabled.
 
-| Database memory limit | MyDB, 16 clients | PostgreSQL 18.6 + pgvector 0.8.7 | MyDB throughput |
+| Database memory limit | wodenbase, 16 clients | PostgreSQL 18.6 + pgvector 0.8.7 | wodenbase throughput |
 | --- | ---: | ---: | ---: |
 | 32 GiB | 5,121 queries/s | 2,142 queries/s | **2.39x** |
 | 2 GiB | 458 queries/s | 139 queries/s | **3.29x** |
@@ -137,24 +140,26 @@ leave no partial writes, and recovery preserves consistent data. They use local
 processes and injected network or I/O faults. See the [Jepsen](tests/jepsen/README.md)
 and [fuzz](tests/fuzz/README.md) guides for scope and reproduction.
 
-Counts are a snapshot, not line or branch coverage percentages. Function cases
-are included in the regression suite; fuzz executions are not unique test cases.
-This short fuzz run excluded `sql_execution_differential`, which failed in a
-separate [November 17 scheduled run in the predecessor repository](https://github.com/yzsind/mydb-archive/actions/runs/43998686452).
+Counts describe the cited runs: function cases are included in the regression
+suite, and fuzz counts measure input executions. See the
+[test scope and historical CI records](tests/fuzz/README.md#published-ci-snapshot)
+for coverage boundaries, the excluded differential target, and its separate run.
 
 ## Quick Start
 
-The links below point to historical MyDB 1.0.8 packages with their original binary names and formats. They do not contain this wodenbase checkout. Build wodenbase from source using [Build and connect](#build-and-connect), or package it locally with `scripts/package_release.py`.
+Download [wodenbase 1.0.9](https://github.com/yzsind/wodenbase/releases/tag/v1.0.9). Each package includes `wodenbase`, `wodenbase-cli`, `wodenbase-backup`, and license materials; Linux packages also include the systemd installer. Verify downloads with `SHA256SUMS`.
 
-Historical downloads: [MyDB 1.0.8 release page](https://github.com/yzsind/wodenbase/releases/tag/v1.0.8).
+For a source build, follow [Build and connect](#build-and-connect); use
+`scripts/package_release.py` to create a local package.
 
-| Platform or file | GitHub | Fast download in China |
+| Platform | GitHub | China download acceleration |
 | --- | --- | --- |
-| macOS Apple Silicon | [tar.gz](https://github.com/yzsind/wodenbase/releases/download/v1.0.8/mydb-1.0.8-macos-arm64.tar.gz) | [tar.gz](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.8/mydb-1.0.8-macos-arm64.tar.gz) |
-| Linux x86_64 (glibc 2.17+) | [tar.gz](https://github.com/yzsind/wodenbase/releases/download/v1.0.8/mydb-1.0.8-linux-x86_64.tar.gz) | [tar.gz](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.8/mydb-1.0.8-linux-x86_64.tar.gz) |
-| Linux ARM64 (glibc 2.17+) | [tar.gz](https://github.com/yzsind/wodenbase/releases/download/v1.0.8/mydb-1.0.8-linux-arm64.tar.gz) | [tar.gz](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.8/mydb-1.0.8-linux-arm64.tar.gz) |
-| Windows x64 | [zip](https://github.com/yzsind/wodenbase/releases/download/v1.0.8/mydb-1.0.8-windows-x86_64.zip) | [zip](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.8/mydb-1.0.8-windows-x86_64.zip) |
-| SHA-256 checksums | [SHA256SUMS](https://github.com/yzsind/wodenbase/releases/download/v1.0.8/SHA256SUMS) | [SHA256SUMS](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.8/SHA256SUMS) |
+| macOS Apple Silicon | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/wodenbase-1.0.9-macos-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/wodenbase-1.0.9-macos-arm64.tar.gz) |
+| Linux x86_64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/wodenbase-1.0.9-linux-x86_64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/wodenbase-1.0.9-linux-x86_64.tar.gz) |
+| Linux ARM64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/wodenbase-1.0.9-linux-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/wodenbase-1.0.9-linux-arm64.tar.gz) |
+| Windows x64 | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/wodenbase-1.0.9-windows-x86_64.zip) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/wodenbase-1.0.9-windows-x86_64.zip) |
+| Build information | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/wodenbase-1.0.9-build-info.json) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/wodenbase-1.0.9-build-info.json) |
+| SHA-256 checksums | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/SHA256SUMS) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/SHA256SUMS) |
 
 ### Run a locally built wodenbase binary
 
@@ -162,7 +167,6 @@ Build this checkout or extract a newly built wodenbase package, then open a term
 directory containing the executable. On macOS or Linux, start it with:
 
 ```bash
-chmod +x ./wodenbase
 ./wodenbase --data-dir ./data
 ```
 
@@ -233,7 +237,7 @@ git clone https://github.com/yzsind/wodenbase.git wodenbase
 cd wodenbase
 cargo build --release --locked --bin wodenbase
 
-WB_DATA_DIR=/tmp/mydb/data \
+WB_DATA_DIR=/tmp/wodenbase/data \
   ./target/release/wodenbase --port 8738
 ```
 
@@ -246,6 +250,7 @@ mysql -h127.0.0.1 -P8738 -uroot -proot test
 A fresh data directory creates `root@localhost` with password `root` and a `test`
 database. This account accepts only loopback connections. `WB_ROOT_PASSWORD`
 sets the initial password on first start; it does not change existing accounts.
+For a forgotten password, see [offline root password recovery](docs/password-recovery.md).
 The default protocol port is `8738`; override it with `--port`.
 
 Try a write, an aggregate, and a window function:
@@ -363,7 +368,10 @@ Open property graphs support GQL pattern matching, bounded traversals, and graph
 updates over the existing MySQL connection. Use the same SQL transaction for
 vector retrieval, graph expansion, and document lookups. See the
 [property graph and GraphRAG guide](docs/graph-rag.md) for the supported GQL
-subset and runnable example.
+subset. The [single-statement example](examples/graph-rag/table-seeds.sql)
+feeds SQL vector results directly into a graph traversal. The
+[graph query guide](docs/graph-queries.md) covers weighted paths, unique-key
+merges, statistics and logical graph copies.
 
 ### Native vectors: from storage to large-scale similarity search
 
@@ -372,7 +380,7 @@ subset and runnable example.
 - **Explicit quantization**: `WITH (quantization=sq8|sq4|pq|bq)` compresses numeric index payloads, with final re-ranking against visible heap values. The default is `none`; search breadth and re-ranking budgets determine the recall, memory, and latency tradeoff.
 - **Unified SQL**: the optimizer recognizes `ORDER BY distance LIMIT k` and supports parameterized queries; vector writes participate in transaction commit and rollback.
 
-Combined with JSONB, full-text, and structured queries, this supports semantic search, knowledge retrieval, and agent memory. Start with the [vector data and similarity search guide](docs/vector-search.md), then see [vector datatypes and indexes](docs/vector-indexes.md) for options, training, limits, and recovery, and the [vector function reference](docs/function/vector/README.md). The current implementation is HNSW / IVF; disk residency does not imply a complete DiskANN implementation.
+Combined with JSONB, full-text, and structured queries, this supports semantic search, knowledge retrieval, and agent memory. Start with the [vector data and similarity search guide](docs/vector-search.md), then see [vector datatypes and indexes](docs/vector-indexes.md) for HNSW/IVF storage options, training, limits, and recovery, and the [vector function reference](docs/function/vector/README.md).
 
 ### Hybrid retrieval: keyword relevance and semantic similarity
 

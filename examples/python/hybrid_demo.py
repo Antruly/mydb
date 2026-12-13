@@ -62,6 +62,13 @@ def main():
                 for row, oracle in zip(actual, expected):
                     assert row[0] == oracle[0] and row[2:] == oracle[2:]
                     assert math.isclose(float(row[1]),oracle[1],abs_tol=1e-9,rel_tol=1e-9)
+            # One candidate per identity: group before the retrieval window.
+            cursor.execute("""SELECT id,best_rank,match_count FROM (
+              (SELECT id FROM candidate_a GROUP BY id ORDER BY MAX(relevance) DESC,id LIMIT 2)
+              RRF
+              (SELECT id FROM candidate_b GROUP BY id ORDER BY MIN(distance),id LIMIT 2)
+              WITH(WEIGHTS=(1,0))) h ORDER BY best_rank,id""")
+            assert cursor.fetchall() == ((1, 1, 1), (2, 2, 1))
         retriever = HybridRetriever(connection, Principal(1, 7))
         assert not retriever.retrieve("database", [1,0,0], "V1", weights=(0,1)).candidates
         assert not retriever.retrieve("database", [1,0,0], "v1 ", weights=(0,1)).candidates
@@ -69,6 +76,12 @@ def main():
         assert {c.chunk_id for c in result.candidates} == {1, 2, 6}
         migrating = next(c for c in result.candidates if c.chunk_id == 6)
         assert migrating.rrf_details[1]["rank"] is None
+        assert migrating.sources == ("lexical",)
+        expanded = retriever.search("database", [1, 0, 0], "v1", limit=2, per_document=1,
+                                    branch_limit=(2, 1), fusion_limit=1, max_refills=2, max_window=4)
+        assert expanded.attempts > 1 and expanded.returned_count == 2
+        assert {c.document_id for c in expanded.candidates} == {10, 60}
+        assert not expanded.insufficient_candidates
         assert all(c.tenant_id == 1 for c in result.candidates)
         calls = []
 

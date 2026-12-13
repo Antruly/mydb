@@ -1,14 +1,81 @@
 //! Budgeted deterministic rank accumulation and final selection.
 use super::*;
 
+use crate::engine::executor::mem_budget::ScopedCharge;
+use crate::engine::expr::InlineKeyBuf;
+use std::mem::size_of;
+
+#[derive(Default)]
 struct Entry {
     identity: Vec<Value>,
-    representation: crate::engine::expr::InlineKeyBuf,
+    representation: InlineKeyBuf,
     score: f64,
     best: u64,
-    matches: u64,
-    ranks: [u64; 8],
-    ordered: Option<Vec<Option<Vec<Value>>>>,
+    seen: u8,
+    // Empty unless this consumer observes the explanations.
+    ordered: Vec<BranchMatch>,
+}
+
+#[derive(Default)]
+struct BranchMatch {
+    rank: u64,
+    values: Vec<Value>,
+}
+
+fn value_bytes(values: &Vec<Value>) -> usize {
+    (values.capacity() * size_of::<Value>())
+        .saturating_add(values.iter().map(Value::heap_capacity).sum())
+}
+
+fn external_key_bytes(key: &InlineKeyBuf) -> usize {
+    if key.spilled() {
+        key.capacity()
+    } else {
+        0
+    }
+}
+
+impl Entry {
+    fn owned_bytes(&self) -> usize {
+        value_bytes(&self.identity)
+            + external_key_bytes(&self.representation)
+            + self.ordered.capacity() * size_of::<BranchMatch>()
+            + self
+                .ordered
+                .iter()
+                .map(|item| value_bytes(&item.values))
+                .sum::<usize>()
+    }
+}
+
+fn allocation_error() -> QueryError {
+    crate::error::catalog::ER_OUTOFMEMORY.error("RRF candidate allocation failed")
+}
+
+type State = crate::util::fast_hash::AhHashMap<InlineKeyBuf, Entry>;
+
+/// This insert-only hashbrown table starts at four buckets and doubles
+/// when full. Admit both generations until the resize has completed.
+fn grow(
+    state: &mut State,
+    charge: &mut ScopedCharge,
+    map_bytes: &mut usize,
+    peak: &mut usize,
+) -> Result<(), QueryError> {
+    let buckets = state
+        .capacity()
+        .next_power_of_two()
+        .saturating_mul(2)
+        .max(4);
+    let bytes = buckets
+        .saturating_mul(size_of::<(InlineKeyBuf, Entry)>() + 1)
+        .saturating_add(32);
+    charge.add_non_spillable(bytes)?;
+    *peak = (*peak).max(charge.charged());
+    state.try_reserve(1).map_err(|_| allocation_error())?;
+    charge.release_bytes(*map_bytes);
+    *map_bytes = bytes;
+    Ok(())
 }
 
 struct FusionStream {
@@ -44,33 +111,61 @@ pub(in crate::engine::executor::select) fn open_plan(
     // Every FULLTEXT branch reads corpus statistics at this same TxnView;
     // no live row-count estimate needs to be frozen ahead of branch startup.
     let width = columns.len() - 3 - usize::from(spec.score_details);
-    let rankers = collect_score_details.then(|| {
-        spec.branches
-            .iter()
-            .map(|branch| ranker(db, &branch.query))
-            .collect::<Vec<_>>()
-    });
+    let window = output_window
+        .as_ref()
+        .map(|window| {
+            let limit = super::super::limit_value_or_zero(Some(&window.limit))?;
+            let offset = super::super::limit_value_or_zero(window.offset.as_ref())?;
+            Ok::<usize, QueryError>(if limit == 0 {
+                0
+            } else {
+                offset.saturating_add(limit)
+            })
+        })
+        .transpose()?;
+    // Check every limit before opening even the first local spool.
+    let mut work = super::super::analyze_stats::RrfWork {
+        branches: inputs.len() as u8,
+        zero_window: window == Some(0),
+        ..Default::default()
+    };
+    for (i, branch) in spec.branches.iter().enumerate() {
+        if super::sources::branch_limit(&branch.query)? == 0 {
+            work.zero_limit |= 1 << i;
+        }
+        if weights[i] == 0.0 {
+            work.disabled |= 1 << i;
+        }
+    }
+    if work.zero_window {
+        super::super::analyze_stats::add_rrf_work(plan, &work);
+        return Ok(Box::new(FusionStream {
+            rows: Vec::new().into_iter(),
+            _charge: ScopedCharge::new(0),
+        }));
+    }
     let collations = columns[..width]
         .iter()
         .map(|column| column.source.collation_id)
         .collect::<Vec<_>>();
     let has_collations = collations.iter().any(Option::is_some);
     let binary_collations = vec![Some(crate::charset::BINARY_COLLATION_ID); width];
-    let mut state: crate::util::fast_hash::AhHashMap<crate::engine::expr::InlineKeyBuf, Entry> =
-        ah_hash_map();
+    let mut state: State = ah_hash_map();
     let recording = super::super::analyze_stats::is_recording();
-    let mut input_rows = [0u64; 8];
-    let mut unique_rows = [0u64; 8];
-    let mut fusion_ns = 0u128;
-    let mut charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+    let mut charge = ScopedCharge::new(0);
+    let mut map_bytes = 0;
+    let mut peak = 0;
     for (branch_index, input) in inputs.iter().enumerate() {
         crate::engine::cancel::check_cancelled()?;
-        if weights[branch_index] == 0.0
-            || !super::sources::branch_has_rows(&spec.branches[branch_index].query)?
-        {
+        let bit = 1u8 << branch_index;
+        if (work.disabled | work.zero_limit) & bit != 0 {
             continue;
         }
+        let branch_start = recording.then(std::time::Instant::now);
         with_branch_scope(db, txn, &spec.branches[branch_index].query, |select| {
+            if let Some(start) = branch_start {
+                work.source_ns[branch_index] = start.elapsed().as_nanos() as u64;
+            }
             // Scalar branch streams need their own ANALYZE metrics even when
             // the surrounding query uses the batch execution mode.
             let _metrics_mode = recording.then(|| {
@@ -105,10 +200,20 @@ pub(in crate::engine::executor::select) fn open_plan(
                     .collect::<Vec<_>>()
             });
             let mut order_program = None;
+            // The sort already published its diagnostics. Keep the optional
+            // readback of expression values isolated from other workers.
+            let replay_sink = order_projection
+                .as_ref()
+                .filter(|_| {
+                    select.order_by.iter().any(|o| {
+                        !matches!(o.expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+                    })
+                })
+                .map(|_| crate::engine::api::StatementWarningSink::default());
             while let Some(row) = stream.next()? {
                 let start = recording.then(std::time::Instant::now);
                 crate::engine::cancel::check_cancelled()?;
-                input_rows[branch_index] += 1;
+                work.input[branch_index] += 1;
                 rank = rank
                     .checked_add(1)
                     .ok_or_else(|| invalid("rank overflow"))?;
@@ -141,91 +246,83 @@ pub(in crate::engine::executor::select) fn open_plan(
                 } else {
                     key.clone()
                 };
-                let key_capacity = key.capacity();
-                let entry_bytes = || {
-                    let payload = identity.iter().map(Value::heap_capacity).sum::<usize>();
-                    512usize
-                        .saturating_add(identity.capacity() * std::mem::size_of::<Value>())
-                        .saturating_add(payload)
-                        .saturating_add(key_capacity)
-                        .saturating_add(representation.capacity())
-                        .saturating_add(if *collect_score_details {
-                            inputs.len() * 64
-                        } else {
-                            0
-                        })
-                };
-                // Entry insertion must not hide an infallible map growth. At a
-                // growth boundary, charge and reserve before borrowing Entry.
-                let precharged = state.len() == state.capacity() && !state.contains_key(&key);
-                if precharged {
-                    charge.add_non_spillable(entry_bytes())?;
-                    state.try_reserve(1).map_err(|_| {
-                        crate::error::catalog::ER_OUTOFMEMORY
-                            .error("RRF identity map allocation failed")
-                    })?;
+                let key_bytes = external_key_bytes(&key);
+                if state.len() == state.capacity() && !state.contains_key(&key) {
+                    grow(&mut state, &mut charge, &mut map_bytes, &mut peak)?;
                 }
                 let entry = match state.entry(key) {
                     hashbrown::hash_map::Entry::Vacant(vacant) => {
-                        if !precharged {
-                            charge.add_non_spillable(entry_bytes())?;
-                        }
+                        let slots = if *collect_score_details {
+                            inputs.len()
+                        } else {
+                            0
+                        };
+                        charge.add_non_spillable(
+                            value_bytes(&identity)
+                                + key_bytes
+                                + external_key_bytes(&representation)
+                                + slots * size_of::<BranchMatch>(),
+                        )?;
+                        let mut ordered = Vec::new();
+                        ordered
+                            .try_reserve_exact(slots)
+                            .map_err(|_| allocation_error())?;
+                        ordered.resize_with(slots, BranchMatch::default);
                         vacant.insert(Entry {
                             identity,
                             representation,
                             score: 0.0,
                             best: u64::MAX,
-                            matches: 0,
-                            ranks: [0; 8],
-                            ordered: collect_score_details.then(|| vec![None; inputs.len()]),
+                            seen: 0,
+                            ordered,
                         })
                     }
                     hashbrown::hash_map::Entry::Occupied(occupied) => {
                         let entry = occupied.into_mut();
                         if representation < entry.representation {
-                            let old = entry
-                                .identity
-                                .iter()
-                                .map(Value::heap_capacity)
-                                .sum::<usize>()
-                                + entry.representation.capacity();
-                            let new = identity.iter().map(Value::heap_capacity).sum::<usize>()
-                                + representation.capacity();
+                            let old = value_bytes(&entry.identity)
+                                + external_key_bytes(&entry.representation);
+                            let new = value_bytes(&identity) + external_key_bytes(&representation);
                             charge.add_non_spillable(new.saturating_sub(old))?;
                             entry.identity = identity;
                             entry.representation = representation;
+                            charge.release_bytes(old.saturating_sub(new));
                         }
                         entry
                     }
                 };
-                if entry.ranks[branch_index] != 0 {
-                    if let Some(start) = start {
-                        fusion_ns += start.elapsed().as_nanos();
+                if entry.seen & bit == 0 {
+                    work.unique[branch_index] += 1;
+                    if entry.seen.count_ones() == 1 {
+                        work.overlap += 1;
                     }
-                    continue;
-                }
-                unique_rows[branch_index] += 1;
-                entry.ranks[branch_index] = rank;
-                entry.score += weights[branch_index] / (constant + rank as f64);
-                entry.best = entry.best.min(rank);
-                entry.matches += 1;
-                if let Some(ordered) = entry.ordered.as_mut() {
-                    let program = order_program.get_or_insert_with(|| {
-                        super::super::eval::PlanProjectionProgram::compile_once(
-                            &row,
-                            order_projection.as_ref().expect("score details projection"),
-                        )
-                    });
-                    let values =
-                        program.project_row_values_with_capacity(&row, select.order_by.len())?;
-                    charge.add_non_spillable(
-                        values.capacity() * std::mem::size_of::<Value>()
-                            + values.iter().map(Value::heap_capacity).sum::<usize>(),
-                    )?;
-                    ordered[branch_index] = Some(values);
+                    entry.seen |= bit;
+                    entry.score += weights[branch_index] / (constant + rank as f64);
+                    entry.best = entry.best.min(rank);
+                    if let Some(projection) = &order_projection {
+                        let program = order_program.get_or_insert_with(|| {
+                            super::super::eval::PlanProjectionProgram::compile_once(
+                                &row, projection,
+                            )
+                        });
+                        let evaluate =
+                            || program.project_row_values_with_capacity(&row, projection.len());
+                        let values = if let Some(sink) = &replay_sink {
+                            let result = crate::engine::api::with_statement_warning_sink(
+                                sink.clone(),
+                                evaluate,
+                            );
+                            sink.lock().clear();
+                            result?
+                        } else {
+                            evaluate()?
+                        };
+                        charge.add_non_spillable(value_bytes(&values))?;
+                        entry.ordered[branch_index] = BranchMatch { rank, values };
+                    }
                 }
                 if let Some(start) = start {
-                    fusion_ns += start.elapsed().as_nanos();
+                    work.fusion_ns += start.elapsed().as_nanos();
                 }
             }
             Ok(())
@@ -238,34 +335,25 @@ pub(in crate::engine::executor::select) fn open_plan(
             );
             error.with_message(message)
         })?;
+        if let Some(start) = branch_start {
+            work.elapsed_ns[branch_index] = start.elapsed().as_nanos() as u64;
+        }
         #[cfg(test)]
         if let Some(hook) = branch_hook() {
             hook(branch_index);
         }
     }
     let start = recording.then(std::time::Instant::now);
-    let union_rows = state.len() as u64;
-    let overlap_rows = state.values().filter(|entry| entry.matches > 1).count() as u64;
-    let window = output_window
-        .as_ref()
-        .map(|window| {
-            let limit = super::super::limit_value_or_zero(Some(&window.limit))?;
-            let offset = super::super::limit_value_or_zero(window.offset.as_ref())?;
-            if limit == 0 {
-                Ok(0)
-            } else {
-                Ok::<usize, QueryError>(offset.saturating_add(limit))
-            }
-        })
-        .transpose()?;
-    let mut entries = if let Some(k) = window.filter(|k| *k < state.len()) {
-        charge.add_non_spillable(k.saturating_mul(std::mem::size_of::<HeapEntry<'_>>()))?;
-        let mut heap = std::collections::BinaryHeap::<HeapEntry<'_>>::with_capacity(k);
+    work.union = state.len() as u64;
+    let k = window.unwrap_or(state.len()).min(state.len());
+    let selection_bytes = k.saturating_mul(size_of::<HeapEntry<'_>>());
+    charge.add_non_spillable(selection_bytes)?;
+    peak = peak.max(charge.charged());
+    let mut entries = if k < state.len() {
+        let mut heap = std::collections::BinaryHeap::<HeapEntry<'_>>::new();
+        heap.try_reserve_exact(k).map_err(|_| allocation_error())?;
         for entry in state.into_values() {
             crate::engine::cancel::check_cancelled()?;
-            if k == 0 {
-                continue;
-            }
             if heap.len() < k {
                 heap.push(HeapEntry {
                     entry,
@@ -281,13 +369,39 @@ pub(in crate::engine::executor::select) fn open_plan(
                 };
             }
         }
-        heap.into_iter()
-            .map(|entry| entry.entry)
-            .collect::<Vec<_>>()
+        heap.into_vec()
     } else {
-        state.into_values().collect::<Vec<_>>()
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(k)
+            .map_err(|_| allocation_error())?;
+        for entry in state.into_values() {
+            crate::engine::cancel::check_cancelled()?;
+            entries.push(HeapEntry {
+                entry,
+                collations: &collations,
+            });
+        }
+        entries
     };
-    entries.sort_unstable_by(|left, right| compare_entries(left, right, &collations));
+    // The table and all losing candidates have now been dropped.
+    let live = selection_bytes
+        + entries
+            .iter()
+            .map(|item| item.entry.owned_bytes())
+            .sum::<usize>();
+    charge.release_bytes(charge.charged().saturating_sub(live));
+    let mut order = Vec::new();
+    if k > 1024 {
+        charge.add_non_spillable(k * size_of::<usize>())?;
+        order.try_reserve_exact(k).map_err(|_| allocation_error())?;
+        order.extend(0..k);
+        crate::engine::executor::dispatch::cancellable_window_sort(&mut order, |a, b| {
+            entries[a].cmp(&entries[b])
+        })?;
+    } else {
+        entries.sort_unstable();
+    }
     let metas = columns
         .iter()
         .map(|column| {
@@ -301,57 +415,73 @@ pub(in crate::engine::executor::select) fn open_plan(
             })
         })
         .collect::<Vec<_>>();
-    charge.add_non_spillable(entries.len().saturating_mul(
-        std::mem::size_of::<PlanRow>() + columns.len() * std::mem::size_of::<PlanField>(),
-    ))?;
-    let mut rows = Vec::with_capacity(entries.len());
-    for entry in entries {
+    let mut output = charge.sibling();
+    output.add_non_spillable(
+        k.saturating_mul(size_of::<PlanRow>() + columns.len() * size_of::<PlanField>()),
+    )?;
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(k).map_err(|_| allocation_error())?;
+    let mut details = if *collect_score_details && k != 0 {
+        Some(super::metadata::Details::new(
+            db,
+            spec,
+            &weights,
+            &mut charge,
+        )?)
+    } else {
+        None
+    };
+    peak = peak.max(charge.charged() + output.charged());
+    for i in 0..k {
         crate::engine::cancel::check_cancelled()?;
-        let mut values = entry.identity;
-        values.push(Value::Double(entry.score));
-        values.push(Value::UInt(entry.best));
-        values.push(Value::UInt(entry.matches));
-        if *collect_score_details {
-            let details=spec.branches.iter().enumerate().map(|(i,branch)| {
-                let rank=entry.ranks[i];
-                let order_values=entry.ordered.as_ref().and_then(|ordered|ordered[i].as_ref()).map(|values|values.iter().map(ordered_json).collect::<Vec<_>>());
-                serde_json::json!({"branch_id":i+1,"name":branch.name,"weight":weights[i],"disabled":weights[i]==0.0,"rank":(rank!=0).then_some(rank),"contribution":if rank==0 {0.0}else{weights[i]/(constant+rank as f64)},"ordered_values":order_values,"ordering":branch.query.leftmost_select().map(|select|select.order_by.iter().map(|order|serde_json::json!({"ascending":order.asc,"nulls_first":order.nulls_first_effective()})).collect::<Vec<_>>()),"ranker":rankers.as_ref().expect("score details rankers")[i]})
-            }).collect::<Vec<_>>();
-            let bytes = crate::engine::json::from_serde(&serde_json::Value::Array(details));
-            charge.add_non_spillable(bytes.capacity())?;
-            values.push(Value::Json(bytes));
-        } else if spec.score_details {
-            // Preserve the internal schema for the derived relation. The
-            // enclosing projection has proved it cannot observe this slot.
-            values.push(Value::Null);
+        let index = order.get(i).copied().unwrap_or(i);
+        let entry = std::mem::take(&mut entries[index].entry);
+        let owned = entry.owned_bytes();
+        let payload = entry
+            .identity
+            .iter()
+            .map(Value::heap_capacity)
+            .sum::<usize>();
+        let mut fields = Vec::new();
+        fields
+            .try_reserve_exact(columns.len())
+            .map_err(|_| allocation_error())?;
+        let mut push = |value| {
+            fields.push(PlanField {
+                meta: metas[fields.len()].clone(),
+                value,
+            })
+        };
+        for value in entry.identity {
+            push(value);
         }
-        rows.push(PlanRow::from_fields(
-            values
-                .into_iter()
-                .zip(&metas)
-                .map(|(value, meta)| PlanField {
-                    meta: meta.clone(),
-                    value,
-                })
-                .collect(),
-        ));
+        push(Value::Double(entry.score));
+        push(Value::UInt(entry.best));
+        push(Value::UInt(entry.seen.count_ones() as u64));
+        if let Some(details) = &mut details {
+            let bytes = details.encode(
+                entry.ordered.iter().map(|m| (m.rank, m.values.as_slice())),
+                &weights,
+                constant,
+                &mut output,
+            )?;
+            push(Value::Json(bytes));
+        } else if spec.score_details {
+            push(Value::Null);
+        }
+        rows.push(PlanRow::from_fields(fields));
+        peak = peak.max(charge.charged() + output.charged());
+        output.absorb(&mut charge.split(payload));
+        charge.release_bytes(owned - payload);
     }
     if let Some(start) = start {
-        fusion_ns += start.elapsed().as_nanos();
+        work.fusion_ns += start.elapsed().as_nanos();
     }
-    super::super::analyze_stats::add_peak_memory(plan, charge.charged() as u64);
-    super::super::analyze_stats::add_rrf_work(
-        plan,
-        inputs.len(),
-        input_rows,
-        unique_rows,
-        union_rows,
-        overlap_rows,
-        fusion_ns,
-    );
+    super::super::analyze_stats::add_peak_memory(plan, peak as u64);
+    super::super::analyze_stats::add_rrf_work(plan, &work);
     Ok(Box::new(FusionStream {
         rows: rows.into_iter(),
-        _charge: charge,
+        _charge: output,
     }))
 }
 

@@ -732,6 +732,40 @@ def build_cases():
             workload_note="Checks unique values 1..N; unordered scan order does not prescribe the ID-to-sequence-value mapping.",
         )
     )
+    for name, expression in {
+        "FT_TOKENS": "FT_TOKENS(s)",
+        "FT_TOKEN_TRACE": "FT_TOKEN_TRACE(s)",
+        "FT_HIGHLIGHT": "FT_HIGHLIGHT(s,'engine',8)",
+        "FT_EXPLAIN": "FT_EXPLAIN(s,'token7')",
+        "BM25F": "BM25F('token7',title,2.0,s,1.0)",
+    }.items():
+        cases.append(
+            dict(
+                id=name.lower(),
+                name=name,
+                category="fulltext",
+                sql=f"SELECT id,{expression} AS result FROM text_bench",
+                comparison="numeric" if name == "BM25F" else "exact",
+                oracle_class="wb_extension",
+                mysql_unavailable="wb_extension",
+            )
+        )
+    # The unsigned workload column includes zero. Factorization requires
+    # positive inputs, while primality and next-prime accept zero.
+    for name, expression in {
+        "IS_PRIME": "IS_PRIME(u)",
+        "PRIME": "PRIME(u)",
+        "PRIME_FACTORS": "PRIME_FACTORS(u+1)",
+    }.items():
+        cases.append(
+            make_case(
+                name,
+                "numeric-bit",
+                expression,
+                oracle_class="wb_extension",
+                mysql_unavailable="wb_extension",
+            )
+        )
     # XML functions have a dedicated fixture rather than per-function JSON.
     for name in ('EXTRACTVALUE', 'UPDATEXML'):
         if not any(case['name'] == name for case in cases):

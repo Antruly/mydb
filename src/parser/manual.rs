@@ -29,6 +29,9 @@ fn manual_auth_route(
         return Ok(cursor.eat_keyword(b"DEFAULT")? && cursor.eat_keyword(b"ROLE")?);
     }
     if cursor.eat_keyword(b"SHOW")? {
+        if cursor.eat_keyword(b"WB")? {
+            return cursor.eat_keyword(b"AUTH");
+        }
         if cursor.eat_keyword(b"GRANTS")? {
             return Ok(true);
         }
@@ -1426,41 +1429,35 @@ impl<'a> LoadDataParser<'a> {
         let mut line_starting_by = String::new();
 
         if self.try_keyword("FIELDS") || self.try_keyword("COLUMNS") {
-            self.skip_ws();
-            if self.try_keyword("TERMINATED") {
+            let mut seen = [false; 3];
+            loop {
+                self.skip_ws();
+                let option = if self.try_keyword("TERMINATED") {
+                    0
+                } else if self.try_keyword("OPTIONALLY") {
+                    self.skip_ws();
+                    self.expect_keyword("ENCLOSED")?;
+                    field_optionally_enclosed = true;
+                    1
+                } else if self.try_keyword("ENCLOSED") {
+                    1
+                } else if self.try_keyword("ESCAPED") {
+                    2
+                } else {
+                    break;
+                };
+                if std::mem::replace(&mut seen[option], true) {
+                    return Err("duplicate FIELDS option".to_string());
+                }
                 self.skip_ws();
                 self.expect_keyword("BY")?;
                 self.skip_ws();
-                field_terminated_by = self.parse_string_literal()?;
-                self.skip_ws();
-            }
-            if self.try_keyword("OPTIONALLY") {
-                self.skip_ws();
-                self.expect_keyword("ENCLOSED")?;
-                self.skip_ws();
-                self.expect_keyword("BY")?;
-                self.skip_ws();
-                let s = self.parse_string_literal()?;
-                // G10 — `ENCLOSED BY ''` means no enclosure char.
-                field_enclosed_by = load_single_character(&s)?;
-                field_optionally_enclosed = true;
-                self.skip_ws();
-            } else if self.try_keyword("ENCLOSED") {
-                self.skip_ws();
-                self.expect_keyword("BY")?;
-                self.skip_ws();
-                let s = self.parse_string_literal()?;
-                field_enclosed_by = load_single_character(&s)?;
-                self.skip_ws();
-            }
-            if self.try_keyword("ESCAPED") {
-                self.skip_ws();
-                self.expect_keyword("BY")?;
-                self.skip_ws();
-                let s = self.parse_string_literal()?;
-                // Empty string → escape processing disabled (None).
-                field_escaped_by = load_single_character(&s)?;
-                self.skip_ws();
+                let value = self.parse_string_literal()?;
+                match option {
+                    0 => field_terminated_by = value,
+                    1 => field_enclosed_by = load_single_character(&value)?,
+                    _ => field_escaped_by = load_single_character(&value)?,
+                }
             }
         }
 
@@ -1832,9 +1829,6 @@ pub(super) fn parse_manual_auth_statement(sql: &str) -> Option<Statement> {
         return None;
     }
     let trimmed = sql.trim().trim_end_matches(';').trim();
-    if let Some(statement) = parse_user_statement(trimmed).ok()? {
-        return Some(statement);
-    }
     if let Some(statement) = parse_account_statement(trimmed).ok()? {
         return Some(statement);
     }
@@ -2301,6 +2295,8 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
             " LOCAL",
         ];
         let mut body = rest.to_string();
+        let mut extended = false;
+        let mut no_write_to_binlog = false;
         loop {
             let upper_body = body.to_ascii_uppercase();
             let mut stripped = false;
@@ -2309,6 +2305,8 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
                     if remaining.trim_end().ends_with(',') || remaining.trim().is_empty() {
                         continue;
                     }
+                    extended |= *opt == " EXTENDED";
+                    no_write_to_binlog |= matches!(*opt, " NO_WRITE_TO_BINLOG" | " LOCAL");
                     body = body[..remaining.len()].trim_end().to_string();
                     stripped = true;
                     break;
@@ -2325,8 +2323,15 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
             });
         };
         return Some(match *head {
-            "CHECK TABLE " => Statement::CheckTable { tables },
-            "REPAIR TABLE " => Statement::RepairTable { tables },
+            "CHECK TABLE " => Statement::CheckTable {
+                tables,
+                extended,
+                no_write_to_binlog,
+            },
+            "REPAIR TABLE " => Statement::RepairTable {
+                tables,
+                no_write_to_binlog,
+            },
             _ => unreachable!(),
         });
     }

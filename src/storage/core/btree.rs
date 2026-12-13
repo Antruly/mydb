@@ -618,10 +618,8 @@ pub(crate) struct IndexFile {
     root_frame_hint: AtomicFrameHint,
     root_routing: OnceLock<arc_swap::ArcSwapOption<RootRoutingCache>>,
     root_routing_reads: AtomicU8,
-    /// One additional hot internal routing image. Leaves always remain pinned.
-    internal_routing: OnceLock<arc_swap::ArcSwapOption<RootRoutingCache>>,
-    internal_routing_page: AtomicU64,
-    internal_routing_reads: AtomicU8,
+    /// Bounded internal node hints. Leaves always remain pinned during use.
+    internal_routing: [InternalRoutingSlot; INTERNAL_ROUTING_SLOTS],
     /// Serializes structural B-tree changes (split/merge/root/meta).
     /// Ordinary leaf-only DML can hold this in shared mode and rely on
     /// per-leaf latches; any fallback that may change topology takes it
@@ -3240,9 +3238,7 @@ impl IndexFile {
             root_frame_hint: AtomicFrameHint::empty(),
             root_routing: OnceLock::new(),
             root_routing_reads: AtomicU8::new(0),
-            internal_routing: OnceLock::new(),
-            internal_routing_page: AtomicU64::new(0),
-            internal_routing_reads: AtomicU8::new(0),
+            internal_routing: Default::default(),
             structure_lock: Arc::new(parking_lot::RwLock::new(())),
             split_prepare: parking_lot::Mutex::new(()),
             meta_state: parking_lot::Mutex::new(IndexMetaState { meta, meta_image }),
@@ -3301,9 +3297,7 @@ impl IndexFile {
             root_frame_hint: AtomicFrameHint::empty(),
             root_routing: OnceLock::new(),
             root_routing_reads: AtomicU8::new(0),
-            internal_routing: OnceLock::new(),
-            internal_routing_page: AtomicU64::new(0),
-            internal_routing_reads: AtomicU8::new(0),
+            internal_routing: Default::default(),
             structure_lock: Arc::new(parking_lot::RwLock::new(())),
             split_prepare: parking_lot::Mutex::new(()),
             meta_state: parking_lot::Mutex::new(IndexMetaState { meta, meta_image }),
@@ -3604,9 +3598,7 @@ impl IndexFile {
             root_frame_hint: AtomicFrameHint::empty(),
             root_routing: OnceLock::new(),
             root_routing_reads: AtomicU8::new(0),
-            internal_routing: OnceLock::new(),
-            internal_routing_page: AtomicU64::new(0),
-            internal_routing_reads: AtomicU8::new(0),
+            internal_routing: Default::default(),
             structure_lock: Arc::new(parking_lot::RwLock::new(())),
             split_prepare: parking_lot::Mutex::new(()),
             meta_state: parking_lot::Mutex::new(IndexMetaState { meta, meta_image }),
@@ -4030,9 +4022,7 @@ impl IndexFile {
             root_frame_hint: AtomicFrameHint::empty(),
             root_routing: OnceLock::new(),
             root_routing_reads: AtomicU8::new(0),
-            internal_routing: OnceLock::new(),
-            internal_routing_page: AtomicU64::new(0),
-            internal_routing_reads: AtomicU8::new(0),
+            internal_routing: Default::default(),
             structure_lock: Arc::new(parking_lot::RwLock::new(())),
             split_prepare: parking_lot::Mutex::new(()),
             meta_state: parking_lot::Mutex::new(IndexMetaState { meta, meta_image }),
@@ -8102,6 +8092,7 @@ impl IndexFile {
         let _structure = self.structure_lock.read_recursive();
         self.ensure_healthy()?;
         let mut rows = Vec::new();
+        let mut workspace = RowIdWorkspace::new();
         let mut seen = dedup_row_ids.then(crate::util::fast_hash::ah_hash_set);
         let mut pinned = self.pin_lookup_leaf(key)?;
         let mut leaf_id = pinned.frame.key.page_id;
@@ -8112,6 +8103,7 @@ impl IndexFile {
                 None => pinned.with_index_raw_bytes(|buf| lookup_leaf_page_bytes(buf, key))?,
             };
             drop(pinned);
+            workspace.reserve(&mut rows, &mut seen, result.rows.len())?;
             for rid in result.rows {
                 push_row_id(&mut rows, &mut seen, rid);
             }
@@ -8168,6 +8160,7 @@ impl IndexFile {
         let _structure = self.structure_lock.read_recursive();
         self.ensure_healthy()?;
         let mut rows = Vec::new();
+        let mut workspace = RowIdWorkspace::new();
         let mut seen = dedup_row_ids.then(crate::util::fast_hash::ah_hash_set);
         let mut pinned = self.pin_lookup_leaf(prefix)?;
         let mut leaf_id = pinned.frame.key.page_id;
@@ -8175,6 +8168,7 @@ impl IndexFile {
         loop {
             let result = pinned.with_index_raw_bytes(|buf| prefix_leaf_page_bytes(buf, prefix))?;
             drop(pinned);
+            workspace.reserve(&mut rows, &mut seen, result.rows.len())?;
             for rid in result.rows {
                 push_row_id(&mut rows, &mut seen, rid);
             }
@@ -8266,9 +8260,27 @@ impl IndexFile {
     /// The visitor is called in B-tree order (i.e. sorted by payload bytes
     /// within one token, which is *not* row-id order — callers that need a
     /// row-id-sorted stream must sort post-scan).
+    #[cfg(test)]
     pub(crate) fn fulltext_scan_token<F>(&self, token: &str, mut visit: F) -> Result<(), QueryError>
     where
         F: FnMut(RowId, &[u8]) -> Result<(), QueryError>,
+    {
+        self.fulltext_scan_token_visible(token, |_| true, |id, payload, _| {
+            visit(id, payload)?;
+            Ok(true)
+        }).map(drop)
+    }
+
+    /// On uncertified leaves the visitor must retain the complete key for
+    /// validation after releasing the tree lock or request a restart (false).
+    pub(crate) fn fulltext_scan_token_visible<F>(
+        &self,
+        token: &str,
+        visible: impl Fn(u64) -> bool,
+        mut visit: F,
+    ) -> Result<bool, QueryError>
+    where
+        F: FnMut(RowId, &[u8], Option<&IndexKey>) -> Result<bool, QueryError>,
     {
         let _structure = self.structure_lock.read_recursive();
         self.ensure_healthy()?;
@@ -8285,6 +8297,8 @@ impl IndexFile {
                     ))
                 }
             };
+            crate::engine::cancel::check_cancelled()?;
+            let certified = visible(leaf.page_max_trx_id);
             if let Some(next) = leaf.next_leaf {
                 if Self::fulltext_prefetch_may_continue(
                     leaf.entries.last().map(|entry| &entry.key),
@@ -8303,13 +8317,15 @@ impl IndexFile {
                             Some(KeyPart::Bytes(b)) => b.as_slice(),
                             _ => &[][..],
                         };
-                        visit(entry.row_id, payload)?;
+                        if !visit(entry.row_id, payload, (!certified).then_some(&entry.key))? {
+                            return Ok(false);
+                        }
                     }
-                    _ => return Ok(()),
+                    _ => return Ok(true),
                 }
             }
             let Some(next_leaf) = leaf.next_leaf else {
-                return Ok(());
+                return Ok(true);
             };
             leaf_id = next_leaf;
         }
@@ -8322,12 +8338,19 @@ impl IndexFile {
     /// prefix expansion can group by concrete token for BM25 scoring.
     /// Same allocation savings vs. `range_entries` as
     /// [`Self::fulltext_scan_token`].
-    pub(crate) fn fulltext_scan_prefix<F>(
+    #[cfg(test)]
+    pub(crate) fn fulltext_scan_prefix<F>(&self, prefix: &str, prefix_upper: Option<&str>, visit: F) -> Result<(), QueryError>
+    where F: FnMut(&str, RowId, &[u8]) -> Result<(), QueryError> {
+        self.fulltext_scan_prefix_visible(prefix, prefix_upper, |_| true, visit).map(drop)
+    }
+
+    pub(crate) fn fulltext_scan_prefix_visible<F>(
         &self,
         prefix: &str,
         prefix_upper: Option<&str>,
+        visible: impl Fn(u64) -> bool,
         mut visit: F,
-    ) -> Result<(), QueryError>
+    ) -> Result<bool, QueryError>
     where
         F: FnMut(&str, RowId, &[u8]) -> Result<(), QueryError>,
     {
@@ -8347,6 +8370,10 @@ impl IndexFile {
                     ))
                 }
             };
+            crate::engine::cancel::check_cancelled()?;
+            if !visible(leaf.page_max_trx_id) {
+                return Ok(false);
+            }
             if let Some(next) = leaf.next_leaf {
                 if Self::fulltext_prefetch_may_continue(
                     leaf.entries.last().map(|entry| &entry.key),
@@ -8373,11 +8400,11 @@ impl IndexFile {
                     continue;
                 }
                 if !token.starts_with(prefix) {
-                    return Ok(());
+                    return Ok(true);
                 }
                 if let Some(upper) = prefix_upper {
                     if token >= upper {
-                        return Ok(());
+                        return Ok(true);
                     }
                 }
                 let payload = match entry.key.0.get(1) {
@@ -8387,7 +8414,7 @@ impl IndexFile {
                 visit(token, entry.row_id, payload)?;
             }
             let Some(next_leaf) = leaf.next_leaf else {
-                return Ok(());
+                return Ok(true);
             };
             leaf_id = next_leaf;
         }
@@ -9347,6 +9374,7 @@ impl IndexFile {
         let _structure = self.structure_lock.read_recursive();
         self.ensure_healthy()?;
         let mut rows = Vec::new();
+        let mut workspace = RowIdWorkspace::new();
         let mut seen = dedup_row_ids.then(crate::util::fast_hash::ah_hash_set);
         let mut leaf_id = match low {
             Some(bound) => self.find_leaf_for_key_lower_bound(&bound.key)?,
@@ -9376,6 +9404,18 @@ impl IndexFile {
             entry_idx = pulled.next_entry_idx;
             positioned = pulled.positioned;
             last_row_id = pulled.last_row_id;
+            if seen.is_none() && rows.is_empty() {
+                let _latch =
+                    crate::engine::executor::mem_budget::StorageLatchAdmissionScope::enter();
+                workspace.rows.add_force(
+                    pulled
+                        .rows
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<RowId>()),
+                )?;
+            } else {
+                workspace.reserve(&mut rows, &mut seen, pulled.rows.len())?;
+            }
             if seen.is_none() {
                 // The first leaf already owns the result buffer. Take it
                 // directly and append subsequent runs in index order.
@@ -12783,6 +12823,70 @@ pub(super) fn index_key_in_bounds(
     true
 }
 
+/// A single leaf is bounded by PAGE_SIZE. Pre-admit growth of the
+/// cross-leaf accumulator and its optional dedup table before extending
+/// either one. Never re-enter global eviction under the structure latch.
+struct RowIdWorkspace {
+    rows: crate::engine::executor::mem_budget::ScopedCharge,
+    seen: crate::engine::executor::mem_budget::ScopedCharge,
+}
+
+impl RowIdWorkspace {
+    fn new() -> Self {
+        use crate::engine::executor::mem_budget::ScopedCharge;
+        let rows = ScopedCharge::new(0);
+        Self {
+            seen: rows.sibling(),
+            rows,
+        }
+    }
+
+    fn reserve(
+        &mut self,
+        rows: &mut Vec<RowId>,
+        seen: &mut Option<BtreeDedupSet>,
+        additional: usize,
+    ) -> Result<(), QueryError> {
+        if additional == 0 {
+            return Ok(());
+        }
+        use crate::engine::executor::mem_budget::{
+            try_reserve_vec_hard, StorageLatchAdmissionScope,
+        };
+        let _latch = StorageLatchAdmissionScope::enter();
+        if additional > rows.capacity().saturating_sub(rows.len()) {
+            let growth =
+                additional.max(rows.capacity().saturating_mul(2).saturating_sub(rows.len()));
+            try_reserve_vec_hard(rows, growth, &mut self.rows, "B-tree row identities")?;
+        }
+        if let Some(seen) = seen {
+            if additional > seen.capacity().saturating_sub(seen.len()) {
+                let old = self.seen.charged();
+                // Include hash-table load factor, power-of-two rounding and control bytes.
+                let slots = seen
+                    .len()
+                    .saturating_add(additional)
+                    .saturating_mul(8)
+                    .div_ceil(7)
+                    .max(4)
+                    .checked_next_power_of_two()
+                    .unwrap_or(usize::MAX);
+                self.seen.add_force(
+                    slots
+                        .saturating_mul(std::mem::size_of::<RowId>() + 1)
+                        .saturating_add(32),
+                )?;
+                seen.try_reserve(additional).map_err(|_| {
+                    crate::error::catalog::ER_OUTOFMEMORY
+                        .error("cannot reserve B-tree identity set")
+                })?;
+                self.seen.release_bytes(old);
+            }
+        }
+        Ok(())
+    }
+}
+
 fn push_row_id(rows: &mut Vec<RowId>, seen: &mut Option<BtreeDedupSet>, row_id: RowId) {
     if seen.as_mut().is_none_or(|seen| seen.insert(row_id)) {
         rows.push(row_id);
@@ -14262,6 +14366,33 @@ mod fixed_leaf_stream_encoding_tests {
     }
 }
 
+/// The page builder has chosen both delta widths. Select the inner writer
+/// once per page, so each row writes directly to its fixed-size record.
+fn write_pair_int_leaf_rows<T: PairIntLeafEntry, const LEFT: usize, const RIGHT: usize>(
+    entries: &[T],
+    min1: i64,
+    min2: i64,
+    output: &mut [u8],
+) -> Result<(), QueryError> {
+    let width = LEFT + RIGHT + ROW_ID_V7_ENCODED_LEN;
+    for (entry, row) in entries.iter().zip(output.chunks_exact_mut(width)) {
+        let ((a, b), id) = entry.unpack_pair_int();
+        let a = a.wrapping_sub(min1) as u64;
+        let b = b.wrapping_sub(min2) as u64;
+        if a >= 1u64 << (LEFT * 8) || b >= 1u64 << (RIGHT * 8) {
+            return Err(error(
+                crate::error::catalog::ER_GET_ERRNO,
+                "compact integer pair exceeds page delta width",
+            ));
+        }
+        row[..LEFT].copy_from_slice(&a.to_le_bytes()[..LEFT]);
+        row[LEFT..LEFT + RIGHT].copy_from_slice(&b.to_le_bytes()[..RIGHT]);
+        row[LEFT + RIGHT..width - 2].copy_from_slice(&id.page_id.to_le_bytes());
+        row[width - 2..].copy_from_slice(&id.slot_id.to_le_bytes());
+    }
+    Ok(())
+}
+
 fn encode_pair_int_leaf_page<T: PairIntLeafEntry>(
     entries: &[T],
     min1: i64,
@@ -14303,13 +14434,28 @@ fn encode_pair_int_leaf_page<T: PairIntLeafEntry>(
 
     let entry_width = if let Some((width1, width2)) = widths {
         encode_int2_prefix(min2, width1, width2, &mut buf, &mut offset)?;
-        for entry in entries.iter().copied() {
-            let ((value1, value2), row_id) = entry.unpack_pair_int();
-            write_int2_delta(&mut buf, &mut offset, (value1 - min1) as u32, width1)?;
-            write_int2_delta(&mut buf, &mut offset, (value2 - min2) as u32, width2)?;
-            encode_row_id_v7_into_page(row_id, &mut buf, &mut offset)?;
-        }
-        width1 as usize + width2 as usize + ROW_ID_V7_ENCODED_LEN
+        let entry_width = usize::from(width1) + usize::from(width2) + ROW_ID_V7_ENCODED_LEN;
+        let end = offset + entry_width * entries.len();
+        let output = buf.get_mut(offset..end).ok_or_else(|| {
+            error(
+                crate::error::catalog::ER_TOO_BIG_ROWSIZE,
+                "index page exceeds page size",
+            )
+        })?;
+        match (width1, width2) {
+            (1, 1) => write_pair_int_leaf_rows::<_, 1, 1>(entries, min1, min2, output),
+            (1, 2) => write_pair_int_leaf_rows::<_, 1, 2>(entries, min1, min2, output),
+            (1, 4) => write_pair_int_leaf_rows::<_, 1, 4>(entries, min1, min2, output),
+            (2, 1) => write_pair_int_leaf_rows::<_, 2, 1>(entries, min1, min2, output),
+            (2, 2) => write_pair_int_leaf_rows::<_, 2, 2>(entries, min1, min2, output),
+            (2, 4) => write_pair_int_leaf_rows::<_, 2, 4>(entries, min1, min2, output),
+            (4, 1) => write_pair_int_leaf_rows::<_, 4, 1>(entries, min1, min2, output),
+            (4, 2) => write_pair_int_leaf_rows::<_, 4, 2>(entries, min1, min2, output),
+            (4, 4) => write_pair_int_leaf_rows::<_, 4, 4>(entries, min1, min2, output),
+            _ => unreachable!("compact integer widths are chosen by int2_width_for_span"),
+        }?;
+        offset = end;
+        entry_width
     } else {
         for entry in entries.iter().copied() {
             let ((value1, value2), row_id) = entry.unpack_pair_int();
@@ -14328,18 +14474,15 @@ fn encode_pair_int_leaf_page<T: PairIntLeafEntry>(
         } else {
             0
         };
-    for idx in 0..entries.len() {
-        let slot = entries_start + idx * entry_width;
-        write_index_payload_u16(&mut buf, &mut offset, slot as u16)?;
-        write_index_payload_u16(&mut buf, &mut offset, entry_width as u16)?;
-    }
-    let payload_len = offset - INDEX_HEADER_BYTES;
-    if INDEX_HEADER_BYTES + payload_len > PAGE_SIZE {
-        return Err(error(
+    let end = offset + entries.len() * SLOT_OFFSET_BYTES;
+    let slots = buf.get_mut(offset..end).ok_or_else(|| {
+        error(
             crate::error::catalog::ER_TOO_BIG_ROWSIZE,
             "index page exceeds page size",
-        ));
-    }
+        )
+    })?;
+    write_fixed_leaf_slots(slots, entries_start, entry_width);
+    let payload_len = end - INDEX_HEADER_BYTES;
     write_u32(&mut buf, 0, INDEX_PAGE_MAGIC);
     write_u16(&mut buf, 4, INDEX_PAGE_VERSION);
     write_u16(&mut buf, 6, 0);
@@ -14632,7 +14775,12 @@ impl<'a> LeafPayloadHeader<'a> {
     /// Resolve the two widths once per lookup, rather than dispatching on
     /// layout, target kind and both widths at every binary-search probe.
     #[inline]
-    fn lower_bound_scalar(&self, target: FastScalarTarget) -> Result<usize, QueryError> {
+    fn lower_bound_scalar(
+        &self,
+        target: FastScalarTarget,
+        floor: usize,
+    ) -> Result<usize, QueryError> {
+        debug_assert!(floor <= self.count);
         if self.key_layout == KEY_LAYOUT_COMPACT_INT2 {
             if let FastScalarTarget::Int2(first, second) = target {
                 let aux = self.layout_aux.ok_or_else(|| {
@@ -14642,15 +14790,33 @@ impl<'a> LeafPayloadHeader<'a> {
                     )
                 })?;
                 let packed = match (aux.width1, aux.width2) {
-                    (1, 1) => self.lower_bound_packed_int2::<1, 1>(first, second, aux.col2_base)?,
-                    (1, 2) => self.lower_bound_packed_int2::<1, 2>(first, second, aux.col2_base)?,
-                    (1, 4) => self.lower_bound_packed_int2::<1, 4>(first, second, aux.col2_base)?,
-                    (2, 1) => self.lower_bound_packed_int2::<2, 1>(first, second, aux.col2_base)?,
-                    (2, 2) => self.lower_bound_packed_int2::<2, 2>(first, second, aux.col2_base)?,
-                    (2, 4) => self.lower_bound_packed_int2::<2, 4>(first, second, aux.col2_base)?,
-                    (4, 1) => self.lower_bound_packed_int2::<4, 1>(first, second, aux.col2_base)?,
-                    (4, 2) => self.lower_bound_packed_int2::<4, 2>(first, second, aux.col2_base)?,
-                    (4, 4) => self.lower_bound_packed_int2::<4, 4>(first, second, aux.col2_base)?,
+                    (1, 1) => {
+                        self.lower_bound_packed_int2::<1, 1>(first, second, aux.col2_base, floor)?
+                    }
+                    (1, 2) => {
+                        self.lower_bound_packed_int2::<1, 2>(first, second, aux.col2_base, floor)?
+                    }
+                    (1, 4) => {
+                        self.lower_bound_packed_int2::<1, 4>(first, second, aux.col2_base, floor)?
+                    }
+                    (2, 1) => {
+                        self.lower_bound_packed_int2::<2, 1>(first, second, aux.col2_base, floor)?
+                    }
+                    (2, 2) => {
+                        self.lower_bound_packed_int2::<2, 2>(first, second, aux.col2_base, floor)?
+                    }
+                    (2, 4) => {
+                        self.lower_bound_packed_int2::<2, 4>(first, second, aux.col2_base, floor)?
+                    }
+                    (4, 1) => {
+                        self.lower_bound_packed_int2::<4, 1>(first, second, aux.col2_base, floor)?
+                    }
+                    (4, 2) => {
+                        self.lower_bound_packed_int2::<4, 2>(first, second, aux.col2_base, floor)?
+                    }
+                    (4, 4) => {
+                        self.lower_bound_packed_int2::<4, 4>(first, second, aux.col2_base, floor)?
+                    }
                     _ => {
                         return Err(error(
                             crate::error::catalog::ER_GET_ERRNO,
@@ -14665,20 +14831,22 @@ impl<'a> LeafPayloadHeader<'a> {
         }
         if self.key_layout == KEY_LAYOUT_GENERIC {
             match target {
-                FastScalarTarget::Int(a) => return self.lower_bound_generic_ints([a], target),
+                FastScalarTarget::Int(a) => {
+                    return self.lower_bound_generic_ints([a], target, floor)
+                }
                 FastScalarTarget::Int2(a, b) => {
-                    return self.lower_bound_generic_ints([a, b], target)
+                    return self.lower_bound_generic_ints([a, b], target, floor)
                 }
                 FastScalarTarget::Int3(a, b, c) => {
-                    return self.lower_bound_generic_ints([a, b, c], target)
+                    return self.lower_bound_generic_ints([a, b, c], target, floor)
                 }
                 FastScalarTarget::Int4(a, b, c, d) => {
-                    return self.lower_bound_generic_ints([a, b, c, d], target)
+                    return self.lower_bound_generic_ints([a, b, c, d], target, floor)
                 }
                 FastScalarTarget::UInt(_) => {}
             }
         }
-        let mut lo = 0usize;
+        let mut lo = floor;
         let mut hi = self.count;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -14696,8 +14864,9 @@ impl<'a> LeafPayloadHeader<'a> {
         &self,
         values: [i64; N],
         target: FastScalarTarget,
+        floor: usize,
     ) -> Result<usize, QueryError> {
-        let mut lo = 0usize;
+        let mut lo = floor;
         let mut hi = self.count;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -14743,6 +14912,7 @@ impl<'a> LeafPayloadHeader<'a> {
         first: i64,
         second: i64,
         second_base: i64,
+        floor: usize,
     ) -> Result<Option<usize>, QueryError> {
         let max_first = (1u64 << (FIRST * 8)) - 1;
         let max_second = (1u64 << (SECOND * 8)) - 1;
@@ -14760,11 +14930,8 @@ impl<'a> LeafPayloadHeader<'a> {
             return Ok(None);
         }
         let target = ((a as u64) << (SECOND * 8)) | b as u64;
-        let mut lo = 0usize;
-        let mut hi = self.count;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let slot = self.read_slot(mid);
+        let packed_at = |index: usize| -> Result<u64, QueryError> {
+            let slot = self.read_slot(index);
             let start = slot.offset as usize;
             let end = start + FIRST + SECOND;
             if usize::from(slot.len) < FIRST + SECOND || end > self.slot_array_start {
@@ -14789,8 +14956,25 @@ impl<'a> LeafPayloadHeader<'a> {
             for i in 0..SECOND {
                 right |= u64::from(bytes[FIRST + i]) << (8 * i);
             }
-            let value = (left << (SECOND * 8)) | right;
-            if value < target {
+            Ok((left << (SECOND * 8)) | right)
+        };
+        // With a common leading part and dense suffixes the second delta
+        // predicts the slot. Verify both sides of the lower bound: a duplicate
+        // at the predicted position must not hide an earlier matching row.
+        let candidate = b as usize;
+        if a == 0
+            && candidate >= floor
+            && candidate < self.count
+            && packed_at(candidate)? == target
+            && (candidate == floor || packed_at(candidate - 1)? < target)
+        {
+            return Ok(Some(candidate));
+        }
+        let mut lo = floor;
+        let mut hi = self.count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if packed_at(mid)? < target {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -17403,6 +17587,40 @@ mod raw_leaf_mutation_tests {
     }
 
     #[test]
+    fn pair_int_leaf_width_combinations_preserve_values_and_slots() {
+        for span1 in [255, 256, 65_536] {
+            for span2 in [1, 65_535, i64::from(u32::MAX)] {
+                let left = i64::MIN;
+                let right = i64::MAX - span2;
+                let entries = [
+                    ((left, right + span2), RowId::new(5, 2)),
+                    ((left + 1, right), RowId::new(1, 0)),
+                    ((left + span1, right + 1), RowId::new(u32::MAX, u16::MAX)),
+                ];
+                let page = encode_pair_int_leaf_page(
+                    &entries,
+                    left,
+                    left + span1,
+                    right,
+                    right + span2,
+                    Some(99),
+                )
+                .unwrap();
+                let IndexPage::Leaf(leaf) = decode_index_tree_page(&page).unwrap() else {
+                    panic!("expected leaf")
+                };
+                assert_eq!(leaf.key_layout, KEY_LAYOUT_COMPACT_INT2);
+                assert_eq!(leaf.next_leaf, Some(99));
+                let expected: Vec<_> = entries
+                    .into_iter()
+                    .map(|((a, b), id)| pair_int_index_entry(a, b, id))
+                    .collect();
+                assert_eq!(leaf.entries, expected);
+            }
+        }
+    }
+
+    #[test]
     fn direct_pair_int_leaf_encoder_matches_generic_oracle() {
         let compact = (0..500_u16)
             .map(|slot_id| {
@@ -18893,6 +19111,9 @@ pub(crate) trait IndexRepairFeed: Send {
 struct CursorRepairs {
     feed: Box<dyn IndexRepairFeed>,
     engaged: bool,
+    /// FULLTEXT has multiple keys per row. A retired key must not mask
+    /// neighboring, unchanged terms from the same document.
+    fulltext: bool,
     /// Retired keys not yet returned, in output order.
     pending: std::collections::VecDeque<(IndexKey, RowId)>,
     /// RowIds with a visible retired key. Their physical entries are newer
@@ -18921,6 +19142,7 @@ impl CursorRepairs {
         Self {
             feed,
             engaged: false,
+            fulltext: false,
             pending: std::collections::VecDeque::new(),
             row_ids: std::collections::HashSet::new(),
             seen: std::collections::HashSet::new(),
@@ -19032,7 +19254,11 @@ impl CursorRepairs {
         reverse: bool,
     ) -> Vec<(IndexKey, RowId)> {
         let order = Self::order(reverse);
-        physical.retain(|entry| !self.row_ids.contains(&entry.1));
+        if self.fulltext {
+            physical.retain(|entry| !self.seen.contains(entry));
+        } else {
+            physical.retain(|entry| !self.row_ids.contains(&entry.1));
+        }
         let mut out = Vec::with_capacity(physical.len());
         let mut physical = physical.into_iter().peekable();
         loop {
@@ -19267,6 +19493,14 @@ impl IndexRangeCursor {
 
     /// Merge MVCC repairs for `txn`'s snapshot into everything this cursor
     /// returns (see [`IndexRepairFeed`]).
+    pub(crate) fn with_fulltext_repair_feed(self, feed: Box<dyn IndexRepairFeed>) -> Self {
+        let mut cursor = self.with_repair_feed(feed);
+        if let Some(repairs) = &mut cursor.repairs {
+            repairs.fulltext = true;
+        }
+        cursor
+    }
+
     pub(crate) fn with_repair_feed(mut self, feed: Box<dyn IndexRepairFeed>) -> Self {
         if !self.finished {
             self.repairs = Some(CursorRepairs::new(feed));
@@ -21618,7 +21852,7 @@ fn lookup_leaf_page_bytes_one(
     }
 
     if let Some(scalar_target) = hdr.fast_scalar_target(target) {
-        let lo = hdr.lower_bound_scalar(scalar_target)?;
+        let lo = hdr.lower_bound_scalar(scalar_target, 0)?;
         if lo >= hdr.count {
             return Ok(LeafSingleLookupResult {
                 row: None,
@@ -21741,7 +21975,7 @@ fn lookup_leaf_page_bytes(buf: &[u8], target: &IndexKey) -> Result<LeafLookupRes
     // Skip `IndexKey` reconstruction at every binary-search mid; compare
     // the scalar directly off the page.
     if let Some(scalar_target) = hdr.fast_scalar_target(target) {
-        let lo = hdr.lower_bound_scalar(scalar_target)?;
+        let lo = hdr.lower_bound_scalar(scalar_target, 0)?;
         let mut rows = Vec::new();
         let mut saw_greater = false;
         let mut i = lo;
@@ -22061,6 +22295,8 @@ fn lookup_leaf_entries_many_page_bytes_projected<K, E>(
             while lo < hdr.count && compare_at(lo)? == std::cmp::Ordering::Less {
                 lo += 1;
             }
+        } else if let Some(target) = scalar_target {
+            lo = hdr.lower_bound_scalar(target, search_floor)?;
         } else {
             let mut hi = hdr.count;
             while lo < hi {
@@ -22144,18 +22380,7 @@ fn lookup_leaf_entries_many_keyed_page_bytes(
     for (key_offset, target) in keys.iter().enumerate() {
         if exact {
             if let Some(scalar_target) = hdr.fast_scalar_target(target) {
-                let mut lo = search_floor;
-                let mut hi = hdr.count;
-                while lo < hi {
-                    let mid = lo + (hi - lo) / 2;
-                    let (ord, _) = hdr.cmp_scalar_at(mid, scalar_target)?;
-                    if ord == std::cmp::Ordering::Less {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    }
-                }
-
+                let lo = hdr.lower_bound_scalar(scalar_target, search_floor)?;
                 let mut saw_greater = false;
                 let mut i = lo;
                 while i < hdr.count {

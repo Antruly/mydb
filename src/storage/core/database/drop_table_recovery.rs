@@ -208,7 +208,64 @@ thread_local! {
     static FULLTEXT_RETIREMENT_CRASH_POINT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
+// Local files have their own version. Rows in DD_DDL_RETIREMENTS are
+// covered by the catalog format and do not contain this wrapper.
+#[derive(Debug, Clone, Copy)]
+struct DdlJournalVersion;
+
+impl serde::Serialize for DdlJournalVersion {
+    fn serialize<T: serde::Serializer>(&self, serializer: T) -> Result<T::Ok,T::Error> {
+        serializer.serialize_u16(crate::storage::format_versions::DDL_JOURNAL_VERSION)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for DdlJournalVersion {
+    fn deserialize<T:serde::Deserializer<'de>>(deserializer:T) -> Result<Self,T::Error> {
+        let version = <u16 as serde::Deserialize>::deserialize(deserializer)?;
+        if version != crate::storage::format_versions::DDL_JOURNAL_VERSION {
+            return Err(serde::de::Error::custom(format!("unsupported DDL journal version {version}")));
+        }
+        Ok(Self)
+    }
+}
+
+#[derive(serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DropJournal<T> {
+    version: DdlJournalVersion,
+    intent: T,
+}
+
+fn read_ddl_journal<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, QueryError> {
+    let bytes = std::fs::read(path).map_err(io_err)?;
+    serde_json::from_slice(&bytes).map_err(|err| error(
+        crate::error::catalog::ER_GET_ERRNO,
+        format!("invalid or unsupported DDL journal '{}': {err}", path.display()),
+    ))
+}
+
+fn validate_ddl_journals(data_dir: &Path) -> Result<(), QueryError> {
+    fn check<T: serde::de::DeserializeOwned>(dir: PathBuf) -> Result<(), QueryError> {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(io_err(e)),
+        };
+        for entry in entries {
+            let path = entry.map_err(io_err)?.path();
+            if path.extension().is_some_and(|ext| ext == "json") {
+                read_ddl_journal::<T>(&path)?;
+            }
+        }
+        Ok(())
+    }
+    check::<TruncateTableIntent>(truncate_table_intent_dir(data_dir))?;
+    check::<DropJournal<DropTableIntent>>(drop_table_intent_dir(data_dir))?;
+    check::<PartitionDdlIntent>(partition_reorg_dir(data_dir))
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct DropTableIntent {
     table_id: u64,
     /// Physical indexes use (index_id, generation >= 1). Counter-only jobs
@@ -328,7 +385,13 @@ impl Database {
         }) {
             return true;
         }
-        self.table_by_id(intent.table_id).is_some_and(|table| {
+        // A lease on a retired COPY input is not a catalog binding. Never
+        // fall back to a pinned descriptor for an absent physical owner.
+        let table = match self.table_by_id_checked(intent.table_id) {
+            Ok(table) => table,
+            Err(_) => return true, // Keep the manifest for a later retry.
+        };
+        table.is_some_and(|table| {
             // A former standalone owner can now be a leaf of another table.
             // Its namespace may return through EXCHANGE with that table's
             // index identities. Keep both counters and files until it retires.
@@ -840,7 +903,7 @@ impl Database {
             }
             None => format!("{}.json", intent.table_id),
         });
-        let bytes = serde_json::to_vec(intent).map_err(|e| {
+        let bytes = serde_json::to_vec(&DropJournal { version: DdlJournalVersion, intent }).map_err(|e| {
             error(
                 crate::error::catalog::ER_UNKNOWN_ERROR,
                 format!("serialize drop-table intent: {e}"),
@@ -929,7 +992,10 @@ impl Database {
         if let Some(hook) = self.retirement_cleanup_test_hook.lock().unwrap().take() {
             hook.pause();
         }
-        if let Some(table) = self.table_by_id(intent.table_id) {
+        let Ok(live) = self.table_by_id_checked(intent.table_id) else {
+            return false;
+        };
+        if let Some(table) = live {
             match self.build_drop_table_intent(&table) {
                 Ok(current) if intent.files.iter().chain(&intent.vector_files).any(|path|
                     current.files.iter().chain(&current.vector_files).any(|owned| owned == path)) => return false,
@@ -1070,24 +1136,8 @@ impl Database {
             .collect();
         paths.sort();
         for path in paths {
-            let bytes = match std::fs::read(&path) {
-                Ok(bytes) => bytes,
-                Err(_) => continue,
-            };
-            let intent: DropTableIntent = match serde_json::from_slice(&bytes) {
-                Ok(intent) => intent,
-                Err(err) => {
-                    // A corrupt intent must not wedge startup; the table is
-                    // whatever the (authoritative) catalog says. Leave the
-                    // file so an operator can inspect it, and warn.
-                    log_message(&format!(
-                        "drop-table recovery: skipping unparseable intent {}: {err}",
-                        path.display()
-                    ));
-                    continue;
-                }
-            };
-            let uncommitted = self.table_by_id(intent.table_id).is_some_and(|table| {
+            let intent = read_ddl_journal::<DropJournal<DropTableIntent>>(&path)?.intent;
+            let uncommitted = self.table_by_id_checked(intent.table_id)?.is_some_and(|table| {
                 intent.retired_index.is_none_or(|(index_id, generation)| {
                     table.indexes.iter().any(|index| {
                         index.index_id == index_id

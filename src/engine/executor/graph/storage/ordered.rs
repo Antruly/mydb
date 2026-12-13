@@ -50,7 +50,8 @@ impl GraphStore<'_> {
             return Ok(None);
         };
         let index = property::PROPERTY_KEY;
-        let owner = d.element.id;
+        let element = d.element;
+        let owner = element.id;
         let bound = |value: i64, inclusive| {
             let mut key = value.to_be_bytes();
             key[0] ^= 0x80;
@@ -90,6 +91,7 @@ impl GraphStore<'_> {
                 self.txn,
             )?)
         };
+        self.trace_probe(element)?;
         // With few anchors, successive ordered candidates rarely match. Build
         // the endpoint-to-anchor multimap once if the complete fanout fits.
         let forward = if anchors.len() <= 512 {

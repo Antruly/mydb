@@ -17,9 +17,9 @@ backup, or connecting native replication nodes. The product version alone does
 not establish format compatibility.
 
 Pre-rename MyDB directories and physical backups are incompatible with this
-checkout even when both builds report product version `1.0.8`. Use a fresh
-directory and repository, and transfer logical schema and data with the original
-compatible build; see the [migration checklist](wodenbase-renaming.md#migration-checklist).
+checkout. Use a fresh directory and repository, and transfer logical schema
+and data with the original compatible build. See the
+[migration checklist](wodenbase-renaming.md#migration-checklist).
 
 The directory control file describes the core format required to open an
 instance. This includes the semantic view format and the index baselines
@@ -28,7 +28,7 @@ compatibility also account for the formats each operation transfers. The
 server checks node-local state with the readers responsible for those files.
 
 Use the original matching build to open directories and read physical
-backups from an earlier preview format. See
+backups from an earlier format. See
 [changing versions](changing-versions.md) for logical transfer.
 
 ## Data Directory Layout
@@ -113,6 +113,13 @@ The default `strict` durability mode synchronizes WAL before acknowledging a
 commit. Its power-loss guarantee depends on storage honoring synchronization
 requests. Other durability modes trade guarantees for throughput; see
 [durability configuration](configuration.md).
+
+Choose `WB_DURABILITY` at startup. The global compatibility variable
+`innodb_flush_log_at_trx_commit` is read-only. Its values 1, 2 and 0 report
+`strict`, `relaxed` and `memory`, respectively. These are compatibility
+labels for the configured wodenbase policy. SET GLOBAL returns error 1238.
+The `durability` metric in `information_schema.WB_ENGINE_STATUS` reports
+the policy by name.
 
 Undo remains necessary with `wb_undo_retention_ms=0`: active transactions and
 snapshots still need rollback and older row versions. Large values may remain

@@ -201,12 +201,64 @@ pub(super) fn plan_write_candidates<'a>(
     Some(WriteCandidateAccess::Single(index, access))
 }
 
+/// Candidate identity must remain stable across arbitrary changes to index
+/// keys. Keep its reservation alive until the storage consumer returns.
+pub(super) struct WriteIds {
+    pub(super) rows: Vec<RowId>,
+    _memory: mem_budget::ScopedCharge,
+}
+
+impl std::ops::Deref for WriteIds {
+    type Target = Vec<RowId>;
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+impl WriteIds {
+    pub(super) fn adopt(rows: Vec<RowId>) -> Result<Self, QueryError> {
+        let mut memory = mem_budget::ScopedCharge::new(0);
+        memory.add_non_spillable(rows.capacity().saturating_mul(std::mem::size_of::<RowId>()))?;
+        Ok(Self {
+            rows,
+            _memory: memory,
+        })
+    }
+
+    pub(super) fn into_refs(
+        self,
+        storage_id: u64,
+        memory: &mut mem_budget::ScopedCharge,
+    ) -> Result<Vec<crate::storage::DmlRowRef>, QueryError> {
+        let mut out = Vec::new();
+        reserve_write_candidates(&mut out, self.rows.len(), memory)?;
+        out.extend(
+            self.rows
+                .into_iter()
+                .map(|row_id| crate::storage::DmlRowRef { storage_id, row_id }),
+        );
+        Ok(out)
+    }
+}
+
+fn reserve_write_candidates<T>(
+    rows: &mut Vec<T>,
+    count: usize,
+    memory: &mut mem_budget::ScopedCharge,
+) -> Result<(), QueryError> {
+    if count <= rows.capacity().saturating_sub(rows.len()) {
+        return Ok(());
+    }
+    let growth = count.max(rows.capacity().saturating_mul(2).saturating_sub(rows.len()));
+    mem_budget::try_reserve_vec_hard(rows, growth, memory, "indexed write candidates")
+}
+
 pub(super) fn candidate_row_ids_for_write(
     db: &Arc<Database>,
     txn: TxnView,
     table: &TableSchema,
     selection: Option<&Expr>,
-) -> Result<Option<Vec<RowId>>, QueryError> {
+) -> Result<Option<WriteIds>, QueryError> {
     candidate_row_ids_with_wait(
         db,
         txn,
@@ -222,7 +274,7 @@ fn candidate_row_ids_with_wait(
     table: &TableSchema,
     selection: Option<&Expr>,
     wait: crate::parser::LockWaitMode,
-) -> Result<Option<Vec<RowId>>, QueryError> {
+) -> Result<Option<WriteIds>, QueryError> {
     if let Some(candidates) = selection
         .map(|expr| super::rowid::candidates(table, expr))
         .transpose()?
@@ -232,17 +284,19 @@ fn candidate_row_ids_with_wait(
         if table.is_partitioned() && allowed.len() != 1 {
             return Ok(None);
         }
-        return Ok(Some(
+        return WriteIds::adopt(
             candidates
                 .into_iter()
                 .filter(|row| allowed.contains(&row.storage_id))
                 .map(|row| row.row_id)
                 .collect(),
-        ));
+        )
+        .map(Some);
     }
     let Some(access) = selection.and_then(|expr| plan_write_candidates(table, expr)) else {
         return Ok(None);
     };
+    let mut memory = mem_budget::ScopedCharge::new(0);
     let ids = match access {
         WriteCandidateAccess::Single(index, access) => match access {
             EngineIndexAccess::Lookup { key, exact } => {
@@ -270,10 +324,16 @@ fn candidate_row_ids_with_wait(
                 && !table.is_partitioned()
                 && wait == crate::parser::LockWaitMode::Default
             {
-                db.lookup_unique_index_for_write_many(txn, table, index, &keys)?
-                    .into_iter()
-                    .map(|(_, id)| id)
-                    .collect::<Vec<_>>()
+                let matches = db.lookup_unique_index_for_write_many(txn, table, index, &keys)?;
+                let _source = mem_budget::force_charge_scoped(
+                    matches
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<(crate::storage::IndexKey, RowId)>()),
+                )?;
+                let mut ids = Vec::new();
+                reserve_write_candidates(&mut ids, matches.len(), &mut memory)?;
+                ids.extend(matches.into_iter().map(|(_, id)| id));
+                ids
             } else {
                 let mut ids = Vec::new();
                 for key in keys {
@@ -299,29 +359,30 @@ fn candidate_row_ids_with_wait(
                                 txn,
                             )?
                         };
-                    ids.extend(local);
+                    let local = WriteIds::adopt(local)?;
+                    reserve_write_candidates(&mut ids, local.len(), &mut memory)?;
+                    ids.extend(local.rows);
                 }
                 ids
             };
             ids.sort_unstable();
             ids.dedup();
-            crate::engine::executor::mem_budget::try_charge(
-                ids.capacity().saturating_mul(std::mem::size_of::<RowId>()),
-            )?;
             ids
         }
         WriteCandidateAccess::Merge(root) => {
             let ids = crate::engine::executor::select::plan::execute_index_merge_row_ids(
                 db, txn, table, &root,
             )?;
-            crate::engine::executor::mem_budget::try_charge(
-                ids.capacity().saturating_mul(std::mem::size_of::<RowId>()),
-            )?;
             ids
         }
     };
     crate::engine::api::add_statement_dml_candidate_rows(ids.len() as u64);
-    Ok(Some(ids))
+    let bytes = ids.capacity().saturating_mul(std::mem::size_of::<RowId>());
+    memory.add_non_spillable(bytes.saturating_sub(memory.charged()))?;
+    Ok(Some(WriteIds {
+        rows: ids,
+        _memory: memory,
+    }))
 }
 
 fn write_merge_leaf(table: &TableSchema, expr: &Expr) -> Option<crate::planner::IndexMergeNode> {
@@ -430,12 +491,14 @@ pub(super) fn candidate_row_refs_for_write(
     txn: TxnView,
     table: &TableSchema,
     selection: Option<&Expr>,
+    memory: &mut mem_budget::ScopedCharge,
 ) -> Result<Option<Vec<crate::storage::DmlRowRef>>, QueryError> {
     candidate_row_refs_with_wait(
         db,
         txn,
         table,
         selection,
+        memory,
         crate::parser::LockWaitMode::Default,
     )
 }
@@ -445,6 +508,7 @@ pub(super) fn candidate_row_refs_with_wait(
     txn: TxnView,
     table: &TableSchema,
     selection: Option<&Expr>,
+    memory: &mut mem_budget::ScopedCharge,
     wait: crate::parser::LockWaitMode,
 ) -> Result<Option<Vec<crate::storage::DmlRowRef>>, QueryError> {
     if let Some(candidates) = selection
@@ -452,6 +516,11 @@ pub(super) fn candidate_row_refs_with_wait(
         .transpose()?
         .flatten()
     {
+        memory.add_non_spillable(
+            candidates
+                .capacity()
+                .saturating_mul(std::mem::size_of::<crate::storage::DmlRowRef>()),
+        )?;
         let allowed = super::partition_router::current_pruned_partitions();
         return Ok(Some(
             candidates
@@ -466,16 +535,9 @@ pub(super) fn candidate_row_refs_with_wait(
     }
     let _partition_scope = super::partition_router::push_filter_partition_scope(table, selection);
     if !table.is_partitioned() {
-        return candidate_row_ids_with_wait(db, txn, table, selection, wait).map(|candidates| {
-            candidates.map(|rows| {
-                rows.into_iter()
-                    .map(|row_id| crate::storage::DmlRowRef {
-                        storage_id: table.id,
-                        row_id,
-                    })
-                    .collect()
-            })
-        });
+        return candidate_row_ids_with_wait(db, txn, table, selection, wait)?
+            .map(|ids| ids.into_refs(table.id, memory))
+            .transpose();
     }
 
     if wait == crate::parser::LockWaitMode::Default
@@ -498,7 +560,10 @@ pub(super) fn candidate_row_refs_with_wait(
                 allowed.as_deref(),
             )?;
             crate::engine::api::add_statement_dml_candidate_rows(rows.len() as u64);
-            return Ok(Some(rows.into_iter().map(|row| row.row_ref).collect()));
+            let mut refs = Vec::new();
+            reserve_write_candidates(&mut refs, rows.len(), memory)?;
+            refs.extend(rows.into_iter().map(|row| row.row_ref));
+            return Ok(Some(refs));
         }
     }
 
@@ -508,8 +573,10 @@ pub(super) fn candidate_row_refs_with_wait(
         let Some(rows) = candidate_row_ids_with_wait(db, txn, table, selection, wait)? else {
             return Ok(None);
         };
+        reserve_write_candidates(&mut out, rows.len(), memory)?;
         out.extend(
-            rows.into_iter()
+            rows.rows
+                .into_iter()
                 .map(|row_id| crate::storage::DmlRowRef { storage_id, row_id }),
         );
     }
@@ -632,7 +699,7 @@ fn best_index_access_in<'a>(
     collect_index_constraints(table, expr, &mut eq_values, &mut ranges);
     let mut best = None;
     let mut best_score = 0usize;
-    for index in indexes {
+    for index in indexes.filter(|index| index.supports_scalar_access()) {
         let mut parts = Vec::new();
         for (pos, column) in index.columns.iter().enumerate() {
             let Some(value) = eq_values.get(&normalize_expr_column(column)) else {

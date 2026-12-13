@@ -316,6 +316,7 @@ pub(crate) fn statement_effects(statement: &Statement) -> StatementEffects {
         | S::ShowOpenTables { .. }
         | S::ShowProcesslist { .. }
         | S::ShowGrants
+        | S::ShowWbAuth(_)
         | S::ShowGrantsFor { .. }
         | S::ShowCreateUser { .. }
         | S::Kill { .. }
@@ -385,6 +386,10 @@ impl AstVisitor for QueryLocks {
         }
     }
 }
+pub(crate) fn select_has_locking_read(select: &Select) -> bool {
+    select_locks(select).any
+}
+
 fn select_locks(select: &Select) -> QueryLocks {
     let mut locks = QueryLocks::default();
     visit::visit_select(&mut locks, select);

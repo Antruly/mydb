@@ -1158,6 +1158,7 @@ impl Database {
                     .record_rollback_inserted_rows(inserted.len() as u64);
                 return Err(err);
             }
+            let mut fulltext = FulltextWriteBatch::default();
             if has_any_indexes {
                 if let Some(keys) = scalar_keys {
                     let ScalarInsertKeys {
@@ -1189,6 +1190,7 @@ impl Database {
                         &table,
                         &prepared_rows,
                         &inserted,
+                        &mut fulltext,
                     )?;
                 }
             }
@@ -1198,6 +1200,7 @@ impl Database {
                 table.id,
                 &prepared_rows,
                 &inserted,
+                fulltext,
             )?;
             let row_ids = inserted;
             // Foreign-key child-side existence check runs *after* the batch
@@ -1458,6 +1461,7 @@ impl Database {
                         .record_rollback_inserted_rows(inserted.len() as u64);
                     return Err(err);
                 }
+                let mut fulltext = FulltextWriteBatch::default();
                 // Per-partition index entries.
                 let mut index_entries = table
                     .indexes
@@ -1469,7 +1473,9 @@ impl Database {
                         let entries = index_entries
                             .get_mut(&index.name)
                             .expect("index entry batch should exist");
-                        for key in table.index_keys(index, values)? {
+                        let keys = table.index_keys(index, values)?;
+                        fulltext.observe(index, &keys, 1)?;
+                        for key in keys {
                             entries.push((key, *row_id));
                         }
                     }
@@ -1491,10 +1497,16 @@ impl Database {
                         storage_id,
                         &group_values,
                         &inserted,
+                        fulltext,
                     )?;
                 } else {
-                    self.maintain_fulltext_statistics(txn.txn_id, table, storage_id,
-                        group_values.iter().map(|row| (None, Some(row.as_slice()))))?;
+                    self.maintain_fulltext_batch(
+                        fulltext,
+                        txn.txn_id,
+                        table,
+                        storage_id,
+                        group_values.iter().map(|row| (None, Some(row.as_slice()))),
+                    )?;
                 }
                 for (orig, rid) in group_orig.iter().zip(inserted.iter()) {
                     row_ids[*orig] = *rid;
@@ -1737,11 +1749,13 @@ impl Database {
                     .record_rollback_inserted_rows(inserted.len() as u64);
                 return Err(err);
             }
+            let mut fulltext = FulltextWriteBatch::default();
             self.insert_index_batches_deferred_for_rows(
                 txn.txn_id,
                 &table,
                 &prepared_rows,
                 &inserted,
+                &mut fulltext,
             )?;
             if mode == BulkInsertMode::User {
                 self.maintain_row_insert_batch(
@@ -1750,10 +1764,16 @@ impl Database {
                     table.id,
                     &prepared_rows,
                     &inserted,
+                    fulltext,
                 )?;
             } else {
-                self.maintain_fulltext_statistics(txn.txn_id, &table, table.id,
-                    prepared_rows.iter().map(|row| (None, Some(row.as_slice()))))?;
+                self.maintain_fulltext_batch(
+                    fulltext,
+                    txn.txn_id,
+                    &table,
+                    table.id,
+                    prepared_rows.iter().map(|row| (None, Some(row.as_slice()))),
+                )?;
             }
             row_ids.extend(inserted);
             // Foreign-key child-side existence check runs *after* the batch
@@ -2540,11 +2560,13 @@ impl Database {
             )?;
             // Ownership transferred to the heap rows — staging cleared.
             staged_new_chains.clear();
+            let mut fulltext = FulltextWriteBatch::default();
             self.update_changed_index_batches_deferred(
                 txn.txn_id,
                 &table,
                 &updates,
                 effective_changed_columns,
+                &mut fulltext,
             )?;
             // ANN structures are derived, non-MVCC state. Publish replacements
             // only after commit so rollback/savepoint/XA rollback cannot leave
@@ -2552,8 +2574,18 @@ impl Database {
             // therefore its final undo head is a valid reachability marker for
             // every row changed by this batch.
             if let Some(vector_undo_id) = self.row_derivatives_undo_head(txn.txn_id, &table)? {
-                self.maintain_fulltext_statistics(txn.txn_id, &table, table.id,
-                    updates.iter().map(|update| (Some(update.old_values.as_slice()), Some(update.new_values.as_slice()))))?;
+                self.maintain_fulltext_batch(
+                    fulltext,
+                    txn.txn_id,
+                    &table,
+                    table.id,
+                    updates.iter().map(|update| {
+                        (
+                            Some(update.old_values.as_slice()),
+                            Some(update.new_values.as_slice()),
+                        )
+                    }),
+                )?;
                 for update in &updates {
                     self.defer_vector_update(txn.txn_id, vector_undo_id, &table,
                         update.row_id, table.id, Some(&update.old_values), &update.new_values)?;
@@ -2804,8 +2836,10 @@ impl Database {
             .map(|delete| delete.row_id)
             .collect::<Vec<_>>();
         self.note_zone_map_deletes(txn.txn_id, table.id, &deleted_row_ids)?;
-        self.delete_index_batches_deferred(txn.txn_id, &table, &deletes)?;
-        self.maintain_fulltext_statistics(
+        let mut fulltext = FulltextWriteBatch::default();
+        self.delete_index_batches_deferred(txn.txn_id, &table, &deletes, &mut fulltext)?;
+        self.maintain_fulltext_batch(
+            fulltext,
             txn.txn_id,
             &table,
             table.id,
@@ -4800,6 +4834,7 @@ impl Database {
             self.rollback_inserted_rows(txn.txn_id, storage_id, &inserted)?;
             return Err(err);
         }
+        let mut fulltext = FulltextWriteBatch::default();
         let mut index_entries = table
             .indexes
             .iter()
@@ -4809,7 +4844,9 @@ impl Database {
             let entries = index_entries
                 .get_mut(&index.name)
                 .expect("index entry batch should exist");
-            for key in table.index_keys(index, &values)? {
+            let keys = table.index_keys(index, &values)?;
+            fulltext.observe(index, &keys, 1)?;
+            for key in keys {
                 entries.push((key, row_id));
             }
         }
@@ -4820,6 +4857,7 @@ impl Database {
             storage_id,
             std::slice::from_ref(&values),
             &inserted,
+            fulltext,
         )?;
         crate::binlog::record_write_rows(txn.txn_id, table, vec![values])?;
         Ok(row_id)

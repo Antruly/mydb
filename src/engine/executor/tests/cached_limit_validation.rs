@@ -6,6 +6,7 @@ fn result(response: QueryResponse) -> crate::engine::api::ResultSet {
     match response.materialize().unwrap() {
         QueryResponse::ResultSet(r) => r,
         QueryResponse::SharedResultSet(r) => crate::engine::api::ResultSet {
+            memory: Default::default(),
             columns: r.columns.to_vec(),
             rows: r.rows,
         },

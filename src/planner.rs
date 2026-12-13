@@ -372,6 +372,7 @@ pub enum PhysicalPlan {
     },
     /// Read an explicitly named graph in the enclosing SQL transaction view.
     GraphTableScan {
+        row_goal: Option<GraphRowGoal>,
         source: Arc<crate::parser::GraphTableSource>,
         descriptor: Arc<TableSchema>,
         relation: String,
@@ -596,9 +597,7 @@ pub enum PhysicalPlan {
     FulltextScan {
         table: PlanTable,
         index: IndexSchema,
-        /// Search mode (natural language vs boolean). Both modes are fully
-        /// executed by `open_fulltext_scan`; `WITH QUERY EXPANSION` is
-        /// rejected at parse time.
+        /// Search mode, including two-pass relevance feedback.
         mode: crate::parser::FtMode,
         /// Raw AGAINST query text, tokenised at execution time.
         query: String,
@@ -1451,6 +1450,8 @@ pub struct PhysicalWindowSpec {
     pub frame: Option<crate::parser::WindowFrame>,
     pub output_alias: String,
     pub output_type: crate::types::ColumnType,
+    /// Preserve the inferred domain across materialization and empty inputs.
+    pub output_source: Arc<crate::types::ColumnSource>,
     /// Top-N pushdown: when `Some(k)`, the enclosing query filters this
     /// window's output column with `alias <= k` (or `< k+1`) and the window
     /// is `RANK`/`DENSE_RANK`/`ROW_NUMBER`, so the operator may keep only the
@@ -1616,7 +1617,7 @@ impl PlanTable {
 
 fn plan_table_for_ref_if_resolved(db: &Database, table_ref: &TableRef) -> Option<PlanTable> {
     if table_ref.graph_table.is_some() {
-        return graph_plan_table(table_ref).ok();
+        return graph_plan_table(db, table_ref).ok();
     }
     if let Some(PhysicalPlan::CteScan { columns, .. }) = try_plan_cte_scan(table_ref) {
         let schema = TableSchema::synthetic_for_planning(&table_ref.name, &columns);
@@ -2397,12 +2398,13 @@ fn visit_fulltext_matches(expr: &Expr, mut inspect: impl FnMut(&Expr)) {
         fn walk_expr_children(&self, expr: &Expr) -> bool {
             !matches!(
                 expr,
-                Expr::Subquery(_)
-                    | Expr::Exists { .. }
-                    | Expr::InSubquery { .. }
-                    | Expr::QuantifiedComparison { .. }
-                    | Expr::Grouping(_)
+                Expr::Subquery(_) | Expr::Exists { .. } | Expr::Grouping(_)
             )
+        }
+        fn walk_select_children(&self, _: &Select) -> bool {
+            // IN and quantified comparisons have an outer operand, but
+            // their subqueries own a separate set of score providers.
+            false
         }
     }
     visit_expr(&mut Matches(&mut inspect), expr);
@@ -2414,7 +2416,7 @@ fn collect_match_fingerprints_in_expr(expr: &Expr, out: &mut std::collections::H
     });
 }
 
-fn collect_fulltext_matches_in_expr(
+pub(crate) fn collect_fulltext_matches_in_expr(
     expr: &Expr,
     seen: &mut std::collections::HashSet<u64>,
     out: &mut Vec<Expr>,
@@ -3863,6 +3865,24 @@ fn bind_rollup_expr(
             expr: Box::new(expr),
         });
     }
+    // Preserve the pre-aggregate MATCH expression and its fingerprint.
+    // Binding individual field arguments to GroupKeyRef would destroy
+    // the index column list. For a group containing every indexed column
+    // the representative relevance is the greatest member score.
+    if let Expr::Function { name, args, .. } = &expr {
+        if name == crate::parser::FT_MATCH_FUNCTION
+            && args.len() >= 3
+            && args[2..]
+                .iter()
+                .all(|arg| group_by.iter().any(|key| expr_semantically_eq(key, arg)))
+        {
+            return Ok(Expr::Function {
+                name: "MAX".into(),
+                args: vec![expr],
+                distinct: false,
+            });
+        }
+    }
     // Issue #65: a bare identifier that resolves to a select-list alias which
     // is not itself a GROUP BY key must be replaced by the aliased expression,
     // so HAVING / ORDER BY can reference it (e.g. `HAVING tot > 15` /
@@ -4675,6 +4695,19 @@ struct CoalescedRewrite {
     qualified: HashMap<(String, String), Expr>,
 }
 
+pub(crate) fn select_has_join_using_natural(select: &Select) -> bool {
+    select
+        .joins
+        .iter()
+        .any(|join| join.natural || !join.using_columns.is_empty())
+        || select
+            .derived
+            .iter()
+            .chain(select.joins.iter().filter_map(|join| join.derived.as_ref()))
+            .filter_map(SubQuery::as_select)
+            .any(select_has_join_using_natural)
+}
+
 /// Resolve MySQL `JOIN ... USING (...)` and `NATURAL ... JOIN` once table
 /// schemas are known. The parser cannot do this because `NATURAL` needs
 /// the left/right column sets, and `USING` changes both the join predicate
@@ -4691,10 +4724,31 @@ pub fn resolve_join_using_natural(db: &Database, select: &mut Select) -> Result<
             resolve_join_using_natural(db, derived)?;
         }
     }
-    if !select
-        .joins
-        .iter()
-        .any(|join| join.natural || !join.using_columns.is_empty())
+    // An unaliased join group publishes its merged columns in this query
+    // block too. Leaving the enclosing wildcard unbound makes a view/derived
+    // scope concatenate the leaf schemas and report duplicate output names.
+    let nested_coalescing_join = select
+        .from
+        .first()
+        .map(|table| (table, select.derived.as_ref()))
+        .into_iter()
+        .chain(
+            select
+                .joins
+                .iter()
+                .map(|join| (&join.table, join.derived.as_ref())),
+        )
+        .any(|(table, derived)| {
+            table.name == "$nested_join_preserve"
+                && derived
+                    .and_then(SubQuery::as_select)
+                    .is_some_and(select_has_join_using_natural)
+        });
+    if !nested_coalescing_join
+        && !select
+            .joins
+            .iter()
+            .any(|join| join.natural || !join.using_columns.is_empty())
     {
         return Ok(());
     }
@@ -4713,11 +4767,12 @@ pub fn resolve_join_using_natural(db: &Database, select: &mut Select) -> Result<
         outer: None,
     };
     let mut output = join_source_output_columns(db, base, select.derived.as_ref(), None)?;
-    let mut has_coalescing_join = false;
+    let mut has_coalescing_join = output.iter().any(|column| column.coalesced);
 
     for join in &mut select.joins {
         let outer = join.lateral.then_some(&preceding_scope);
         let right = join_source_output_columns(db, &join.table, join.derived.as_ref(), outer)?;
+        has_coalescing_join |= right.iter().any(|column| column.coalesced);
         let right_scope = scope_table_for_ref(db, &join.table, join.derived.as_ref(), outer, true)?;
         preceding_scope.tables.push(right_scope);
         let using_columns = if join.natural {
@@ -4726,9 +4781,9 @@ pub fn resolve_join_using_natural(db: &Database, select: &mut Select) -> Result<
             ordered_using_columns(&output, &join.using_columns)
         };
 
-        let left_rewrite = coalesced_rewrite_map(&output);
+        let input_rewrite = coalesced_rewrite_map(output.iter().chain(&right));
         if let Some(condition) = join.condition.as_mut() {
-            rewrite_coalesced_identifiers(db, condition, &left_rewrite);
+            rewrite_coalesced_identifiers(db, condition, &input_rewrite);
         }
 
         if using_columns.is_empty() {
@@ -4756,7 +4811,7 @@ pub fn resolve_join_using_natural(db: &Database, select: &mut Select) -> Result<
         };
     }
 
-    let rewrite = coalesced_rewrite_map(&output);
+    let rewrite = coalesced_rewrite_map(output.iter());
     rewrite_select_level_coalesced_identifiers(
         db,
         select,
@@ -5008,13 +5063,15 @@ fn merged_qualifiers(columns: &[&JoinOutputColumn]) -> Vec<String> {
     out
 }
 
-fn coalesced_rewrite_map(columns: &[JoinOutputColumn]) -> CoalescedRewrite {
+fn coalesced_rewrite_map<'a>(
+    columns: impl Iterator<Item = &'a JoinOutputColumn> + Clone,
+) -> CoalescedRewrite {
     let mut counts: HashMap<String, usize> = HashMap::new();
-    for col in columns {
+    for col in columns.clone() {
         *counts.entry(col.name.to_ascii_lowercase()).or_default() += 1;
     }
     let mut rewrite = CoalescedRewrite::default();
-    for col in columns.iter().filter(|col| col.coalesced) {
+    for col in columns.filter(|col| col.coalesced) {
         let column_key = col.name.to_ascii_lowercase();
         if counts.get(&column_key).copied() == Some(1) {
             rewrite.unqualified.insert(column_key, col.expr.clone());
@@ -6513,6 +6570,16 @@ define_plan_metadata! {
 }
 
 fn build_physical_plan(db: &Database, select: &Select) -> Result<PhysicalPlan, QueryError> {
+    // Derived tables and scan subqueries can re-enter physical planning
+    // below a CTE or EXPLAIN. Check before allocating the plan builder's
+    // frame, and keep the planning scopes on this thread.
+    crate::util::stack::with_stack(
+        crate::engine::executor::mem_budget::ControlledMemoryCategory::Executor,
+        || build_physical_plan_checked(db, select),
+    )?
+}
+
+fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<PhysicalPlan, QueryError> {
     let _rowid_scope = crate::storage::rowid::PlanningScope::enter(select);
     let cbo_ctx = crate::engine::cbo::CboContext::from_db(db);
     if select.table.is_none()
@@ -6627,7 +6694,8 @@ fn build_physical_plan(db: &Database, select: &Select) -> Result<PhysicalPlan, Q
     }
     if select.joins.is_empty() {
         if base.graph_table.is_some() {
-            let scan = plan_graph_table(db, base, select.selection.clone())?;
+            let mut scan = plan_graph_table(db, base, select.selection.clone())?;
+            push_graph_row_goal(db, select, &mut scan);
             return finish_plan(db, &cbo_ctx, select, scan);
         }
         if let Some(spec) = base.generate_series.as_deref() {
@@ -10720,7 +10788,7 @@ fn validate_table_index_hints(table: &TableRef, schema: &TableSchema) -> Result<
 
 fn plan_table(db: &Database, table: &TableRef) -> Result<PlanTable, QueryError> {
     if table.graph_table.is_some() {
-        return graph_plan_table(table);
+        return graph_plan_table(db, table);
     }
     if table.sample.is_some()
         && (table.generate_series.is_some()
@@ -11369,7 +11437,8 @@ pub(crate) fn fulltext_match_parts(
         Expr::BoundValue(Value::Bytes(bytes)) => {
             (String::from_utf8_lossy(bytes).into_owned(), None)
         }
-        Expr::BoundValue(value @ Value::SmallString(_)) => (value.to_display_string(), None),
+        Expr::BoundValue(Value::Null) => (String::new(), None),
+        Expr::BoundValue(value) => (value.to_display_string(), None),
         Expr::Placeholder(idx) => (String::new(), Some(*idx)),
         _ => return None,
     };
@@ -11412,6 +11481,37 @@ fn strip_bare_fulltext_predicate(filter: Option<Expr>, match_fingerprint: u64) -
     combine_conjuncts(kept)
 }
 
+/// Locking and DML expressions consume truth alone only for bare MATCH
+/// conjuncts. A repeated occurrence in SET, ORDER BY or a scalar comparison
+/// must still get the numeric score.
+pub(crate) fn locking_fulltext_needs_score(stmt: &Select, fingerprint: u64) -> bool {
+    let used = |expr: &Expr| {
+        let mut found = false;
+        visit_fulltext_matches(expr, |item| {
+            found |= crate::engine::expr_program::expr_fingerprint(item) == fingerprint;
+        });
+        found
+    };
+    if stmt
+        .projection
+        .iter()
+        .any(|item| matches!(item, SelectItem::Expr { expr, .. } if used(expr)))
+        || stmt.order_by.iter().any(|item| used(&item.expr))
+        || stmt.having.as_ref().is_some_and(used)
+        || stmt.group_by.iter().any(used)
+    {
+        return true;
+    }
+    let Some(filter) = &stmt.selection else {
+        return true;
+    };
+    let mut conjuncts = Vec::new();
+    split_conjuncts(filter, &mut conjuncts);
+    conjuncts
+        .iter()
+        .any(|c| !is_bare_fulltext_match(c) && used(c))
+}
+
 fn is_positive_fulltext_conjunct(filter: &Expr, match_fingerprint: u64) -> bool {
     let mut conjuncts = Vec::new();
     split_conjuncts(filter, &mut conjuncts);
@@ -11427,6 +11527,39 @@ fn is_positive_fulltext_conjunct(filter: &Expr, match_fingerprint: u64) -> bool 
 pub(crate) fn find_matching_fulltext_index<'a>(
     table: &'a TableSchema,
     match_columns: &[String],
+) -> Option<&'a IndexSchema> {
+    matching_fulltext_where(table, match_columns, |_| true)
+}
+
+pub(crate) fn locking_fulltext_index<'a>(
+    table: &'a TableSchema,
+    columns: &[String],
+    mode: crate::parser::FtMode,
+    select: &Select,
+) -> Option<&'a IndexSchema> {
+    if mode != crate::parser::FtMode::Boolean {
+        return find_matching_fulltext_index(table, columns);
+    }
+    let source = select.from.first();
+    let hints = ScanHints {
+        index_hints: source
+            .map(|source| source.index_hints.as_slice())
+            .unwrap_or_default(),
+        query_hints: &select.query_hints,
+        table_name: source
+            .and_then(|source| source.alias.as_deref())
+            .unwrap_or(&table.name),
+        ..ScanHints::none()
+    };
+    matching_fulltext_where(table, columns, |index| {
+        mode != crate::parser::FtMode::Boolean || special_index_allowed(index, table, &hints)
+    })
+}
+
+fn matching_fulltext_where<'a>(
+    table: &'a TableSchema,
+    match_columns: &[String],
+    allowed: impl Fn(&IndexSchema) -> bool,
 ) -> Option<&'a IndexSchema> {
     let mut want: Vec<String> = match_columns
         .iter()
@@ -11451,10 +11584,16 @@ pub(crate) fn find_matching_fulltext_index<'a>(
     let canonical = table
         .iter_public_indexes()
         .find(|index| matches_columns(index) && table.index_hint_name_available(&index.name))?;
-    table
-        .iter_queryable_indexes()
-        .find(|index| matches_columns(index) && index.fulltext == canonical.fulltext)
-        .or(Some(canonical))
+    let compatible = |index: &&IndexSchema| {
+        matches_columns(index) && index.fulltext == canonical.fulltext && allowed(index)
+    };
+    table.iter_queryable_indexes().find(compatible).or_else(|| {
+        // An uncovered partial key can still supply its tokenizer to
+        // the visible-text path, subject to the same explicit exclusions.
+        table
+            .iter_public_indexes()
+            .find(|index| table.index_hint_name_available(&index.name) && compatible(index))
+    })
 }
 
 fn cost_fulltext_base_access(
@@ -11868,7 +12007,7 @@ fn vector_indexes_for_column<'a>(
 /// aliased expression (so `ORDER BY d` resolves to its `DISTANCE(...) AS d`
 /// definition); otherwise return `expr` itself. Only single-name identifiers
 /// are resolved — a qualified `t.d` is left as-is.
-fn resolve_order_alias<'a>(expr: &'a Expr, projection: &'a [SelectItem]) -> &'a Expr {
+pub(crate) fn resolve_order_alias<'a>(expr: &'a Expr, projection: &'a [SelectItem]) -> &'a Expr {
     let Expr::Identifier(name) = expr else {
         return expr;
     };
@@ -11893,7 +12032,9 @@ fn resolve_order_alias<'a>(expr: &'a Expr, projection: &'a [SelectItem]) -> &'a 
 ///   * `DISTANCE(a, b, 'METRIC')` — metric from a constant string 3rd arg.
 /// One operand must be a plain column and the other free of column refs (a
 /// constant query vector). Returns `None` for any other shape.
-fn match_distance_call(expr: &Expr) -> Option<(&str, &Expr, crate::engine::vector::Metric)> {
+pub(crate) fn match_distance_call(
+    expr: &Expr,
+) -> Option<(&str, &Expr, crate::engine::vector::Metric)> {
     use crate::engine::vector::Metric;
     // pgvector's `<#>` parser rewrite is `(0 - DOT_PRODUCT(col, query))`.
     // Accept that shape, the equivalent unary-minus form, and the explicit
@@ -11971,7 +12112,9 @@ fn match_distance_call(expr: &Expr) -> Option<(&str, &Expr, crate::engine::vecto
 /// Recognise the similarity form accepted for descending DOT KNN:
 /// `DOT_PRODUCT(col, const) DESC` / `INNER_PRODUCT(col, const) DESC`.
 /// A descending similarity is equivalent to ascending negative inner product.
-fn match_dot_similarity_call(expr: &Expr) -> Option<(&str, &Expr, crate::engine::vector::Metric)> {
+pub(crate) fn match_dot_similarity_call(
+    expr: &Expr,
+) -> Option<(&str, &Expr, crate::engine::vector::Metric)> {
     let Expr::Function {
         name,
         args,
@@ -12023,7 +12166,16 @@ fn query_vector_binding(
     table: &PlanTable,
     expr: &Expr,
 ) -> Option<(crate::vector::VectorValue, Option<Expr>)> {
-    let has_placeholder = expr_has_placeholder(expr) || !expr_is_deterministic(expr);
+    // Parameter and session reads are rebound by the executor. Do not
+    // evaluate an effectful or row-volatile probe, even to estimate a plan.
+    let deterministic = expr_is_deterministic(expr);
+    if !deterministic && !expr_has_only_stable_variable_reads(expr) {
+        return None;
+    }
+    let has_placeholder = expr_has_placeholder(expr) || !deterministic;
+    if !deterministic {
+        return Some((Default::default(), Some(expr.clone())));
+    }
     let baked = crate::engine::expr::eval_expr_legacy(expr, &table.schema, &[])
         .ok()
         .and_then(|value| value_to_vector_bytes(&value))
@@ -12039,6 +12191,37 @@ fn query_vector_binding(
             None
         },
     ))
+}
+
+/// nlist=0 is the catalog spelling of automatic sizing. Never open a
+/// persistent object while costing a query. Already loaded lists can have
+/// fewer centers than requested when the sample had few distinct values.
+fn estimate_ivf_lists(
+    db: &Database,
+    table: &PlanTable,
+    index: &IndexSchema,
+    population: f64,
+) -> f64 {
+    if index.vector_algo() != crate::storage::schema::VectorAlgo::Ivf {
+        return 1.0;
+    }
+    if let Some(actual) = db.loaded_ivf_list_count(&table.schema, index) {
+        return actual.max(1.0);
+    }
+    let rows = population.max(1.0)
+        / (if table.schema.is_partitioned() {
+            table.schema.storage_ids().len().max(1)
+        } else {
+            1
+        }) as f64;
+    index
+        .vector_meta()
+        .nlist
+        .filter(|n| *n != 0)
+        .map(f64::from)
+        .unwrap_or_else(|| rows.sqrt().floor())
+        .min(rows)
+        .max(1.0)
 }
 
 /// Recognise an `ORDER BY DISTANCE(col, const[, metric]) [ASC] LIMIT k` KNN
@@ -12350,12 +12533,7 @@ fn try_knn_vector_scan(
             ef * fanout * lane_cost
         }
         crate::storage::schema::VectorAlgo::Ivf => {
-            let nlist = index
-                .vector_meta()
-                .nlist
-                .map(f64::from)
-                .unwrap_or_else(|| total_rows.max(1.0).sqrt())
-                .max(1.0);
+            let nlist = estimate_ivf_lists(db, table, index, total_rows);
             let nprobe = crate::engine::vector::session::effective_nprobe(
                 &hnsw_cfg,
                 ivf_hint,
@@ -12363,7 +12541,9 @@ fn try_knn_vector_scan(
             ) as f64;
             let centroid_cost = nlist * lane_cost;
             let list_scan_cost = total_rows * (nprobe / nlist).min(1.0) * (dim / 16.0).max(1.0);
-            let rerank_cost = (k.saturating_mul(4).max(k) as f64) * 4.0;
+            let mult =
+                crate::engine::vector::session::effective_rerank_mult(&hnsw_cfg, index) as usize;
+            let rerank_cost = (k.saturating_mul(mult).max(k) as f64).min(total_rows.max(1.0)) * 4.0;
             centroid_cost + list_scan_cost + rerank_cost
         }
     };
@@ -12572,12 +12752,7 @@ fn try_knn_vector_scan(
                         None,
                         index.vector_meta().default_nprobe.map(u64::from),
                     ) as f64;
-                    let nlist = index
-                        .vector_meta()
-                        .nlist
-                        .map(f64::from)
-                        .unwrap_or_else(|| total_rows.max(1.0).sqrt())
-                        .max(1.0);
+                    let nlist = estimate_ivf_lists(db, table, index, total_rows);
                     let pool = (k as f64 * rerank).max(32.0).max(k as f64);
                     let nprobe = (nprobe * growth(pool, hnsw_cfg.ivf_iterative_scan)).min(nlist);
                     total_rows * (nprobe / nlist).min(1.0) * (dim / 8.0).max(1.0)
@@ -12626,12 +12801,7 @@ fn try_knn_vector_scan(
         // planning.
         let display_rows = match index.vector_algo() {
             crate::storage::schema::VectorAlgo::Ivf => {
-                let nlist = index
-                    .vector_meta()
-                    .nlist
-                    .map(|v| v as f64)
-                    .unwrap_or_else(|| total_rows.max(1.0).sqrt())
-                    .max(1.0);
+                let nlist = estimate_ivf_lists(db, table, index, total_rows);
                 let nprobe = (ef_search as f64).min(nlist);
                 ((nprobe / nlist) * total_rows).clamp(estimated_rows, total_rows.max(1.0))
             }
@@ -12764,18 +12934,20 @@ fn vector_brute_scan_enabled() -> bool {
     resolve()
 }
 
-fn graph_plan_table(table: &TableRef) -> Result<PlanTable, QueryError> {
+fn graph_plan_table(db: &Database, table: &TableRef) -> Result<PlanTable, QueryError> {
     let columns = crate::engine::executor::graph::table_columns(table)?;
     let mut schema = TableSchema::synthetic_for_planning(&table.name, &columns);
-    schema.stats.row_count = graph_table_estimates(table).0 as u64;
+    let source = table.graph_table.as_ref().expect("graph table reference");
+    let descriptor = crate::engine::executor::graph::table_descriptor(db, source)?;
+    schema.stats.row_count = graph_table_estimates(db, &descriptor, table).0 as u64;
     schema.stats.analyzed_at_unix_ms = Some(0);
     Ok(PlanTable::new(0, Arc::new(schema), table.alias.clone()))
 }
 
-fn graph_table_estimates(table: &TableRef) -> (f64, f64) {
+fn graph_table_estimates(db: &Database, descriptor: &TableSchema, table: &TableRef) -> (f64, f64) {
     use crate::graph::{Clause, Direction, Expression};
-    // Open property graphs do not yet publish degree histograms. Scale the
-    // fallback by the visible traversal shape without reading graph data at plan time.
+    let statistics = crate::engine::executor::graph::graph_statistics(db, descriptor);
+    // Planning must never scan a graph, including on a cache miss.
     const FALLBACK_NODE_SCAN: f64 = 100.0;
     const FALLBACK_DEGREE: f64 = 2.0;
     const ESTIMATE_CAP: f64 = 1_000_000.0;
@@ -12785,6 +12957,21 @@ fn graph_table_estimates(table: &TableRef) -> (f64, f64) {
     let mut bound = std::collections::HashSet::new();
     for clause in &source.program.clauses {
         match clause {
+            Clause::ForTable(_, slot) => {
+                let count = match source.program.atoms.get(*slot) {
+                    Some(Expr::Subquery(query)) => {
+                        limit_usize(query.limit.as_ref()).map(|v| v as f64)
+                    }
+                    _ => None,
+                };
+                rows = (rows * count.unwrap_or(FALLBACK_NODE_SCAN)).min(ESTIMATE_CAP);
+                work += rows;
+            }
+            Clause::ForJson(..) => {
+                // The array is an execution-time input, not a cached literal list.
+                rows = (rows * FALLBACK_NODE_SCAN).min(ESTIMATE_CAP);
+                work += rows;
+            }
             Clause::For(_, values) => {
                 rows = (rows * values.len() as f64).min(ESTIMATE_CAP);
                 work += rows;
@@ -12794,24 +12981,36 @@ fn graph_table_estimates(table: &TableRef) -> (f64, f64) {
             } => {
                 let input = rows;
                 for pattern in patterns {
-                    let anchored = !pattern.start.properties.is_empty()
-                        || pattern
-                            .start
-                            .variable
-                            .as_ref()
-                            .is_some_and(|name| bound.contains(name));
+                    let anchored = pattern
+                        .start
+                        .variable
+                        .as_ref()
+                        .is_some_and(|name| bound.contains(name));
                     if !anchored {
-                        rows = (rows * FALLBACK_NODE_SCAN).min(ESTIMATE_CAP);
+                        let nodes = statistics
+                            .as_ref()
+                            .map(|stats| stats.cardinality(&pattern.start, &source.program.atoms))
+                            .unwrap_or(if pattern.start.properties.is_empty() {
+                                FALLBACK_NODE_SCAN
+                            } else {
+                                1.
+                            });
+                        rows = (rows * nodes).min(ESTIMATE_CAP);
                     }
                     work += rows;
                     bound.extend(pattern.start.variable.iter());
+                    let mut previous = &pattern.start;
                     for step in &pattern.steps {
-                        let degree = match step.direction {
-                            Direction::Either => 2.0 * FALLBACK_DEGREE,
-                            Direction::Out | Direction::In | Direction::Undirected => {
-                                FALLBACK_DEGREE
-                            }
-                        };
+                        let degree = statistics
+                            .as_ref()
+                            .map(|stats| stats.fanout(previous, step))
+                            .unwrap_or(match step.direction {
+                                Direction::Either => 2.0 * FALLBACK_DEGREE,
+                                Direction::Out | Direction::In | Direction::Undirected => {
+                                    FALLBACK_DEGREE
+                                }
+                            });
+                        previous = &step.node;
                         let expansion = (step.lower..=step.upper)
                             .map(|hops| degree.powi(i32::from(hops)))
                             .sum::<f64>();
@@ -12832,7 +13031,14 @@ fn graph_table_estimates(table: &TableRef) -> (f64, f64) {
         .result
         .as_ref()
         .and_then(|projection| projection.limit.as_ref());
-    let limit = match limit {
+    let per_input = matches!(limit, Some(Expression::PerInputLimit(_)));
+    let limit = match limit.map(|v| {
+        if let Expression::PerInputLimit(inner) = v {
+            inner.as_ref()
+        } else {
+            v
+        }
+    }) {
         Some(Expression::Atom(index)) => match source.program.atoms.get(*index) {
             Some(Expr::Literal(crate::parser::Literal::UInt(n))) => Some(*n as f64),
             Some(Expr::Literal(crate::parser::Literal::Int(n))) if *n >= 0 => Some(*n as f64),
@@ -12843,11 +13049,103 @@ fn graph_table_estimates(table: &TableRef) -> (f64, f64) {
         },
         _ => None,
     };
+    let limit = limit.map(|n| {
+        if per_input {
+            n * match source.program.clauses.first() {
+                Some(Clause::For(_, items)) => items.len() as f64,
+                _ => FALLBACK_NODE_SCAN,
+            }
+        } else {
+            n
+        }
+    });
+    // An ungrouped aggregate has one row even when the traversal is empty.
+    if source
+        .program
+        .result
+        .as_ref()
+        .is_some_and(|p| p.items.iter().all(|(expr, _)| expr.is_aggregate()))
+    {
+        rows = 1.0;
+    }
     // A grouped graph projection can still publish a COUNT of zero.
     (
         rows.max(1.0).min(limit.unwrap_or(ESTIMATE_CAP)),
         work.clamp(1.0, ESTIMATE_CAP),
     )
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GraphRowGoal {
+    limit: usize,
+    offset: usize,
+    binding: LimitBinding,
+}
+
+impl GraphRowGoal {
+    pub fn resolve(self) -> usize {
+        let (limit, offset) = self.binding.resolve_limit_offset(self.limit, self.offset);
+        limit.saturating_add(offset)
+    }
+}
+
+/// Leave SQL LIMIT in place. Only propagate a rebindable row goal past
+/// simple, total projections. Never bake execution parameters into a plan.
+fn push_graph_row_goal(db: &Database, select: &Select, scan: &mut PhysicalPlan) {
+    use crate::graph::Expression;
+    if select.selection.is_some()
+        || select.sql_calc_found_rows
+        || !select.grouping_sets.is_empty()
+        || !select.projection.iter().all(|item| {
+            matches!(
+                item,
+                SelectItem::Wildcard
+                    | SelectItem::QualifiedWildcard(_)
+                    | SelectItem::Expr {
+                        expr: Expr::Identifier(_) | Expr::CompoundIdentifier(_),
+                        ..
+                    }
+            )
+        })
+    {
+        return;
+    }
+    let Some(goal) = plain_limit_row_goal(db, select) else {
+        return;
+    };
+    let PhysicalPlan::GraphTableScan {
+        row_goal,
+        source,
+        estimated_rows,
+        ..
+    } = scan
+    else {
+        return;
+    };
+    let Some(result) = &source.program.result else {
+        return;
+    };
+    if result.limit.is_some()
+        || result.distinct
+        || !result.order.is_empty()
+        || !result.items.iter().all(|(expr, _)| {
+            matches!(
+                expr,
+                Expression::Property(..)
+                    | Expression::ElementId(_)
+                    | Expression::PathLength(_)
+                    | Expression::Cast(_, crate::graph::Cast::Int64)
+            )
+        })
+    {
+        return;
+    }
+    *row_goal = Some(GraphRowGoal {
+        limit: limit_usize(select.limit.as_ref()).expect("plain limit"),
+        offset: limit_usize(select.offset.as_ref()).unwrap_or(0),
+        binding: limit_binding_of(select),
+    });
+    *estimated_rows = estimated_rows.min(goal as f64);
 }
 
 fn plan_graph_table(
@@ -12858,8 +13156,28 @@ fn plan_graph_table(
     let source = table.graph_table.as_ref().expect("graph table reference");
     let descriptor = crate::engine::executor::graph::table_descriptor(db, source)?;
     let columns = crate::engine::executor::graph::table_columns(table)?;
-    let (estimated_rows, estimated_work) = graph_table_estimates(table);
+    if let Some(crate::graph::Clause::ForTable(_, slot)) = source.program.clauses.first() {
+        let Some(Expr::Subquery(query)) = source.program.atoms.get(*slot) else {
+            return Err(crate::mysql::errors::unsupported(
+                "invalid GRAPH_TABLE seed SELECT",
+            ));
+        };
+        crate::engine::executor::select::describe_select_columns(db, query)?;
+    }
+    let (mut estimated_rows, estimated_work) = graph_table_estimates(db, &descriptor, table);
+    if let Some((field, values)) = filter.as_ref().and_then(|expr| {
+        crate::engine::executor::graph::filter_key(&source.program, expr, &columns)
+    }) {
+        if let Some(crate::graph::Clause::Match { patterns, .. }) = source.program.clauses.first() {
+            if let Some(count) = crate::engine::executor::graph::graph_statistics(db, &descriptor)
+                .and_then(|stats| stats.key_rows(&patterns[0].start, field, values))
+            {
+                estimated_rows = estimated_rows.min(count);
+            }
+        }
+    }
     Ok(PhysicalPlan::GraphTableScan {
+        row_goal: None,
         source: Arc::new((**source).clone()),
         descriptor,
         relation: table.optimizer_hint_name().to_owned(),
@@ -13045,6 +13363,20 @@ fn sample_scan_plan(
 }
 
 fn choose_scan(
+    db: &Database,
+    table: &PlanTable,
+    filter: Option<Expr>,
+    hints: &ScanHints<'_>,
+) -> Result<PhysicalPlan, QueryError> {
+    // Scan selection can recurse through physical sources and subqueries
+    // while the parent plan is still live.
+    crate::util::stack::with_stack(
+        crate::engine::executor::mem_budget::ControlledMemoryCategory::Executor,
+        || choose_scan_checked(db, table, filter, hints),
+    )?
+}
+
+fn choose_scan_checked(
     db: &Database,
     table: &PlanTable,
     filter: Option<Expr>,
@@ -13778,12 +14110,15 @@ fn choose_scan(
                     "unsupported MATCH/AGAINST expression shape",
                 ));
             };
-            let Some(ft_index) = find_matching_fulltext_index(&table.schema, &match_columns)
-                .filter(|index| {
-                    mode != crate::parser::FtMode::Boolean
-                        || special_index_allowed(index, &table.schema, hints)
-                })
-            else {
+            if mode == crate::parser::FtMode::Boolean {
+                if let Some(value) = query_param.and_then(crate::engine::params::current_param) {
+                    crate::storage::fulltext::boolean::validate_syntax(&value.to_display_string())?;
+                }
+            }
+            let Some(ft_index) = matching_fulltext_where(&table.schema, &match_columns, |index| {
+                mode != crate::parser::FtMode::Boolean
+                    || special_index_allowed(index, &table.schema, hints)
+            }) else {
                 return Err(error(
                     crate::error::catalog::ER_FT_MATCHING_KEY_NOT_FOUND,
                     "Can't find FULLTEXT index matching the column list",
@@ -13815,13 +14150,24 @@ fn choose_scan(
             }
             let fulltext_access_rows =
                 estimate_fulltext_access_rows(&table.schema, &specs, total_rows);
+            let uncovered = specs.iter().any(|spec| {
+                spec.index.predicate.is_some()
+                    && (spec.mode == crate::parser::FtMode::QueryExpansion
+                        || !table.schema.iter_queryable_indexes().any(|i| {
+                            i.index_id == spec.index.index_id && i.name == spec.index.name
+                        }))
+            });
+            let partition_postings = table.schema.is_partitioned()
+                && specs[0].restrict_to_matches
+                && crate::storage::rowid::query_column_index(&table.schema).is_none()
+                && specs.iter().all(|spec| {
+                    spec.mode != crate::parser::FtMode::QueryExpansion
+                        && spec.index.predicate.is_none()
+                        && !spec.index.is_global()
+                });
             let heap_oracle = table.system_time.is_some()
-                || table.schema.is_partitioned()
-                || table
-                    .schema
-                    .indexes
-                    .iter()
-                    .any(|i| i.is_fulltext() && i.predicate.is_some());
+                || (table.schema.is_partitioned() && !partition_postings)
+                || uncovered;
             // MATCH does not preclude an ordinary conjunct from providing a
             // cheaper base row-id set. Keep the MATCH posting/score maps, but
             // intersect them with a sufficiently selective B-tree access.
@@ -13830,12 +14176,15 @@ fn choose_scan(
                 .clone()
                 .map(|(choice, _)| cost_fulltext_base_access(&table.schema, choice, total_rows))
                 .filter(|(_, rows)| {
-                    !heap_oracle && *rows < total_rows && *rows <= fulltext_access_rows.max(1.0)
+                    !heap_oracle
+                        && !partition_postings
+                        && *rows < total_rows
+                        && *rows <= fulltext_access_rows.max(1.0)
                 })
             {
                 base_candidates.push((access, rows, "FULLTEXT + B-tree candidates".to_string()));
             }
-            if !heap_oracle && selected_zone_map.is_some() {
+            if !heap_oracle && !partition_postings && selected_zone_map.is_some() {
                 if let Some(zone_filter) = filter.as_ref() {
                     if selected_seq_access_rows < total_rows
                         && selected_seq_access_rows <= fulltext_access_rows.max(1.0)
@@ -13872,10 +14221,15 @@ fn choose_scan(
                     None,
                     Some(if table.system_time.is_some() {
                         "historical FULLTEXT heap oracle".to_string()
+                    } else if uncovered {
+                        "uncovered partial FULLTEXT heap oracle".to_string()
                     } else {
                         "partitioned FULLTEXT heap oracle".to_string()
                     }),
                 ),
+                None if partition_postings => {
+                    (None, Some("partition-local FULLTEXT postings".to_string()))
+                }
                 None => (None, None),
             };
             let primary = specs.remove(0);
@@ -18373,7 +18727,11 @@ fn best_in_subquery_index_access(
             let in_subquery = in_subqueries
                 .iter()
                 .find(|candidate| expr_matches_table_column(candidate.expr, table, in_column))?;
-            if !single_value_subquery_not_referencing_table(db, in_subquery.subquery, table) {
+            // IndexInLookup executes its key source as a physical scan and
+            // removes the IN predicate. Locking sources require SQL dispatch.
+            if crate::statement_effects::select_has_locking_read(in_subquery.subquery)
+                || !single_value_subquery_not_referencing_table(db, in_subquery.subquery, table)
+            {
                 return None;
             }
             // A single encoded probe is exact only within one comparison
@@ -26343,6 +26701,7 @@ fn walk_collect_aggregates(expr: &Expr, seen: &mut AggregateCallSet, out: &mut V
             walk_collect_aggregates(left, seen, out);
             walk_collect_aggregates(right, seen, out);
         }
+        Expr::InSubquery { expr, .. } => walk_collect_aggregates(expr, seen, out),
         Expr::InList { expr, list, .. } => {
             walk_collect_aggregates(expr, seen, out);
             for item in list {
@@ -28404,22 +28763,31 @@ fn try_covering_index_aggregate_pushdown(
         // but finalize through the schema-preserving hash aggregate.
         return None;
     }
-    // The covering path currently feeds raw index keys into DISTINCT state.
-    // Numeric keys are already canonical; character keys require the
-    // expression evaluator's explicit collation-key wrapper, so retain the
-    // semantic oracle for those until that wrapper is compiled into the index
-    // sink.
+    // A standalone text COUNT(DISTINCT) has a separate constant-space
+    // leading-key path. A mixed aggregate instead compiles the argument's
+    // comparison key into its covering sink. SUM/AVG need original values.
     for aggregate in &aggregates {
         let Expr::Function {
+            name,
             args,
             distinct: true,
-            ..
         } = aggregate
         else {
             continue;
         };
         let column = expr_column_name(args.first()?)?;
         let column_index = table.schema.column_index(column).ok()?;
+        if aggregates.len() > 1
+            && name.eq_ignore_ascii_case("COUNT")
+            && matches!(
+                table.schema.columns[column_index].data_type,
+                crate::storage::DataTypeKind::Char { .. }
+                    | crate::storage::DataTypeKind::VarChar { .. }
+            )
+            && crate::engine::expr::expr_collation(&args[0], &table.schema).is_some()
+        {
+            continue;
+        }
         if !matches!(
             table.schema.columns[column_index].data_type,
             crate::storage::schema::DataTypeKind::TinyInt

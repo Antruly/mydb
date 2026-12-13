@@ -1,6 +1,8 @@
 pub mod blocking_pool;
 pub mod cache_pad;
 pub mod catalog_admission;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod cgroup_memory;
 pub mod coarse_clock;
 pub mod connection_dispatch;
 pub mod decimal;

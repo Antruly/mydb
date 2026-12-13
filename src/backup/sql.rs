@@ -230,6 +230,7 @@ pub(crate) fn parse(sql: &str) -> Result<BackupCommand, QueryError> {
 }
 fn result(names: &[&str], rows: Vec<Vec<Value>>) -> QueryResponse {
     QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: names
             .iter()
             .map(|name| {

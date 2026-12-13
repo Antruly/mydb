@@ -34,6 +34,12 @@ Result: 1
 
 ## Notes
 
+An invalid JSON document handled by `NULL ON ERROR` or `DEFAULT ... ON ERROR`
+retains warning 3141. A valid JSON value that fails conversion to the
+requested scalar type uses the selected error policy. For example,
+`JSON_VALUE('"x"', '$' RETURNING SIGNED DEFAULT 7 ON ERROR)` returns 7
+without a conversion warning.
+
 - See [JSON values and paths](README.md#json-values-and-paths) for conversion, path support and invalid-input diagnostics.
 
 - `NULL ON EMPTY`, `ERROR ON EMPTY`, or `DEFAULT literal ON EMPTY` select missing-path handling. The corresponding ON ERROR forms control scalar-conversion failures. Place ON EMPTY before ON ERROR.

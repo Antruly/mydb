@@ -22,6 +22,7 @@ The `README.md` in each category directory lists one function per line and links
 | [Spatial Functions](spatial/README.md) | GIS construction, conversion, properties, measurement, and spatial predicates |
 | [HTTP Functions](http/README.md) | Bounded HTTP/HTTPS requests, authentication, binary payloads and response metadata |
 | [AI Functions](ai/README.md) | LLM text generation, structured responses, and native embedding calls |
+| [Full-text Functions](fulltext/README.md) | Term analysis, highlighting, field weights and score details |
 | [Vector Functions](vector/README.md) | Vector conversion, distance, inner product, normalization, and slicing |
 
 Example result blocks show the text-protocol values for the stated inputs.

@@ -708,14 +708,22 @@ impl Database {
                 .find(|table| table.id == table_id)
                 .cloned());
         }
-        let header = self
-            .catalog
-            .read()
-            .map_err(|_| vector::persistence::corrupt())?
-            .tables
-            .values()
-            .find(|table| table.id == table_id || table.storage_ids().contains(&table_id))
-            .cloned();
+        let key = self.catalog.table_key_by_id(table_id);
+        let header = {
+            let catalog = self.catalog_read()?;
+            let owns = |table: &&Arc<TableSchema>| {
+                table.id == table_id
+                    || table
+                        .partitioning
+                        .as_ref()
+                        .is_some_and(|p| p.owns_storage_id(table_id))
+            };
+            key.as_ref()
+                .and_then(|key| catalog.tables.get(key))
+                .filter(owns)
+                .or_else(|| catalog.tables.values().find(owns))
+                .cloned()
+        };
         let Some(header) = header else {
             return Ok(None);
         };
@@ -1971,7 +1979,9 @@ impl Database {
     where
         F: FnOnce(&mut crate::engine::auth::AuthCatalog) -> Result<(), QueryError>,
     {
+        use crate::engine::auth::stats;
         let _mdl = self.lock_auth_catalog_write_mdl()?;
+        let waiting = stats::WRITER_WAIT.time();
         let _auth_mutation = crate::engine::auth::catalog_mutation_lock()
             .lock()
             .map_err(|_| {
@@ -1980,6 +1990,8 @@ impl Database {
                     "auth mutation lock poisoned",
                 )
             })?;
+        drop(waiting);
+        let validating = stats::VALIDATION.time();
         let store_bytes = self.with_auth_catalog(|auth| auth.clone_capacity_bytes())?;
         let mut store_charge = Some(
             crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
@@ -2001,14 +2013,15 @@ impl Database {
         candidate.default_roles.begin_mutation();
         candidate.restrictions.begin_mutation();
         f(&mut candidate)?;
+        let mut retired = std::collections::BTreeSet::new();
         for change in snapshot.accounts.diff(&candidate.accounts) {
             if let imbl::ordmap::DiffItem::Remove(_, account) = change {
+                retired.insert(account.key.clone());
                 for key in snapshot.api_keys_for(&account.key) {
                     if candidate.api_keys.get(&key.id).is_some_and(|k| !candidate.accounts.contains_key(&crate::engine::auth::account_id(&k.owner))) { candidate.api_keys.remove(&key.id); }
                 }
             }
         }
-        let retired: Vec<_> = snapshot.accounts.iter().filter(|(key, _)| !candidate.accounts.contains_key(*key)).map(|(_, account)| account.key.clone()).collect();
         if !retired.is_empty() {
             let keys: Vec<_> = self.catalog_read()?.tables.values().filter(|t| t.row_security.version != 0).map(|t| t.qualified_name()).collect();
             for key in keys {
@@ -2016,29 +2029,6 @@ impl Database {
                 if table.row_security.policies.iter().any(|p| p.roles.iter().any(|role| retired.contains(role))) {
                     return Err(crate::engine::rls::violation("Cannot retire an account or role referenced by a row security policy"));
                 }
-            }
-        }
-
-        let model_ids: Vec<_> = candidate
-            .grants
-            .iter()
-            .filter_map(|g| match &g.privilege {
-                crate::engine::auth::Privilege::Dynamic(name) => {
-                    crate::engine::auth::ai_model_privilege_id(name)
-                }
-                _ => None,
-            })
-            .collect();
-        if !model_ids.is_empty() {
-            let models = self.ai_catalog()?;
-            if model_ids
-                .iter()
-                .any(|id| !models.models.values().any(|m| m.id == *id))
-            {
-                return Err(crate::engine::ai::error(
-                    "ER_AI_MODEL_NOT_FOUND",
-                    "model grants require an existing stable model identity",
-                ));
             }
         }
 
@@ -2052,6 +2042,20 @@ impl Database {
             .restrictions
             .reconcile_bytes(&snapshot.restrictions);
         candidate.refresh_runtime_indexes(Some(&snapshot));
+        // Retain full referential validation even when the optional index
+        // was denied memory and model_grant_ids falls back to a scan.
+        {
+            let mut ids = candidate.model_grant_ids().peekable();
+            if ids.peek().is_some() {
+                let models = self.ai_catalog()?;
+                if ids.any(|id| !models.models.values().any(|m| m.id == id)) {
+                    return Err(crate::engine::ai::error(
+                        "ER_AI_MODEL_NOT_FOUND",
+                        "model grants require an existing stable model identity",
+                    ));
+                }
+            }
+        }
         for mandatory in candidate.mandatory_role_keys() {
             if candidate.account_is_system_user(&mandatory) {
                 return Err(error(crate::error::catalog::ER_CANNOT_GRANT_SYSTEM_PRIV_TO_MANDATORY_ROLE,
@@ -2073,7 +2077,12 @@ impl Database {
         #[cfg(test)]
         crate::engine::auth::test_faults::hit("before_dd")?;
         crate::engine::cancel::check_cancelled()?;
-        self.commit_auth_catalog_delta(&snapshot, &candidate)?;
+        drop(validating);
+        {
+            let _commit = stats::DD_COMMIT.time();
+            self.commit_auth_catalog_delta(&snapshot, &candidate)?;
+        }
+        let _publish = stats::PUBLISH.time();
         #[cfg(test)]
         crate::engine::auth::test_faults::hit("after_durable")?;
         match self.catalog_write() {
@@ -2089,6 +2098,7 @@ impl Database {
         }
         self.auth_snapshot.store(candidate);
         crate::engine::auth::invalidate_authorization_cache();
+        stats::Event::Publication.add(1);
         #[cfg(test)]
         crate::engine::auth::test_faults::hit("after_publish")?;
         Ok(())

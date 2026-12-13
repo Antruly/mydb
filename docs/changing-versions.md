@@ -1,10 +1,10 @@
 # Changing wodenbase Versions
 
-The wodenbase rename requires a fresh data directory and backup repository even
-when the product version remains 1.0.8. All pre-rename MyDB physical data and
-native replication peers are incompatible. See [the namespace boundary](wodenbase-renaming.md)
-and [current formats](storage-format-versions.md). The version comparisons below
-describe historical MyDB releases before this rename.
+Moving from pre-rename MyDB to wodenbase requires a fresh data directory and
+backup repository. Recreate any native replicas with the destination build.
+See [the namespace boundary](wodenbase-renaming.md) and
+[current formats](storage-format-versions.md). The comparisons between MyDB
+versions below describe historical releases before the rename.
 
 The current development collation-key semantics version is 7. JSON_UNQUOTE and
 `->>` now derive `utf8mb4_bin` results independently of their inputs and session.
@@ -14,12 +14,32 @@ these semantics;
 directories, physical backups and native replication peers using the preceding
 semantics are rejected. Transfer logical schema and data into a fresh directory.
 
-Public previews do not promise backward physical-format compatibility. Pin a
-release archive/checksum or an image digest; `latest` can change and is unsuitable
-as the only identity of a recoverable deployment. Documentation in a checkout
-describes that source revision. Use the docs from the matching Git tag when
-operating a release; the [format registry](storage-format-versions.md) on main
-must not be assumed to describe an older downloaded binary.
+The development catalog is now version 79. FULLTEXT uses lossless counter
+keys, segmented position lists and per-index tokenizer settings. Directories
+with catalog 78 or earlier are rejected even if they contain no FULLTEXT
+indexes. Export with the matching source binary and import into a fresh
+directory. Recreate physical backups and native replicas with the new build.
+See [FULLTEXT migration](fulltext-search.md#development-format-change).
+
+The development vector state format is now version 3. Index definitions
+persist the build population, calibration exceptions and initial raw-record
+state. The core format fingerprint changes for every data directory,
+including directories without vector indexes. Use a compatible source
+binary for logical export, load into a fresh directory, and create new
+physical backups and replicas with the destination build. The old directory
+cannot be upgraded by running an index rebuild with the new binary.
+
+Local DROP, TRUNCATE and partition DDL files use journal version 1.
+Before changing builds, finish outstanding DDL and recovery using the build
+that wrote the files. The server refuses recovery from an unversioned or
+unknown journal. Keep the original directory intact if startup fails and
+use the matching build to complete recovery. Deleting a pending journal
+can lose the only record of an unfinished operation.
+
+Verify physical format compatibility before reusing data. Pin a release archive
+and its checksum or an image digest to identify a recoverable deployment.
+Use the [format registry](storage-format-versions.md) from the matching Git tag
+when operating a release.
 
 Recorded physical format versions are unchanged from 1.0.7 to 1.0.8, but CJK
 binary key encoding and PAD SPACE KEY partition routing change. Unchanged

@@ -919,6 +919,7 @@ impl WbReplManager {
             ),
         ];
         Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns,
             rows: vec![row],
         }))
@@ -1010,6 +1011,7 @@ impl WbReplManager {
             },
         ];
         Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns,
             rows: vec![row],
         }))
@@ -1041,6 +1043,7 @@ impl WbReplManager {
             })
             .collect();
         Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: vec![
                 mk_col("Replica_UUID", ColumnType::VarString),
                 mk_col("Connected", ColumnType::VarString),
@@ -1993,6 +1996,7 @@ impl WbReplManager {
             timeline
         };
         Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: vec![
                 mk_col("Fence_LSN", ColumnType::LongLong),
                 mk_col("Timeline_ID", ColumnType::VarString),
