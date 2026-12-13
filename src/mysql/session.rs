@@ -3807,12 +3807,8 @@ where
             return Ok(());
         }
         let _dump_lease = manager.lease_dump();
-        let start = match manager.position_for_gtid_dump(
-            &request.file,
-            request.position,
-            &request.executed_gtid_set,
-        ) {
-            Ok(position) => position,
+        let (request, start) = match manager.locate_dump(request).await {
+            Ok(pair) => pair,
             Err(err) => {
                 self.write_error_packet(self.command_response_sequence, &err)
                     .await?;
@@ -3938,7 +3934,7 @@ where
             return Ok(());
         }
         let mut sequence_id = self.command_response_sequence;
-        if let Err(err) = manager.events_after_bounded(&file, position, 0, 0) {
+        if let Err(err) = manager.dump_batch(&file, position, 0, 0).await {
             self.write_error_packet(sequence_id, &err).await?;
             return Ok(());
         }
@@ -4026,14 +4022,16 @@ where
             let notified = manager.wait_for_new_events();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let mut events =
-                match manager.events_after_bounded(&file, position, 256, 8 * 1024 * 1024) {
-                    Ok(events) => events,
-                    Err(err) => {
-                        self.write_error_packet(sequence_id, &err).await?;
-                        return Ok(());
-                    }
-                };
+            let (mut events, _batch_memory) = match manager
+                .dump_batch(&file, position, 256, 8 * 1024 * 1024)
+                .await
+            {
+                Ok(events) => events,
+                Err(err) => {
+                    self.write_error_packet(sequence_id, &err).await?;
+                    return Ok(());
+                }
+            };
             if !events.is_empty() {
                 let tail = events
                     .last()
@@ -12927,6 +12925,9 @@ fn expr_is_blocking_function(expr: &Expr) -> bool {
             crate::engine::ai::is_function(name)
                 || crate::engine::http::is_function(name)
                 || name.eq_ignore_ascii_case("SLEEP")
+                || name.eq_ignore_ascii_case("WAIT_FOR_EXECUTED_GTID_SET")
+                || name.eq_ignore_ascii_case("SOURCE_POS_WAIT")
+                || name.eq_ignore_ascii_case("MASTER_POS_WAIT")
                 || name.eq_ignore_ascii_case("GET_LOCK")
                 || name.eq_ignore_ascii_case("NEXTVAL")
                 || name.eq_ignore_ascii_case("SETVAL")

@@ -2222,30 +2222,7 @@ fn execute_create_table_as_select(
         ensure_statement_txn(db, session)?;
         let source = prepare_ctas_source(db, session, query, registry)?;
         let definition = source.definition(target, explicit_definition)?;
-        let catalog_guard = crate::storage::CatalogTxnBatchGuard::new();
-        let target = definition.target;
-        db.create_table_with_partition(
-            &qualified,
-            target.columns,
-            target.primary_key,
-            target.indexes,
-            target.checks,
-            target.foreign_keys,
-            target.auto_increment_start,
-            target.partition,
-            target.default_charset,
-            target.default_collation,
-            target.column_comments,
-            target.table_comment,
-            target.pctfree,
-            target.pctused,
-            target.table_options,
-            target.engine,
-        )?;
-        let mut intent = None;
-        let load = (|| {
-            let txn = ensure_statement_txn(db, session)?;
-            intent = db.write_ctas_intent(&qualified, txn.txn_id)?;
+        create_and_load_ctas(db, session, &qualified, definition.target, |txn| {
             let scatter = definition
                 .select_slot
                 .map(|slots| {
@@ -2259,56 +2236,92 @@ fn execute_create_table_as_select(
                 })
                 .transpose()?;
             emit_copied_numeric_deprecations(definition.copied_numeric_deprecations);
-            let (database, ddl, ctx) = ctas_binlog_create(db, session, &qualified)?;
-            if let Some(((database, ddl), ctx)) = database.zip(ddl).zip(ctx) {
-                crate::binlog::record_ddl_transactional_with(txn.txn_id, &database, &ddl, &ctx)?;
-            }
-            let affected = ctas_load_rows(db, txn, &qualified, source, scatter, conflict_policy)?;
-            tx::commit_session_txn(db, session)?;
-            Ok::<_, QueryError>(affected)
-        })();
-        let affected_rows = match load {
-            Ok(affected) => affected,
-            Err(err) => {
-                // Keep the recovery descriptor until both undo and physical
-                // cleanup have succeeded. Never drop an ambiguous commit.
-                if let Err(cleanup) = db
-                    .ensure_operational()
-                    .and_then(|()| tx::rollback_session_txn(db, session))
-                {
-                    return Err(err.with_followup_error(cleanup));
-                }
-                let _permanent_cleanup = crate::recyclebin::PolicyGuard::enter(Some(false));
-                let _suspend = crate::binlog::suspend_ddl_txn_context();
-                if let Err(cleanup) = db.drop_table(&qualified) {
-                    return Err(err.with_followup_error(cleanup));
-                }
-                db.remove_ctas_intent(intent.as_ref());
-                return Err(err);
-            }
-        };
-        // The committed transaction remains authoritative if rewriting the
-        // marker fails. Complete the dictionary commit before clearing it.
-        let marker_error = db.mark_ctas_intent_committed(intent.as_ref()).err();
-        let needs_flush = catalog_guard.any_flush_requested();
-        drop(catalog_guard);
-        if needs_flush {
-            // Retain the committed-load intent on failure so recovery can
-            // finish publishing the schema after restart.
-            if let Err(err) = db.commit_catalog_txn_now() {
-                return Err(match marker_error {
-                    Some(marker) => err.with_followup_error(marker),
-                    None => err,
-                });
-            }
-        }
-        db.remove_ctas_intent(intent.as_ref());
-        Ok(QueryResponse::OkAffected { affected_rows })
+            ctas_load_rows(db, txn, &qualified, source, scatter, conflict_policy)
+        })
     })();
     if result.is_err() {
         let _ = tx::rollback_session_txn(db, session);
     }
     result
+}
+
+// Both SELECT output and a relay transaction use the same publication,
+// crash recovery and failure cleanup protocol under the target MDL.
+fn create_and_load_ctas(
+    db: &Arc<Database>,
+    session: &mut SessionContext,
+    qualified: &str,
+    target: crate::parser::CreateTable,
+    load_rows: impl FnOnce(crate::storage::TxnView) -> Result<u64, QueryError>,
+) -> Result<QueryResponse, QueryError> {
+    let catalog_guard = crate::storage::CatalogTxnBatchGuard::new();
+    db.create_table_with_partition(
+        qualified,
+        target.columns,
+        target.primary_key,
+        target.indexes,
+        target.checks,
+        target.foreign_keys,
+        target.auto_increment_start,
+        target.partition,
+        target.default_charset,
+        target.default_collation,
+        target.column_comments,
+        target.table_comment,
+        target.pctfree,
+        target.pctused,
+        target.table_options,
+        target.engine,
+    )?;
+    let mut intent = None;
+    let load = (|| {
+        let txn = ensure_statement_txn(db, session)?;
+        intent = db.write_ctas_intent(qualified, txn.txn_id)?;
+        let (database, ddl, ctx) = ctas_binlog_create(db, session, qualified)?;
+        if let Some(((database, ddl), ctx)) = database.zip(ddl).zip(ctx) {
+            crate::binlog::record_ctas_transactional_with(txn.txn_id, &database, &ddl, &ctx)?;
+        }
+        let affected = load_rows(txn)?;
+        tx::commit_session_txn(db, session)?;
+        Ok::<_, QueryError>(affected)
+    })();
+    let affected_rows = match load {
+        Ok(affected) => affected,
+        Err(err) => {
+            // Keep the recovery descriptor until both undo and physical
+            // cleanup have succeeded. Never drop an ambiguous commit.
+            if let Err(cleanup) = db
+                .ensure_operational()
+                .and_then(|()| tx::rollback_session_txn(db, session))
+            {
+                return Err(err.with_followup_error(cleanup));
+            }
+            let _permanent_cleanup = crate::recyclebin::PolicyGuard::enter(Some(false));
+            let _suspend = crate::binlog::suspend_ddl_txn_context();
+            if let Err(cleanup) = db.drop_table(qualified) {
+                return Err(err.with_followup_error(cleanup));
+            }
+            db.remove_ctas_intent(intent.as_ref());
+            return Err(err);
+        }
+    };
+    // The committed transaction remains authoritative if rewriting the
+    // marker fails. Complete the dictionary commit before clearing it.
+    let marker_error = db.mark_ctas_intent_committed(intent.as_ref()).err();
+    let needs_flush = catalog_guard.any_flush_requested();
+    drop(catalog_guard);
+    if needs_flush {
+        // Retain the committed-load intent on failure so recovery can
+        // finish publishing the schema after restart.
+        if let Err(err) = db.commit_catalog_txn_now() {
+            return Err(match marker_error {
+                Some(marker) => err.with_followup_error(marker),
+                None => err,
+            });
+        }
+    }
+    db.remove_ctas_intent(intent.as_ref());
+    Ok(QueryResponse::OkAffected { affected_rows })
 }
 
 fn ctas_outer_nullable_sources<'q>(
@@ -4542,7 +4555,7 @@ fn auth_statement_privileges(
             "SYSTEM_VARIABLES_ADMIN".to_string(),
         ))],
         Statement::ReplicationAdmin { sql } => {
-            if sql.trim_start().to_ascii_uppercase().starts_with("SHOW ") {
+            if crate::replication::sql::ReplicationShow::classify(sql).is_some() {
                 vec![global(Privilege::ReplClient)]
             } else {
                 vec![global(Privilege::Dynamic("REPLICATION_SLAVE_ADMIN".into()))]
@@ -9088,22 +9101,11 @@ fn execute_qualified_command(
         Statement::RecycleBin(command) => execute_recyclebin(db, session, command),
         Statement::BackupAdmin { command } => crate::backup::sql::execute(db, &command),
         Statement::BinlogAdmin { sql } => {
-            if sql
-                .trim_start()
-                .get(..5)
-                .is_some_and(|s| s.eq_ignore_ascii_case("RESET"))
-            {
+            let (commit, lock_tables) = crate::binlog::admin_transaction_policy(&sql)?;
+            if commit {
                 implicit_commit_for_ddl(db, session)?;
             }
-            if sql
-                .trim()
-                .trim_end_matches(';')
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .eq_ignore_ascii_case("FLUSH TABLES WITH READ LOCK")
-            {
-                implicit_commit_for_ddl(db, session)?;
+            if lock_tables {
                 db.acquire_mdl(
                     session.connection_id as u64,
                     Some(session.connection_id as u64),
@@ -9313,6 +9315,16 @@ fn execute_qualified_command(
                 return Err(crate::error::messages::table_exists(&stmt.name));
             }
             warn_metadata_only_create_options(&stmt);
+            if let Some(input) = crate::replication::take_ctas_input() {
+                session.explicit_txn = true;
+                let result = create_and_load_ctas(db, session, &name, stmt, |txn| {
+                    input.load(db, txn, &name)
+                });
+                if result.is_err() {
+                    let _ = tx::rollback_session_txn(db, session);
+                }
+                return result;
+            }
             match db.create_table_with_partition(
                 &name,
                 stmt.columns,

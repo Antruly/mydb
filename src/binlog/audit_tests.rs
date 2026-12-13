@@ -947,3 +947,321 @@ fn audit1128_event_admission_matches_replication_packet_limit() {
         }
     }
 }
+
+fn published_row(manager: &BinlogSourceManager, id: u64) -> String {
+    let commit = stage_test_write(manager, id);
+    let gtid = commit.reference.gtid.clone().unwrap();
+    manager.sync_staged_commit(&commit).unwrap();
+    manager.commit_order.finish_wal(commit.order);
+    manager.publish_txn_commit(Some(commit)).unwrap();
+    gtid
+}
+
+#[test]
+fn binlog_rotation_failure_does_not_publish_or_allow_later_appends() {
+    let dir = directory();
+    let config = test_config(dir.path());
+    let manager = BinlogSourceManager::open(dir.path().into(), config.clone()).unwrap();
+    let before = manager.current_position().unwrap();
+    let old = manager.index_path.with_extension("saved");
+    fs::rename(&manager.index_path, &old).unwrap();
+    fs::create_dir(&manager.index_path).unwrap();
+    assert!(manager.rotate().is_err());
+    fs::remove_dir(&manager.index_path).unwrap();
+    fs::rename(old, &manager.index_path).unwrap();
+    assert_eq!(manager.state.lock().published_position(), before.position);
+    assert!(manager
+        .append_query_event("test", "CREATE TABLE t(i INT)", &Default::default())
+        .is_err());
+    drop(manager);
+    let reopened = BinlogSourceManager::open(dir.path().into(), config).unwrap();
+    assert_eq!(reopened.current_position().unwrap(), before);
+    assert!(reopened
+        .events_after(&before.file, before.position)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn binlog_purge_restart_uses_history_matching_the_index() {
+    for fail_index in [true, false] {
+        let dir = directory();
+        let config = test_config(dir.path());
+        let manager = BinlogSourceManager::open(dir.path().into(), config.clone()).unwrap();
+        let gtid = published_row(&manager, 1);
+        manager.rotate().unwrap();
+        let target = manager.current_position().unwrap().file;
+        let path = if fail_index {
+            &manager.index_path
+        } else {
+            &manager.manifest_path
+        };
+        let old = path.with_extension("saved");
+        fs::rename(path, &old).unwrap();
+        fs::create_dir(path).unwrap();
+        assert!(manager.purge_to(&target).is_err());
+        fs::remove_dir(path).unwrap();
+        fs::rename(old, path).unwrap();
+        drop(manager);
+        for _ in 0..2 {
+            let reopened = BinlogSourceManager::open(dir.path().into(), config.clone()).unwrap();
+            assert_eq!(
+                reopened.binary_logs().unwrap().len(),
+                if fail_index { 2 } else { 1 }
+            );
+            assert_eq!(
+                reopened.position_for_gtid_dump("", 4, "").is_err(),
+                !fail_index
+            );
+            assert!(reopened.position_for_gtid_dump("", 4, &gtid).is_ok());
+            assert_eq!(
+                reopened.state.lock().gtid_purged,
+                if fail_index { "" } else { &gtid }
+            );
+        }
+    }
+}
+
+#[test]
+fn binlog_reset_interruption_retains_uuid_and_allocation_floor() {
+    let dir = directory();
+    let config = test_config(dir.path());
+    let manager = BinlogSourceManager::open(dir.path().into(), config.clone()).unwrap();
+    published_row(&manager, 1);
+    published_row(&manager, 2);
+    let block = manager.dir.join("reset-cutoff");
+    fs::create_dir(&block).unwrap();
+    assert!(manager.reset_master(|| Ok(0)).is_err());
+    drop(manager);
+    fs::remove_dir(block).unwrap();
+    for _ in 0..2 {
+        let reopened = BinlogSourceManager::open(dir.path().into(), config.clone()).unwrap();
+        assert_eq!(reopened.state.lock().next_gno, 3);
+        assert_eq!(reopened.source_server_uuid(), config.server_uuid);
+    }
+    let reopened = BinlogSourceManager::open(dir.path().into(), config.clone()).unwrap();
+    assert_eq!(
+        published_row(&reopened, 3),
+        format!("{}:3", config.server_uuid)
+    );
+}
+
+#[test]
+fn binlog_sealed_prefix_loss_and_unindexed_collision_fail_closed() {
+    let dir = directory();
+    let config = test_config(dir.path());
+    let manager = BinlogSourceManager::open(dir.path().into(), config.clone()).unwrap();
+    let before = manager.current_position().unwrap();
+    published_row(&manager, 1);
+    manager.rotate().unwrap();
+    let path = manager.dir.join(&before.file);
+    OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_len(before.position)
+        .unwrap();
+    assert!(manager
+        .show_events_bounded(&before.file, 4, 1, 1024)
+        .is_err());
+    drop(manager);
+    assert!(BinlogSourceManager::open(dir.path().into(), config).is_err());
+    let dir = directory();
+    let config = test_config(dir.path());
+    let manager = BinlogSourceManager::open(dir.path().into(), config.clone()).unwrap();
+    let before = manager.current_position().unwrap();
+    let orphan = manager
+        .dir
+        .join(next_binlog_file_name(&config.base_name, &before.file).unwrap());
+    fs::write(&orphan, b"preserve").unwrap();
+    assert!(manager.rotate().is_err());
+    assert_eq!(fs::read(orphan).unwrap(), b"preserve");
+    assert_eq!(manager.current_position().unwrap(), before);
+}
+
+#[test]
+fn binlog_show_whitespace_and_file_boundaries_are_independent_of_dump() {
+    let req = parse_show_binlog_events_clause(
+        "SHOW   BINLOG\tEVENTS IN 'a  b.000001' FROM\n4 LIMIT 1, 3",
+    )
+    .unwrap();
+    assert_eq!(
+        (&*req.file, req.offset, req.limit),
+        ("a  b.000001", 1, Some(3))
+    );
+    let dir = directory();
+    let config = test_config(dir.path());
+    let manager = BinlogSourceManager::open(dir.path().into(), config.clone()).unwrap();
+    let file = manager.current_position().unwrap().file;
+    published_row(&manager, 1);
+    manager.rotate().unwrap();
+    published_row(&manager, 2);
+    manager.checkpoint_manifest().unwrap();
+    for reader in [
+        manager,
+        BinlogSourceManager::open(dir.path().into(), config).unwrap(),
+    ] {
+        let (events, more) = reader.show_events_bounded(&file, 4, 100, 65536).unwrap();
+        assert!(!more);
+        assert_eq!(events.last().unwrap().event_type, ROTATE_EVENT);
+        assert!(events.iter().all(|e| e.file == file));
+        assert!(reader.events_after(&file, 4).unwrap().len() > events.len());
+    }
+}
+
+#[test]
+fn binlog_gtid_length_includes_variable_width_and_checksum() {
+    let dir = directory();
+    for checksum in [BinlogChecksum::Crc32, BinlogChecksum::None] {
+        let mut config = test_config(dir.path());
+        config.checksum = checksum;
+        for body in [0, 150, 196, 250, 65_500, 65_536, 16_777_212, 16_777_225] {
+            let mut events = vec![(
+                GTID_EVENT,
+                encode_gtid_payload(&config.server_uuid, 1, 1, true),
+                false,
+            )];
+            let actual = set_transaction_length(&config, &mut events, body).unwrap();
+            assert_eq!(
+                actual,
+                encoded_event_bytes(&config, &events).unwrap() + body
+            );
+            let field = &events[0].1[49..events[0].1.len() - 4];
+            let stored = match field[0] {
+                0..=250 => field[0] as u64,
+                252 | 253 | 254 => field[1..]
+                    .iter()
+                    .rev()
+                    .fold(0u64, |n, b| (n << 8) + u64::from(*b)),
+                _ => panic!("bad length encoding"),
+            };
+            assert_eq!(stored, actual);
+        }
+    }
+}
+
+#[test]
+fn binlog_history_is_read_only_and_previews_reader_protection() {
+    let dir = directory();
+    let manager =
+        Arc::new(BinlogSourceManager::open(dir.path().into(), test_config(dir.path())).unwrap());
+    let gtid = published_row(&manager, 1);
+    manager.rotate().unwrap();
+    manager.rotate().unwrap();
+    let before = manager.binary_logs().unwrap();
+    let pin = manager.pin_dump_file(&before[0].name);
+    let QueryResponse::ResultSet(rs) = manager.history_rows(Some(&before[2].name), true).unwrap()
+    else {
+        panic!("expected history")
+    };
+    assert_eq!(rs.rows[0][3], Value::String("PINNED".into()));
+    assert_eq!(rs.rows[0][4], Value::String(gtid));
+    assert_eq!(rs.rows[1][3], Value::String("BLOCKED".into()));
+    assert_eq!(rs.rows[2][3], Value::String("ACTIVE".into()));
+    drop(pin);
+    assert_eq!(manager.binary_logs().unwrap(), before);
+    let sealed = manager.dir.join(&before[0].name);
+    let mut bytes = fs::read(&sealed).unwrap();
+    bytes[32] ^= 1;
+    fs::write(&sealed, &bytes).unwrap();
+    assert!(manager.history_rows(None, true).is_err());
+    assert_eq!(fs::read(sealed).unwrap(), bytes);
+}
+
+#[test]
+fn binlog_gtid_identity_and_wire_bounds() {
+    let dir = directory();
+    let mut config = test_config(dir.path());
+    for uuid in [
+        "not-a-uuid",
+        "00000000-0000-0000-0000-000000000000",
+        "aabbccddeeffaabbccddeeffaabbccdd",
+    ] {
+        config.server_uuid = uuid.into();
+        assert!(BinlogSourceManager::open(dir.path().into(), config.clone()).is_err());
+    }
+    let sid = "00112233-4455-6677-8899-aabbccddeeff";
+    assert!(crate::gtid::validate_set(&format!("{sid}:{}", crate::gtid::MAX_GNO)).is_ok());
+    assert!(crate::gtid::validate_set(&format!("{sid}:{}", i64::MAX)).is_err());
+}
+
+#[test]
+fn binlog_origin_sequence_is_recovered_from_wal_before_republishing() {
+    let dir = directory();
+    let config = test_config(dir.path());
+    let manager = BinlogSourceManager::open(dir.path().into(), config.clone()).unwrap();
+    let origin = ApplyOrigin {
+        record: true,
+        gtid: Some(([0x77; 16], 8000)),
+    };
+    let commit = crate::util::scoped_cell::with_value(&APPLY_ORIGIN, Some(origin), || {
+        stage_test_write(&manager, 1)
+    });
+    manager.sync_staged_commit(&commit).unwrap();
+    let reference = commit.reference.clone();
+    let origin_gtid = reference.gtid.clone().unwrap();
+    assert_eq!(origin_gtid, "77777777-7777-7777-7777-777777777777:8000");
+    drop(commit);
+    drop(manager);
+    let mut wal = crate::wal::LogManager::open(dir.path()).unwrap();
+    wal.append(
+        1,
+        crate::wal::WalPayload::CommitTxn {
+            commit_scn: 1,
+            commit_unix_us: 0,
+            binlog: Some(reference),
+        },
+    )
+    .unwrap();
+    wal.flush().unwrap();
+    drop(wal);
+    let manager = BinlogSourceManager::open(dir.path().into(), config.clone()).unwrap();
+    let local = published_row(&manager, 2);
+    assert!(local.ends_with(":1"));
+    assert_eq!(manager.state.lock().sequence_number, 2);
+    manager.rotate().unwrap();
+    drop(manager);
+    let manager = Arc::new(BinlogSourceManager::open(dir.path().into(), config).unwrap());
+    let summary = manager.binary_logs().unwrap()[0].gtids.clone();
+    assert_eq!(summary.as_ref(), crate::gtid::union(&origin_gtid, &local));
+    manager.history_rows(None, true).unwrap();
+    let tail = manager.current_position().unwrap();
+    assert_eq!(
+        manager.position_for_gtid_dump("", 4, &summary).unwrap(),
+        tail
+    );
+    let missing = manager.position_for_gtid_dump("", 4, &origin_gtid).unwrap();
+    assert_ne!(missing.file, tail.file);
+    assert_eq!(
+        manager
+            .events_after(&missing.file, missing.position)
+            .unwrap()[0]
+            .gtid
+            .as_deref(),
+        Some(local.as_str())
+    );
+    manager.purge_to(&tail.file).unwrap();
+    assert!(manager.position_for_gtid_dump("", 4, &origin_gtid).is_err());
+}
+
+#[test]
+fn binlog_position_reserves_largest_outgoing_rotate() {
+    for checksum in [BinlogChecksum::None, BinlogChecksum::Crc32] {
+        let dir = directory();
+        let mut config = test_config(dir.path());
+        config.checksum = checksum;
+        let manager = BinlogSourceManager::open(dir.path().into(), config).unwrap();
+        let name = format!("{}.{}", manager.config.base_name, u32::MAX);
+        let rotate = encoded_event_size(
+            &manager.config,
+            encode_rotate_payload(4, &name).len(),
+            false,
+        )
+        .unwrap();
+        let end = manager.transaction_limit();
+        assert_eq!(end + rotate, u32::MAX as u64);
+        for proposed in [end - 1, end, end + 1] {
+            assert_eq!(proposed <= end, u32::try_from(proposed + rotate).is_ok());
+        }
+    }
+}

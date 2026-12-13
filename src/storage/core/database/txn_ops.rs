@@ -78,6 +78,14 @@ pub(crate) struct DeferredCommit {
     finished: bool,
 }
 
+impl DeferredCommit {
+    /// A later rotation or snapshot can wait for this publication. An applier
+    /// must finish the owner before staging another transaction on this thread.
+    pub(crate) fn needs_binlog_publication(&self) -> bool {
+        self.binlog_commit.is_some()
+    }
+}
+
 impl Drop for DeferredCommit {
     fn drop(&mut self) {
         if !self.finished {
@@ -3416,8 +3424,18 @@ impl Database {
         } else {
             Vec::new()
         };
-        // M1.4 - Atomic SCN allocation for commit_scn.
-        let binlog_commit_gate = crate::binlog::enabled().then(crate::binlog::commit_gate);
+        // Preserve the transaction reservation while encoding outside the
+        // ordered gate. The file range is still assigned in SCN order.
+        let binlog_source = crate::binlog::manager();
+        let preparing = binlog_source.as_ref().map(|_| std::time::Instant::now());
+        let prepared = binlog_source
+            .as_ref()
+            .map(|source| source.prepare_txn_commit(txn_id))
+            .transpose()?
+            .flatten();
+        let prepared_at = prepared.as_ref().map(|_| std::time::Instant::now());
+        let binlog_commit_gate = binlog_source.as_ref().map(|_| crate::binlog::commit_gate());
+        let acquired = prepared_at.map(|_| std::time::Instant::now());
         let commit_scn = self.next_scn_atomic.fetch_add(1, Ordering::AcqRel);
         // Test-only: open the allocate-before-publish visibility window so the
         // MVCC commit-visibility regression test can race a reader here. No-op
@@ -3428,7 +3446,10 @@ impl Database {
         // on the frontier. If any `?` below bails before publish, this guard's
         // Drop marks it done so the contiguous frontier can still advance.
         let mut frontier_guard = ScnFrontierGuard::new(self, commit_scn);
-        let binlog_commit = crate::binlog::stage_txn_commit(txn_id, commit_scn)?;
+        let (binlog_commit, staged_input) = prepared
+            .map(|txn| txn.stage(commit_scn))
+            .transpose()?
+            .unzip();
         // Capture the binlog end position for the optional MySQL semi-sync wait
         // below, before `publish_txn_commit` consumes the commit.
         let binlog_semi_sync_target = binlog_commit
@@ -3472,6 +3493,10 @@ impl Database {
         // across either durable syscall: staged peers must be able to join the
         // binlog fsync batch and then the WAL group-commit batch.
         drop(binlog_commit_gate);
+        if let (Some(start), Some(ready), Some(held)) = (preparing, prepared_at, acquired) {
+            crate::binlog::prepare::record(start, ready, held);
+        }
+        drop(staged_input);
         crate::binlog::sync_staged_txn_commit(binlog_commit.as_ref())?;
 
         // Preserve binlog order at the WAL boundary with a cheap process-local

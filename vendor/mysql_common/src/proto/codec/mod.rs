@@ -19,7 +19,6 @@ use std::{
     io::Read,
     mem,
     num::NonZeroUsize,
-    ptr::slice_from_raw_parts_mut,
 };
 
 use self::error::PacketCodecError;
@@ -61,8 +60,19 @@ pub fn packet_to_chunks<T: Buf>(mut seq_id: u8, packet: &mut T, dst: &mut BytesM
 ///
 /// Compressed packets will start with given `seq_id`. Resulting sequence id will be returned.
 pub fn compress(
+    seq_id: u8,
+    compression: Compression,
+    max_allowed_packet: usize,
+    src: &mut BytesMut,
+    dst: &mut BytesMut,
+) -> Result<u8, PacketCodecError> {
+    compress_frames(seq_id, compression, None, max_allowed_packet, src, dst)
+}
+
+fn compress_frames(
     mut seq_id: u8,
     compression: Compression,
+    zstd_level: Option<u8>,
     max_allowed_packet: usize,
     src: &mut BytesMut,
     dst: &mut BytesMut,
@@ -70,38 +80,30 @@ pub fn compress(
     if src.is_empty() {
         return Ok(0);
     }
-
     for chunk in src.chunks(min(MAX_PAYLOAD_LEN, max_allowed_packet)) {
-        dst.reserve(7 + chunk.len());
-
+        let mut encoded = Vec::new();
         if compression != Compression::none() && chunk.len() >= MIN_COMPRESS_LENGTH {
-            unsafe {
-                let mut encoder = ZlibEncoder::new(chunk, compression);
-                let mut read = 0;
-                loop {
-                    dst.reserve(max(chunk.len().saturating_sub(read), 1));
-                    let dst_buf = &mut dst.chunk_mut()[7 + read..];
-                    match encoder.read(&mut *slice_from_raw_parts_mut(
-                        dst_buf.as_mut_ptr(),
-                        dst_buf.len(),
-                    ))? {
-                        0 => break,
-                        count => read += count,
-                    }
+            match zstd_level {
+                #[cfg(feature = "binlog")]
+                Some(level) => encoded = zstd::bulk::compress(chunk, level as i32)?,
+                _ => {
+                    ZlibEncoder::new(chunk, compression).read_to_end(&mut encoded)?;
                 }
-
-                dst.put_uint_le(read as u64, 3);
-                dst.put_u8(seq_id);
-                dst.put_uint_le(chunk.len() as u64, 3);
-                dst.advance_mut(read);
             }
-        } else {
-            dst.put_uint_le(chunk.len() as u64, 3);
-            dst.put_u8(seq_id);
-            dst.put_uint_le(0, 3);
-            dst.put_slice(chunk);
         }
-
+        // The wire length is 24 bits. An incompressible maximum-sized
+        // chunk must travel as a raw payload inside the compressed stream.
+        let compressed = !encoded.is_empty() && encoded.len() < chunk.len();
+        let data = if compressed {
+            encoded.as_slice()
+        } else {
+            chunk
+        };
+        dst.reserve(7 + data.len());
+        dst.put_uint_le(data.len() as u64, 3);
+        dst.put_u8(seq_id);
+        dst.put_uint_le(if compressed { chunk.len() as u64 } else { 0 }, 3);
+        dst.put_slice(data);
         seq_id = seq_id.wrapping_add(1);
     }
 
@@ -289,6 +291,16 @@ impl CompDecoder {
         dst: &mut BytesMut,
         max_allowed_packet: usize,
     ) -> Result<Option<ChunkInfo>, PacketCodecError> {
+        self.decode_frame(src, dst, max_allowed_packet, false)
+    }
+
+    fn decode_frame(
+        &mut self,
+        src: &mut BytesMut,
+        dst: &mut BytesMut,
+        max_allowed_packet: usize,
+        zstd: bool,
+    ) -> Result<Option<ChunkInfo>, PacketCodecError> {
         match *self {
             CompDecoder::Idle => {
                 if src.len() < 7 {
@@ -302,7 +314,7 @@ impl CompDecoder {
                     match CompData::new(compressed_len, uncompressed_len, max_allowed_packet)? {
                         Some(needed) => {
                             *self = CompDecoder::Packet { seq_id, needed };
-                            self.decode(src, dst, max_allowed_packet)
+                            self.decode_frame(src, dst, max_allowed_packet, zstd)
                         }
                         None => {
                             src.advance(7);
@@ -319,15 +331,24 @@ impl CompDecoder {
                             dst.extend_from_slice(&src[..needed.get()]);
                         }
                         CompData::Compressed(needed, plain_len) => {
-                            dst.reserve(plain_len.get());
-                            unsafe {
-                                let mut decoder = ZlibDecoder::new(&src[..needed.get()]);
-                                let dst_buf = &mut dst.chunk_mut()[..plain_len.get()];
-                                decoder.read_exact(&mut *slice_from_raw_parts_mut(
-                                    dst_buf.as_mut_ptr(),
-                                    dst_buf.len(),
-                                ))?;
-                                dst.advance_mut(plain_len.get());
+                            let old = dst.len();
+                            dst.resize(old + plain_len.get(), 0);
+                            let output = &mut dst[old..];
+                            let input = &src[..needed.get()];
+                            let ok = match zstd {
+                                #[cfg(feature = "binlog")]
+                                true => {
+                                    zstd::bulk::decompress_to_buffer(input, output)? == output.len()
+                                }
+                                _ => {
+                                    let mut decoder = ZlibDecoder::new(input);
+                                    decoder.read_exact(output)?;
+                                    decoder.read(&mut [0])? == 0
+                                        && decoder.total_in() == input.len() as u64
+                                }
+                            };
+                            if !ok {
+                                return Err(PacketCodecError::BadCompressedPacketHeader);
                             }
                         }
                     }
@@ -370,6 +391,15 @@ impl PacketCodec {
     /// Overwrites plain sequence id with compressed sequence id.
     pub fn sync_seq_id(&mut self) {
         self.inner.sync_seq_id();
+    }
+
+    /// Enable the Zstandard protocol negotiated by a binlog connection.
+    #[cfg(feature = "binlog")]
+    pub fn compress_zstd(&mut self, level: u8) {
+        self.inner.compress(Compression::default());
+        if let PacketCodecInner::Comp(codec) = &mut self.inner {
+            codec.zstd_level = Some(level);
+        }
     }
 
     /// Turns compression on.
@@ -442,14 +472,18 @@ impl PacketCodecInner {
             PacketCodecInner::Plain(c) => {
                 *self = PacketCodecInner::Comp(CompPacketCodec {
                     level,
+                    zstd_level: None,
                     comp_seq_id: 0,
-                    in_buf: BytesMut::with_capacity(DEFAULT_MAX_ALLOWED_PACKET),
-                    out_buf: BytesMut::with_capacity(DEFAULT_MAX_ALLOWED_PACKET),
+                    in_buf: BytesMut::new(),
+                    out_buf: BytesMut::new(),
                     comp_decoder: CompDecoder::Idle,
                     plain_codec: mem::take(c),
                 })
             }
-            PacketCodecInner::Comp(c) => c.level = level,
+            PacketCodecInner::Comp(c) => {
+                c.level = level;
+                c.zstd_level = None;
+            }
         }
     }
 
@@ -582,6 +616,7 @@ const COMP_CODEC_SHRINK_THRESHOLD: usize = 4 * 1024 * 1024;
 struct CompPacketCodec {
     /// Compression level for this codec.
     level: Compression,
+    zstd_level: Option<u8>,
     /// Compressed packet sequence id.
     comp_seq_id: u8,
     /// Buffer for decompressed input data.
@@ -640,10 +675,12 @@ impl CompPacketCodec {
             return Ok(true);
         }
 
-        match self
-            .comp_decoder
-            .decode(src, &mut self.in_buf, max_allowed_packet)?
-        {
+        match self.comp_decoder.decode_frame(
+            src,
+            &mut self.in_buf,
+            max_allowed_packet,
+            self.zstd_level.is_some(),
+        )? {
             Some(chunk_info) => {
                 if self.comp_seq_id != chunk_info.seq_id() {
                     return Err(PacketCodecError::PacketsOutOfSync);
@@ -667,9 +704,10 @@ impl CompPacketCodec {
         self.plain_codec
             .encode(packet, &mut self.out_buf, max_allowed_packet)?;
 
-        self.comp_seq_id = compress(
+        self.comp_seq_id = compress_frames(
             self.comp_seq_id,
             self.level,
+            self.zstd_level,
             max_allowed_packet,
             &mut self.out_buf,
             dst,

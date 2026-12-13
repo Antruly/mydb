@@ -15,6 +15,9 @@
 | [`FORMAT_STATEMENT`](format_statement.md) | Truncates and formats an SQL statement into text suitable for diagnostic display. |
 | [`FORMAT_TIME`](format_time.md) | Formats a picosecond duration into human-readable text; a compatibility function for `FORMAT_PICO_TIME`. |
 | [`FOUND_ROWS`](found_rows.md) | Returns the preceding SELECT row count tracked by the session. |
+| [`WAIT_FOR_EXECUTED_GTID_SET`](wait_for_executed_gtid_set.md) | Waits for all transactions in a GTID set. |
+| [`SOURCE_POS_WAIT`](source_pos_wait.md) | Waits for an applied source file and position. |
+| [`MASTER_POS_WAIT`](master_pos_wait.md) | Deprecated alias for `SOURCE_POS_WAIT`. |
 | [`GTID_SUBSET`](gtid_subset.md) | Determines whether one GTID set is a subset of another. |
 | [`GTID_SUBTRACT`](gtid_subtract.md) | Subtracts one GTID set from another. |
 | [`ICU_VERSION`](icu_version.md) | Returns the pinned ICU compatibility version string. |

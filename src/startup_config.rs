@@ -934,6 +934,11 @@ static OPTION_SPECS: &[OptionSpec] = &[
         OptionKind::U64
     ),
     spec!(
+        "repl_relay_segment_bytes",
+        "WB_REPL_RELAY_SEGMENT_BYTES",
+        OptionKind::BytesRange(4096, 1_099_511_627_776)
+    ),
+    spec!(
         "repl_relay_sync_txns",
         "WB_REPL_RELAY_SYNC_TXNS",
         OptionKind::U64Range(1, 1_000_000)
@@ -952,6 +957,11 @@ static OPTION_SPECS: &[OptionSpec] = &[
         "repl_progress_sync_interval_ms",
         "WB_REPL_PROGRESS_SYNC_INTERVAL_MS",
         OptionKind::U64Range(1, 60_000)
+    ),
+    spec!(
+        "repl_apply_workers",
+        "WB_REPL_APPLY_WORKERS",
+        OptionKind::U64Range(1, 16)
     ),
     spec!(
         "repl_apply_batch_txns",

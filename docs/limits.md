@@ -536,7 +536,8 @@ has its own bounded request limits, independent of the SQL engine.
   `max_binlog_size` is a real GLOBAL runtime control for transaction-boundary
   rotation, range 4,096–1,073,741,824 bytes; `SET GLOBAL` updates the live
   threshold without splitting transactions.
-- GTID: 128-bit server UUID + u64 GNO.
+- A GTID contains a 128-bit server UUID and a transaction number from 1 through 9,223,372,036,854,775,806. The wire protocol also needs to represent the exclusive interval end. An explicit `WB_SERVER_UUID` must be a canonical nonzero UUID matching the stored instance identity.
+- File position calculations reserve space for the final ROTATE event and its checksum. See [binlog history checks and purge previews](statement/replication/show-binary-logs.md#history-and-purge-preview).
 
 ## LOAD DATA and Backup
 

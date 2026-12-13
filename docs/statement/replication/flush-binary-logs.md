@@ -2,7 +2,7 @@
 
 ## Description
 
-Safely rotates the current binlog file.
+Rotates the current binlog file.
 
 ## Syntax
 
@@ -13,11 +13,11 @@ Safely rotates the current binlog file.
 ## Behavior, Prerequisites, and Limitations
 
 - Rotation happens under the commit gate, ensuring that transaction events are not torn apart.
-- Requires the RELOAD privilege; the new file name can be checked with SHOW BINARY LOG STATUS.
+- The server implicitly commits the current transaction before rotation. A failed rotation does not undo that commit. The outgoing ROTATE and new file prefix are published only after the directory change is durable.
 
 ## Privileges, Results, and Operational Details
 
-Requires global RELOAD. Disabled binlogging returns 1235. The operation rotates the logical binlog under the commit gate; it does not rotate native WAL slots or take a full backup. Query SHOW BINARY LOG STATUS afterward to observe the new file/position.
+Requires global RELOAD. Disabled binlogging returns error 1381. On success, use SHOW BINARY LOG STATUS to check the new file and position. If rotation reports an I/O error, stop writes and verify the index, manifest and file sequence before relying on downstream coordinates.
 
 ## Examples
 

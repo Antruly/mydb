@@ -6488,6 +6488,8 @@ pub(crate) fn validate_native_function_arity(name: &str, args: &[Expr]) -> Resul
         "VERSION_MAJOR" | "VERSION_MINOR" | "VERSION_PATCH" => expect_arg_count(name, args, 0),
         "PS_IS_ACCOUNT_ENABLED" | "PS_IS_THREAD_INSTRUMENTED" => expect_min_args(name, args, 1),
         "PS_CURRENT_THREAD_ID" => expect_arg_count(name, args, 0),
+        "SOURCE_POS_WAIT" | "MASTER_POS_WAIT" => expect_arg_range(name, args, 2, 4),
+        "WAIT_FOR_EXECUTED_GTID_SET" => expect_arg_range(name, args, 1, 2),
         "GTID_SUBSET" => expect_arg_count(name, args, 2),
         "GTID_SUBTRACT" => expect_arg_count(name, args, 2),
         "STATEMENT_DIGEST" | "STATEMENT_DIGEST_TEXT" => expect_arg_count(name, args, 1),
@@ -11146,6 +11148,52 @@ where
                 let _ = eval_arg(arg)?;
             }
             Ok(Value::Null)
+        }
+        "WAIT_FOR_EXECUTED_GTID_SET" | "SOURCE_POS_WAIT" | "MASTER_POS_WAIT" => {
+            let gtid = upper == "WAIT_FOR_EXECUTED_GTID_SET";
+            let required = if gtid { 1 } else { 2 };
+            expect_arg_range(name, args, required, if gtid { 2 } else { 4 })?;
+            let values = eval_args(args, eval_arg)?;
+            if upper == "MASTER_POS_WAIT" {
+                crate::engine::api::push_statement_warning(crate::error::ConditionLevel::Warning,
+                    crate::error::catalog::ER_WARN_DEPRECATED_SYNTAX,
+                    "'MASTER_POS_WAIT' is deprecated and will be removed in a future release. Please use SOURCE_POS_WAIT instead");
+            }
+            if !gtid && values.iter().any(|v| matches!(v, Value::Null)) {
+                return Ok(Value::Null);
+            }
+            let invalid = || {
+                crate::error::catalog::ER_WRONG_ARGUMENTS
+                    .error(format!("Incorrect arguments to {upper}."))
+            };
+            let seconds = match values.get(required) {
+                None => 0.0,
+                Some(Value::Null) => return Err(invalid()),
+                Some(value) => numeric(value)?,
+            };
+            let mut timeout = Duration::try_from_secs_f64(seconds).map_err(|_| invalid())?;
+            if seconds > 0. && timeout.is_zero() {
+                timeout = Duration::from_nanos(1);
+            }
+            if gtid {
+                if matches!(values[0], Value::Null) {
+                    return Err(crate::error::catalog::ER_MALFORMED_GTID_SET_SPECIFICATION
+                        .error("Malformed GTID set specification 'NULL'."));
+                }
+                crate::replication::wait::executed(&string_value(&values[0]), timeout)
+            } else {
+                let pos = numeric(&values[1])?;
+                if !pos.is_finite() || pos < 0. || pos > u32::MAX as f64 {
+                    return Ok(Value::Null);
+                }
+                let channel = values.get(3).map(string_value).unwrap_or_default();
+                crate::replication::wait::position(
+                    &string_value(&values[0]),
+                    pos as u64,
+                    &channel,
+                    timeout,
+                )
+            }
         }
         "GTID_SUBSET" => {
             expect_arg_count(name, args, 2)?;
@@ -22899,10 +22947,7 @@ pub(crate) fn unsupported_function(name: &str) -> QueryError {
 pub(crate) fn is_known_unsupported_function(name: &str) -> bool {
     matches!(
         name,
-        "MASTER_POS_WAIT"
-            | "SOURCE_POS_WAIT"
-            | "WAIT_FOR_EXECUTED_GTID_SET"
-            | "CAN_ACCESS_COLUMN"
+        "CAN_ACCESS_COLUMN"
             | "CAN_ACCESS_DATABASE"
             | "CAN_ACCESS_TABLE"
             | "CAN_ACCESS_USER"
@@ -24204,6 +24249,7 @@ fn function_is_runtime_dependent(upper: &str) -> bool {
             | "SCHEMA"
             | "VERSION"
             | "SLEEP"
+            | "WAIT_FOR_EXECUTED_GTID_SET" | "SOURCE_POS_WAIT" | "MASTER_POS_WAIT"
             | "GET_LOCK"
             | "RELEASE_LOCK"
             | "RELEASE_ALL_LOCKS"

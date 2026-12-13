@@ -136,6 +136,8 @@ Read_Source_Log_Pos is receive progress; Exec_Source_Log_Pos and Executed_Gtid_S
 
 ## Binlog and Relay Event Listings
 
-SHOW BINARY LOG STATUS columns are File (VARCHAR), Position (BIGINT), Binlog_Do_DB (VARCHAR), Binlog_Ignore_DB (VARCHAR), Executed_Gtid_Set (VARCHAR). SHOW BINARY LOGS returns Log_name (VARCHAR), File_size (BIGINT bytes), Encrypted (VARCHAR, currently No). Disabled binlogging returns 1235.
+SHOW BINARY LOG STATUS columns are File (VARCHAR), Position (BIGINT), Binlog_Do_DB (VARCHAR), Binlog_Ignore_DB (VARCHAR), Executed_Gtid_Set (VARCHAR). SHOW BINARY LOGS returns Log_name (VARCHAR), File_size (BIGINT bytes), Encrypted (VARCHAR, currently No).
 
-SHOW BINLOG EVENTS and SHOW RELAYLOG EVENTS use Log_name, Pos, Event_type, Server_id, End_log_pos, Info. The binlog coordinates address binary events; relay JSON-Lines coordinates address the local framing, not a native MySQL relay binary stream. SHOW REPLICAS returns Server_id, Host, Port, Source_id and Replica_UUID; it lists currently registered logical consumers, not native WAL slots.
+With binary logging disabled, SHOW BINARY LOG STATUS, SHOW BINLOG EVENTS and SHOW REPLICAS keep their result columns and return zero rows. SHOW BINARY LOGS returns error 1381.
+
+SHOW BINLOG EVENTS and SHOW RELAYLOG EVENTS use Log_name, Pos, Event_type, Server_id, End_log_pos, Info. The binlog coordinates address binary events; relay coordinates address the local versioned binary frames. The local relay uses a wodenbase format. SHOW REPLICAS returns Server_id, Host, Port, Source_id and Replica_UUID; it lists currently registered logical consumers, not native WAL slots.

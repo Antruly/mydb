@@ -26,7 +26,7 @@ Configures a MySQL→wodenbase row replica channel; CHANGE MASTER TO is a deprec
 - A new file/position channel with no SOURCE_LOG_FILE starts at the source's first available binary log; SOURCE_LOG_POS defaults to 4. Reconnects resume at the last committed transaction boundary. This does not create a snapshot of data whose binary logs have already been purged.
 - SOURCE_SSL_MODE supports DISABLED, REQUIRED, VERIFY_CA, and VERIFY_IDENTITY; filter options support do/ignore db/table/wild table.
 - TCP connection attempts use the configured retry interval, bounded to 100 ms through 5 seconds; transport reads and writes time out after 5 seconds. Reconnect backoff still follows SOURCE_CONNECT_RETRY[_MS]. Use distinct SOURCE_SERVER_ID values for separate replica instances registered with the same source.
-- A few MySQL transport/retry/compression advisory options are accepted for compatibility and produce warning 1287; they are never silently invalidated.
+- A few MySQL transport/retry advisory options are accepted for compatibility and produce warning 1287; they are never silently invalidated.
 
 ## Source Options
 
@@ -38,8 +38,12 @@ Configures a MySQL→wodenbase row replica channel; CHANGE MASTER TO is a deprec
 | SOURCE_AUTO_POSITION | Boolean, default false; use executed GTIDs to resume |
 | SOURCE_SERVER_ID / SERVER_ID | u32 replica registration identity. The default channel uses the instance server_id. New named channels derive a stable ID from the instance UUID and channel name. |
 | SOURCE_CONNECT_RETRY | Seconds, actually applied to reconnect backoff; zero is clamped to at least 100 ms after conversion |
+| SOURCE_RETRY_COUNT | Number of reconnects after consecutive failures, default 86400. Zero allows unlimited retries. A received event restarts the count. |
+| SOURCE_HEARTBEAT_PERIOD | Seconds, including fractions. Zero selects the default. The maximum effective period is the smaller of the configured relay sync interval and 2.5 seconds. Adjustments emit a warning. |
 | SOURCE_CONNECT_RETRY_MS / CONNECT_RETRY_MS | Native millisecond spelling; new default 1000 ms |
 | SOURCE_DELAY | Nonnegative intentional SQL delay, seconds; default 0 |
+| SOURCE_COMPRESSION_ALGORITHMS | Quoted list of distinct `zlib`, `zstd` and `uncompressed` values. Default `uncompressed`. |
+| SOURCE_ZSTD_COMPRESSION_LEVEL | Integer 1 to 22, default 3. Sent when zstd is negotiated. |
 | SOURCE_SSL / SOURCE_SSL_MODE | Boolean TLS shorthand / DISABLED, REQUIRED, VERIFY_CA, VERIFY_IDENTITY; default DISABLED subject to secure transport policy |
 | SOURCE_SSL_CA/CERT/KEY/CIPHER | TLS path/cipher strings; empty optional path clears that field; CERT/KEY must pair |
 | SOURCE_SSL_VERIFY_SERVER_CERT | Compatibility verification boolean; enabling selects identity verification where needed |
@@ -47,11 +51,13 @@ Configures a MySQL→wodenbase row replica channel; CHANGE MASTER TO is a deprec
 | REPLICATE_DO_TABLE / REPLICATE_IGNORE_TABLE | Exact db.table include/exclude lists |
 | REPLICATE_WILD_DO_TABLE / REPLICATE_WILD_IGNORE_TABLE | LIKE-style db.table rules; %/_ are wildcards; deny rules take precedence |
 
-Filters accept the implemented comma-separated string/list forms; quote names/values deliberately. SOURCE_* options have the documented MASTER_* legacy aliases. Advisory retry-count, heartbeat, compression, public-key-path, bind/network namespace and selected transport/probing options are accepted with warning 1287 where implemented; they do not add missing transport/applier capabilities. SOURCE_CONNECT_RETRY is an effective option, not one of those no-effect advisories. Unknown options remain errors.
+Filters accept the implemented comma-separated string/list forms; quote names/values deliberately. SOURCE_* options have the documented MASTER_* legacy aliases. Public-key-path, bind/network namespace and selected transport or probing options remain advisory and emit warning 1287 where implemented. Unknown options remain errors.
+
+The receiver prefers zlib, then zstd, then uncompressed among the mutually allowed choices. Omitting `uncompressed` requires negotiated compression. Semi-sync reception requires an uncompressed connection and fails if the list excludes it. TLS is independent of packet compression. A source may also compress the transaction payload inside a binlog event. Check the live connection with [SHOW RELAYLOG STATUS](show-relaylog-events.md#relay-backlog).
 
 ## Privileges, Results, and Operational Details
 
-Requires global REPLICATION_SLAVE_ADMIN. The default channel is named `default`; configure/inspect explicit named channels when several exist. A replica supports one active channel per source. Before requesting a dump, the IO thread requires a readable, nonempty `@@global.server_uuid`; an unavailable identity stops IO with error 1236. The UUID identifies crash-safe row receipts and cannot be replaced by an endpoint. Older relay row transactions without a source UUID are rejected before apply; reinitialize the channel from a consistent snapshot. A second channel reports an error without disconnecting the existing channel. Configuration is incremental and persisted. Changing source does not create a data snapshot: initialize rows from a consistent snapshot and retain the matching ROW/FULL history first. Never substitute the first available log for a missing historical snapshot.
+Requires global REPLICATION_SLAVE_ADMIN. The default channel is named `default`; configure/inspect explicit named channels when several exist. A replica supports one active channel per source. Before requesting a dump, the IO thread requires a readable, nonempty `@@global.server_uuid`; an unavailable identity stops IO with error 1236. The UUID identifies crash-safe row receipts and cannot be replaced by an endpoint. Older relay row transactions without a source UUID are rejected before apply; reinitialize the channel from a consistent snapshot. A second channel reports an error without disconnecting the existing channel. Configuration is incremental and persisted. Initialize rows from a consistent snapshot and retain the matching ROW/FULL history first. A restored wodenbase [full base with a GTID baseline](../../backup-and-recovery.md#62-restore-to-a-full-base) supports automatic positioning on its original source. Never substitute the first available log for a missing historical snapshot.
 
 Run `SET GLOBAL rpl_semi_sync_replica_enabled=ON` and restart the IO thread to negotiate semi-sync with a source that exposes the plugin. The default is OFF. The IO thread logs an asynchronous connection when the source enables semi-sync and the receiver flag is OFF, or when the receiver flag is ON and the source has no plugin. An ACK covers a complete transaction boundary durably written to the relay log.
 
