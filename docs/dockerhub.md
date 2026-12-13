@@ -5,6 +5,7 @@
 Mixed transactional and analytical workloads, with native AI retrieval.
 
 [GitHub repository](https://github.com/yzsind/wodenbase) ·
+[Docker Hub](https://hub.docker.com/r/ninedata/wodenbase) ·
 [Documentation](https://github.com/yzsind/wodenbase/blob/main/docs/README.md) ·
 [Docker deployment guide](https://github.com/yzsind/wodenbase/blob/main/docs/docker.md) ·
 [Releases](https://github.com/yzsind/wodenbase/releases)
@@ -33,6 +34,13 @@ before reusing a data volume across image versions.
   HNSW and IVF indexes with memory or paged storage; optional quantization; and
   exact nearest-neighbor scans. Numeric indexes support SQ8, SQ4, PQ, and BQ
   quantization.
+- **Property graphs and GraphRAG:** GQL pattern matching, bounded traversals,
+  and graph updates over the same MySQL connection and SQL transaction.
+  `GRAPH_TABLE` joins read-only graph results with SQL for vector retrieval,
+  graph expansion, and document lookups. Graph writes require session binary
+  logging to be off. See the
+  [GraphRAG guide](https://github.com/yzsind/wodenbase/blob/main/docs/graph-rag.md)
+  for the supported GQL subset.
 - **Online schema evolution:** build regular and unique B-tree indexes and add
   primary keys with concurrent DML. Supported column and constraint changes
   reduce query blocking; some operations still require locks.
@@ -51,65 +59,40 @@ Responses, Chat Completions-compatible, and Embeddings-compatible services.
 Calls require autocommit outside explicit transactions and cannot run in DML,
 predicates, or persistent schema expressions.
 
-## Performance overview
+## Architecture
 
-Selected MyDB 1.0.5 vs. MySQL 8.0.46 results measured on December 1, 2026,
-before the wodenbase rename:
-
-| Workload | MyDB 1.0.5 | MySQL 8.0.46 | Advantage |
-| --- | ---: | ---: | ---: |
-| Point queries, 100M rows, 20 clients | 362,229 queries/s | 209,711 queries/s | **1.73x throughput** |
-| Read-only transactions, 100M rows, 20 clients | 15,422 transactions/s | 7,951 transactions/s | **1.94x throughput** |
-| TPC-H-derived analytics, SF=10, sum of 22 matching query medians | 51.334 s | 1,216.016 s | **23.69x speedup** |
-| TPC-DS-derived analytics, SF=10, 87/99 matching query files | 98.098 s | 4,614.178 s | **47.04x speedup on that subset** |
-| TPC-H-derived bulk import, SF=10, LOAD DATA LOCAL INFILE | 35.617 s | 370.317 s | **10.40x speedup** |
-
-These measurements used the same 16-vCPU host, 10 GiB database memory limits,
-and durable commits. TPC-DS totals cover only matching MyDB/MySQL query files.
-TPC-derived results are unaudited and are not official TPC benchmark results.
-See the [detailed comparison](https://github.com/yzsind/wodenbase/blob/main/docs/performance-comparison.md)
-for build identities, methodology, result differences, and measurement scope.
-
-An independent single-engine sysbench measurement on November 16, 2026 reached
-**1,327,407 queries/s** point select (P95 0.55 ms) with 100M rows and 300 clients
-on 16 vCPU cores. It used a separate client host, sysbench's `special` access
-distribution, and one 300-second run; see the public
-[sysbench record](https://github.com/yzsind/wodenbase/blob/main/docs/sysbench-100m-300clients-2026-11-16.md).
-
-The [November 24 Cohere 1M HNSW benchmark](https://github.com/yzsind/wodenbase/blob/main/docs/vector-cohere-1m-hnsw-benchmark-2026-11-24.md)
-reports **5,121 vs 2,142 queries/s (2.39x)** at 16 clients with a
-32 GiB database memory limit, and **458 vs 139 queries/s (3.29x)**
-with a 2 GiB limit, for the historical MyDB build and PostgreSQL 18.6 + pgvector 0.8.7.
-MyDB query-candidate memoization was disabled. Recall@100 was
-94.741% vs 94.395% at 32 GiB and
-95.331% vs 94.341% at 2 GiB.
-
-Both engines used the same 16-vCPU host, cosine Top-100, `m=16`,
-`ef_construction=64`, effective `ef_search=200`, FLOAT32 storage, and durable
-commits. The report provides build times, latency, and measurement details.
-All figures in this section describe their identified builds; the current
-Docker image requires its own workload evaluation.
+![wodenbase architecture: MySQL, optional REST SQL and MCP access; shared SQL and GQL engine for HTAP, hybrid retrieval and GraphRAG; native relational, graph and vector storage; MVCC, WAL, backups and replication](https://raw.githubusercontent.com/yzsind/wodenbase/main/assets/wodenbase-architecture.svg)
 
 ## Quick start
 
-Build this checkout as `wodenbase:local` for the commands below. Images at the
-existing Docker Hub coordinate `ninedata/mydb` use their original MyDB
-configuration and physical formats; follow the
-[namespace and migration guide](https://github.com/yzsind/wodenbase/blob/main/docs/wodenbase-renaming.md)
-when upgrading.
+Install Docker Engine on Linux or Docker Desktop on macOS/Windows, and make
+sure Docker is running. The commands below download the image from Docker Hub
+and start a database with persistent storage.
 
-From the repository root, build the local image and start the database:
+### Download the image and start the database
+
+Pull the image from Docker Hub, create a data volume, and start the container:
 
 ```bash
-docker build -t wodenbase:local .
+docker pull ninedata/wodenbase:latest
 docker volume create wodenbase-data
 
 docker run -d --name wodenbase \
-  -p 127.0.0.1:8738:8738 \
+  -p 8738:8738 \
   -v wodenbase-data:/var/lib/wodenbase \
   -e WB_ROOT_PASSWORD='change-me' \
-  wodenbase:local
+  ninedata/wodenbase:latest
 ```
+
+Replace `change-me` with your own password before starting the container.
+Check the container status and startup logs:
+
+```bash
+docker ps --filter name=wodenbase
+docker logs --tail 100 wodenbase
+```
+
+### Connect to the database
 
 Connect using the SQL client included in the container:
 
@@ -163,8 +146,25 @@ The named volume retains database files across container replacement. Reuse it
 with a compatible image version to reopen the data. `docker stop` requests a
 graceful shutdown through SIGTERM.
 
-The `latest` tag can change. Record `SELECT VERSION()` and pin an image digest
-for repeatable deployments. Before changing images, check physical-format
+### Choose an image version
+
+The examples use `ninedata/wodenbase:latest`. Available version tags and
+platforms are listed on the
+[Docker Hub tags page](https://hub.docker.com/r/ninedata/wodenbase/tags).
+To select a release, replace `latest` with the same published version tag in
+both the `docker pull` and `docker run` commands.
+
+The `latest` tag can change. Record `SELECT VERSION()` and inspect the pulled
+image's digest:
+
+```bash
+docker image inspect ninedata/wodenbase:latest --format '{{index .RepoDigests 0}}'
+```
+
+Use the returned `ninedata/wodenbase@sha256:...` reference in place of
+`ninedata/wodenbase:latest` for repeatable deployments. Pulling a new image does
+not update an existing container; recreate the container with the selected
+image and reuse its data volume. Before changing images, check physical-format
 compatibility and preserve a verified backup; see
 [changing versions](https://github.com/yzsind/wodenbase/blob/main/docs/changing-versions.md).
 
@@ -204,7 +204,6 @@ provides approximate nearest-neighbor search.
 
 | Setting | Behavior |
 | --- | --- |
-| Source-build architectures | `linux/amd64` and `linux/arm64`; build a local image for the target architecture |
 | MySQL protocol port | `8738` |
 | Persistent data directory | `/var/lib/wodenbase` |
 | Automatically loaded configuration | `/etc/wodenbase/wodenbase.cnf` |
@@ -235,7 +234,7 @@ docker run -d --name wodenbase-custom \
   -v "$(pwd)/wodenbase.cnf:/etc/wodenbase/wodenbase.cnf:ro" \
   -e WB_ROOT_PASSWORD='change-me' \
   -e WB_MEMORY_TARGET=1G \
-  wodenbase:local
+  ninedata/wodenbase:latest
 ```
 
 Keep `host = 0.0.0.0`, `port = 8738`, and `data_dir = /var/lib/wodenbase` in this
@@ -250,6 +249,45 @@ see [configuration precedence](https://github.com/yzsind/wodenbase/blob/main/doc
 Bind-mounted data directories must be writable by UID/GID `10001:10001`.
 On macOS Docker Desktop, use Linux named volumes for database files and backup
 repositories.
+
+## Performance overview
+
+Selected wodenbase 1.0.5 vs. MySQL 8.0.46 results measured on December 1, 2026,
+before the wodenbase rename:
+
+| Workload | wodenbase 1.0.5 | MySQL 8.0.46 | Advantage |
+| --- | ---: | ---: | ---: |
+| Point queries, 100M rows, 20 clients | 362,229 queries/s | 209,711 queries/s | **1.73x throughput** |
+| Read-only transactions, 100M rows, 20 clients | 15,422 transactions/s | 7,951 transactions/s | **1.94x throughput** |
+| TPC-H-derived analytics, SF=10, sum of 22 matching query medians | 51.334 s | 1,216.016 s | **23.69x speedup** |
+| TPC-DS-derived analytics, SF=10, 87/99 matching query files | 98.098 s | 4,614.178 s | **47.04x speedup on that subset** |
+| TPC-H-derived bulk import, SF=10, LOAD DATA LOCAL INFILE | 35.617 s | 370.317 s | **10.40x speedup** |
+
+These measurements used the same 16-vCPU host, 10 GiB database memory limits,
+and durable commits. TPC-DS totals cover only matching wodenbase/MySQL query files.
+TPC-derived results are unaudited and are not official TPC benchmark results.
+See the [detailed comparison](https://github.com/yzsind/wodenbase/blob/main/docs/performance-comparison.md)
+for build identities, methodology, result differences, and measurement scope.
+
+An independent single-engine sysbench measurement on November 16, 2026 reached
+**1,327,407 queries/s** point select (P95 0.55 ms) with 100M rows and 300 clients
+on 16 vCPU cores. It used a separate client host, sysbench's `special` access
+distribution, and one 300-second run; see the public
+[sysbench record](https://github.com/yzsind/wodenbase/blob/main/docs/sysbench-100m-300clients-2026-11-16.md).
+
+The [November 24 Cohere 1M HNSW benchmark](https://github.com/yzsind/wodenbase/blob/main/docs/vector-cohere-1m-hnsw-benchmark-2026-11-24.md)
+reports **5,121 vs 2,142 queries/s (2.39x)** at 16 clients with a
+32 GiB database memory limit, and **458 vs 139 queries/s (3.29x)**
+with a 2 GiB limit, for the historical wodenbase build and PostgreSQL 18.6 + pgvector 0.8.7.
+wodenbase query-candidate memoization was disabled. Recall@100 was
+94.741% vs 94.395% at 32 GiB and
+95.331% vs 94.341% at 2 GiB.
+
+Both engines used the same 16-vCPU host, cosine Top-100, `m=16`,
+`ef_construction=64`, effective `ef_search=200`, FLOAT32 storage, and durable
+commits. The report provides build times, latency, and measurement details.
+All figures in this section describe their identified builds; the current
+Docker image requires its own workload evaluation.
 
 ## Compatibility boundaries
 

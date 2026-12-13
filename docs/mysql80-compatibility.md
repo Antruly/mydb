@@ -146,10 +146,20 @@ results or affected-row counts with MySQL:
 
 ### Table DDL
 
-**✅ Common `CREATE` / `ALTER` / `DROP TABLE` actions.**
+**Common `CREATE` / `ALTER` / `DROP TABLE` actions are supported with the following limitations.**
+
+#### Known table DDL limitations
+
+- Use only the documented [DROP TABLE](statement/ddl/drop-table.md) and [DROP INDEX](statement/ddl/drop-index.md) forms. An extra `ON` target or `PURGE` after a table name can still drop the table under the current recycle policy. `TEMPORARY` on DROP INDEX does not protect a persistent index.
+- A compound ALTER that also renames the table can leave the old name readable with stale rows after publication. Adding a column and changing its default in one ALTER can give existing rows incorrect values when either default depends on another column. See [ALTER limitations](statement/ddl/alter-table.md#known-limitations).
+- Keep LIKE separate from AS SELECT, partition clauses and table options. These additions can be silently ignored. If the source is a session temporary table, logical binlog replay of a persistent LIKE target can fail or copy a different persistent definition. Use a self-contained CREATE definition for this migration.
+- In explicit CTAS definitions, keep column names unique and at least one result column visible. Matching SELECT aliases can mask duplicate declarations. A table with only invisible columns can cause a client protocol error on `SELECT *`.
+- Use table-level FOREIGN KEY clauses. A column-level `REFERENCES` clause alone does not enforce a foreign key or emit a warning.
+
+#### Supported table DDL
 
 - **InnoDB-style table options** (`ROW_FORMAT` / `STATS_*` / `KEY_BLOCK_SIZE` / `MAX_ROWS` …): △ **accepted + persisted + echoed + physically ignored**. The `Row_Format` column of `SHOW TABLE STATUS` is backfilled from the persisted option (no longer hardcoded).
-- **CTAS** (`CREATE [TEMPORARY] TABLE [IF NOT EXISTS] [(columns/constraints)] ... AS SELECT`): ✅ full target-table options/partitioning are never lost; inferred columns stay faithful to catalog origin and outer-join nullability follows the join shape; persistent tables/temporary tables, declared columns, IGNORE/REPLACE, CTEs/set operations/derived tables load in unified chunks, and CTAS no longer actively materializes the entire result (query operators themselves may still materialize); unknown string upper bounds use the full LOB range. Persistent CTAS achieves crash atomicity via intent + deferred DD generation, and binlog puts the parsed CREATE and WRITE_ROWS into the same GTID/XID transaction.
+- **CTAS** supports declared columns, table options, partitions, IGNORE/REPLACE, CTEs, set operations, and derived tables. Both persistent and temporary targets load in chunks. Source operators can still materialize results. Inference uses catalog origin and outer-join nullability, with the full LOB range for unknown string bounds. Persistent CTAS uses an intent and deferred dictionary publication. The resolved CREATE and WRITE_ROWS share a GTID/XID transaction when binary logging is enabled.
 - **Naming and size limits**: table/column identifiers and indexes declared in CREATE/ALTER TABLE or standalone CREATE INDEX are validated up to 64 characters (errno 1059). Tables have at most 1017 live columns (errno 1117). Tables, views, and sequences share one relational-name namespace, and concurrent CREATEs are double-checked under the catalog write lock. See [limits and enforcement gaps](limits.md). Quoted table-name components containing a dot, including dotted schema components in qualified table references, are explicitly rejected to avoid ambiguous binding. Database names remain available to structured namespaces such as AI models.
 - **Generated columns** (`GENERATED ALWAYS AS`, VIRTUAL / STORED): ✅
 - **Qualified table references**: `[database.]table` supports independently quoted components and numeric-looking names after the database qualifier. Hand-written LOCK, LOAD, maintenance, and ALTER paths enforce the same component boundaries; additional components and string literals cannot select another table. Quoted identifiers remain distinct from SQL keywords in routine declarations, assignment targets, histogram lists, and RETURNING aliases.
@@ -195,8 +205,7 @@ results or affected-row counts with MySQL:
   parallel scanning, tokenization, sorting, spill consolidation, and leaf writes;
   explicit parallel requests for other index types return 1235.
 - **`RENAME TABLE`**: ✅ cross-database renames supported; an existing source renamed to the same normalized name returns 1050, and a missing source returns 1146. Multiple pairs remain atomic.
-- **Atomic recovery**: CREATE/DROP/TRUNCATE/COPY/partition reorganization and RENAME TABLE/INDEX all use
-  fsync intents; RENAME startup recovery rolls file moves forward or back based on the stable table identity in the DD.
+- **DDL recovery** uses the data dictionary and WAL, with operation-specific journals for CTAS, COPY, and partition reorganization. Persistent RENAME TABLE and RENAME INDEX update catalog names while stable IDs preserve physical paths. TRUNCATE publishes a fresh empty physical identity. DROP and TRUNCATE can retain the old data in the [recycle bin](recycle-bin.md) or retire it for cleanup after publication.
 - **Temporary table DDL**: CREATE/DROP TEMPORARY do not implicitly commit, but the object operations are not rollbackable (ROLLBACK
   warnings 1751/1752); ALTER/CREATE INDEX/TRUNCATE do implicitly commit.
 - **Temporary table scope**: session-private and taking precedence over same-name persistent tables, supporting LIKE/CTAS, generated columns, CHECK,
@@ -248,8 +257,9 @@ changes. See [FULLTEXT backup queries](backup-and-recovery.md#51-fulltext-querie
 online physical rebuild that reclaims heap, B-tree, and LOB space left behind
 by DELETE/UPDATE, rebuilds FULLTEXT, SPATIAL, and HNSW/IVF indexes, collapses
 the INSTANT row layout, and refreshes statistics and Zone Maps. Ordinary
-tables, partitions, and subpartitions are supported; table IDs, definitions,
-constraints, and auto-increment counters are preserved. Each successful table
+tables, partitions, and subpartitions are supported. Whole-table OPTIMIZE
+rejects tables with GLOBAL indexes. Supported rebuilds preserve table IDs,
+definitions, constraints, and auto-increment counters. Each successful table
 returns `status / OK`; a failure returns the error plus `Operation failed`
 while the remaining targets continue; cancellation aborts the statement. Binlog
 records only successful targets, LOCAL/NO_WRITE_TO_BINLOG skips logging the
