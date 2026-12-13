@@ -303,18 +303,31 @@ once and a snapshot is registered; ordinary queries do not read the commit
 timeline. Structural DDL, index DDL, RENAME, and TRUNCATE open a new structure
 epoch; ANALYZE does not.
 
-`memory_target` / `WB_MEMORY_TARGET` is an advisory working-set soft target for
-buffers, caches, and executor spill; when not set explicitly it equals 50% of the
-smaller of the host's physical memory and the cgroup `memory.max`, rounded down
-to whole MiB (falling back to 1 GiB if memory detection fails). An explicit value is
-clamped to that effective memory and only influences cache sizes and spill
-watermarks, not hard boundaries. The unified hard boundary for ordinary governed
-SQL admission is 80% of effective memory; 80%–90% is reserved for the
-rollback/compensation path to finish WAL, undo, and lock release after a memory
-pressure error, and above 90% is reserved for thread stacks, the runtime, and the
-allocator. The actual process/cgroup pressure checks likewise distinguish
-ordinary allocations from compensation reservations, and compensation allocations
-cannot lend their reserved quota to ordinary SQL through the shared fast path.
+### Memory target
+
+`memory_target` / `WB_MEMORY_TARGET` is the working-set target for buffers,
+caches and executor spill. The default is 50% of effective memory rounded down to
+whole MiB, with a 1 GiB fallback when detection fails. An explicit value is
+clamped to effective memory. On Linux, the server resolves the process's memory
+controller in its mount namespace. The smallest visible finite limit among
+the leaf, its ancestors (v2 `memory.max` or v1 `memory.limit_in_bytes`) and
+host RAM sets the effective limit. Pressure checks pair each limit with usage
+at that level, so sibling workloads can reduce available headroom.
+
+After a detected capacity change, automatic sizing follows the new limit.
+An explicit executor target can be smaller than the 16 MiB automatic floor.
+Changing the parent target preserves that override. Work-area grants already
+in use retain their reservations. Inspect `buffer_pool_pages` in
+`information_schema.WB_MEMORY_ADVISOR` for the open pool's actual capacity.
+MiB values that overflow the internal byte range are rejected.
+
+Ordinary SQL admission stops at 80% of effective memory. Rollback, including
+rollback to a statement or named savepoint, may use up to 90% to complete
+compensation. Necessary page reads can use this margin subject to physical
+headroom and the buffer pool limit. Prefetch and optional cache fills stay
+within ordinary admission. Failed compensation can still stop transaction
+processing to preserve consistency. The last 10% provides room for thread
+stacks, the runtime and the allocator.
 
 When the default `fast-alloc` build on Linux detects a cgroup limit below
 physical memory, it disables transparent huge pages for this process before
@@ -323,9 +336,11 @@ sparse pages from being amplified into 2 MiB of resident memory. When
 `MIMALLOC_ALLOW_THP` is set explicitly, the allocator configuration is respected;
 it is usually unnecessary to set it.
 
-The first admission failure retries by reclaiming, in order, optional
-SQL/derived caches, the zone map/buffer pool, and the allocator; only when a
-reservation still cannot be obtained does it return 1037/HY001. Performance
+Required allocations can trigger bounded retries that reclaim optional
+SQL and derived caches, eligible buffer pages and allocator reserves. A stable
+logical shortage can stop retries early. Under storage latches the server
+avoids global reclaim to prevent circular waits. Optional cache admission can
+simply decline an insertion. Performance
 Schema history and aggregation are optional state, capped at 5% of effective
 memory by default; beyond the limit, samples are dropped rather than squeezing
 memory needed for transaction progress. The per-query budget defaults to 42% of
@@ -333,15 +348,24 @@ the executor budget (`query_mem_quota_pct` / `WB_QUERY_MEM_QUOTA_PCT`), and
 this derived value has a floor of 8 MiB; `query_mem_limit_mb` /
 `WB_QUERY_MEM_LIMIT_MB` can override the derived value directly. For example,
 with `WB_MEMORY_TARGET=1G` and the default ratios, the executor budget is about
-307 MiB and the per-query soft watermark is about 129 MiB (42% of 307 MiB). Buffer raw pages,
-short-lived storage scratch, undo, SQL caches, protocol/background buffers, and
-executor batch memory must each obtain a categorized reservation first; the
-ordinary categories combined may not cross the 80% SQL hard limit, and only the
-rollback/compensation critical scope may enter the 80%–90% band. MySQL inbound
-packets, outbound batches, streamed encoded results, and pending binlog row
-images are charged to `ProtocolTransient` / `BinlogTransient` respectively; they
-can be verified through the `controlled_memory_*_transient_bytes` and
-corresponding rejection metrics in `information_schema.WB_ENGINE_STATUS`. The executor,
+307 MiB and the per-query soft watermark is about 129 MiB (42% of 307 MiB).
+
+Governed charges include page frames, storage scratch, undo, executor batches
+and estimates for selected SQL caches. Materialized rows retain an executor
+charge through delivery. Outgoing row encoding and incoming packet buffers
+use `ProtocolTransient`. Pending binlog images use `BinlogTransient`.
+Inspect `controlled_memory_*_transient_bytes` and corresponding rejection
+metrics in `information_schema.WB_ENGINE_STATUS`.
+
+At startup, `session_result_limit_bytes` / `WB_SESSION_RESULT_LIMIT` sets an
+optional byte ceiling on concurrently retained materialized read responses
+for one registered connection. The default of `0` disables this extra check.
+An over-limit response returns 1037/HY001. This budget excludes streaming
+cursors, protocol buffers and pre-admitted DML `RETURNING` results. Those
+remain subject to their own reservations. It does not bound the memory used
+to construct the result or the total bytes a connection can receive over time.
+
+The executor,
 query, and process work-memory values are soft watermarks for operator spill; the
 `force` path may only cross these soft watermarks, never the SQL hard boundary of
 80% of effective memory. When a non-reclaimable allocation still cannot obtain

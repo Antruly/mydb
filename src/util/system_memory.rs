@@ -38,7 +38,7 @@ pub fn default_memory_target_mb() -> u64 {
         .unwrap_or(FALLBACK_TARGET_MB)
 }
 
-fn default_memory_target_mb_for_limit(limit_bytes: u64) -> u64 {
+pub(crate) fn default_memory_target_mb_for_limit(limit_bytes: u64) -> u64 {
     let limit_mb = limit_bytes / 2 / MIB;
     (limit_mb != 0)
         .then_some(limit_mb)
@@ -108,77 +108,27 @@ pub(crate) fn host_memory_bytes() -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 fn linux_cgroup_memory_limit_bytes() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let limit = cgroup_memory_files(&text).find_map(|(_, limit)| read_finite_limit(&limit));
-    limit
-}
-
-/// Controller paths are common to capacity defaults and live diagnostics.
-/// Prefer v2; a finite-limit caller may still fall back to a v1 controller.
-#[cfg(any(target_os = "linux", test))]
-fn cgroup_memory_files(
-    text: &str,
-) -> impl Iterator<Item = (std::path::PathBuf, std::path::PathBuf)> + '_ {
-    let v2 = text
-        .lines()
-        .find_map(|line| line.strip_prefix("0::"))
-        .map(|relative| {
-            let base =
-                std::path::Path::new("/sys/fs/cgroup").join(relative.trim_start_matches('/'));
-            (base.join("memory.current"), base.join("memory.max"))
-        });
-    let v1 = text
-        .lines()
-        .find_map(|line| {
-            let mut fields = line.splitn(3, ':');
-            let _id = fields.next()?;
-            let controllers = fields.next()?;
-            let relative = fields.next()?;
-            controllers
-                .split(',')
-                .any(|name| name == "memory")
-                .then_some(relative)
-        })
-        .map(|relative| {
-            let base = std::path::Path::new("/sys/fs/cgroup/memory")
-                .join(relative.trim_start_matches('/'));
-            (
-                base.join("memory.usage_in_bytes"),
-                base.join("memory.limit_in_bytes"),
-            )
-        });
-    v2.into_iter().chain(v1)
+    super::cgroup_memory::current()
+        .iter()
+        .filter_map(super::cgroup_memory::Level::finite_limit)
+        .min()
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn linux_cgroup_memory() -> (Option<u64>, Option<u64>) {
-    let Ok(text) = std::fs::read_to_string("/proc/self/cgroup") else {
-        return (None, None);
-    };
-    for (used, limit) in cgroup_memory_files(&text) {
-        let used = std::fs::read_to_string(used)
-            .ok()
-            .and_then(|raw| raw.trim().parse().ok());
-        // Diagnostics retain zero as a reported value; capacity defaults use
-        // read_finite_limit's positive-only policy below.
-        let limit = std::fs::read_to_string(limit)
-            .ok()
-            .and_then(|raw| raw.trim().parse().ok());
-        if used.is_some() || limit.is_some() {
-            return (used, limit);
+    let levels = super::cgroup_memory::current();
+    let mut best = (None, None);
+    for level in levels.iter() {
+        let sample = level.sample();
+        if (best.0.is_none() && best.1.is_none())
+            || sample
+                .1
+                .is_some_and(|limit| best.1.is_none_or(|old| limit < old))
+        {
+            best = sample;
         }
     }
-    (None, None)
-}
-
-#[cfg(target_os = "linux")]
-fn read_finite_limit(path: &std::path::Path) -> Option<u64> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    let raw = raw.trim();
-    if raw == "max" {
-        return None;
-    }
-    raw.parse::<u64>().ok().filter(|limit| *limit > 0)
+    best
 }
 
 #[cfg(target_os = "macos")]
@@ -243,9 +193,14 @@ mod tests {
 
 #[cfg(test)]
 mod controller_tests {
-    use super::*;
     #[test]
     fn v2_precedence_and_v1_memory_controller_are_shared() {
+        let cgroup_memory_files = |text: &str| {
+            let levels = super::super::cgroup_memory::hierarchy(text, "");
+            [true, false]
+                .into_iter()
+                .filter_map(move |v2| levels.iter().find(|v| v.unified == v2).map(|v| v.files()))
+        };
         let paths: Vec<_> =
             cgroup_memory_files("5:cpu:/ignored\n2:memory,cpu:/legacy\n0::/unified\n").collect();
         assert_eq!(

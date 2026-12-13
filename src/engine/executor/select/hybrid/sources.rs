@@ -39,7 +39,7 @@ pub(in crate::engine::executor) fn execute_response(
         }
         let (columns, rows) =
             super::super::plan::execute_plan_to_columns_and_values(db, txn, &plan)?;
-        Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+        Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
     })
 }
 

@@ -365,12 +365,13 @@ async fn emit_async<E: QueryEngine>(
         index += 1;
         let (columns, mut cursor): (Vec<crate::types::Column>, Box<dyn ResultCursor>) =
             match response {
-                QueryResponse::ResultSet(result) => {
-                    (result.columns, Box::new(VecResultCursor::new(result.rows)))
-                }
+                QueryResponse::ResultSet(result) => (
+                    result.columns,
+                    Box::new(VecResultCursor::with_memory(result.rows, result.memory)),
+                ),
                 QueryResponse::SharedResultSet(result) => (
                     result.columns.to_vec(),
-                    Box::new(VecResultCursor::new(result.rows)),
+                    Box::new(VecResultCursor::with_memory(result.rows, result.memory)),
                 ),
                 QueryResponse::StreamingResultSet(result) => (result.columns, result.cursor),
                 QueryResponse::Ok | QueryResponse::OkAffected { .. } => {

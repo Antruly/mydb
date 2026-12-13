@@ -289,10 +289,10 @@ pub(crate) fn execute(
     let auth = db.auth_catalog();
     let columns = columns(kind);
     if matches!(kind, WbAuthShow::Status) {
-        return Ok(QueryResponse::ResultSet(ResultSet {
+        return Ok(QueryResponse::ResultSet(ResultSet::new(
             columns,
-            rows: status(&auth),
-        }));
+            status(&auth),
+        )));
     }
     let mut report = Report {
         export: matches!(kind, WbAuthShow::Export(_)),

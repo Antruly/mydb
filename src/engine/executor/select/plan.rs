@@ -1064,6 +1064,7 @@ pub(crate) fn execute_compiled_select(
         })
     {
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: empty_result_columns(stmt, &compiled.physical)?,
             rows: Vec::new(),
         }));
@@ -1146,6 +1147,7 @@ pub(crate) fn execute_compiled_select(
                 let rows = execute_compiled_projected_point_lookup_rows(db, txn, stmt, operator)?;
                 return Ok(QueryResponse::SharedResultSet(
                     crate::engine::api::SharedResultSet {
+                        memory: Default::default(),
                         columns: super::simple::projected_point_result_columns(stmt, operator)?,
                         rows,
                     },
@@ -1344,12 +1346,8 @@ fn execute_physical_select_inner(
     crate::engine::cancel::check_cancelled()?;
     let ordered_limit_window =
         !stmt.order_by.is_empty() && (stmt.limit.is_some() || stmt.offset.is_some());
-    // Phase A/C: install a per-query memory budget. Operators consult
-    // this via `crate::engine::executor::mem_budget::try_charge` to
-    // fail fast (with `MemoryLimitExceeded`) before OOM-killing the
-    // process. If the caller (e.g. a test or an outer query) has
-    // already set a budget on this thread, inherit it rather than
-    // replacing — this lets tests assert tight limits.
+    // Install a per-query budget unless the caller already supplied one.
+    // Nested operators share the same spill and hard admission boundaries.
     let body = || -> Result<QueryResponse, QueryError> {
         let _grouping = (!stmt.group_by.is_empty()).then(|| {
             crate::engine::cancel::enter_process_stage(
@@ -1402,7 +1400,7 @@ fn execute_physical_select_inner(
                 for row in &mut rows {
                     normalizer.apply(row);
                 }
-                return Ok(QueryResponse::ResultSet(ResultSet { columns, rows }));
+                return Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)));
             }
         }
         // A semantic LIMIT 0/1 over a native batch graph is also safe to
@@ -1427,7 +1425,7 @@ fn execute_physical_select_inner(
                 for row in &mut rows {
                     normalizer.apply(row);
                 }
-                return Ok(QueryResponse::ResultSet(ResultSet { columns, rows }));
+                return Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)));
             }
         }
         // Preserve the native batch implementation for a nested result when
@@ -1444,7 +1442,7 @@ fn execute_physical_select_inner(
                 for row in &mut rows {
                     normalizer.apply(row);
                 }
-                return Ok(QueryResponse::ResultSet(ResultSet { columns, rows }));
+                return Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)));
             }
         }
         // A fully preflighted native result pipeline owns projection and the
@@ -1486,7 +1484,7 @@ fn execute_physical_select_inner(
                             for row in &mut rows {
                                 normalizer.apply(row);
                             }
-                            return Ok(QueryResponse::ResultSet(ResultSet { columns, rows }));
+                            return Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)));
                         }
                         crate::engine::api::truncate_statement_warnings(warnings);
                     }
@@ -1587,6 +1585,7 @@ fn execute_physical_select_inner(
             projected_rows.push(projected);
         }
         Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns,
             rows: projected_rows,
         }))

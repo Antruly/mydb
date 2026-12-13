@@ -253,6 +253,7 @@ impl ProjectedPointJoin {
         }
         Ok(QueryResponse::SharedResultSet(
             crate::engine::api::SharedResultSet {
+                memory: Default::default(),
                 columns: Arc::clone(&self.columns),
                 rows,
             },

@@ -4656,6 +4656,7 @@ mod tests {
     fn select_one_result_set_has_column_count_column_row_and_eofs() {
         let packets = result_set_packets(
             &ResultSet {
+                memory: Default::default(),
                 columns: vec![Column {
                     source: Default::default(),
                     name: "1".to_string(),
@@ -4968,6 +4969,7 @@ mod tests {
     fn result_set_uses_ok_terminator_when_client_deprecates_eof() {
         let packets = result_set_packets(
             &ResultSet {
+                memory: Default::default(),
                 columns: vec![Column {
                     source: Default::default(),
                     name: "1".to_string(),

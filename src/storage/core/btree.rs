@@ -8092,6 +8092,7 @@ impl IndexFile {
         let _structure = self.structure_lock.read_recursive();
         self.ensure_healthy()?;
         let mut rows = Vec::new();
+        let mut workspace = RowIdWorkspace::new();
         let mut seen = dedup_row_ids.then(crate::util::fast_hash::ah_hash_set);
         let mut pinned = self.pin_lookup_leaf(key)?;
         let mut leaf_id = pinned.frame.key.page_id;
@@ -8102,6 +8103,7 @@ impl IndexFile {
                 None => pinned.with_index_raw_bytes(|buf| lookup_leaf_page_bytes(buf, key))?,
             };
             drop(pinned);
+            workspace.reserve(&mut rows, &mut seen, result.rows.len())?;
             for rid in result.rows {
                 push_row_id(&mut rows, &mut seen, rid);
             }
@@ -8158,6 +8160,7 @@ impl IndexFile {
         let _structure = self.structure_lock.read_recursive();
         self.ensure_healthy()?;
         let mut rows = Vec::new();
+        let mut workspace = RowIdWorkspace::new();
         let mut seen = dedup_row_ids.then(crate::util::fast_hash::ah_hash_set);
         let mut pinned = self.pin_lookup_leaf(prefix)?;
         let mut leaf_id = pinned.frame.key.page_id;
@@ -8165,6 +8168,7 @@ impl IndexFile {
         loop {
             let result = pinned.with_index_raw_bytes(|buf| prefix_leaf_page_bytes(buf, prefix))?;
             drop(pinned);
+            workspace.reserve(&mut rows, &mut seen, result.rows.len())?;
             for rid in result.rows {
                 push_row_id(&mut rows, &mut seen, rid);
             }
@@ -9370,6 +9374,7 @@ impl IndexFile {
         let _structure = self.structure_lock.read_recursive();
         self.ensure_healthy()?;
         let mut rows = Vec::new();
+        let mut workspace = RowIdWorkspace::new();
         let mut seen = dedup_row_ids.then(crate::util::fast_hash::ah_hash_set);
         let mut leaf_id = match low {
             Some(bound) => self.find_leaf_for_key_lower_bound(&bound.key)?,
@@ -9399,6 +9404,18 @@ impl IndexFile {
             entry_idx = pulled.next_entry_idx;
             positioned = pulled.positioned;
             last_row_id = pulled.last_row_id;
+            if seen.is_none() && rows.is_empty() {
+                let _latch =
+                    crate::engine::executor::mem_budget::StorageLatchAdmissionScope::enter();
+                workspace.rows.add_force(
+                    pulled
+                        .rows
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<RowId>()),
+                )?;
+            } else {
+                workspace.reserve(&mut rows, &mut seen, pulled.rows.len())?;
+            }
             if seen.is_none() {
                 // The first leaf already owns the result buffer. Take it
                 // directly and append subsequent runs in index order.
@@ -12804,6 +12821,70 @@ pub(super) fn index_key_in_bounds(
         }
     }
     true
+}
+
+/// A single leaf is bounded by PAGE_SIZE. Pre-admit growth of the
+/// cross-leaf accumulator and its optional dedup table before extending
+/// either one. Never re-enter global eviction under the structure latch.
+struct RowIdWorkspace {
+    rows: crate::engine::executor::mem_budget::ScopedCharge,
+    seen: crate::engine::executor::mem_budget::ScopedCharge,
+}
+
+impl RowIdWorkspace {
+    fn new() -> Self {
+        use crate::engine::executor::mem_budget::ScopedCharge;
+        let rows = ScopedCharge::new(0);
+        Self {
+            seen: rows.sibling(),
+            rows,
+        }
+    }
+
+    fn reserve(
+        &mut self,
+        rows: &mut Vec<RowId>,
+        seen: &mut Option<BtreeDedupSet>,
+        additional: usize,
+    ) -> Result<(), QueryError> {
+        if additional == 0 {
+            return Ok(());
+        }
+        use crate::engine::executor::mem_budget::{
+            try_reserve_vec_hard, StorageLatchAdmissionScope,
+        };
+        let _latch = StorageLatchAdmissionScope::enter();
+        if additional > rows.capacity().saturating_sub(rows.len()) {
+            let growth =
+                additional.max(rows.capacity().saturating_mul(2).saturating_sub(rows.len()));
+            try_reserve_vec_hard(rows, growth, &mut self.rows, "B-tree row identities")?;
+        }
+        if let Some(seen) = seen {
+            if additional > seen.capacity().saturating_sub(seen.len()) {
+                let old = self.seen.charged();
+                // Include hash-table load factor, power-of-two rounding and control bytes.
+                let slots = seen
+                    .len()
+                    .saturating_add(additional)
+                    .saturating_mul(8)
+                    .div_ceil(7)
+                    .max(4)
+                    .checked_next_power_of_two()
+                    .unwrap_or(usize::MAX);
+                self.seen.add_force(
+                    slots
+                        .saturating_mul(std::mem::size_of::<RowId>() + 1)
+                        .saturating_add(32),
+                )?;
+                seen.try_reserve(additional).map_err(|_| {
+                    crate::error::catalog::ER_OUTOFMEMORY
+                        .error("cannot reserve B-tree identity set")
+                })?;
+                self.seen.release_bytes(old);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn push_row_id(rows: &mut Vec<RowId>, seen: &mut Option<BtreeDedupSet>, row_id: RowId) {

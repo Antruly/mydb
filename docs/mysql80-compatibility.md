@@ -304,7 +304,7 @@ for syntax and operational limits.
 - `CHECK TABLE` validates B-tree and SPATIAL structure without a full-scan exclusive handle or topology latch. It compares global index entries with rows in the active heaps and checks global uniqueness. [EXTENDED](statement/admin/check-table.md) also compares local index contents with keys and stored values regenerated from the heap snapshot. Concurrent mutations invalidate the scan and trigger bounded retries. LOB structure is checked in bounded page batches, with snapshot-pinned row and chain validation.
 - `ANALYZE PARTITION` persists per-leaf row counts, heap pages, column/index sketches, and check status; the CBO merges costs over the pruned leaf set. Partition-wise hash join is enabled when the topology is identical and the equality join covers the full partition key, and partition-wise aggregate when `GROUP BY` covers the full partition key.
 - `ALTER TABLE ... ANALYZE PARTITION` permits writes during its pinned statistics scan by default and with `LOCK=NONE`. Aligned global deltas refresh the population baseline without combining leaf counts from different snapshots; busy scans preserve their baseline and live deltas.
-- Partition bulk DML, physical DDL, and statistics builds are charged to the unified governor categories `PartitionDmlBatch`, `PartitionDdl`, and `PartitionStats` respectively; current values and rejection counts are exposed via `SHOW STATUS`, `information_schema.WB_MEMORY_ADVISOR`, and the memory summary views.
+- Partition bulk DML, physical DDL, and partition statistics workspaces (including per-partition builders and leaf page lists) are charged to the unified governor categories `PartitionDmlBatch`, `PartitionDdl`, and `PartitionStats` respectively; current values and rejection counts are exposed via `SHOW STATUS`, `information_schema.WB_MEMORY_ADVISOR`, and the memory summary views.
 - Per-partition physical options: `ENGINE` accepts only the `wodenbase`/`InnoDB` current-engine aliases and is not persisted; `DATA/INDEX DIRECTORY`, `TABLESPACE`, `MAX_ROWS`, `MIN_ROWS`, and `NODEGROUP` return explicit not-supported errors and are never silently ignored.
 - FULLTEXT, SPATIAL, HNSW, and IVF can be used on partitioned tables; this is a wodenbase extension enabled by default that no longer requires a runtime switch.
 
@@ -1319,9 +1319,9 @@ writes InnoDB tablespaces, redo/undo, or data dictionary formats.
   have been removed. See [Storage Format](storage-format.md) for current
   layouts and constraints.
 - **Buffer pool and governor**: `WB_MEMORY_TARGET` derives the raw page and executor
-  budgets; buffers, storage scratch, undo, SQL cache, executor, and others use unified reservations
-  billed by allocation capacity. Optional caches are evicted/skipped, spillable operators go to disk,
-  and non-reclaimable allocation failures return 1037/HY001.
+  budgets. Unified reservations cover buffer frames, storage scratch, undo, selected SQL cache
+  estimates, executor batches, materialized responses and protocol buffers. Optional caches can
+  skip insertion or evict entries. Required allocation failures can return 1037/HY001.
 - **Durability modes**: `WB_DURABILITY` (`strict` by default / `relaxed` for stress testing / `memory` for tests).
 
 ### Disk Layout

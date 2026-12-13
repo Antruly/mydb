@@ -1466,3 +1466,215 @@ fn audit1022_prepared_logical_rollback_survives_crash_before_progress_marker() {
         db.checkpoint().unwrap();
     }
 }
+
+fn memory_review_1213_rollback(mode: &str, cold: bool, spare: usize) {
+    use crate::engine::executor::mem_budget::*;
+    let exhausted = mode == "exhausted";
+    let reopen = mode.starts_with("reopen_") || exhausted;
+    let mode = if exhausted { "full" } else { mode };
+    let mode = mode.strip_prefix("reopen_").unwrap_or(mode);
+    let dir = tempfile::tempdir().unwrap();
+    let _wait = crate::util::env::scoped_vars(&[("WB_LOCK_WAIT_MS", Some("150"))]);
+    let engine = open_engine(dir.path(), DurabilityMode::Strict);
+    engine
+        .execute("CREATE TABLE rb (id INT PRIMARY KEY, k INT, v VARCHAR(2000), KEY ix(k))")
+        .unwrap();
+    let db = engine.database();
+    let txn = db.begin_txn().unwrap();
+    db.insert_rows(
+        txn,
+        "test.rb",
+        (0..24)
+            .map(|id| {
+                vec![
+                    Value::Int(id),
+                    Value::Int(id),
+                    Value::String("a".repeat(1600)),
+                ]
+            })
+            .collect(),
+    )
+    .unwrap();
+    db.commit_txn(txn.txn_id).unwrap();
+    let writer = db.begin_txn().unwrap();
+    let sp = db.statement_savepoint(writer.txn_id).unwrap();
+    db.create_named_savepoint(writer.txn_id, "s".into())
+        .unwrap();
+    db.update_rows(
+        writer,
+        "test.rb",
+        None,
+        |_| Ok(true),
+        |row| {
+            Ok(vec![
+                row[0].clone(),
+                Value::Int(99),
+                Value::String("b".repeat(1600)),
+            ])
+        },
+    )
+    .unwrap();
+    if cold {
+        db.flush_txn_wal_buffer(writer.txn_id, None).unwrap();
+        db.flush_data_cache().unwrap();
+        eprintln!(
+            "cold pool raw={} spare={}",
+            controlled_memory_snapshot().2[0],
+            spare
+        );
+    }
+    let outcome = with_test_effective_memory_limit(512 * 1024 * 1024, || {
+        let used = controlled_memory_snapshot().0;
+        let filler = ControlledMemoryCharge::try_new(
+            ControlledMemoryCategory::SystemMetadata,
+            operational_memory_limit_bytes() - used - spare,
+        )
+        .unwrap();
+        eprintln!(
+            "mode={} used={} filled={} hard={} emergency={}",
+            mode,
+            used,
+            controlled_memory_snapshot().0,
+            operational_memory_limit_bytes(),
+            managed_memory_limit_bytes()
+        );
+        let _emergency = exhausted.then(|| {
+            with_critical_memory_reservations(|| {
+                ControlledMemoryCharge::try_new(
+                    ControlledMemoryCategory::SystemMetadata,
+                    managed_memory_limit_bytes() - controlled_memory_snapshot().0,
+                )
+                .unwrap()
+            })
+        });
+        let result = match mode {
+            "named" => db.rollback_to_named_savepoint(writer.txn_id, "s"),
+            "statement" => db.rollback_to_statement_savepoint(writer.txn_id, sp),
+            "full" => db.rollback_txn(writer.txn_id),
+            "critical" => with_critical_memory_reservations(|| {
+                db.rollback_to_named_savepoint(writer.txn_id, "s")
+            }),
+            _ => unreachable!(),
+        };
+        assert!(controlled_memory_snapshot().0 <= managed_memory_limit_bytes());
+        drop(_emergency);
+        drop(filler);
+        if exhausted {
+            assert!(result.is_err());
+            assert!(db
+                .begin_txn()
+                .is_err_and(|error| error.message().contains("fail-stopped")));
+        } else {
+            assert!(result.is_ok(), "compensation failed: {result:?}");
+            let next = db.begin_txn().unwrap();
+            db.rollback_txn(next.txn_id).unwrap();
+        }
+        result
+    });
+    if reopen {
+        eprintln!("rollback succeeded before reopen={}", outcome.is_ok());
+        drop(engine);
+        let restored_engine = open_engine(dir.path(), DurabilityMode::Strict);
+        let restored = restored_engine.database();
+        let mut rows = restored
+            .scan_rows(
+                "test.rb",
+                restored.read_only_statement_view(IsolationLevel::ReadCommitted, None),
+            )
+            .unwrap();
+        rows.sort_by_key(|row| match row.values[0] {
+            Value::Int(id) => id,
+            _ => unreachable!(),
+        });
+        assert_eq!(rows.len(), 24);
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(
+                row.values,
+                vec![
+                    Value::Int(index as i64),
+                    Value::Int(index as i64),
+                    Value::String("a".repeat(1600))
+                ]
+            );
+        }
+        restored.check_consistency().unwrap();
+        let txn = restored.begin_txn().unwrap();
+        restored.rollback_txn(txn.txn_id).unwrap();
+        eprintln!(
+            "reopened mode={} verified rows={} consistency=ok begin=ok",
+            mode,
+            rows.len()
+        );
+        return;
+    }
+    outcome.unwrap();
+    if mode != "full" {
+        db.rollback_txn(writer.txn_id).unwrap();
+    }
+    db.check_consistency().unwrap();
+}
+#[test]
+fn memory_review_1213_hot_full() {
+    memory_review_1213_rollback("full", false, 0);
+}
+#[test]
+fn memory_review_1213_cold_full() {
+    memory_review_1213_rollback("full", true, 0);
+}
+#[test]
+fn memory_review_1213_cold_spare_full() {
+    memory_review_1213_rollback("full", true, 2 * 1024 * 1024);
+}
+#[test]
+fn memory_review_1213_hot_named() {
+    memory_review_1213_rollback("named", false, 0);
+}
+#[test]
+fn memory_review_1213_cold_named() {
+    memory_review_1213_rollback("named", true, 0);
+}
+#[test]
+fn memory_review_1213_cold_spare_named() {
+    memory_review_1213_rollback("named", true, 2 * 1024 * 1024);
+}
+#[test]
+fn memory_review_1213_hot_statement() {
+    memory_review_1213_rollback("statement", false, 0);
+}
+#[test]
+fn memory_review_1213_cold_statement() {
+    memory_review_1213_rollback("statement", true, 0);
+}
+#[test]
+fn memory_review_1213_cold_spare_statement() {
+    memory_review_1213_rollback("statement", true, 2 * 1024 * 1024);
+}
+#[test]
+fn memory_review_1213_hot_critical() {
+    memory_review_1213_rollback("critical", false, 0);
+}
+#[test]
+fn memory_review_1213_cold_critical() {
+    memory_review_1213_rollback("critical", true, 0);
+}
+#[test]
+fn memory_review_1213_cold_spare_critical() {
+    memory_review_1213_rollback("critical", true, 2 * 1024 * 1024);
+}
+#[test]
+fn memory_review_1213_reopen_full() {
+    memory_review_1213_rollback("reopen_full", true, 0);
+}
+#[test]
+fn memory_review_1213_reopen_named() {
+    memory_review_1213_rollback("reopen_named", true, 0);
+}
+#[test]
+fn memory_review_1213_reopen_statement() {
+    memory_review_1213_rollback("reopen_statement", true, 0);
+}
+
+#[test]
+fn memory_governance_emergency_exhaustion_preserves_fail_stop_and_recovers() {
+    memory_review_1213_rollback("exhausted", true, 0);
+}
