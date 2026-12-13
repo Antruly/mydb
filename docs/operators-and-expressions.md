@@ -485,9 +485,10 @@ SELECT (NOT 1) BETWEEN 0 AND 2;
 SELECT NOT (1 BETWEEN 0 AND 2);
 ```
 
-`PIPES_AS_CONCAT`, `HIGH_NOT_PRECEDENCE`, and `ANSI` (which implies these behaviors) all
-enter the parse semantics and the plan-cache key. Prepared statements fix the interpretation
-at prepare time and do not change when the mode is switched before execution.
+`ANSI` enables `PIPES_AS_CONCAT` and leaves `NOT` at its default precedence
+unless `HIGH_NOT_PRECEDENCE` is also enabled. These parsing choices enter
+the plan-cache key. Prepared statements retain their interpretation when
+the mode changes between preparation and execution.
 
 ## 13. NULL, Short-Circuit Evaluation, Type Inference, and Diagnostics
 
@@ -505,7 +506,12 @@ Ordinary arithmetic, bit operations, comparisons, `LIKE`, and regex operations u
 ### 13.2 Evaluation and Short-Circuiting
 
 - `AND` short-circuits when the left side is false, and `OR` when the left side is true.
-- `CASE` evaluates only the selected result branch.
+- `CASE` evaluates only the selected result branch. A simple CASE with
+  a SQL NULL operand skips the WHEN comparisons and selects ELSE, or
+  returns NULL when ELSE is absent.
+- A source-free SELECT with `LIMIT 0` still binds names and describes
+  columns. Its discarded projection does not execute. This also applies to
+  `FROM DUAL`. An unknown function in a skipped branch is a binding error.
 - Business side effects should not be built on ordinary function arguments, projection lists,
   or expression orderings without explicit guarantees.
 - Constant folding, compiled expressions, row-wise execution, and vectorized execution must

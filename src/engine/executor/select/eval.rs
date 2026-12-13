@@ -1002,7 +1002,20 @@ fn eval_plan_structural_expr(
             results,
             else_result,
         } => {
-            let value = eval_case(operand, conditions, results, else_result, eval)?;
+            let collation = operand.as_deref().and_then(|input| {
+                let inputs = std::iter::once(input)
+                    .chain(conditions)
+                    .collect::<smallvec::SmallVec<[_; 4]>>();
+                plan_operand_collation(&inputs, row, "case")
+            });
+            let value = crate::engine::expr::eval_case_bound(
+                operand,
+                conditions,
+                results,
+                else_result,
+                collation,
+                eval,
+            )?;
             crate::engine::expr::coerce_result_to_expr_type(
                 value,
                 super::plan::plan_bound_expr_type(expr, row),
@@ -1101,6 +1114,9 @@ fn eval_plan_scalar_function(
     } else {
         args
     };
+    let comparison = name.eq_ignore_ascii_case("NULLIF")
+        || name.eq_ignore_ascii_case("GREATEST")
+        || name.eq_ignore_ascii_case("LEAST");
     let mut evaluate = || {
         eval_function(name, args, |arg| {
             let value = eval(arg)?;
@@ -1121,7 +1137,17 @@ fn eval_plan_scalar_function(
             function_arg_with_source_octets(name, arg, row, value)
         })
     };
-    let value = if matches!(
+    let value = if name.eq_ignore_ascii_case("INSERT") {
+        let collation = args
+            .first()
+            .and_then(|input| plan_expr_collation(input, row))
+            .map(|c| c.id);
+        crate::engine::expr::with_compare_collation(collation, evaluate)?
+    } else if comparison {
+        let operands = args.iter().collect::<smallvec::SmallVec<[_; 4]>>();
+        let collation = plan_operand_collation(&operands, row, "comparison");
+        crate::engine::expr::with_compare_collation(collation, evaluate)?
+    } else if matches!(
         name.to_ascii_uppercase().as_str(),
         "ABS" | "CEIL" | "CEILING" | "FLOOR" | "ROUND" | "TRUNCATE"
     ) && args
@@ -3468,11 +3494,16 @@ fn eval_aggregate_expr_inner(
                 let mut values = values.into_iter();
                 return eval_function(name, args, |_| Ok(values.next().unwrap_or(Value::Null)));
             }
-            if name.eq_ignore_ascii_case("GREATEST") || name.eq_ignore_ascii_case("LEAST") {
-                validate_plan_string_combinator(args, row)?;
+            let source_row = group.first().unwrap_or(row);
+            if name.eq_ignore_ascii_case("GREATEST")
+                || name.eq_ignore_ascii_case("LEAST")
+                || name.eq_ignore_ascii_case("NULLIF")
+            {
+                return eval_plan_scalar_function(name, args, source_row, |arg| {
+                    eval_aggregate_expr(arg, group, row)
+                });
             }
             let bound_args;
-            let source_row = group.first().unwrap_or(row);
             let args = if name.eq_ignore_ascii_case("CHARSET")
                 || name.eq_ignore_ascii_case("COLLATION")
                 || name.eq_ignore_ascii_case("COERCIBILITY")
@@ -3759,14 +3790,15 @@ where
     if litems.len() != ritems.len() {
         return Err(crate::engine::expr::operand_columns_error(litems.len()));
     }
-    let lv = litems
+    let mut lv = litems
         .iter()
         .map(&mut eval_item)
         .collect::<Result<Vec<_>, _>>()?;
-    let rv = ritems
+    let mut rv = ritems
         .iter()
         .map(&mut eval_item)
         .collect::<Result<Vec<_>, _>>()?;
+    crate::engine::expr::bind_row_literals(litems, ritems, op, &mut lv, &mut rv);
     Ok(Some(crate::engine::expr::eval_row_compare_collated(
         &lv,
         op,
@@ -3809,26 +3841,15 @@ where
             .iter()
             .map(&mut eval_item)
             .collect::<Result<Vec<_>, _>>()?;
-        let mut comparison_left = None;
-        if left_items
-            .iter()
-            .chain(ritems.iter())
-            .any(crate::engine::expr::expr_is_numeric_hexbit_literal)
-        {
-            let mut converted = lv.clone();
-            for i in 0..arity {
-                (converted[i], rv[i]) = crate::engine::expr::coerce_binary_literal_operands(
-                    &left_items[i],
-                    BinaryOp::Eq,
-                    &ritems[i],
-                    converted[i].clone(),
-                    rv[i].clone(),
-                );
-            }
-            comparison_left = Some(converted);
-        }
+        let comparison_left = crate::engine::expr::bind_row_in_candidate(
+            left_items,
+            ritems,
+            &lv,
+            &mut rv,
+            list.len() > 1,
+        )?;
         match crate::engine::expr::eval_row_compare_collated(
-            comparison_left.as_deref().unwrap_or(&lv),
+            &comparison_left,
             BinaryOp::Eq,
             &rv,
             |i| plan_binary_collation_id(&left_items[i], &ritems[i], row),

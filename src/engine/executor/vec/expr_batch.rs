@@ -74,7 +74,9 @@ impl PredicateKernel {
             Self::SubstringIn
         } else if program.as_column_string_in_const_set().is_some() {
             Self::StringIn
-        } else if program.as_column_integer_in_const_set().is_some() {
+        } else if program.as_column_integer_in_const_set().is_some()
+            || program.has_integer_in_bindings()
+        {
             Self::IntegerIn
         } else if program.as_coalesce_column_const_cmp().is_some() {
             Self::Coalesce
@@ -927,7 +929,17 @@ fn try_column_integer_in_const_set_truth_mask(
     program: &ExprProgram,
     batch: &Batch,
 ) -> Option<TruthMask> {
-    let (column, keys, has_null, negated) = program.as_column_integer_in_const_set()?;
+    // A fixed stack buffer bounds work for parameterized lists. Longer or
+    // mixed lists use the diagnostic-preserving row evaluator.
+    let mut bound = [0i128; 64];
+    let (column, keys, has_null, negated) =
+        if let Some((col, keys, null, neg)) = program.as_column_integer_in_const_set() {
+            (col, IntegerKeys::Fixed(keys), null, neg)
+        } else {
+            let (col, n, null, neg) = program.bind_integer_in_keys(&mut bound)?;
+            bound[..n].sort_unstable();
+            (col, IntegerKeys::Bound(&bound[..n]), null, neg)
+        };
     match batch.columns().get(column)? {
         ColumnVector::I64 { data, nulls } => integer_in_const_set_truth_mask(
             batch,
@@ -951,11 +963,16 @@ fn try_column_integer_in_const_set_truth_mask(
     }
 }
 
+enum IntegerKeys<'a> {
+    Fixed(&'a std::collections::HashSet<ValueKey>),
+    Bound(&'a [i128]),
+}
+
 fn integer_in_const_set_truth_mask(
     batch: &Batch,
     len: usize,
     nulls: Option<&Bitmap>,
-    keys: &std::collections::HashSet<ValueKey>,
+    keys: IntegerKeys<'_>,
     has_null: bool,
     negated: bool,
     value_at: impl Fn(usize) -> i128,
@@ -967,22 +984,24 @@ fn integer_in_const_set_truth_mask(
     // i128 for every row. Dense domains fit in one bitset; sparse and extreme
     // signed/unsigned values retain exact equality in a bounded stack array.
     let mut small = [0i128; 16];
-    let small_len = (keys.len() <= small.len())
-        .then(|| {
-            for (slot, key) in small.iter_mut().zip(keys) {
+    let linear = match &keys {
+        IntegerKeys::Bound(values) => Some(*values),
+        IntegerKeys::Fixed(set) if set.len() <= small.len() => {
+            for (slot, key) in small.iter_mut().zip(*set) {
                 let ValueKey::Int(value) = key else {
                     return None;
                 };
                 *slot = *value;
             }
-            Some(keys.len())
-        })
-        .flatten();
-    let dense = small_len.and_then(|len| {
-        let minimum = *small[..len].iter().min()?;
-        let maximum = *small[..len].iter().max()?;
+            Some(&small[..set.len()])
+        }
+        _ => None,
+    };
+    let dense = linear.and_then(|values| {
+        let minimum = *values.iter().min()?;
+        let maximum = *values.iter().max()?;
         (maximum.checked_sub(minimum)? < 128).then(|| {
-            let bits = small[..len]
+            let bits = values
                 .iter()
                 .fold(0u128, |bits, value| bits | (1u128 << (value - minimum)));
             (minimum, bits)
@@ -1000,10 +1019,13 @@ fn integer_in_const_set_truth_mask(
             value
                 .checked_sub(minimum)
                 .is_some_and(|offset| (0..128).contains(&offset) && bits & (1u128 << offset) != 0)
-        } else if let Some(len) = small_len {
-            small[..len].contains(&value)
+        } else if let Some(values) = linear.filter(|values| values.len() <= 16) {
+            values.contains(&value)
         } else {
-            keys.contains(&ValueKey::Int(value))
+            match &keys {
+                IntegerKeys::Fixed(set) => set.contains(&ValueKey::Int(value)),
+                IntegerKeys::Bound(values) => values.binary_search(&value).is_ok(),
+            }
         };
         if found {
             if !negated {
@@ -5296,6 +5318,55 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn integer_in_rebinds_each_batch_and_declines_mixed_keys() {
+        let schema = Arc::new(BatchSchema::new(vec![BatchField {
+            table: "t".into(),
+            alias: None,
+            name: "k".into(),
+            column_type: ColumnType::LongLong,
+            source: Default::default(),
+        }]));
+        let batch = Batch::new(
+            schema.clone(),
+            vec![ColumnVector::from_values(vec![
+                Value::Int(-1),
+                Value::Int(2),
+                Value::Null,
+                Value::Int(130),
+            ])],
+        );
+        for negated in [false, true] {
+            let expr = Expr::InList {
+                expr: Box::new(Expr::Identifier("k".into())),
+                list: (0..32).map(Expr::Placeholder).collect(),
+                negated,
+            };
+            let program = ExprCompiler::compile(&expr, &batch_schema_to_input(&schema)).unwrap();
+            for key in [
+                Value::Int(-1),
+                Value::UInt(2),
+                Value::Null,
+                Value::UInt(u64::MAX),
+            ] {
+                let mut params = vec![key; 32];
+                params[7] = Value::Int(130);
+                crate::engine::params::with_params(params, || {
+                    let mask =
+                        try_column_integer_in_const_set_truth_mask(&program, &batch).unwrap();
+                    let oracle = eval_value_per_row(&program, &batch).unwrap();
+                    for (i, v) in oracle.iter().enumerate() {
+                        assert_eq!(mask.truth.get(i), crate::engine::expr::truthy(v));
+                        assert_eq!(mask.null.get(i), matches!(v, Value::Null));
+                    }
+                });
+            }
+            crate::engine::params::with_params(vec![Value::String("2x".to_string()); 32], || {
+                assert!(try_column_integer_in_const_set_truth_mask(&program, &batch).is_none());
+            });
         }
     }
 

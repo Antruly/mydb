@@ -967,10 +967,10 @@ not a scalar function name. See [DISTANCE](function/vector/distance.md) for metr
 **Aggregates**
 `SUM` `COUNT` `AVG` `MIN` `MAX` `GROUP_CONCAT` `STD` `STDDEV` `STDDEV_POP` `STDDEV_SAMP` `VAR_POP` `VAR_SAMP` `VARIANCE` `BIT_AND` `BIT_OR` `BIT_XOR` `JSON_ARRAYAGG` `JSON_OBJECTAGG` `GROUPING`
 
-`ANY_VALUE(expr)` is scalar identity. It does not create an aggregate row
-or exempt an otherwise ungrouped column from `ONLY_FULL_GROUP_BY`; that grouped
-shape still returns 1055. To relax grouping checks, remove `ONLY_FULL_GROUP_BY`
-from `sql_mode`. See [ANY_VALUE](function/aggregate-window/any_value.md).
+`ANY_VALUE(expr)` alone preserves the input row count. In a query with
+grouping or aggregates, it permits an ungrouped column under
+`ONLY_FULL_GROUP_BY`. The row supplying the value is unspecified.
+See [ANY_VALUE](function/aggregate-window/any_value.md).
 
 For integer and DECIMAL inputs, `AVG` finalizes at its declared input scale plus
 `div_precision_increment`. A wider outer CAST pads that rounded result;

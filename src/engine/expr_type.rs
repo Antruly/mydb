@@ -2496,6 +2496,12 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                             }
                         });
                     }
+                    if descriptor.collation_id == Some(crate::charset::BINARY_COLLATION_ID) {
+                        descriptor.kind = String {
+                            kind: StringKind::Binary,
+                        };
+                        descriptor.nullable = input.nullable;
+                    }
                     descriptor.coercibility =
                         if matches!(args.get(2), Some(Expr::Literal(Literal::Bool(true)))) {
                             4
@@ -2628,8 +2634,87 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                     true,
                 ),
                 "YEAR" | "DATEDIFF" | "DAYOFWEEK" | "DAYOFMONTH" | "DAYOFYEAR" | "QUARTER"
-                | "MONTH" | "WEEKDAY" | "WEEK" | "WEEKOFYEAR" | "ASCII" | "STRCMP" => {
-                    fixed_integer_result(IntegerWidth::Int, false, true)
+                | "MONTH" | "WEEKDAY" | "WEEK" | "WEEKOFYEAR" | "ASCII" | "STRCMP"
+                | "CHAR_LENGTH" | "CHARACTER_LENGTH" | "CRC32" => {
+                    let width = match normalized.as_str() {
+                        "YEAR" => 5,
+                        "DATEDIFF" => 9,
+                        "DAYOFYEAR" => 4,
+                        "DAYOFMONTH" | "MONTH" | "WEEK" | "WEEKOFYEAR" | "ASCII" => 3,
+                        "CHAR_LENGTH" | "CHARACTER_LENGTH" | "CRC32" => 10,
+                        _ => 2,
+                    };
+                    let nullable = !matches!(
+                        normalized.as_str(),
+                        "ASCII" | "STRCMP" | "CHAR_LENGTH" | "CHARACTER_LENGTH" | "CRC32"
+                    ) || args
+                        .iter()
+                        .any(|arg| infer_expr_type(arg, context).nullable);
+                    integer_result(
+                        IntegerWidth::Int,
+                        normalized.as_str() == "CRC32",
+                        nullable,
+                        Some(width),
+                    )
+                }
+                "INSERT" if args.len() == 4 => {
+                    let input = infer_expr_type(&args[0], context);
+                    let replacement = infer_expr_type(&args[3], context);
+                    let binary = [input, replacement].iter().any(|arg| {
+                        matches!(
+                            arg.kind,
+                            String {
+                                kind: StringKind::Binary | StringKind::Blob
+                            }
+                        )
+                    });
+                    let mut result = ExprType::new(
+                        String {
+                            kind: if binary {
+                                StringKind::Binary
+                            } else {
+                                StringKind::Character
+                            },
+                        },
+                        true,
+                    );
+                    result.collation_id = if binary {
+                        Some(crate::charset::BINARY_COLLATION_ID)
+                    } else {
+                        input.collation_id.or(Some(context.connection_collation_id))
+                    };
+                    result.max_octets = display_octet_bound(&input)
+                        .zip(display_octet_bound(&replacement))
+                        .map(|(a, b)| a.saturating_add(b));
+                    result
+                }
+                "QUOTE" if args.len() == 1 => {
+                    let input = infer_expr_type(&args[0], context);
+                    let mut result = fixed_string_result(
+                        display_octet_bound(&input)
+                            .map(|n| n.saturating_mul(2).saturating_add(2).max(4)),
+                        false,
+                    );
+                    result.collation_id =
+                        input.collation_id.or(Some(context.connection_collation_id));
+                    result
+                }
+                "UNHEX" if args.len() == 1 => {
+                    let input = infer_expr_type(&args[0], context);
+                    let mut result = ExprType::new(
+                        String {
+                            kind: StringKind::Binary,
+                        },
+                        true,
+                    );
+                    result.max_octets = display_octet_bound(&input).map(|n| n.div_ceil(2));
+                    if result.max_octets.is_none_or(|n| n > 65535) {
+                        result.kind = String {
+                            kind: StringKind::Blob,
+                        };
+                    }
+                    result.collation_id = Some(crate::charset::BINARY_COLLATION_ID);
+                    result
                 }
                 "ORD" if args.len() == 1 => fixed_integer_result(
                     IntegerWidth::Big,
@@ -2865,7 +2950,10 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                                 StringKind::Character
                             },
                         },
-                        if matches!(normalized.as_str(), "LOWER" | "LCASE" | "UPPER" | "UCASE") {
+                        if matches!(
+                            normalized.as_str(),
+                            "LOWER" | "LCASE" | "UPPER" | "UCASE" | "REVERSE"
+                        ) {
                             operands.first().is_none_or(|arg| arg.nullable)
                         } else {
                             true

@@ -14,7 +14,7 @@ BIN(number)
 
 | Parameter | Required | Accepted Types | Description |
 | --- | --- | --- | --- |
-| `number` | Yes | Numeric expression | Numeric operand; strings use numeric conversion. |
+| `number` | Yes | Numeric expression | Numeric operand; a string literal uses its decimal integer prefix. A numeric parameter uses its bound domain. |
 
 ## Return Value
 

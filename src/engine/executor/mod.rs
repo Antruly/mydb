@@ -37,9 +37,9 @@ use super::auth::{
     SslRequirement,
 };
 use super::expr::{
-    compare_values, const_expr_type, eval_arithmetic, eval_bool, eval_case, eval_expr,
-    eval_function, expr_column_index, expr_column_name, expr_literal_value, expr_name,
-    expr_result_type, flip_cmp, int_value, literal_value, numeric, uint_value, ValueKey,
+    compare_values, const_expr_type, eval_arithmetic, eval_bool, eval_expr, eval_function,
+    expr_column_index, expr_column_name, expr_literal_value, expr_name, expr_result_type, flip_cmp,
+    int_value, literal_value, numeric, uint_value, ValueKey,
 };
 #[cfg(test)]
 use super::logging::truncate_sql_for_log;
@@ -4285,7 +4285,7 @@ impl QueryEngine for StorageQueryEngine {
                 }
             }
         }
-        routines::validate_prepared_function_names(&self.db, session, &statement)?;
+        routines::validate_expression_function_names(&self.db, session, &statement)?;
         // Templates bind the database, never a temporary table's physical key.
         // EXECUTE resolves the logical name against the current session registry.
         if session.temp_tables.is_empty() {
@@ -4987,6 +4987,9 @@ impl QueryEngine for StorageQueryEngine {
                 // avoiding an AST clone, qualification, view expansion and
                 // repeated cache-key construction on every COM_QUERY hit.
                 let result = dispatch::ensure_xa_statement_allowed(session, &statement)
+                    .and_then(|()| {
+                        routines::validate_expression_function_names(&self.db, session, &statement)
+                    })
                     .and_then(|()| {
                         if dispatch::statement_calls_keyring_function(&statement) {
                             dispatch::enforce_session_write_access(&self.db, session, &statement)?;

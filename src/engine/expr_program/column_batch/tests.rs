@@ -5575,3 +5575,54 @@ fn compact_arithmetic_tapes_keep_bounded_trees_and_decline_to_the_oracle() {
         }
     }
 }
+
+#[test]
+fn unquoted_integer_cast_only_accepts_lossless_json_numbers() {
+    for sql in [
+        "CAST(x->>'$.a' AS UNSIGNED)",
+        "CAST(JSON_UNQUOTE(JSON_EXTRACT(x,'$.a')) AS SIGNED)",
+    ] {
+        parity(
+            sql,
+            ColumnType::Json,
+            vec![
+                json_value(r#"{"a":42}"#),
+                json_value("{}"),
+                Value::Null,
+                json_value(r#"{"a":1234567890123456}"#),
+            ],
+        );
+        let (program, schema) = compile(sql, ColumnType::Json);
+        for text in [
+            r#"{"a":null}"#,
+            r#"{"a":"7"}"#,
+            r#"{"a":true}"#,
+            r#"{"a":[]}"#,
+        ] {
+            let batch = Batch::new(
+                schema.clone(),
+                vec![ColumnVector::from_values(vec![json_value(text)])],
+            );
+            assert!(program.try_eval_column(&batch).is_none(), "{sql}: {text}");
+        }
+    }
+}
+
+#[test]
+fn replacement_octet_length_counts_literal_and_empty_matches() {
+    for sql in [
+        "LENGTH(REGEXP_REPLACE(x,'[0-9]+','字'))",
+        "OCTET_LENGTH(REGEXP_REPLACE(x,'a*','xy'))",
+    ] {
+        parity(
+            sql,
+            ColumnType::VarString,
+            vec![
+                Value::String("aab01甲23".into()),
+                Value::String("".into()),
+                Value::String("a\n😀".into()),
+                Value::Null,
+            ],
+        );
+    }
+}
