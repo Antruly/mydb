@@ -8667,6 +8667,150 @@ pub(super) fn execute_qualified_statement(
     let _sample_scope = sample_context.map(|context| super::select::sampling::enter(Some(context)));
     let temporal_context = super::temporal::preflight_statement(db, &statement)?;
     let _temporal_scope = temporal_context.map(|context| super::temporal::enter(Some(context)));
+    // CTEs, set operations and EXPLAIN re-enter this dispatcher. Keep the
+    // command handlers' large stack frame off the nested query path. The
+    // authorization and statement scopes above must cover both paths.
+    match statement {
+        Statement::Select(stmt) => {
+            let mut stmt = stmt;
+            inline_single_use_with_in_select(db, &mut stmt)?;
+            // `sql_select_limit`: inject an implicit LIMIT when the user
+            // didn't supply one. `u64::MAX` is the registry's sentinel
+            // for "no cap" so we skip the rewrite in that common case
+            // to avoid touching the plan-cache key needlessly.
+            // Count the unlimited input, but return the effective client
+            // window, including an implicit session limit.
+            apply_sql_select_limit(session, &mut stmt);
+            let calc_window = if stmt.sql_calc_found_rows {
+                Some((stmt.limit.clone(), stmt.offset.clone()))
+            } else {
+                None
+            };
+            if calc_window.is_some() {
+                // MySQL 8.0.17 deprecation warning for the modifier itself.
+                crate::engine::api::push_statement_warning(
+                    crate::error::ConditionLevel::Warning,
+                    crate::error::catalog::ER_WARN_DEPRECATED_SYNTAX,
+                    "'SQL_CALC_FOUND_ROWS' is deprecated and will be \
+                     removed in a future release. Consider using two \
+                     separate queries instead",
+                );
+            }
+            // `max_execution_time`: install a statement deadline. Zero
+            // disables the timeout. Guard restores the previous slot on
+            // drop so nested SELECTs (subqueries, CTEs) inherit the
+            // outermost statement's deadline.
+            //
+            // P2-C2: `/*+ MAX_EXECUTION_TIME(N) */` hint overrides the
+            // session sysvar for this statement only. Picked from the
+            // hint list before the sysvar fallback. `ms=0` from the hint
+            // explicitly disables the cap (matches MySQL semantics).
+            let deadline_ms = select_deadline_ms(&stmt, session);
+            let _deadline = crate::engine::cancel::install_query_deadline(
+                std::time::Duration::from_millis(deadline_ms),
+            );
+            if stmt.projection.iter().any(|item| {
+                    matches!(item, SelectItem::Expr { expr, .. } if crate::engine::ai::sql::expr_has_ai(expr))
+                })
+                && !crate::engine::http::generic_ai()
+            {
+                return ai::project(db, session, stmt, registry);
+            }
+            refresh_select_stats(db, &stmt)?;
+            if let Some((user_limit, user_offset)) = calc_window {
+                execute_select_calc_found_rows(db, session, stmt, registry, user_limit, user_offset)
+            } else {
+                run_select_response(db, session, stmt, registry)
+            }
+        }
+        Statement::SetOperation(stmt) => {
+            execute_set_operation_dispatch(db, session, stmt, registry)
+        }
+        s @ Statement::WithCte(_) => {
+            // Keep the whole WITH inside the enclosing MDL scope, including
+            // native materialization and parallel fallback dispatch.
+            execute_with_cte(db, session, s, registry)
+        }
+        Statement::Explain {
+            target,
+            format,
+            analyze,
+        } => {
+            if let Statement::AlterTable(stmt) = target.as_ref() {
+                if analyze
+                    || matches!(
+                        format,
+                        Some(
+                            crate::parser::ExplainFormat::Tree | crate::parser::ExplainFormat::Json
+                        )
+                    )
+                {
+                    return Err(crate::mysql::errors::unsupported(
+                        "EXPLAIN ALTER TABLE accepts only the tabular format",
+                    ));
+                }
+                return alter_plan::explain_alter_table(db, session, stmt);
+            }
+            // NOTE(explain-mysql80-compat A1/A2): MySQL 8.0 renders
+            // `EXPLAIN ANALYZE` only as TREE and rejects explicit
+            // `FORMAT=TRADITIONAL`/`FORMAT=JSON` with error 1235. wodenbase is a
+            // deliberate *superset* here: explicit TRADITIONAL/JSON/TREE are
+            // all supported and carry real execution metrics. A bare ANALYZE
+            // defaults to TREE, matching the operator-oriented nature of the
+            // command. DML ANALYZE is also a documented write-executing wodenbase
+            // extension.
+            let resolved_format =
+                super::select::resolve_explain_format(format, analyze, session.explain_format);
+            let explain = Statement::Explain {
+                target,
+                format,
+                analyze,
+            };
+            let external_projection = crate::engine::ai::sql::statement_has_ai(&explain)
+                && ai::use_projection(session, &explain);
+            let Statement::Explain { target, .. } = explain else {
+                unreachable!()
+            };
+            if external_projection {
+                return ai::explain(db, session, *target, resolved_format, analyze, registry);
+            }
+            if analyze {
+                execute_explain(db, session, *target, resolved_format, true, registry)
+            } else {
+                // Plain EXPLAIN prepares and optimizes the target but does not
+                // execute it.  Constant evaluation used by planning must
+                // therefore not leak data-conversion warnings (for example
+                // INET_ATON('bad')) into the statement diagnostics.  Preserve
+                // warnings already published for the EXPLAIN text itself,
+                // including optimizer-hint diagnostics.
+                let explain_warnings = crate::engine::api::take_statement_warnings();
+                let result =
+                    execute_explain(db, session, *target, resolved_format, false, registry);
+                let planning_warnings = crate::engine::api::take_statement_warnings();
+                for warning in explain_warnings {
+                    crate::engine::api::push_sql_warning(warning);
+                }
+                if result.is_ok() {
+                    for warning in planning_warnings {
+                        if warning.code() == 1003 {
+                            crate::engine::api::push_sql_warning(warning);
+                        }
+                    }
+                }
+                result
+            }
+        }
+        other => execute_qualified_command(db, session, other, registry),
+    }
+}
+
+#[inline(never)]
+fn execute_qualified_command(
+    db: &Arc<Database>,
+    session: &mut SessionContext,
+    statement: Statement,
+    registry: &SessionRegistry,
+) -> Result<QueryResponse, QueryError> {
     match statement {
         Statement::AlterSystemReloadHttpConfig => {
             crate::engine::http::authorize(db, &session.authorization_context(), "HTTP_ADMIN")?;
@@ -10983,135 +11127,10 @@ pub(super) fn execute_qualified_statement(
             reject_system_catalog_dml(db, session, &stmt.table)?;
             execute_load_data(db, session, stmt, registry)
         }
-        Statement::Select(stmt) => {
-            let mut stmt = stmt;
-            inline_single_use_with_in_select(db, &mut stmt)?;
-            // `sql_select_limit`: inject an implicit LIMIT when the user
-            // didn't supply one. `u64::MAX` is the registry's sentinel
-            // for "no cap" so we skip the rewrite in that common case
-            // to avoid touching the plan-cache key needlessly.
-            // Count the unlimited input, but return the effective client
-            // window, including an implicit session limit.
-            apply_sql_select_limit(session, &mut stmt);
-            let calc_window = if stmt.sql_calc_found_rows {
-                Some((stmt.limit.clone(), stmt.offset.clone()))
-            } else {
-                None
-            };
-            if calc_window.is_some() {
-                // MySQL 8.0.17 deprecation warning for the modifier itself.
-                crate::engine::api::push_statement_warning(
-                    crate::error::ConditionLevel::Warning,
-                    crate::error::catalog::ER_WARN_DEPRECATED_SYNTAX,
-                    "'SQL_CALC_FOUND_ROWS' is deprecated and will be \
-                     removed in a future release. Consider using two \
-                     separate queries instead",
-                );
-            }
-            // `max_execution_time`: install a statement deadline. Zero
-            // disables the timeout. Guard restores the previous slot on
-            // drop so nested SELECTs (subqueries, CTEs) inherit the
-            // outermost statement's deadline.
-            //
-            // P2-C2: `/*+ MAX_EXECUTION_TIME(N) */` hint overrides the
-            // session sysvar for this statement only. Picked from the
-            // hint list before the sysvar fallback. `ms=0` from the hint
-            // explicitly disables the cap (matches MySQL semantics).
-            let deadline_ms = select_deadline_ms(&stmt, session);
-            let _deadline = crate::engine::cancel::install_query_deadline(
-                std::time::Duration::from_millis(deadline_ms),
-            );
-            if stmt.projection.iter().any(|item| {
-                    matches!(item, SelectItem::Expr { expr, .. } if crate::engine::ai::sql::expr_has_ai(expr))
-                })
-                && !crate::engine::http::generic_ai()
-            {
-                return ai::project(db, session, stmt, registry);
-            }
-            refresh_select_stats(db, &stmt)?;
-            if let Some((user_limit, user_offset)) = calc_window {
-                execute_select_calc_found_rows(db, session, stmt, registry, user_limit, user_offset)
-            } else {
-                run_select_response(db, session, stmt, registry)
-            }
-        }
-        Statement::SetOperation(stmt) => {
-            execute_set_operation_dispatch(db, session, stmt, registry)
-        }
-        s @ Statement::WithCte(_) => {
-            // Keep the whole WITH inside the enclosing MDL scope, including
-            // native materialization and parallel fallback dispatch.
-            execute_with_cte(db, session, s, registry)
-        }
-        Statement::Explain {
-            target,
-            format,
-            analyze,
-        } => {
-            if let Statement::AlterTable(stmt) = target.as_ref() {
-                if analyze
-                    || matches!(
-                        format,
-                        Some(
-                            crate::parser::ExplainFormat::Tree | crate::parser::ExplainFormat::Json
-                        )
-                    )
-                {
-                    return Err(crate::mysql::errors::unsupported(
-                        "EXPLAIN ALTER TABLE accepts only the tabular format",
-                    ));
-                }
-                return alter_plan::explain_alter_table(db, session, stmt);
-            }
-            // NOTE(explain-mysql80-compat A1/A2): MySQL 8.0 renders
-            // `EXPLAIN ANALYZE` only as TREE and rejects explicit
-            // `FORMAT=TRADITIONAL`/`FORMAT=JSON` with error 1235. wodenbase is a
-            // deliberate *superset* here: explicit TRADITIONAL/JSON/TREE are
-            // all supported and carry real execution metrics. A bare ANALYZE
-            // defaults to TREE, matching the operator-oriented nature of the
-            // command. DML ANALYZE is also a documented write-executing wodenbase
-            // extension.
-            let resolved_format =
-                super::select::resolve_explain_format(format, analyze, session.explain_format);
-            let explain = Statement::Explain {
-                target,
-                format,
-                analyze,
-            };
-            let external_projection = crate::engine::ai::sql::statement_has_ai(&explain)
-                && ai::use_projection(session, &explain);
-            let Statement::Explain { target, .. } = explain else {
-                unreachable!()
-            };
-            if external_projection {
-                return ai::explain(db, session, *target, resolved_format, analyze, registry);
-            }
-            if analyze {
-                execute_explain(db, session, *target, resolved_format, true, registry)
-            } else {
-                // Plain EXPLAIN prepares and optimizes the target but does not
-                // execute it.  Constant evaluation used by planning must
-                // therefore not leak data-conversion warnings (for example
-                // INET_ATON('bad')) into the statement diagnostics.  Preserve
-                // warnings already published for the EXPLAIN text itself,
-                // including optimizer-hint diagnostics.
-                let explain_warnings = crate::engine::api::take_statement_warnings();
-                let result =
-                    execute_explain(db, session, *target, resolved_format, false, registry);
-                let planning_warnings = crate::engine::api::take_statement_warnings();
-                for warning in explain_warnings {
-                    crate::engine::api::push_sql_warning(warning);
-                }
-                if result.is_ok() {
-                    for warning in planning_warnings {
-                        if warning.code() == 1003 {
-                            crate::engine::api::push_sql_warning(warning);
-                        }
-                    }
-                }
-                result
-            }
-        }
+        Statement::Select(_)
+        | Statement::SetOperation(_)
+        | Statement::WithCte(_)
+        | Statement::Explain { .. } => unreachable!("queries dispatched before commands"),
         Statement::Update(stmt) => {
             if let Some(resp) = try_pfs_dml_update(session, &stmt)? {
                 return Ok(resp);

@@ -6568,6 +6568,16 @@ define_plan_metadata! {
 }
 
 fn build_physical_plan(db: &Database, select: &Select) -> Result<PhysicalPlan, QueryError> {
+    // Derived tables and scan subqueries can re-enter physical planning
+    // below a CTE or EXPLAIN. Check before allocating the plan builder's
+    // frame, and keep the planning scopes on this thread.
+    crate::util::stack::with_stack(
+        crate::engine::executor::mem_budget::ControlledMemoryCategory::Executor,
+        || build_physical_plan_checked(db, select),
+    )?
+}
+
+fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<PhysicalPlan, QueryError> {
     let _rowid_scope = crate::storage::rowid::PlanningScope::enter(select);
     let cbo_ctx = crate::engine::cbo::CboContext::from_db(db);
     if select.table.is_none()
@@ -13347,6 +13357,20 @@ fn sample_scan_plan(
 }
 
 fn choose_scan(
+    db: &Database,
+    table: &PlanTable,
+    filter: Option<Expr>,
+    hints: &ScanHints<'_>,
+) -> Result<PhysicalPlan, QueryError> {
+    // Scan selection can recurse through physical sources and subqueries
+    // while the parent plan is still live.
+    crate::util::stack::with_stack(
+        crate::engine::executor::mem_budget::ControlledMemoryCategory::Executor,
+        || choose_scan_checked(db, table, filter, hints),
+    )?
+}
+
+fn choose_scan_checked(
     db: &Database,
     table: &PlanTable,
     filter: Option<Expr>,
