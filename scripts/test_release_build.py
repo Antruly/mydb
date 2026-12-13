@@ -12,6 +12,17 @@ import unittest
 from unittest.mock import patch
 import build_linux_glibc217 as builder
 from build_linux_glibc217 import source_hash
+from release_pgo import zig_arguments
+
+
+class PgoLinkerTests(unittest.TestCase):
+    def test_profile_runtime_reference_is_kept_in_zig_linker_syntax(self):
+        self.assertEqual(zig_arguments(['a.o', '-u', '__llvm_profile_runtime', '-lc']),
+                         ['a.o', '-Wl,-u,__llvm_profile_runtime', '-lc'])
+
+    def test_other_arguments_and_incomplete_options_are_not_dropped(self):
+        self.assertEqual(zig_arguments(['-Wl,--as-needed', '-uforce', '-u']),
+                         ['-Wl,--as-needed', '-uforce', '-u'])
 
 
 class SourceFingerprintTests(unittest.TestCase):

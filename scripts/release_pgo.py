@@ -5,8 +5,45 @@ import os
 from pathlib import Path
 import socket
 import re
+import shlex
+import shutil
+import sys
 import subprocess
 import time
+
+
+def zig_arguments(arguments):
+    """Preserve Rust's forced profile-runtime reference through Zig's driver."""
+    result = []
+    index = 0
+    while index < len(arguments):
+        if arguments[index] == '-u' and index + 1 < len(arguments):
+            result.append('-Wl,-u,' + arguments[index + 1])
+            index += 2
+        else:
+            result.append(arguments[index])
+            index += 1
+    return result
+
+
+def zig_environment(env):
+    command = env.get('CARGO_ZIGBUILD_ZIG_COMMAND')
+    if command:
+        actual = [command, *shlex.split(env.get('CARGO_ZIGBUILD_ZIG_COMMAND_ARGS', ''))]
+    elif subprocess.run([sys.executable, '-m', 'ziglang', 'version'],
+                        env=env, capture_output=True).returncode == 0:
+        actual = [sys.executable, '-m', 'ziglang']
+    else:
+        zig = shutil.which('zig', path=env.get('PATH'))
+        if zig is None:
+            raise SystemExit('PGO cross-build requires Zig or the ziglang Python package')
+        actual = [zig]
+    driver = str(Path(__file__).resolve())
+    if any(char.isspace() for char in driver):
+        raise SystemExit('cargo-zigbuild requires a release driver path without whitespace')
+    return dict(env, RELEASE_PGO_ZIG_COMMAND=json.dumps(actual),
+                CARGO_ZIGBUILD_ZIG_COMMAND=sys.executable,
+                CARGO_ZIGBUILD_ZIG_COMMAND_ARGS=driver)
 
 
 def train(binaries, work, env):
@@ -111,6 +148,8 @@ def train(binaries, work, env):
 
 
 def build(root, build_dir, env, commands, target):
+    if any(command[:2] == ['cargo', 'zigbuild'] for command in commands):
+        env = zig_environment(env)
     work = build_dir / 'pgo'
     work.mkdir(parents=True, exist_ok=False)
     raw = work / 'raw'
@@ -153,3 +192,8 @@ def build(root, build_dir, env, commands, target):
             'generate_rustflags': generated['RUSTFLAGS'], 'use_rustflags': optimized['RUSTFLAGS'],
             'commands': commands, 'training': training,
             'trainer_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
+
+
+if __name__ == '__main__':
+    actual = json.loads(os.environ['RELEASE_PGO_ZIG_COMMAND'])
+    os.execv(actual[0], [*actual, *zig_arguments(sys.argv[1:])])
