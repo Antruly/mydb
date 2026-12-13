@@ -71,7 +71,9 @@ and start a database with persistent storage.
 
 ### Download the image and start the database
 
-Pull the image from Docker Hub, create a data volume, and start the container:
+Replace `change-me` with your own password before starting the container.
+For local access only, replace `-p 8738:8738` with `-p 127.0.0.1:8738:8738`.
+Pull the image from Docker Hub, create a data volume, and start the container.
 
 ```bash
 docker pull ninedata/wodenbase:latest
@@ -84,7 +86,6 @@ docker run -d --name wodenbase \
   ninedata/wodenbase:latest
 ```
 
-Replace `change-me` with your own password before starting the container.
 Check the container status and startup logs:
 
 ```bash
@@ -100,7 +101,8 @@ Connect using the SQL client included in the container:
 docker exec -it wodenbase mysql -h127.0.0.1 -P8738 -uroot -p --ssl test
 ```
 
-Enter `change-me` when prompted, then verify the connection:
+Enter the password you set with `WB_ROOT_PASSWORD` when prompted, then verify
+the connection.
 
 ```sql
 SELECT 1;
@@ -109,7 +111,7 @@ SELECT 1;
 A fresh data directory includes the `test` database and `root@localhost`.
 `WB_ROOT_PASSWORD` sets the initial password only; it does not change accounts
 in an existing data volume. If omitted on first start, the password is `root`.
-For [offline password recovery](password-recovery.md), stop the database container
+For [offline password recovery](https://github.com/yzsind/wodenbase/blob/main/docs/password-recovery.md), stop the database container
 and use the same data volume and OS UID in a separate recovery container.
 TLS is advertised by default using a temporary self-signed certificate when no
 certificate is configured.
@@ -131,8 +133,8 @@ With a MySQL 8.0 client installed on the host:
 mysql -h127.0.0.1 -P8738 -uapp -p test
 ```
 
-The example publishes the port on the host loopback interface. For remote
-deployments, configure a trusted TLS certificate and verify server identity.
+For remote deployments, configure a trusted TLS certificate and verify server
+identity.
 
 ### Persist data and restart
 
