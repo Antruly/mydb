@@ -24,7 +24,7 @@ Rebuilds GLOBAL B-tree indexes on partitioned tables or rebuilds tables with FUL
   tables and tables combining FULLTEXT and GLOBAL indexes are unsupported.
   A damaged source heap or an active corruption fence may require a restore.
 - Tables without GLOBAL or FULLTEXT indexes return a `Msg_type=note` row indicating that the storage engine does not support repair. This is a result row, so SHOW WARNINGS can be empty.
-- This statement does not repair arbitrary heap or local index damage. The accepted trailing options do not select a different repair algorithm. Trailing LOCAL and NO_WRITE_TO_BINLOG do not suppress the logical binlog event.
+- This statement does not repair arbitrary heap or local index damage. The accepted trailing options do not select a different repair algorithm. Trailing LOCAL and NO_WRITE_TO_BINLOG suppress the logical binlog event.
 
 ## Privileges, Transaction, and Result Details
 

@@ -12150,7 +12150,16 @@ fn query_vector_binding(
     table: &PlanTable,
     expr: &Expr,
 ) -> Option<(crate::vector::VectorValue, Option<Expr>)> {
-    let has_placeholder = expr_has_placeholder(expr) || !expr_is_deterministic(expr);
+    // Parameter and session reads are rebound by the executor. Do not
+    // evaluate an effectful or row-volatile probe, even to estimate a plan.
+    let deterministic = expr_is_deterministic(expr);
+    if !deterministic && !expr_has_only_stable_variable_reads(expr) {
+        return None;
+    }
+    let has_placeholder = expr_has_placeholder(expr) || !deterministic;
+    if !deterministic {
+        return Some((Default::default(), Some(expr.clone())));
+    }
     let baked = crate::engine::expr::eval_expr_legacy(expr, &table.schema, &[])
         .ok()
         .and_then(|value| value_to_vector_bytes(&value))
@@ -12166,6 +12175,37 @@ fn query_vector_binding(
             None
         },
     ))
+}
+
+/// nlist=0 is the catalog spelling of automatic sizing. Never open a
+/// persistent object while costing a query. Already loaded lists can have
+/// fewer centers than requested when the sample had few distinct values.
+fn estimate_ivf_lists(
+    db: &Database,
+    table: &PlanTable,
+    index: &IndexSchema,
+    population: f64,
+) -> f64 {
+    if index.vector_algo() != crate::storage::schema::VectorAlgo::Ivf {
+        return 1.0;
+    }
+    if let Some(actual) = db.loaded_ivf_list_count(&table.schema, index) {
+        return actual.max(1.0);
+    }
+    let rows = population.max(1.0)
+        / (if table.schema.is_partitioned() {
+            table.schema.storage_ids().len().max(1)
+        } else {
+            1
+        }) as f64;
+    index
+        .vector_meta()
+        .nlist
+        .filter(|n| *n != 0)
+        .map(f64::from)
+        .unwrap_or_else(|| rows.sqrt().floor())
+        .min(rows)
+        .max(1.0)
 }
 
 /// Recognise an `ORDER BY DISTANCE(col, const[, metric]) [ASC] LIMIT k` KNN
@@ -12477,12 +12517,7 @@ fn try_knn_vector_scan(
             ef * fanout * lane_cost
         }
         crate::storage::schema::VectorAlgo::Ivf => {
-            let nlist = index
-                .vector_meta()
-                .nlist
-                .map(f64::from)
-                .unwrap_or_else(|| total_rows.max(1.0).sqrt())
-                .max(1.0);
+            let nlist = estimate_ivf_lists(db, table, index, total_rows);
             let nprobe = crate::engine::vector::session::effective_nprobe(
                 &hnsw_cfg,
                 ivf_hint,
@@ -12490,7 +12525,9 @@ fn try_knn_vector_scan(
             ) as f64;
             let centroid_cost = nlist * lane_cost;
             let list_scan_cost = total_rows * (nprobe / nlist).min(1.0) * (dim / 16.0).max(1.0);
-            let rerank_cost = (k.saturating_mul(4).max(k) as f64) * 4.0;
+            let mult =
+                crate::engine::vector::session::effective_rerank_mult(&hnsw_cfg, index) as usize;
+            let rerank_cost = (k.saturating_mul(mult).max(k) as f64).min(total_rows.max(1.0)) * 4.0;
             centroid_cost + list_scan_cost + rerank_cost
         }
     };
@@ -12699,12 +12736,7 @@ fn try_knn_vector_scan(
                         None,
                         index.vector_meta().default_nprobe.map(u64::from),
                     ) as f64;
-                    let nlist = index
-                        .vector_meta()
-                        .nlist
-                        .map(f64::from)
-                        .unwrap_or_else(|| total_rows.max(1.0).sqrt())
-                        .max(1.0);
+                    let nlist = estimate_ivf_lists(db, table, index, total_rows);
                     let pool = (k as f64 * rerank).max(32.0).max(k as f64);
                     let nprobe = (nprobe * growth(pool, hnsw_cfg.ivf_iterative_scan)).min(nlist);
                     total_rows * (nprobe / nlist).min(1.0) * (dim / 8.0).max(1.0)
@@ -12753,12 +12785,7 @@ fn try_knn_vector_scan(
         // planning.
         let display_rows = match index.vector_algo() {
             crate::storage::schema::VectorAlgo::Ivf => {
-                let nlist = index
-                    .vector_meta()
-                    .nlist
-                    .map(|v| v as f64)
-                    .unwrap_or_else(|| total_rows.max(1.0).sqrt())
-                    .max(1.0);
+                let nlist = estimate_ivf_lists(db, table, index, total_rows);
                 let nprobe = (ef_search as f64).min(nlist);
                 ((nprobe / nlist) * total_rows).clamp(estimated_rows, total_rows.max(1.0))
             }

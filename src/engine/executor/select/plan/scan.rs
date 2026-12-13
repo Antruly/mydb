@@ -6756,6 +6756,7 @@ pub(in crate::engine::executor::select) fn validate_knn_query_vector(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_vector_index_scan(
+    plan: &PhysicalPlan,
     db: &Arc<Database>,
     txn: TxnView,
     table: &PlanTable,
@@ -6773,6 +6774,7 @@ pub(super) fn execute_vector_index_scan(
     if k == 0 {
         return Ok(Vec::new());
     }
+    let mut work = super::super::analyze_stats::FilteredVectorStats::default();
     let query = query_vector;
     let col_idx = table.schema.column_index(&index.columns[0])?;
     let output_columns = projection
@@ -6810,6 +6812,11 @@ pub(super) fn execute_vector_index_scan(
     if db.vector_table_has_prepared_writes(&table.schema)
         || db.vector_snapshot_requires_exact(&table.schema, txn)
     {
+        work.fallbacks = 1;
+        super::super::analyze_stats::add_filtered_vector_stats(plan, work);
+        if let Some(sid) = table.schema.storage_ids().first() {
+            db.record_vector_query_work(&table.schema, index, *sid, 0, true);
+        }
         if order_by.len() > 1 {
             return execute_ordered_vector_fallback(
                 db, txn, table, filter, order_by, k, projection,
@@ -6848,17 +6855,12 @@ pub(super) fn execute_vector_index_scan(
             .max(k)
     };
 
-    // Whether the backend's candidate ordering is *exact*. HNSW re-ranks on
-    // full-f32 node vectors, and IVF's Dot lists store f32 — for those, the
-    // first `k` visible candidates (already in exact-distance order) ARE the
-    // answer, so the no-filter early-exit below is sound. IVF L2/Cosine orders
-    // by *approximate* SQ8 distance, so a candidate ranked beyond `k` by SQ8
-    // can be closer in exact f32; we must exact-score the whole rerank pool
-    // before truncating, or recall silently drops to "SQ8 top-k".
-    // The concrete candidate generator reports whether its returned distances
-    // are authoritative. Ordinary IVF L2/Cosine is approximate SQ8, while the
-    // governed IVF graph navigator and both HNSW backends finish on f32 and are
-    // exact within their ANN candidate pool.
+    // The backend certifies order within its retained pool only. A real
+    // secondary SQL key also needs a strict bound on the unseen suffix.
+    let secondary = order_by
+        .iter()
+        .skip(1)
+        .any(|order| !matches!(order.expr, Expr::Literal(_)));
     let mut exact_order = order_by.len() == 1;
     let base_effort = if is_ivf {
         ef_search.max(1)
@@ -6900,7 +6902,7 @@ pub(super) fn execute_vector_index_scan(
     // For partitioned tables we issue one search per partition storage_id
     // and union the candidates before MVCC + filter re-rank. The graph map
     // is keyed by (table_id, storage_id, index_name) — see
-    // `Database::vector_index_search_for_partition`.
+    // `Database::vector_index_query_for_partition`.
     let storage_ids: Vec<u64> = if table.schema.is_partitioned() {
         // Honour any active partition prune set (e.g. a partition predicate
         // on the WHERE clause already routed by the pruning hook).
@@ -7005,6 +7007,7 @@ pub(super) fn execute_vector_index_scan(
         let mut all_backends_exhausted = true;
         let mut pool_saturated = false;
         let mut unseen_bound = f64::INFINITY;
+        let mut secondary_bound = f64::INFINITY;
         for sid in &storage_ids {
             let request = vector::VectorSearchRequest {
                 candidate_limit: candidate_want,
@@ -7021,7 +7024,7 @@ pub(super) fn execute_vector_index_scan(
                     }
                 },
             };
-            let part_result = match db.vector_index_search_for_partition(
+            let part_result = match db.vector_index_query_for_partition(
                 &table.schema,
                 index,
                 *sid,
@@ -7034,6 +7037,28 @@ pub(super) fn execute_vector_index_scan(
                 }
                 Err(index_error) => return Err(index_error),
             };
+            if part_result.training_pending {
+                work.training_fallbacks += 1;
+                break 'candidate_search true;
+            }
+            work.batches += 1;
+            work.ann_candidates += part_result.candidates.len() as u64;
+            if is_ivf {
+                work.lists_probed += part_result.effective_effort as u64;
+            } else {
+                work.max_ef = work.max_ef.max(part_result.effective_effort as u64);
+            }
+            if secondary && !part_result.complete_pool {
+                // Only an exhaustive exact list scan proves a lower bound
+                // for rows omitted by the distance-only candidate heap.
+                if !(is_ivf && part_result.exhausted && part_result.exact_order) {
+                    break 'candidate_search true;
+                }
+                let Some((_, last)) = part_result.candidates.last() else {
+                    break 'candidate_search true;
+                };
+                secondary_bound = secondary_bound.min(*last);
+            }
             exact_order &= part_result.exact_order;
             let saturated = part_result.candidates.len() >= candidate_want;
             pool_saturated |= saturated;
@@ -7115,7 +7140,7 @@ pub(super) fn execute_vector_index_scan(
                     continue;
                 }
                 let heap = db.cached_heap_handle(sid)?;
-                for (row, distance, values) in db.score_vector_rows_many_with_handle(
+                let rows = db.score_vector_rows_many_with_handle(
                     &heap,
                     &table.schema,
                     &ids,
@@ -7124,7 +7149,18 @@ pub(super) fn execute_vector_index_scan(
                     query_vector,
                     metric,
                     cache_projection.then_some(output_columns.as_slice()),
-                )? {
+                )?;
+                work.reranks += rows.len() as u64;
+                if quantized {
+                    db.record_vector_query_work(
+                        &table.schema,
+                        index,
+                        sid,
+                        rows.len() as u64,
+                        false,
+                    );
+                }
+                for (row, distance, values) in rows {
                     if let Some(&rank) = pending.get(&(sid, row)) {
                         late_scores.push((distance, sid, row, rank));
                         if cache_projection {
@@ -7241,6 +7277,7 @@ pub(super) fn execute_vector_index_scan(
             )?;
             let scored_start = scored.len();
             let mut enough_exact = false;
+            let mut rescored = 0u64;
             for (row_id, graph_dist) in window {
                 // (storage_id, row_id) is the partition-disambiguated identity.
                 // A row judged by an earlier, narrower pass keeps its verdict.
@@ -7266,6 +7303,7 @@ pub(super) fn execute_vector_index_scan(
                     }
                     _ => continue,
                 };
+                rescored += 1;
                 // A superseded version kept for older snapshots sits at its old
                 // graph position; the candidate order no longer matches the heap,
                 // so this statement must rank the whole pool exactly.
@@ -7284,23 +7322,16 @@ pub(super) fn execute_vector_index_scan(
                 };
                 if keep {
                     scored.push((dist, row));
-                    // When the candidate ordering is *exact* (`exact_order`:
-                    // HNSW's f32 node vectors, or IVF's f32 Dot lists), candidates
-                    // arrive in exact ascending-distance order, so with no residual
-                    // filter to drop/reorder survivors the first `k` visible rows
-                    // ARE the answer — stop before reading (and MVCC-fetching) the
-                    // rest of the candidate pool. `read_row` dominated the fixed
-                    // cost of a low-ef KNN query; this cuts it from ~`rerank_want`
-                    // heap reads to ~`k`. For IVF L2/Cosine the pool order is only
-                    // SQ8-approximate, so we must exact-score the whole pool (no
-                    // early break) and let the final sort recover the true top-k.
-                    // With a filter we must keep scanning regardless (dropped rows
-                    // need replacements — the iterative widening below handles it).
+                    // Only a single-key, authoritative ordering permits early exit.
                     if filter.is_none() && exact_order && scored.len() >= k {
                         enough_exact = true;
                         break;
                     }
                 }
+            }
+            work.reranks += rescored;
+            if quantized {
+                db.record_vector_query_work(&table.schema, index, sid, rescored, false);
             }
             let retained_bytes = scored[scored_start..]
                 .iter()
@@ -7317,6 +7348,27 @@ pub(super) fn execute_vector_index_scan(
         }
         if budget_exhausted {
             break true;
+        }
+        if secondary_bound.is_finite() {
+            // Compare in the SQL domain. Squared L2 scores can map to the
+            // same displayed distance after square root rounding.
+            let key = |x: f64| {
+                if metric == vector::Metric::L2 {
+                    x.sqrt()
+                } else {
+                    x
+                }
+            };
+            let bound = key(secondary_bound);
+            if scored
+                .iter()
+                .filter(|(d, _)| key(*d) < bound)
+                .take(k)
+                .count()
+                < k
+            {
+                break true;
+            }
         }
         // A locally updated nearest row can move behind the first unseen
         // posting. Merely retaining k visible rows would leave that displaced
@@ -7392,18 +7444,24 @@ pub(super) fn execute_vector_index_scan(
             candidate_want = next.max(k);
         }
     };
-    if quantized {
-        if let Some(&sid) = storage_ids.first() {
-            db.record_vector_query_work(
-                &table.schema,
-                index,
-                sid,
-                examined as u64,
-                exact_fallback || db.vector_snapshot_requires_exact(&table.schema, txn),
-            );
+    let exact_fallback = exact_fallback || db.vector_snapshot_requires_exact(&table.schema, txn);
+    work.fallbacks = u64::from(exact_fallback);
+    work.materialized = if exact_fallback {
+        0
+    } else {
+        k.min(if late_materialize {
+            late_scores.len()
+        } else {
+            scored.len()
+        }) as u64
+    };
+    super::super::analyze_stats::add_filtered_vector_stats(plan, work);
+    if exact_fallback {
+        if quantized {
+            if let Some(&sid) = storage_ids.first() {
+                db.record_vector_query_work(&table.schema, index, sid, 0, true);
+            }
         }
-    }
-    if exact_fallback || db.vector_snapshot_requires_exact(&table.schema, txn) {
         drop(scored);
         drop(late_scores);
         drop(late_values);
@@ -7562,6 +7620,23 @@ pub(super) fn project_vector_scan_output(
 
 /// Exact completion for a distance order with SQL tie-break columns.
 #[allow(clippy::too_many_arguments)]
+/// A bound NULL makes the ranking expression constant. The pruner may
+/// already have removed the vector from the scan output. Keep any real
+/// tie-breakers without asking the fallback to re-evaluate the probe.
+pub(super) fn execute_null_vector_fallback(
+    db: &Arc<Database>,
+    txn: TxnView,
+    table: &PlanTable,
+    filter: &Option<Expr>,
+    order_by: &[OrderBy],
+    k: usize,
+    projection: Option<&[usize]>,
+) -> Result<Vec<PlanRow>, QueryError> {
+    let mut order = order_by.to_vec();
+    order[0].expr = Expr::Literal(crate::parser::Literal::Null);
+    execute_ordered_vector_fallback(db, txn, table, filter, &order, k, projection)
+}
+
 pub(super) fn execute_ordered_vector_fallback(
     db: &Arc<Database>,
     txn: TxnView,

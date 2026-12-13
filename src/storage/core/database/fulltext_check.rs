@@ -212,6 +212,19 @@ mod fulltext_extended_check_tests {
         db.commit_txn(txn.txn_id).unwrap();
         let err = db.check_fulltext_contents(&table).unwrap_err();
         assert!(err.message().contains("term counter mismatch"), "{err}");
+        for sql in [
+            "CHECK TABLE ft_verify EXTENDED LOCAL",
+            "CHECK TABLE ft_verify NO_WRITE_TO_BINLOG EXTENDED",
+        ] {
+            let crate::engine::QueryResponse::ResultSet(result) = e.execute(sql).unwrap() else {
+                panic!("expected table maintenance rows for {sql}");
+            };
+            assert_eq!(result.rows[0][2].to_display_string(), "error", "{sql}");
+            assert!(
+                result.rows[0][3].to_display_string().contains("term counter mismatch"),
+                "{sql}"
+            );
+        }
         let result = e.execute("REPAIR TABLE ft_verify").unwrap();
         let repaired = db.table("ft_verify").unwrap();
         assert!(repaired.schema_version > table.schema_version, "{result:?}");

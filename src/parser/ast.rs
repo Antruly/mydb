@@ -141,20 +141,18 @@ pub enum Statement {
         /// require exactly one table.
         histogram: Option<HistogramAction>,
     },
-    /// `CHECK TABLE name [, name ...]` — run integrity checks. wodenbase is a
-    /// transactional MVCC engine, so this never returns "corrupt" under
-    /// normal operation; the command exists for tooling parity (mysqldump
-    /// `--check-tables`, ORM probes). One result row per table.
+    /// Check LOB and index integrity. EXTENDED also validates FULLTEXT
+    /// entries and statistics against the visible documents.
     CheckTable {
         tables: Vec<String>,
         extended: bool,
+        no_write_to_binlog: bool,
     },
-    /// `REPAIR TABLE name [, name ...]` — accepted for parity. wodenbase has
-    /// no MyISAM-style repair surface; we emit a Note row pointing
-    /// operators at proper recovery (replica re-clone / point-in-time
-    /// restore), same shape MySQL's InnoDB returns.
+    /// Rebuild supported GLOBAL or FULLTEXT indexes and return maintenance
+    /// rows. Other tables receive a note about unsupported repair.
     RepairTable {
         tables: Vec<String>,
+        no_write_to_binlog: bool,
     },
     /// Online physical rebuild of the named tables, followed by statistics
     /// refresh. Bulk copying permits DML; prepare/publish use brief barriers.
@@ -1682,6 +1680,7 @@ pub enum AlterAction {
     /// surfaces the optional diagnostic so the client sees the same
     /// SHOW WARNINGS output as InnoDB.
     Noop {
+        order_column: Option<String>,
         warning: Option<(String, u16, String)>,
     },
     /// MySQL 8.0.23+ `ALTER TABLE t ALTER COLUMN c SET {VISIBLE|INVISIBLE}`.
@@ -1697,6 +1696,11 @@ pub enum AlterAction {
     ConvertToCharset {
         charset: String,
         collation: Option<String>,
+    },
+    /// Rebuild one physical vector object without rewriting the table.
+    RebuildVectorIndex {
+        name: String,
+        partition: Option<String>,
     },
 }
 

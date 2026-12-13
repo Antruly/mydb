@@ -22,6 +22,12 @@ Requests cancellation of a specific job before an online DDL performs its final 
 
 Requires global SYSTEM_VARIABLES_ADMIN. Returning OK means cancellation was accepted before the finalization gate, not that the worker has completed cleanup. Poll information_schema.WB_DDL_JOBS for its terminal state/error. Job IDs identify this process's bounded recent history, not a durable backup ID. A completed/published/unknown job is rejected rather than undone.
 
+The job view reports prepare and publish timings in microseconds for online
+index builds. CUTOVER_RETRIES counts attempts that reopen writes. REPLAYED_ROWS
+also counts the source rows processed by online table copy replay. Partition
+jobs use the live job counters when available. A missing counter does not
+establish that no work occurred.
+
 ## Examples
 
 ```sql

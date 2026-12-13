@@ -856,6 +856,15 @@ fn add_ddl_table_mdl_targets(
         }
     };
     match statement {
+        Statement::Explain {
+            target,
+            analyze: false,
+            ..
+        } => {
+            if let Statement::AlterTable(stmt) = target.as_ref() {
+                add(&stmt.table, MdlLockType::SharedRead);
+            }
+        }
         Statement::CreateTable(stmt) if !stmt.temporary => add(&stmt.name, MdlLockType::Exclusive),
         Statement::CreateTableLike {
             name,
@@ -865,8 +874,8 @@ fn add_ddl_table_mdl_targets(
         } => {
             if !temporary {
                 add(name, MdlLockType::Exclusive);
-                add(source, MdlLockType::SharedRead);
             }
+            add(source, MdlLockType::SharedRead);
         }
         Statement::CreateTableAsSelect { table, query, .. } if !table.temporary => {
             add(&table.name, MdlLockType::Exclusive);
@@ -951,7 +960,7 @@ fn add_ddl_table_mdl_targets(
                 add(tbl, MdlLockType::SharedUpgradable);
             }
         }
-        Statement::RepairTable { tables } => {
+        Statement::RepairTable { tables, .. } => {
             for tbl in tables {
                 add(tbl, MdlLockType::SharedUpgradable);
             }
@@ -1828,7 +1837,7 @@ pub(super) fn collect_statement_table_uses_scoped<'q>(
             })
         }
         crate::parser::QueryRef::Other(Statement::OptimizeTable { tables, .. })
-        | crate::parser::QueryRef::Other(Statement::RepairTable { tables }) => {
+        | crate::parser::QueryRef::Other(Statement::RepairTable { tables, .. }) => {
             for table in tables {
                 out.push(StatementTableUse {
                     table: table.clone(),

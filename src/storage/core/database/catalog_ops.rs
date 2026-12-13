@@ -708,14 +708,22 @@ impl Database {
                 .find(|table| table.id == table_id)
                 .cloned());
         }
-        let header = self
-            .catalog
-            .read()
-            .map_err(|_| vector::persistence::corrupt())?
-            .tables
-            .values()
-            .find(|table| table.id == table_id || table.storage_ids().contains(&table_id))
-            .cloned();
+        let key = self.catalog.table_key_by_id(table_id);
+        let header = {
+            let catalog = self.catalog_read()?;
+            let owns = |table: &&Arc<TableSchema>| {
+                table.id == table_id
+                    || table
+                        .partitioning
+                        .as_ref()
+                        .is_some_and(|p| p.owns_storage_id(table_id))
+            };
+            key.as_ref()
+                .and_then(|key| catalog.tables.get(key))
+                .filter(owns)
+                .or_else(|| catalog.tables.values().find(owns))
+                .cloned()
+        };
         let Some(header) = header else {
             return Ok(None);
         };

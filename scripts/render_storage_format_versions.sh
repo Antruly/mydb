@@ -63,6 +63,7 @@ The current development format is incompatible with earlier versions. If version
 | replica progress / replication slot | $(version REPLICA_PROGRESS_VERSION) / $(version REPLICATION_SLOT_VERSION) |
 | MySQL channel / relay record | $(version MYSQL_CHANNEL_VERSION) / $(version MYSQL_RELAY_VERSION) |
 | WAL retention / persisted variables / AI keyring | $(version WAL_RETENTION_VERSION) / $(version PERSISTED_SYSVARS_VERSION) / $(version AI_KEYRING_VERSION) |
+| DROP, TRUNCATE and partition DDL journals | $(version DDL_JOURNAL_VERSION) |
 | CTAS intent / native base-backup install journal | $(version CTAS_INTENT_VERSION) / $(version BASE_BACKUP_INSTALL_VERSION) |
 | native replication metadata / protocol | $(version NATIVE_REPLICATION_METADATA_VERSION) / $(version NATIVE_REPLICATION_PROTOCOL_VERSION) |
 | commit clock watermark | $(version COMMIT_CLOCK_VERSION) |

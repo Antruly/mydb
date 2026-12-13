@@ -1604,11 +1604,13 @@ const WB_DDL_JOBS_COLUMNS: &[SystemColumn] = &[
     i64c!("CAN_CANCEL").comment("Whether the DDL job can currently be cancelled."),
     i64c!("CAPTURED_ENTRIES")
         .comment("Captured change-log entries, including deferred transaction retries."),
-    i64c!("REPLAYED_ROWS").comment("Source elements replayed by an online graph build."),
+    i64c!("REPLAYED_ROWS")
+        .comment("Source elements replayed by an online graph or table copy job."),
     i64c!("CAPTURE_PEAK_BYTES").comment("Peak logical bytes retained in the change log."),
-    i64c!("CUTOVER_RETRIES").comment("Graph publication attempts that reopened writes."),
-    i64c!("PREPARE_US").comment("Graph preparation writer barrier duration in microseconds."),
-    i64c!("PUBLISH_US").comment("Graph publication writer barrier duration in microseconds."),
+    i64c!("CUTOVER_RETRIES")
+        .comment("Publication attempts that reopened writes for graph, index or table copy jobs."),
+    i64c!("PREPARE_US").comment("Graph or index preparation barrier duration in microseconds."),
+    i64c!("PUBLISH_US").comment("Graph or index publication barrier duration in microseconds."),
 ];
 
 const WB_INDEXES_COLUMNS: &[SystemColumn] = &[
@@ -1625,6 +1627,10 @@ const WB_INDEXES_COLUMNS: &[SystemColumn] = &[
         .comment("Number of retired member identifiers retained in the catalog."),
     SystemColumn::unsigned_bigint("PENDING_CLEANUP_JOBS", false)
         .comment("Number of partition cleanup jobs yet to finish scanning this index."),
+    SystemColumn::longtext("PREDICATE_SQL", true)
+        .comment("Canonical membership predicate of a partial index."),
+    SystemColumn::text("INCLUDED_COLUMNS_JSON", false)
+        .comment("Ordered covering columns as a JSON array, excluding key parts."),
 ];
 
 const WB_PREPARED_XA_TRANSACTIONS_COLUMNS: &[SystemColumn] = &[
@@ -1763,12 +1769,13 @@ const WB_VECTOR_INDEXES_COLUMNS: &[SystemColumn] = &[
     // cold (never-queried) IVF indexes.
     v!("ALGORITHM").comment("Vector index algorithm, HNSW or IVF."),
     i64c!("REQUESTED_NLIST").comment("Requested number of IVF lists."),
-    i64c!("NLIST").comment("Number of trained IVF lists."),
-    i64c!("LIST_AVG_ENTRIES").comment("List avg entries."),
-    i64c!("LIST_MAX_ENTRIES").comment("List max entries."),
-    i64c!("LIST_P95_ENTRIES").comment("List p95 entries."),
+    i64c!("NLIST").comment("Maximum number of lists on a loaded IVF partition."),
+    i64c!("LIST_AVG_ENTRIES").comment("Mean live entries per loaded IVF list, rounded down."),
+    i64c!("LIST_MAX_ENTRIES").comment("Largest live population of a loaded IVF list."),
+    i64c!("LIST_P95_ENTRIES").comment("Nearest-rank 95th percentile across loaded IVF lists."),
     vn!("BUILD_STATE").comment("Build state."),
-    i64c!("INSERTS_SINCE_TRAINING").comment("Number of inserts since the latest IVF training."),
+    i64c!("INSERTS_SINCE_TRAINING")
+        .comment("Postings appended since the last coarse IVF build, including updates."),
     i64c!("PAGED_FILE_SIZE_BYTES").comment("Paged file size size in bytes."),
     i64c!("NAVIGATION_PAGES").comment("Number of vector navigation pages."),
     i64c!("SQ8_EXACT_FALLBACK_NODES").comment("Sq8 exact fallback nodes."),
@@ -1786,6 +1793,12 @@ const WB_VECTOR_INDEXES_COLUMNS: &[SystemColumn] = &[
     i64c!("CANDIDATES_RETURNED").comment("Candidates returned."),
     i64c!("HEAP_RERANKS").comment("Heap reranks."),
     i64c!("EXACT_FALLBACKS").comment("Exact fallbacks."),
+    i64c!("PARTITIONS_TOTAL").comment("Logical index leaf count, including cold leaves."),
+    i64c!("LISTS_LOADED").comment("Total lists across loaded IVF partitions."),
+    i64c!("NONEMPTY_LISTS").comment("Loaded IVF lists with live postings."),
+    i64c!("INCREMENTAL_EXCEPTIONS")
+        .comment("Out-of-range postings appended since calibration, including retired rows."),
+    i64c!("RETRAIN_REQUESTED").comment("Any loaded partition requests retraining or recoding."),
 ];
 
 /// Per-table statistics freshness. Lets a DBA see, at a glance, which
@@ -7385,7 +7398,7 @@ fn wb_plan_cache_entries_rows(db: &Database) -> Vec<Vec<Value>> {
     rows
 }
 
-/// One row per HNSW vector index in the catalog, joining static catalog
+/// One row per vector index in the catalog, joining static catalog
 /// metadata against any warm runtime graph. See `WB_VECTOR_INDEXES_COLUMNS`.
 fn wb_vector_indexes_rows(db: &Database, request: &SystemScanRequest) -> Vec<Vec<Value>> {
     use crate::storage::naming::normalize_name;
@@ -7448,9 +7461,21 @@ fn wb_vector_indexes_rows(db: &Database, request: &SystemScanRequest) -> Vec<Vec
                     .unwrap_or(Value::Null),
                 // NLIST / INSERTS_SINCE_TRAINING: IVF-only, NULL for HNSW and cold.
                 opt_i64(stats.filter(|st| st.nlist > 0).map(|st| st.nlist as i64)),
-                opt_i64(stats.map(|st| st.list_avg_entries as i64)),
-                opt_i64(stats.map(|st| st.list_max_entries as i64)),
-                opt_i64(stats.map(|st| st.list_p95_entries as i64)),
+                opt_i64(
+                    stats
+                        .filter(|st| st.nlist > 0)
+                        .map(|st| st.list_avg_entries as i64),
+                ),
+                opt_i64(
+                    stats
+                        .filter(|st| st.nlist > 0)
+                        .map(|st| st.list_max_entries as i64),
+                ),
+                opt_i64(
+                    stats
+                        .filter(|st| st.nlist > 0)
+                        .map(|st| st.list_p95_entries as i64),
+                ),
                 match index.vector_algo() {
                     crate::storage::schema::VectorAlgo::Ivf => stats
                         .map(|st| {
@@ -7503,6 +7528,19 @@ fn wb_vector_indexes_rows(db: &Database, request: &SystemScanRequest) -> Vec<Vec
                 opt_i64(stats.map(|st| st.candidates_returned as i64)),
                 opt_i64(stats.map(|st| st.heap_reranks as i64)),
                 opt_i64(stats.map(|st| st.exact_fallbacks as i64)),
+                Value::Int(table.storage_ids().len() as i64),
+                opt_i64(
+                    stats
+                        .filter(|st| st.nlist > 0)
+                        .map(|st| st.loaded_lists as i64),
+                ),
+                opt_i64(
+                    stats
+                        .filter(|st| st.nlist > 0)
+                        .map(|st| st.nonempty_lists as i64),
+                ),
+                opt_i64(stats.map(|st| st.incremental_exceptions as i64)),
+                opt_i64(stats.map(|st| i64::from(st.retrain_requested))),
             ]);
         }
     });
@@ -8206,7 +8244,8 @@ fn wb_ddl_jobs_rows(db: &Database) -> Vec<Vec<Value>> {
         .into_iter()
         .filter(|job| visibility.table_visible(&job.database, &job.table))
     {
-        if let Some(live) = copy_jobs.iter().find(|live| live.job_id == job.job_id) {
+        let metrics = copy_jobs.iter().find(|live| live.job_id == job.job_id);
+        if let Some(live) = metrics {
             if !matches!(live.state.as_str(), "COMMITTED" | "FAILED" | "CANCELLED") {
                 job.state = live.state.clone();
                 job.cancel_allowed = live.cancel_allowed;
@@ -8235,6 +8274,19 @@ fn wb_ddl_jobs_rows(db: &Database) -> Vec<Vec<Value>> {
             job.error_message.map(Value::String).unwrap_or(Value::Null),
             Value::Int(i64::from(job.cancel_allowed)),
         ]);
+        if let Some(live) = metrics {
+            rows.last_mut().unwrap().extend(
+                [
+                    live.captured_entries,
+                    live.replayed_rows,
+                    live.capture_peak_bytes,
+                    live.cutover_retries,
+                    live.prepare_us,
+                    live.publish_us,
+                ]
+                .map(|v| Value::Int(v.min(i64::MAX as u64) as i64)),
+            );
+        }
     }
     for table in db.catalog().tables.values() {
         if !visibility.table_visible(&table.database, &table.name) {
@@ -8333,6 +8385,15 @@ fn wb_indexes_rows(db: &Database, request: &SystemScanRequest) -> Vec<Vec<Value>
                 Value::UInt(members.map_or(0, |members| members.active_count() as u64)),
                 Value::UInt(members.map_or(0, |members| members.retired_count() as u64)),
                 Value::UInt(pending_cleanup as u64),
+                index
+                    .predicate
+                    .as_ref()
+                    .map(|p| s(&p.expr_sql))
+                    .unwrap_or(Value::Null),
+                Value::String(
+                    serde_json::to_string(&index.included_columns)
+                        .expect("string array serializes"),
+                ),
             ]);
         }
     });

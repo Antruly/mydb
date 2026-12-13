@@ -146,15 +146,12 @@ results or affected-row counts with MySQL:
 
 ### Table DDL
 
-**Common `CREATE` / `ALTER` / `DROP TABLE` actions are supported with the following limitations.**
+#### Table DDL validation
 
-#### Known table DDL limitations
-
-- Use only the documented [DROP TABLE](statement/ddl/drop-table.md) and [DROP INDEX](statement/ddl/drop-index.md) forms. An extra `ON` target or `PURGE` after a table name can still drop the table under the current recycle policy. `TEMPORARY` on DROP INDEX does not protect a persistent index.
-- A compound ALTER that also renames the table can leave the old name readable with stale rows after publication. Adding a column and changing its default in one ALTER can give existing rows incorrect values when either default depends on another column. See [ALTER limitations](statement/ddl/alter-table.md#known-limitations).
-- Keep LIKE separate from AS SELECT, partition clauses and table options. These additions can be silently ignored. If the source is a session temporary table, logical binlog replay of a persistent LIKE target can fail or copy a different persistent definition. Use a self-contained CREATE definition for this migration.
-- In explicit CTAS definitions, keep column names unique and at least one result column visible. Matching SELECT aliases can mask duplicate declarations. A table with only invisible columns can cause a client protocol error on `SELECT *`.
-- Use table-level FOREIGN KEY clauses. A column-level `REFERENCES` clause alone does not enforce a foreign key or emit a warning.
+- The server rejects `DROP TABLE ... ON`, `DROP TABLE ... PURGE` and `DROP TEMPORARY INDEX` before removing objects. Use [DROP TABLE](statement/ddl/drop-table.md), [DROP INDEX](statement/ddl/drop-index.md) and the [recycle bin](recycle-bin.md) controls.
+- Keep LIKE separate from AS SELECT, table options and partition clauses. When a persistent LIKE target uses a session temporary source, the binlog carries the resolved CREATE definition.
+- Explicit CTAS columns must have distinct names. The merged definition requires at least one visible column. Declare foreign keys using table-level FOREIGN KEY clauses. Column-level REFERENCES is rejected.
+- Use [EXPLAIN ALTER TABLE](statement/ddl/alter-table.md#previewing-an-alter) to check the planned algorithm and metadata lock. The preview does not run data validation.
 
 #### Supported table DDL
 
@@ -258,8 +255,9 @@ online physical rebuild that reclaims heap, B-tree, and LOB space left behind
 by DELETE/UPDATE, rebuilds FULLTEXT, SPATIAL, and HNSW/IVF indexes, collapses
 the INSTANT row layout, and refreshes statistics and Zone Maps. Ordinary
 tables, partitions, and subpartitions are supported. Whole-table OPTIMIZE
-rejects tables with GLOBAL indexes. Supported rebuilds preserve table IDs,
-definitions, constraints, and auto-increment counters. Each successful table
+rebuilds GLOBAL B-trees and their leaf bindings together with the heap.
+The logical object identity, definitions, constraints, and auto-increment
+counters survive a physical generation switch. Each successful table
 returns `status / OK`; a failure returns the error plus `Operation failed`
 while the remaining targets continue; cancellation aborts the statement. Binlog
 records only successful targets, LOCAL/NO_WRITE_TO_BINLOG skips logging the

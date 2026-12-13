@@ -145,6 +145,16 @@ impl PostParseState {
             }
             _ => {}
         }
+        if matches!(statement, Statement::CreateTableLike { .. })
+            && (self.partition_for_create.is_some()
+                || !self.create_table_pct_override.is_empty()
+                || !self.create_zone_options.is_empty())
+        {
+            return Err(parse_error_full_span(
+                sql,
+                "CREATE TABLE LIKE cannot override table options or partitioning",
+            ));
+        }
         if let Some(partition) = self.partition_for_create {
             if let Some(table) = create_table_target_mut(statement) {
                 table.partition = Some(partition);
@@ -1104,8 +1114,9 @@ fn parse_manual_alter_actions(sql: &str) -> Result<Option<Statement>, ParseError
                 || (word_is(&words[0], "ALTER") && word_is(&words[1], "CONSTRAINT"))
                 || (word_is(&words[0], "ALTER") && word_is(&words[1], "INDEX")));
         let is_convert = words.first().is_some_and(|word| word_is(word, "CONVERT"));
-        let rename_index =
-            words.len() >= 2 && word_is(&words[0], "RENAME") && word_is(&words[1], "INDEX");
+        let rename_index = words.len() >= 2
+            && word_is(&words[0], "RENAME")
+            && (word_is(&words[1], "INDEX") || word_is(&words[1], "KEY"));
         let visibility = words.first().is_some_and(|word| word_is(word, "ALTER"))
             && words.iter().any(|word| word_is(word, "SET"))
             && words
@@ -1139,7 +1150,7 @@ fn parse_manual_alter_actions(sql: &str) -> Result<Option<Statement>, ParseError
     for (clause, (words, is_check, is_convert)) in clauses.iter().zip(parts) {
         if words.len() == 5
             && word_is(&words[0], "RENAME")
-            && word_is(&words[1], "INDEX")
+            && (word_is(&words[1], "INDEX") || word_is(&words[1], "KEY"))
             && word_is(&words[3], "TO")
         {
             result.actions.push(AlterAction::RenameIndex {
@@ -1212,6 +1223,25 @@ fn parse_manual_alter_actions(sql: &str) -> Result<Option<Statement>, ParseError
                 .actions
                 .push(AlterAction::ConvertToCharset { charset, collation });
         } else if is_check && word_is(&words[1], "INDEX") {
+            if words.get(3).is_some_and(|w| word_is(w, "REBUILD")) {
+                let partition = match words.as_slice() {
+                    [_, _, _, _] => None,
+                    [_, _, _, _, part, name] if word_is(part, "PARTITION") => {
+                        Some(parse_single_identifier(&clause[name.0.span.clone()])?)
+                    }
+                    _ => {
+                        return Err(parse_error_full_span(
+                            sql,
+                            "ALTER INDEX name REBUILD expects an optional PARTITION name",
+                        ))
+                    }
+                };
+                result.actions.push(AlterAction::RebuildVectorIndex {
+                    name: parse_single_identifier(&clause[words[2].0.span.clone()])?,
+                    partition,
+                });
+                continue;
+            }
             if words.len() != 4
                 || !(word_is(&words[3], "VISIBLE") || word_is(&words[3], "INVISIBLE"))
             {
@@ -1489,18 +1519,45 @@ fn parse_manual_alter_table_options(
             other if other.starts_with("ORDER BY ") => Some(Some((
                 "Warning".to_string(),
                 1105,
-                format!(
-                    "ORDER BY ignored as there is a user-defined clustered index in the table '{table}'"
-                ),
+                format!("ORDER BY ignored for unordered heap table '{table}'"),
             ))),
             _ => None,
         };
     if let Some(warning) = noop_warning {
+        let order_column = if upper.starts_with("ORDER BY ") {
+            let mut cursor = crate::sql_lex::SqlTokenCursor::new(
+                &tail[9..],
+                crate::sql_lex::SqlLexMode::from_parser_bits(current_parser_sql_mode_bits()),
+                MYSQL_VERSION_ID,
+            );
+            let mut next = || cursor.next().map_err(|err| parse_lex_error(sql, err));
+            let token =
+                next()?.ok_or_else(|| parse_error_full_span(sql, "expected ORDER BY column"))?;
+            let column = parse_single_identifier(&tail[9..][token.span])?;
+            if let Some(dir) = next()? {
+                let direction = &tail[9..][dir.span];
+                if !(direction.eq_ignore_ascii_case("ASC")
+                    || direction.eq_ignore_ascii_case("DESC"))
+                    || next()?.is_some()
+                {
+                    return Err(parse_error_full_span(
+                        sql,
+                        "expected ASC or DESC after ORDER BY column",
+                    ));
+                }
+            }
+            Some(column)
+        } else {
+            None
+        };
         return Ok(Some(Statement::AlterTable(AlterTable {
             table: table.to_string(),
             query_hints: Vec::new(),
             hint_warnings: Vec::new(),
-            actions: vec![AlterAction::Noop { warning }],
+            actions: vec![AlterAction::Noop {
+                warning,
+                order_column,
+            }],
             partition_actions: Vec::new(),
             action_order: Vec::new(),
             algorithm: AlterAlgorithm::Default,
@@ -1570,9 +1627,30 @@ fn parse_manual_alter_table_options(
             Ok(statements) => statements,
             Err(_) => return Ok(None),
         };
+        if statements.len() != 1 {
+            return Err(parse_error_full_span(
+                sql,
+                "expected a single ALTER TABLE statement",
+            ));
+        }
         let Some(SqlStatement::CreateTable(table_stmt)) = statements.into_iter().next() else {
             return Ok(None);
         };
+        if table_stmt.query.is_some()
+            || table_stmt.like.is_some()
+            || table_stmt.on_commit.is_some()
+            || table_stmt.clone.is_some()
+            || table_stmt.partition_of.is_some()
+            || table_stmt.order_by.is_some()
+            || table_stmt.partition_by.is_some()
+            || table_stmt.location.is_some()
+            || table_stmt.strict
+        {
+            return Err(parse_error_full_span(
+                sql,
+                "unexpected clause after ALTER TABLE options",
+            ));
+        }
         let sqlparser::ast::CreateTableOptions::Plain(options) = table_stmt.table_options else {
             return Ok(None);
         };

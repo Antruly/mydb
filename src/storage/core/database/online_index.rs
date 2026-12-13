@@ -1199,6 +1199,8 @@ impl Database {
             }
             self.notify_non_row_lock_waiters();
             self.release_mdl_duration(owner, MdlDuration::Transaction);
+            job.progress.lock().unwrap_or_else(|p| p.into_inner()).prepare_us =
+                prepare_timer.1.elapsed().as_micros().min(u64::MAX as u128) as u64;
             drop(prepare_timer);
             #[cfg(test)]
             self.pause_ddl_backfill_for_test();
@@ -1332,6 +1334,7 @@ impl Database {
                 self.notify_non_row_lock_waiters();
                 self.release_mdl_duration(owner, MdlDuration::Transaction);
                 cutover_budget.reopened();
+                job.progress.lock().unwrap_or_else(|p| p.into_inner()).cutover_retries += 1;
                 if attempt == 63 {
                     return Err(error(
                         crate::error::catalog::ER_LOCK_WAIT_TIMEOUT,
@@ -1562,6 +1565,8 @@ impl Database {
                 }
                 Ok(())
             })();
+            job.progress.lock().unwrap_or_else(|p| p.into_inner()).publish_us =
+                publish_timer.1.elapsed().as_micros().min(u64::MAX as u128) as u64;
             drop(publish_timer);
             published?;
             Ok(())

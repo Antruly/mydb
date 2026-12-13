@@ -19,7 +19,7 @@ Checks the implemented LOB and index consistency invariants for the named tables
 - Index scans allow concurrent writes and retry when their mutation generation changes. After bounded retries, persistent write pressure produces an explicit error row; retry after writes subside. LOB structure uses bounded page-lock batches, and row/chain checks pin an MVCC snapshot.
 - wodenbase is a transactional MVCC engine; tables do not accumulate MyISAM-style repairable corruption. For severe damage, recover with replica rebuilds or PITR.
 - `EXTENDED` also checks public FULLTEXT posting keys, payloads, document counts, total token counts and term document frequencies against an MVCC snapshot of the visible documents. Budget exhaustion can produce an error row. See [full-text diagnostics](../../fulltext-search.md#execution-diagnostics).
-- Other options retain the base checks. Trailing LOCAL and NO_WRITE_TO_BINLOG do not suppress the logical binlog event.
+- Other options retain the base checks. Trailing LOCAL and NO_WRITE_TO_BINLOG suppress the logical binlog event.
 
 ## Privileges, Transaction, and Result Details
 

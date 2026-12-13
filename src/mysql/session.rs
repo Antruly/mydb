@@ -4959,6 +4959,24 @@ where
         &mut self,
         result: Result<QueryResponse, QueryError>,
     ) -> io::Result<()> {
+        // A zero column-count packet is indistinguishable from an OK header.
+        // Reject legacy all-invisible projections before writing any bytes.
+        let result = result.and_then(|response| {
+            let empty = match &response {
+                QueryResponse::ResultSet(r) => r.columns.is_empty(),
+                QueryResponse::SharedResultSet(r) => r.columns.is_empty(),
+                QueryResponse::StreamingResultSet(r) => r.columns.is_empty(),
+                _ => false,
+            };
+            if empty {
+                Err(error(
+                    crate::error::catalog::ER_TABLE_MUST_HAVE_A_VISIBLE_COLUMN,
+                    "The result set has no visible columns",
+                ))
+            } else {
+                Ok(response)
+            }
+        });
         if let Some(handle) = &self.handle {
             handle.set_base_state(ProcessState::QueryEnd);
         }

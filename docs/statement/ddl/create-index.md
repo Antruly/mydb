@@ -47,6 +47,11 @@ Creates the supported forms of regular, unique, full-text, spatial, functional, 
 - Online builds expose cancellable job IDs in `information_schema.WB_DDL_JOBS`; terminal results remain in bounded in-memory history. Catch-up fails explicitly if its bounded publication attempts cannot converge.
 - Index definitions, statistics, and visibility enter the catalog; optimizer hints can explicitly select or exclude indexes.
 
+The native `information_schema.WB_INDEXES` view exposes `PREDICATE_SQL` (NULL
+for complete indexes) and `INCLUDED_COLUMNS_JSON` (an ordered JSON array).
+The MySQL SHOW INDEX column layout is unchanged. Supply ALGORITHM and LOCK at
+most once each.
+
 ## Index Keys and Options
 
 ```ebnf

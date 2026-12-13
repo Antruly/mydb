@@ -118,6 +118,7 @@ impl Database {
             })
             .collect();
         self.write_partition_reorg_journal(&PartitionReorgJournal {
+            version: DdlJournalVersion,
             rebound_table_id: None,
             private_global_paths: Vec::new(),
             job_id: self.allocate_nontransaction_id(),

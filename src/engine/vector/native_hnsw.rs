@@ -528,6 +528,7 @@ struct State {
     cursor_epoch: u64,
     exceptions: usize,
     incremental_exceptions: usize,
+    baseline: super::persistence::TrainingBaseline,
     nodes: Vec<Node>,
     groups: Vec<NavigationGroup>,
     group_heads: HashMap<u64, usize>,
@@ -584,6 +585,7 @@ impl NativeHnsw {
                 cursor_epoch: 0,
                 exceptions: 0,
                 incremental_exceptions: 0,
+                baseline: Default::default(),
                 nodes: Vec::new(),
                 groups: Vec::new(),
                 group_heads: HashMap::new(),
@@ -614,13 +616,18 @@ impl NativeHnsw {
             group_allocation_failure: AtomicBool::new(false),
         })
     }
-    fn definition_bytes(&self) -> Result<Vec<u8>, QueryError> {
-        self.definition_bytes_for(self.quantizer(), self.generation.load(Ordering::Acquire))
+    fn definition_bytes(&self, state: &State) -> Result<Vec<u8>, QueryError> {
+        self.definition_bytes_for(
+            self.quantizer(),
+            self.generation.load(Ordering::Acquire),
+            state.baseline,
+        )
     }
     fn definition_bytes_for(
         &self,
         model: Option<&Arc<super::quantization::Quantizer>>,
         generation: u64,
+        baseline: super::persistence::TrainingBaseline,
     ) -> Result<Vec<u8>, QueryError> {
         let mut out = Vec::new();
         let mut writer =
@@ -646,6 +653,9 @@ impl NativeHnsw {
             .map_err(super::persistence::io_error)?;
         writer
             .u64(generation)
+            .map_err(super::persistence::io_error)?;
+        baseline
+            .write(&mut writer)
             .map_err(super::persistence::io_error)?;
         let quantizer = model
             .map(|q| q.serialize(None))
@@ -676,7 +686,14 @@ impl NativeHnsw {
         };
         let lineage = reader.u64()?;
         let generation = reader.u64()?;
+        let baseline = super::persistence::TrainingBaseline::read(&mut reader)?;
         let model = reader.bytes()?;
+        if (model.is_empty() && (baseline.model_exceptions != 0 || baseline.raw_training_rows))
+            || (!model.is_empty() && !requested)
+            || (baseline.raw_training_rows && file.is_none())
+        {
+            return Err(super::persistence::corrupt());
+        }
         if dimension == 0 || dimension > datatype.max_dimension() || m < 2 || ef < m {
             return Err(super::persistence::corrupt());
         }
@@ -688,6 +705,7 @@ impl NativeHnsw {
         reader.finish()?;
         let mut graph = Self::new(datatype, dimension, metric, m, ef, file)?;
         graph.lineage = lineage;
+        graph.state.get_mut().baseline = baseline;
         graph.set_quantizer(requested, quantizer, generation);
         Ok(graph)
     }
@@ -700,8 +718,13 @@ impl NativeHnsw {
     }
 
     pub(crate) fn persist_definition(&self) -> Result<(), QueryError> {
+        // Called once after bulk population, before applying the online tail.
+        let mut state = self.state.write();
+        state.baseline.build_entries = state.nodes.len();
+        state.baseline.model_exceptions = state.exceptions;
+        state.incremental_exceptions = 0;
         if let Some(file) = &self.file {
-            file.write_native_definition(&self.definition_bytes()?)?;
+            file.write_native_definition(&self.definition_bytes(&state)?)?;
         }
         Ok(())
     }
@@ -791,9 +814,25 @@ impl NativeHnsw {
                 converted.push(value);
             }
         }
+        let baseline = super::persistence::TrainingBaseline {
+            build_entries: state.baseline.build_entries,
+            model_exceptions: if self.file.is_some() {
+                count
+            } else {
+                converted
+                    .iter()
+                    .filter(|v| v.payload.first() == Some(&1))
+                    .count()
+            },
+            raw_training_rows: self.file.is_some(),
+        };
         if let Some(file) = &self.file {
             file.write_quantization_model(&model.serialize(None)?, generation)?;
-            file.write_native_definition(&self.definition_bytes_for(Some(&model), generation)?)?;
+            file.write_native_definition(&self.definition_bytes_for(
+                Some(&model),
+                generation,
+                baseline,
+            )?)?;
         } else {
             for (node, value) in state.nodes.iter_mut().zip(converted) {
                 node.exception = value.payload.first() == Some(&1);
@@ -814,6 +853,7 @@ impl NativeHnsw {
             .iter()
             .filter(|node| node.exception && !node.deleted)
             .count();
+        state.baseline = baseline;
         state.incremental_exceptions = 0;
         self.generation.store(generation, Ordering::Release);
         self.trained_pending
@@ -1013,6 +1053,10 @@ impl NativeHnsw {
                 let _ = graph.links(&state, group.representative, layer)?;
             }
         }
+        state.incremental_exceptions = state.baseline.incremental(
+            state.nodes.len(),
+            state.nodes.iter().filter(|node| node.exception).count(),
+        )?;
         drop(state);
         Ok(graph)
     }
@@ -1029,7 +1073,11 @@ impl NativeHnsw {
         }
         let state = self.state.read();
         let mut writer = super::persistence::Writer::new(out, 1)?;
-        writer.bytes(&self.definition_bytes().map_err(std::io::Error::other)?)?;
+        writer.bytes(
+            &self
+                .definition_bytes(&state)
+                .map_err(std::io::Error::other)?,
+        )?;
         writer.u64(covered_lsn)?;
         writer.u64(state.entry.map_or(u64::MAX, |id| id as u64))?;
         writer.count(state.nodes.len())?;
@@ -1120,6 +1168,10 @@ impl NativeHnsw {
             return Err(super::persistence::corrupt());
         }
         reader.finish()?;
+        state.incremental_exceptions = state.baseline.incremental(
+            state.nodes.len(),
+            state.nodes.iter().filter(|node| node.exception).count(),
+        )?;
         drop(state);
         Ok(graph)
     }
@@ -1157,13 +1209,14 @@ impl NativeHnsw {
     pub(crate) fn quantization_pending(&self) -> bool {
         self.quantization_requested && self.quantizer().is_none()
     }
-    pub(crate) fn quantization_stats(&self) -> (usize, usize, usize) {
+    pub(crate) fn quantization_stats(&self) -> (usize, usize, usize, usize) {
         let state = self.state.read();
         (
             self.quantizer().map_or(0, |q| q.bytes()),
             self.quantizer()
                 .map_or(0, |q| q.record_len() * state.nodes.len()),
             state.exceptions,
+            state.incremental_exceptions,
         )
     }
     /// Transcribe an admitted parallel construction graph, retaining only compressed payloads.
@@ -1422,7 +1475,18 @@ impl NativeHnsw {
     }
 
     pub(crate) fn retraining_requested(&self) -> bool {
-        self.retrain.load(Ordering::Acquire)
+        if self.retrain.load(Ordering::Acquire) {
+            return true;
+        }
+        let state = self.state.read();
+        self.quantizer().is_some_and(|q| {
+            state.baseline.needs_refresh(
+                q,
+                state.nodes.len(),
+                state.rows.len(),
+                state.incremental_exceptions,
+            )
+        })
     }
 
     pub(crate) fn is_valid(&self) -> bool {
@@ -2773,12 +2837,12 @@ impl NativeHnsw {
         }
         state.rows.insert(row, id);
         if let Some(q) = self.quantizer() {
-            let exceptions = state.incremental_exceptions;
-            let limit = 64usize.max(state.rows.len().div_ceil(20));
-            if (matches!(q.name(), "sq8" | "sq4") && exceptions >= limit)
-                || (matches!(q.name(), "pq" | "bq")
-                    && state.nodes.len() >= q.trained_rows() + 256usize.max(q.trained_rows() / 4))
-            {
+            if state.baseline.needs_refresh(
+                q,
+                state.nodes.len(),
+                state.rows.len(),
+                state.incremental_exceptions,
+            ) {
                 self.retrain.store(true, Ordering::Release);
             }
         }
@@ -3005,6 +3069,7 @@ impl NativeHnsw {
                     candidates,
                     exact_order: self.quantizer().is_none(),
                     exhausted: ef >= state.groups.len(),
+                    ..Default::default()
                 });
             }
         }
@@ -3028,6 +3093,7 @@ impl NativeHnsw {
                         candidates,
                         exact_order: self.quantizer().is_none(),
                         exhausted: ef >= state.groups.len(),
+                        ..Default::default()
                     });
                 }
             }
@@ -3140,6 +3206,7 @@ impl NativeHnsw {
             candidates,
             exact_order: self.quantizer().is_none(),
             exhausted,
+            ..Default::default()
         })
     }
 }

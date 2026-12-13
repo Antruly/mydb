@@ -74,6 +74,11 @@ pub(super) fn add_fulltext_stats(key: PlanNodeId, work: FulltextStats) {
 
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct FilteredVectorStats {
+    /// Total IVF list probes across partitions and searches, including repeats.
+    pub lists_probed: u64,
+    /// Largest admitted HNSW frontier across all passes and partitions.
+    pub max_ef: u64,
+    pub training_fallbacks: u64,
     pub ann_candidates: u64,
     pub quality_rounds: u64,
     pub topk_updates: u64,
@@ -89,6 +94,39 @@ pub(crate) struct FilteredVectorStats {
     pub fallbacks: u64,
 }
 
+impl FilteredVectorStats {
+    fn merge(&mut self, other: Self) {
+        self.max_ef = self.max_ef.max(other.max_ef);
+        self.lists_probed = self.lists_probed.saturating_add(other.lists_probed);
+        self.training_fallbacks = self
+            .training_fallbacks
+            .saturating_add(other.training_fallbacks);
+        self.ann_candidates = self.ann_candidates.saturating_add(other.ann_candidates);
+        self.quality_rounds = self.quality_rounds.saturating_add(other.quality_rounds);
+        self.topk_updates = self.topk_updates.saturating_add(other.topk_updates);
+        self.predicate_evaluations = self
+            .predicate_evaluations
+            .saturating_add(other.predicate_evaluations);
+        self.navigation_visits = self
+            .navigation_visits
+            .saturating_add(other.navigation_visits);
+        self.navigation_distances = self
+            .navigation_distances
+            .saturating_add(other.navigation_distances);
+        self.navigation_predicate_skips = self
+            .navigation_predicate_skips
+            .saturating_add(other.navigation_predicate_skips);
+        self.navigation_connectors = self
+            .navigation_connectors
+            .saturating_add(other.navigation_connectors);
+        self.reranks = self.reranks.saturating_add(other.reranks);
+        self.fused_reranks = self.fused_reranks.saturating_add(other.fused_reranks);
+        self.materialized = self.materialized.saturating_add(other.materialized);
+        self.batches = self.batches.saturating_add(other.batches);
+        self.fallbacks = self.fallbacks.saturating_add(other.fallbacks);
+    }
+}
+
 pub(super) fn add_filtered_vector_stats(plan: &PhysicalPlan, work: FilteredVectorStats) {
     let Some(key) = plan_key(plan) else {
         return;
@@ -97,19 +135,7 @@ pub(super) fn add_filtered_vector_stats(plan: &PhysicalPlan, work: FilteredVecto
         if let Some(collector) = cell.borrow().as_ref() {
             if let Ok(mut map) = collector.stats.lock() {
                 let entry = &mut map.entry(key).or_default().filtered_vector;
-                entry.ann_candidates += work.ann_candidates;
-                entry.quality_rounds += work.quality_rounds;
-                entry.topk_updates += work.topk_updates;
-                entry.predicate_evaluations += work.predicate_evaluations;
-                entry.navigation_visits += work.navigation_visits;
-                entry.navigation_distances += work.navigation_distances;
-                entry.navigation_predicate_skips += work.navigation_predicate_skips;
-                entry.navigation_connectors += work.navigation_connectors;
-                entry.reranks += work.reranks;
-                entry.fused_reranks += work.fused_reranks;
-                entry.materialized += work.materialized;
-                entry.batches += work.batches;
-                entry.fallbacks += work.fallbacks;
+                entry.merge(work);
             }
         }
     });
@@ -1893,46 +1919,7 @@ pub(super) fn mirror_key(from_key: PlanNodeId, to_key: PlanNodeId) {
                 if let Some(stats) = map.get(&from_key).copied() {
                     let entry = map.entry(to_key).or_default();
                     entry.fulltext.add(stats.fulltext);
-                    entry.filtered_vector.predicate_evaluations = entry
-                        .filtered_vector
-                        .predicate_evaluations
-                        .saturating_add(stats.filtered_vector.predicate_evaluations);
-                    entry.filtered_vector.navigation_visits = entry
-                        .filtered_vector
-                        .navigation_visits
-                        .saturating_add(stats.filtered_vector.navigation_visits);
-                    entry.filtered_vector.navigation_distances = entry
-                        .filtered_vector
-                        .navigation_distances
-                        .saturating_add(stats.filtered_vector.navigation_distances);
-                    entry.filtered_vector.navigation_predicate_skips = entry
-                        .filtered_vector
-                        .navigation_predicate_skips
-                        .saturating_add(stats.filtered_vector.navigation_predicate_skips);
-                    entry.filtered_vector.navigation_connectors = entry
-                        .filtered_vector
-                        .navigation_connectors
-                        .saturating_add(stats.filtered_vector.navigation_connectors);
-                    entry.filtered_vector.reranks = entry
-                        .filtered_vector
-                        .reranks
-                        .saturating_add(stats.filtered_vector.reranks);
-                    entry.filtered_vector.fused_reranks = entry
-                        .filtered_vector
-                        .fused_reranks
-                        .saturating_add(stats.filtered_vector.fused_reranks);
-                    entry.filtered_vector.materialized = entry
-                        .filtered_vector
-                        .materialized
-                        .saturating_add(stats.filtered_vector.materialized);
-                    entry.filtered_vector.batches = entry
-                        .filtered_vector
-                        .batches
-                        .saturating_add(stats.filtered_vector.batches);
-                    entry.filtered_vector.fallbacks = entry
-                        .filtered_vector
-                        .fallbacks
-                        .saturating_add(stats.filtered_vector.fallbacks);
+                    entry.filtered_vector.merge(stats.filtered_vector);
                     entry.source = StatsSource::Mirrored;
                     entry.first_row_ns = entry.first_row_ns.saturating_add(stats.first_row_ns);
                     entry.time_ns = entry.time_ns.saturating_add(stats.time_ns);
@@ -2296,6 +2283,12 @@ pub(super) fn format_tree_suffix(stats: Option<NodeStats>) -> String {
                 (
                     "vector_navigation_connectors",
                     s.filtered_vector.navigation_connectors,
+                ),
+                ("vector_lists_probed", s.filtered_vector.lists_probed),
+                ("vector_max_ef", s.filtered_vector.max_ef),
+                (
+                    "vector_training_fallbacks",
+                    s.filtered_vector.training_fallbacks,
                 ),
                 ("vector_heap_reranks", s.filtered_vector.reranks),
                 ("vector_fused_reranks", s.filtered_vector.fused_reranks),

@@ -532,6 +532,14 @@ incremental maintenance still keeps the candidate structures current:
   replacement keeps the old valid object and a durable failed-job status;
   failure while modifying the active object fences further service.
 
+A trained IVF partition with fewer lists than its target can retrain after
+growth to at least 16 live rows and at least twice its build population
+(four times for automatic sizing). A fresh build resets the growth baseline,
+including when the data has too few distinct values to fill all lists.
+`nlist=1` disables growth-driven coarse retraining. Initial paged quantizer
+installation can also request a replacement to recode raw training rows.
+For a manual replacement, see [rebuilding one vector index](vector-indexes.md#rebuilding-a-vector-index).
+
 Quantized indexes can request a rebuild when scalar exceptions or PQ/BQ update
 growth become significant. PQ remains `PENDING_TRAINING` and queries use exact
 scans until at least `2^pq_bits` committed rows are available for training.

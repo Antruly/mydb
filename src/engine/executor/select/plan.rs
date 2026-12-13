@@ -3093,7 +3093,7 @@ pub(super) fn execute_plan_rows_inner(
             let Some(query_vector) =
                 resolve_knn_query_vector(table, vector_col, query_vector, query_vector_expr)?
             else {
-                return scan::execute_ordered_vector_fallback(
+                return scan::execute_null_vector_fallback(
                     db,
                     txn,
                     table,
@@ -3108,6 +3108,7 @@ pub(super) fn execute_plan_rows_inner(
             let metric = crate::engine::vector::Metric::parse(metric).unwrap_or_default();
             validate_knn_query_vector(&query_vector, metric)?;
             execute_vector_index_scan(
+                plan,
                 db,
                 txn,
                 table,
@@ -3151,7 +3152,7 @@ pub(super) fn execute_plan_rows_inner(
             let Some(query_vector) =
                 resolve_knn_query_vector(table, *column_index, query_vector, query_vector_expr)?
             else {
-                return scan::execute_ordered_vector_fallback(
+                return scan::execute_null_vector_fallback(
                     db, txn, table, &None, order_by, k, None,
                 );
             };
