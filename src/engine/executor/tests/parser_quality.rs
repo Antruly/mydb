@@ -601,6 +601,7 @@ fn quality_select_into_cardinality_stops_streams_after_two_rows() {
         assert_eq!(count.load(Ordering::Relaxed), expected_pulls);
     }
     let response = QueryResponse::SharedResultSet(crate::engine::api::SharedResultSet {
+        memory: Default::default(),
         columns: Arc::from([]),
         rows: vec![vec![Value::Int(5)]],
     });

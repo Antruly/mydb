@@ -2316,12 +2316,14 @@ fn show_binlog_events(sql: &str) -> Result<QueryResponse, QueryError> {
     // A disabled log has no events, matching MySQL 8.0 even for IN names.
     let Some(manager) = manager() else {
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: show_binlog_events_columns(),
             rows: Vec::new(),
         }));
     };
     if req.limit == Some(0) {
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: show_binlog_events_columns(),
             rows: Vec::new(),
         }));
@@ -2376,6 +2378,7 @@ fn show_binlog_events(sql: &str) -> Result<QueryResponse, QueryError> {
         ]);
     }
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: show_binlog_events_columns(),
         rows,
     }))
@@ -5275,6 +5278,7 @@ enum RowsPayload<'a> {
 fn show_master_status(session: &SessionContext) -> Result<QueryResponse, QueryError> {
     if !enabled() && session.binlog_snapshot_status.is_none() {
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: AdminCommand::MasterStatus.columns(),
             rows: Vec::new(),
         }));
@@ -5287,6 +5291,7 @@ fn show_master_status(session: &SessionContext) -> Result<QueryResponse, QueryEr
         .unwrap_or_else(current_status_snapshot)?;
     let position = snapshot.position;
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: AdminCommand::MasterStatus.columns(),
         rows: vec![vec![
             Value::String(position.file),
@@ -5301,6 +5306,7 @@ fn show_master_status(session: &SessionContext) -> Result<QueryResponse, QueryEr
 fn show_binary_logs() -> Result<QueryResponse, QueryError> {
     let logs = binary_logs()?;
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: AdminCommand::BinaryLogs.columns(),
         rows: logs
             .into_iter()
@@ -5326,6 +5332,7 @@ fn show_replicas() -> Result<QueryResponse, QueryError> {
         .map(|manager| manager.registered_replicas())
         .unwrap_or_default();
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: AdminCommand::Replicas.columns(),
         rows: entries
             .into_iter()

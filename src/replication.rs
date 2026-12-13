@@ -1695,6 +1695,7 @@ impl ReplicationManager {
             rows.push(row);
         }
         Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: ReplicationStatus::columns(legacy),
             rows,
         }))
@@ -6042,6 +6043,7 @@ pub fn handle_admin_sql(sql: &str) -> Result<QueryResponse, QueryError> {
             return match global_manager() {
                 Some(manager) => manager.show_status_with_header(channel.as_deref(), legacy),
                 None => Ok(QueryResponse::ResultSet(ResultSet {
+                    memory: Default::default(),
                     columns: kind.columns(),
                     rows: Vec::new(),
                 })),
@@ -7977,6 +7979,7 @@ fn show_relaylog_events(sql: &str) -> Result<QueryResponse, QueryError> {
     // rather than an error; we mirror that behaviour.
     let Some(manager) = global_manager() else {
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns,
             rows: Vec::new(),
         }));
@@ -7990,6 +7993,7 @@ fn show_relaylog_events(sql: &str) -> Result<QueryResponse, QueryError> {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Ok(QueryResponse::ResultSet(ResultSet {
+                memory: Default::default(),
                 columns,
                 rows: Vec::new(),
             }));
@@ -8078,7 +8082,7 @@ fn show_relaylog_events(sql: &str) -> Result<QueryResponse, QueryError> {
         ]);
         produced += 1;
     }
-    Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
 fn relay_reclaim_path(data_dir: &Path, channel: &str) -> PathBuf {

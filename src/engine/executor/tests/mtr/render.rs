@@ -44,6 +44,7 @@ pub(super) fn render_response(resp: &QueryResponse, mods: &RenderMods, out: &mut
         QueryResponse::ResultSet(rs) => render_result_set(rs, mods, out),
         QueryResponse::SharedResultSet(rs) => render_result_set(
             &crate::engine::api::ResultSet {
+                memory: Default::default(),
                 columns: rs.columns.to_vec(),
                 rows: rs.rows.clone(),
             },
@@ -371,6 +372,7 @@ mod tests {
     #[test]
     fn vertical_result_renders_one_column_value_pair_per_line() {
         let rs = ResultSet {
+            memory: Default::default(),
             columns: vec![
                 Column {
                     name: "a".into(),
@@ -402,6 +404,7 @@ mod tests {
         let mut source = crate::types::ColumnSource::default();
         source.decimals = Some(6);
         let rs = ResultSet {
+            memory: Default::default(),
             columns: vec![Column {
                 name: "PI()".into(),
                 column_type: ColumnType::Double,

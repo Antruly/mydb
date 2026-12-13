@@ -2413,6 +2413,7 @@ fn materialize_non_recursive(
                             return route_response_to_cte_result(
                                 db,
                                 QueryResponse::ResultSet(crate::engine::api::ResultSet {
+                                    memory: Default::default(),
                                     columns,
                                     rows: values,
                                 }),

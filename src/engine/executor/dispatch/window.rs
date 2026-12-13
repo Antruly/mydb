@@ -2240,6 +2240,7 @@ fn finish_window_plan_result(
         }
     }
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: final_columns,
         rows: final_rows,
     }))

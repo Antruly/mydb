@@ -185,6 +185,7 @@ pub(super) fn execute(
                     if let Some(count) = aggregate::independent_count(store, program)? {
                         store.algorithm("independent_count");
                         return Ok(QueryResponse::ResultSet(ResultSet {
+                            memory: Default::default(),
                             columns,
                             rows: vec![vec![Value::Int(count)]],
                         }));
@@ -193,6 +194,7 @@ pub(super) fn execute(
                 if let Some(count) = degree_count(store, program, &rows)? {
                     store.algorithm("degree_count");
                     return Ok(QueryResponse::ResultSet(ResultSet {
+                        memory: Default::default(),
                         columns,
                         rows: vec![vec![Value::Int(count)]],
                     }));
@@ -429,6 +431,7 @@ pub(super) fn execute(
             .map(|(row, _)| row)
             .collect();
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns,
             rows: result,
         }));
@@ -464,7 +467,7 @@ pub(super) fn execute(
                 .into_iter()
                 .map(|cell| vec![cell.map_or(Value::Null, Value::Int)])
                 .collect();
-            return Ok(QueryResponse::ResultSet(ResultSet { columns, rows }));
+            return Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)));
         }
     }
     // SQL may have a residual filter, so its LIMIT cannot generally be
@@ -481,6 +484,7 @@ pub(super) fn execute(
         input.project_into(store, &rows, Some(&mut spool))?;
         *output = Some((spool, count));
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns,
             rows: Vec::new(),
         }));
@@ -516,6 +520,7 @@ pub(super) fn execute(
     };
     result.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns,
         rows: result,
     }))
@@ -581,6 +586,7 @@ fn per_input<'p>(
         );
     }
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns,
         rows: output,
     }))
@@ -802,7 +808,7 @@ fn grouped_result(
                 .collect()
         })
         .collect();
-    Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
 fn result_integer_order(projection: &Projection, columns: &[Column]) -> Option<(usize, bool)> {

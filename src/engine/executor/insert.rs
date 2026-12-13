@@ -1477,6 +1477,7 @@ fn execute_insert_from_select_stream(
     finalize_insert_info(total_records, true);
     if let Some(columns) = returning_columns {
         Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns,
             rows: returning_rows,
         }))
