@@ -95,19 +95,21 @@ The benefit depends on data layout and selectivity. See the
 [feature overview](docs/feature-overview.md) for the mechanism and fallbacks.
 
 
-**wodenbase 1.0.5 vs. MySQL 8.0.46 · December 1, 2026**
+**wodenbase 1.1.0 vs. historical MySQL 8.0.46 · December 13, 2026**
 
 | Workload | wodenbase | MySQL | Throughput ratio or speedup |
 | --- | --- | --- | --- |
-| Point queries · 100M rows, 20 clients | 362,229 queries/s | 209,711 queries/s | **1.73x throughput** |
-| Read-only transactions · 100M rows, 20 clients | 15,422 transactions/s | 7,951 transactions/s | **1.94x throughput** |
-| TPC-C-derived New-Order · 10 warehouses, 20 terminals | 136,094.80 commits/min | 117,943.00 commits/min | **1.15x throughput** |
-| TPC-H-derived analytics · SF=10, 22/22 matching queries | 51.334 s | 1,216.016 s | **23.69x speedup** |
-| TPC-DS-derived analytics · SF=10, 87/99 matching query files | 98.098 s | 4,614.178 s | **47.04x speedup on that subset** |
-| Bulk import · TPC-H SF=10, `LOAD DATA LOCAL INFILE` | 35.617 s | 370.317 s | **10.40x speedup** |
+| Point queries · 100M rows, 20 clients | 407,052 queries/s | 209,711 queries/s | **1.94x throughput** |
+| Read-only transactions · 100M rows, 20 clients | 16,839 transactions/s | 7,951 transactions/s | **2.12x throughput** |
+| TPC-C-derived New-Order · 10 warehouses, 20 terminals | 151,238.40 commits/min | 117,943.00 commits/min | **1.28x throughput** |
+| TPC-H-derived analytics · SF=10, 22/22 matching queries | 51.031 s | 1,216.016 s | **23.83x speedup** |
+| TPC-DS-derived analytics · SF=10, 85/99 verified query files | 107.243 s | 4,594.374 s | **42.84x speedup on that subset** |
+| Bulk import · TPC-H SF=10, `LOAD DATA LOCAL INFILE` | 25.346 s | 370.317 s | **14.61x speedup** |
 
-Both engines used the same 16-vCPU host, 10 GiB database memory limits, and
-durable commits. Analytical totals cover matching results. TPC-derived
+wodenbase was rerun on a 16-vCPU host with a 10 GiB database memory limit
+and durable commits. MySQL retains the December 1/7 baseline under the same
+CPU model, core count, and memory budget. Analytical totals cover verified
+query pairs; the TPC-DS SF=10 ratio excludes Q30 and Q81. TPC-derived
 measurements are unaudited. For both scale factors, read-write and TPC-C
 results, per-query timings, and test conditions, see the
 [detailed comparison](docs/performance-comparison.md).

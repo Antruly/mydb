@@ -256,19 +256,20 @@ repositories.
 
 ## Performance overview
 
-Selected wodenbase 1.0.5 vs. MySQL 8.0.46 results measured on December 1, 2026,
-before the wodenbase rename:
+Selected native wodenbase 1.1.0 results measured on December 13, 2026,
+compared with the retained December 1/7 MySQL 8.0.46 baseline:
 
-| Workload | wodenbase 1.0.5 | MySQL 8.0.46 | Advantage |
+| Workload | wodenbase 1.1.0 | MySQL 8.0.46 | Advantage |
 | --- | ---: | ---: | ---: |
-| Point queries, 100M rows, 20 clients | 362,229 queries/s | 209,711 queries/s | **1.73x throughput** |
-| Read-only transactions, 100M rows, 20 clients | 15,422 transactions/s | 7,951 transactions/s | **1.94x throughput** |
-| TPC-H-derived analytics, SF=10, sum of 22 matching query medians | 51.334 s | 1,216.016 s | **23.69x speedup** |
-| TPC-DS-derived analytics, SF=10, 87/99 matching query files | 98.098 s | 4,614.178 s | **47.04x speedup on that subset** |
-| TPC-H-derived bulk import, SF=10, LOAD DATA LOCAL INFILE | 35.617 s | 370.317 s | **10.40x speedup** |
+| Point queries, 100M rows, 20 clients | 407,052 queries/s | 209,711 queries/s | **1.94x throughput** |
+| Read-only transactions, 100M rows, 20 clients | 16,839 transactions/s | 7,951 transactions/s | **2.12x throughput** |
+| TPC-H-derived analytics, SF=10, sum of 22 matching query medians | 51.031 s | 1,216.016 s | **23.83x speedup** |
+| TPC-DS-derived analytics, SF=10, 85/99 verified query files | 107.243 s | 4,594.374 s | **42.84x speedup on that subset** |
+| TPC-H-derived bulk import, SF=10, LOAD DATA LOCAL INFILE | 25.346 s | 370.317 s | **14.61x speedup** |
 
-These measurements used the same 16-vCPU host, 10 GiB database memory limits,
-and durable commits. TPC-DS totals cover only matching wodenbase/MySQL query files.
+Both sets used 16-vCPU Intel Xeon Platinum 8369B hosts, 10 GiB database memory
+limits, and durable commits; MySQL was not rerun. TPC-DS totals cover verified
+query pairs and exclude SF=10 Q30 and Q81.
 TPC-derived results are unaudited and are not official TPC benchmark results.
 See the [detailed comparison](https://github.com/yzsind/wodenbase/blob/main/docs/performance-comparison.md)
 for build identities, methodology, result differences, and measurement scope.
