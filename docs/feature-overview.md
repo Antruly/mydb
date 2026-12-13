@@ -33,13 +33,13 @@ for current behavior and the required fresh-directory migration from pre-rename 
 - Databases, tables, temporary tables, indexes, views, sequences, stored procedures/functions, triggers, and events all have CREATE/ALTER/DROP or corresponding lifecycle statements.
 - `CREATE TABLE` supports column-level and table-level primary keys, unique keys, CHECK, foreign keys, generated columns, invisible columns, default expressions, `ON UPDATE`, column positions, and common table options.
 - CTAS supports explicit column definitions, table options, and partitioning; plain SELECT sources are loaded block by block in streaming fashion. Persistent CTAS stays crash-atomic through DDL intents and data dictionary generations.
-- Compound `ALTER TABLE` publishes column/index/constraint/options/rename/partition changes atomically, including repeated EXCHANGE with multiple standalone tables. DEFAULT/COPY with LOCK=NONE permits reads and writes during private generation construction.
+- Compound `ALTER TABLE` supports column, index, constraint, option, rename and partition changes, including repeated EXCHANGE with multiple standalone tables. Eligible DEFAULT/COPY plans with LOCK=NONE permit reads and writes during private generation construction. Review the [known table DDL limitations](mysql80-compatibility.md#known-table-ddl-limitations) before combining operations.
 - `ALTER TABLE` supports ADD/DROP/RENAME/MODIFY/CHANGE COLUMN, index, and constraint actions, and recognizes `ALGORITHM=INSTANT|INPLACE|COPY|DEFAULT`. Online ADD INDEX permits concurrent access during the Building phase, but the SQL statement returns only at Public or on failure; internal workers never report OK early.
 - RANGE, LIST, HASH, and KEY partitioning plus their COLUMNS variants can be created, pruned, and reorganized; repartitioning uses build-then-swap with an intent log.
 - `ANALYZE TABLE` supports sampling across multiple tables; a single table supports UPDATE/DROP HISTOGRAM.
 - `CHECK`, `REPAIR`, `OPTIMIZE`, and `CHECKSUM TABLE` provide maintenance entry points shaped like MySQL's. REPAIR does not perform MyISAM-style repair on the native transactional engine; OPTIMIZE performs an online physical rebuild of heap/index/LOB storage, refreshes statistics and Zone Maps, and rebuilds special indexes. See [supported OPTIMIZE scope](mysql80-compatibility.md#optimize-table).
 - TABLESPACE and RESOURCE GROUP are currently unsupported. Related DDL/SET statements, named tablespace options, and dedicated catalog views explicitly return 1235; no name or attribute catalog is maintained.
-- Graph property indexes and node/edge property projections build online with concurrent reads and writes. Published projections remain current through transactional per-element overlays. See [graph DDL semantics and limits](graph-rag.md#online-graph-ddl-operations).
+- [Composite property indexes and directional edge ranges](graph-queries.md) and node/edge property projections build online with concurrent reads and writes. Published projections remain current through transactional per-element overlays. See [graph DDL semantics and limits](graph-rag.md#online-graph-ddl-operations).
 
 wodenbase has a single native transactional storage engine. `ENGINE=InnoDB` and `ENGINE=wodenbase` use the same implementation; any other name not registered in `SHOW ENGINES` returns MySQL error 1286, and a physical engine promise is never silently downgraded to metadata.
 
@@ -65,7 +65,7 @@ wodenbase also offers a PostgreSQL 18-style `INSERT|UPDATE|DELETE ... RETURNING`
 - `FOR UPDATE`, `FOR SHARE`, NOWAIT, SKIP LOCKED.
 - `EXPLAIN` in TRADITIONAL/JSON/TREE formats, `EXPLAIN ANALYZE`, DML EXPLAIN, `EXPLAIN FOR CONNECTION`, and `EXPLAIN TABLE`.
 - `TABLESAMPLE` supports page/row percentage sampling and bounded row-count samples, with prepared inputs and `REPEATABLE`. Exact ROWS sampling is block-balanced rather than globally uniform. See [sampling semantics](statement/query/select.md#table-sampling).
-- [Property graphs](graph-rag.md) use the same connection and transaction as SQL. `GRAPH_TABLE` exposes read-only graph results to SQL joins, CTEs and hybrid retrieval; graph writes require session binary logging to be off.
+- [Property graphs](graph-rag.md) use the same connection and transaction as SQL. GQL supports unique-key node and edge merges, JSON batches, per-input limits, bounded multi-step weighted paths and grouped aggregates. A graph table can use an independent SQL query as its seed source. `SHOW GRAPHS` lists graphs in the current database. `GRAPH_TABLE` exposes read-only graph results to SQL joins, CTEs and hybrid retrieval. Graph writes require session binary logging to be off.
 
 ## 3. Data Types and Retrieval
 

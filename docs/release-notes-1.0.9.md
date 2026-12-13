@@ -1,5 +1,20 @@
 # wodenbase 1.0.9
 
+## Downloads
+
+| Platform | GitHub | China download acceleration |
+| --- | --- | --- |
+| macOS Apple Silicon | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/wodenbase-1.0.9-macos-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/wodenbase-1.0.9-macos-arm64.tar.gz) |
+| Linux x86_64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/wodenbase-1.0.9-linux-x86_64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/wodenbase-1.0.9-linux-x86_64.tar.gz) |
+| Linux ARM64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/wodenbase-1.0.9-linux-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/wodenbase-1.0.9-linux-arm64.tar.gz) |
+| Windows x64 | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/wodenbase-1.0.9-windows-x86_64.zip) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/wodenbase-1.0.9-windows-x86_64.zip) |
+| Build information | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/wodenbase-1.0.9-build-info.json) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/wodenbase-1.0.9-build-info.json) |
+| SHA-256 checksums | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/SHA256SUMS) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/SHA256SUMS) |
+
+Verify the archive against `SHA256SUMS` before extracting it.
+
+## Overview
+
 **wodenbase brings MySQL-compatible SQL, HTAP execution, and native AI retrieval
 together in one database.** Version 1.0.9 introduces the wodenbase product name,
 online graph indexes and transactional graph projections, atomic multi-action
@@ -130,15 +145,6 @@ Each archive contains a matching top-level directory with the server, CLI,
 backup launcher, and license materials. The Linux archive also includes
 `install-systemd.sh`. Verify the archive against the accompanying
 `SHA256SUMS` before extracting. [Release tooling](../scripts/README.md)
-
-| Platform | GitHub | China download acceleration |
-| --- | --- | --- |
-| macOS Apple Silicon | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/wodenbase-1.0.9-macos-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/wodenbase-1.0.9-macos-arm64.tar.gz) |
-| Linux x86_64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/wodenbase-1.0.9-linux-x86_64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/wodenbase-1.0.9-linux-x86_64.tar.gz) |
-| Linux ARM64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/wodenbase-1.0.9-linux-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/wodenbase-1.0.9-linux-arm64.tar.gz) |
-| Windows x64 | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/wodenbase-1.0.9-windows-x86_64.zip) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/wodenbase-1.0.9-windows-x86_64.zip) |
-| Build information | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/wodenbase-1.0.9-build-info.json) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/wodenbase-1.0.9-build-info.json) |
-| SHA-256 checksums | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/SHA256SUMS) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/SHA256SUMS) |
 
 The OSS links provide downloads in China. GitHub and OSS publish identical files.
 Build information records source provenance, toolchains, platform manifests, ABI

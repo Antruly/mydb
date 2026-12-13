@@ -55,6 +55,7 @@ mod sql_execution_audit_1015;
 mod sql_execution_audit_1027;
 mod sql_execution_audit_1108;
 mod sql_execution_fixes;
+mod sql_operator_contract;
 mod subquery_scope_audit;
 mod support;
 mod table_ddl_audit_1012;

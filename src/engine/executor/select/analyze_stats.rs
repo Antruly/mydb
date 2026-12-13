@@ -9,6 +9,7 @@
 //! the execution overlay and are used only to bind immutable plan instances
 //! (including execution clones) to those IDs.
 
+use super::super::graph::metrics::GraphRuntime;
 use crate::planner::{PhysicalPlan, PlanNodeId};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -301,6 +302,7 @@ pub(crate) struct NodeStats {
 
 #[derive(Debug, Default)]
 pub(super) struct NodeStatsMap {
+    graphs: HashMap<PlanNodeId, GraphRuntime>,
     stats: HashMap<PlanNodeId, NodeStats>,
     address_to_id: HashMap<usize, AddressBinding>,
     query_io: NodeIoStats,
@@ -311,6 +313,13 @@ pub(super) struct NodeStatsMap {
 }
 
 impl NodeStatsMap {
+    pub(super) fn graph(&self, plan: &PhysicalPlan) -> Option<&GraphRuntime> {
+        let binding = self.address_to_id.get(&plan_address(plan))?;
+        if binding.kind != std::mem::discriminant(plan) {
+            return None;
+        }
+        self.graphs.get(&binding.id)
+    }
     pub(super) fn query_io(&self) -> NodeIoStats {
         self.query_io
     }
@@ -550,6 +559,7 @@ impl ExecutionOverlay {
 
 #[derive(Debug)]
 pub(crate) struct StatsCollector {
+    graphs: Mutex<HashMap<PlanNodeId, GraphRuntime>>,
     stats: Mutex<HashMap<PlanNodeId, NodeStats>>,
     overlay: Mutex<ExecutionOverlay>,
     query_io: Arc<crate::storage::QueryBufferStats>,
@@ -570,6 +580,7 @@ impl StatsCollector {
             Self::TRACE_BASE_BYTES,
         )?;
         Ok(Self {
+            graphs: Mutex::default(),
             stats: Mutex::new(HashMap::with_capacity(64)),
             overlay: Mutex::new(ExecutionOverlay::default()),
             query_io: Arc::new(crate::storage::QueryBufferStats::default()),
@@ -598,6 +609,7 @@ impl StatsCollector {
             .filter(|value| value.io_is_self)
             .fold(0u64, |sum, value| sum.saturating_add(value.physical_reads));
         NodeStatsMap {
+            graphs: self.graphs.lock().map(|m| m.clone()).unwrap_or_default(),
             stats,
             address_to_id: self
                 .overlay
@@ -722,6 +734,16 @@ pub(crate) fn current_collector_handle() -> Option<CollectorHandle> {
 
 pub(super) fn current_range_scan_plan_key() -> Option<PlanNodeId> {
     RANGE_SCAN_PLAN_KEY.with(Cell::get)
+}
+
+pub(in crate::engine::executor) fn record_graph(key: PlanNodeId, trace: GraphRuntime) {
+    STATS_COLLECTOR.with(|cell| {
+        if let Some(collector) = cell.borrow().as_ref() {
+            if let Ok(mut graphs) = collector.graphs.lock() {
+                graphs.entry(key).or_default().merge(trace);
+            }
+        }
+    });
 }
 
 pub(super) fn plan_key(plan: &PhysicalPlan) -> Option<PlanNodeId> {

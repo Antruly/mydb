@@ -3049,9 +3049,21 @@ impl Drop for DdlTableLease<'_> {
 }
 impl Database {
     pub(crate) fn pin_ddl_table(&self, name: &str) -> Result<DdlTableLease<'_>, QueryError> {
+        self.pin_index_ddl_target(name, None)
+    }
+
+    fn pin_index_ddl_target(&self, name: &str, graph: Option<u64>) -> Result<DdlTableLease<'_>, QueryError> {
         check_table_ddl_writable(&split_table_name(DEFAULT_DATABASE, name).0)?;
         loop {
-            let table = self.table(name)?;
+            let table = if let Some(id) = graph {
+                let table = self.graph_descriptor(name)?;
+                if table.id != id {
+                    return Err(crate::error::catalog::ER_CHECKREAD.error("Graph definition changed"));
+                }
+                table
+            } else {
+                self.table(name)?
+            };
             if table.columns.is_empty() {
                 return Err(error(
                     crate::error::catalog::ER_GET_ERRNO,

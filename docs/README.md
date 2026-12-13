@@ -57,6 +57,7 @@ the matching Git tag's documentation. For upgrades, follow
 | [Full-Text Search](fulltext-search.md) | MATCH, search modes, BM25, ngram, and limits |
 | [Hybrid Search](hybrid-search.md) | Reciprocal rank fusion, branch windows, and relational semantics |
 | [Property Graphs and GraphRAG](graph-rag.md) | GQL, GRAPH_TABLE, online graph indexes/projections, transactions, and offline import |
+| [Property graph queries and operations](graph-queries.md) | SQL seeds, weighted paths, MERGE, composite keys, edge ranges, statistics and logical archives |
 | [Spatial Indexes](spatial-indexes.md) | Spatial queries, transactions, persistence, and backup |
 | [LLM and Embedding Calls](ai.md) | Models, encrypted credentials, permissions, generation, and embeddings |
 | [HTTP SQL Functions](http.md) | Bounded outbound HTTP/HTTPS calls from SQL |

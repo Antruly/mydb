@@ -3082,6 +3082,7 @@ impl UndoPurgeHandle {
                         break;
                     }
                     db.gc_committed_txn_slots();
+                    let graph_pending = graph::purge_retired(&db);
                     let mut behind = false;
                     for _ in 0..DRAIN_BATCHES {
                         if db.purge_obsolete_undo() {
@@ -3094,7 +3095,7 @@ impl UndoPurgeHandle {
                             break;
                         }
                     }
-                    if behind {
+                    if behind || graph_pending {
                         current_ms = MIN_INTERVAL_MS;
                     } else {
                         let grown = current_ms.saturating_add(current_ms / 2);

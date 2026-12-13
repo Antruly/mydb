@@ -7,7 +7,12 @@ use crate::storage::table_key;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 mod matching;
+pub(super) mod metrics;
+mod relational;
+pub(crate) use relational::filter_key;
 mod storage;
+pub(super) use storage::purge_retired;
+pub(crate) use storage::statistics::graph_statistics;
 mod values;
 
 #[derive(Clone, Debug)]
@@ -126,6 +131,13 @@ fn target(session: &SessionContext, command: &Command) -> Option<(String, String
         | Command::CreateProjection { graph, .. }
         | Command::DropProjection { graph, .. }
         | Command::DropIndex { graph, .. }
+        | Command::ShowRanges(graph)
+        | Command::RangeIndex { graph, .. }
+        | Command::Analyze(graph)
+        | Command::ShowIndexes(graph)
+        | Command::ShowEdgeIndexes(graph)
+        | Command::ShowRetirements(graph)
+        | Command::ShowProjections(graph)
         | Command::SetGraph(graph) => {
             Some((session.current_database.clone(), internal_name(graph)))
         }
@@ -133,7 +145,7 @@ fn target(session: &SessionContext, command: &Command) -> Option<(String, String
             .current_graph
             .as_ref()
             .map(|g| (g.database.clone(), g.table.clone())),
-        Command::ResetGraph => None,
+        Command::ShowGraphs | Command::ResetGraph => None,
     }
 }
 
@@ -143,7 +155,7 @@ pub(super) fn mdl_requests(session: &SessionContext, command: &Command) -> Vec<M
     };
     let lock_type = if matches!(
         command,
-        Command::CreateIndex { .. } | Command::CreateProjection { .. }
+        Command::CreateIndex { .. } | Command::CreateProjection { .. } | Command::RangeIndex { .. }
     ) {
         MdlLockType::SharedUpgradable
     } else if command.ddl() {
@@ -173,20 +185,35 @@ pub(super) fn privileges(session: &SessionContext, command: &Command) -> Vec<Req
     match command {
         Command::Create { .. } => privileges.push(Privilege::Create),
         Command::Drop { .. } => privileges.push(Privilege::Drop),
-        Command::SetGraph(_) => privileges.push(Privilege::Select),
+        Command::Analyze(_) | Command::ShowRetirements(_) => {
+            privileges.extend([Privilege::Select, Privilege::Index])
+        }
+        Command::ShowGraphs
+        | Command::ShowRanges(_)
+        | Command::ShowIndexes(_)
+        | Command::ShowEdgeIndexes(_)
+        | Command::ShowProjections(_)
+        | Command::SetGraph(_) => privileges.push(Privilege::Select),
         Command::ResetGraph => (),
         Command::CreateProjection { .. }
         | Command::DropProjection { .. }
         | Command::CreateIndex { .. }
+        | Command::RangeIndex { .. }
         | Command::DropIndex { .. } => privileges.push(Privilege::Index),
         Command::Program(program) => {
             for clause in &program.clauses {
                 let privilege = match clause {
                     Clause::Match { .. } => Privilege::Select,
+                    Clause::Merge(_) | Clause::MergeEdge { .. } => {
+                        if !privileges.contains(&Privilege::Select) {
+                            privileges.push(Privilege::Select);
+                        }
+                        Privilege::Insert
+                    }
                     Clause::Insert(_) => Privilege::Insert,
                     Clause::Set(_) | Clause::Remove(_) => Privilege::Update,
                     Clause::Delete { .. } => Privilege::Delete,
-                    Clause::For(..) => continue,
+                    Clause::For(..) | Clause::ForJson(..) | Clause::ForTable(..) => continue,
                 };
                 if !privileges.contains(&privilege) {
                     privileges.push(privilege);
@@ -209,10 +236,39 @@ pub(super) fn privileges(session: &SessionContext, command: &Command) -> Vec<Req
 }
 
 pub(super) fn columns(command: &Command) -> Vec<Column> {
-    let Command::Program(program) = command else {
-        return Vec::new();
+    let names: &[&str] = match command {
+        Command::Analyze(_) => &["Statistics"],
+        Command::ShowRetirements(_) => &[
+            "Owner_id",
+            "Object_type",
+            "Status",
+            "Retired_scn",
+            "Oldest_scn",
+            "Batches",
+            "Retries",
+            "Last_error",
+        ],
+        Command::ShowGraphs => &["Graph"],
+        Command::ShowRanges(_) => &["Direction", "Property"],
+        Command::ShowIndexes(_) | Command::ShowEdgeIndexes(_) => {
+            &["Index_name", "Label", "Property", "Type", "Is_unique"]
+        }
+        Command::ShowProjections(_) => &["Projection_name", "Element_type", "Label", "Properties"],
+        Command::Program(p) => return program_columns(p),
+        _ => return Vec::new(),
     };
-    program_columns(program)
+    names
+        .iter()
+        .map(|name| Column {
+            name: (*name).into(),
+            column_type: match *name {
+                "Is_unique" => ColumnType::Tiny,
+                "Statistics" | "Properties" => ColumnType::Json,
+                _ => ColumnType::VarString,
+            },
+            source: Default::default(),
+        })
+        .collect()
 }
 
 fn program_columns(program: &Program) -> Vec<Column> {
@@ -222,14 +278,15 @@ fn program_columns(program: &Program) -> Vec<Column> {
         .flat_map(|projection| &projection.items)
         .map(|(expression, name)| {
             let column_type = match expression {
-                Expression::Cast(_, Cast::String) | Expression::ElementId(_) => {
-                    ColumnType::VarString
-                }
+                Expression::Cast(_, Cast::String)
+                | Expression::ElementId(_)
+                | Expression::PathElementId(..) => ColumnType::VarString,
                 Expression::Count(_)
                 | Expression::CountDistinct(_)
                 | Expression::Cast(_, Cast::Int64)
                 | Expression::PathLength(_) => ColumnType::LongLong,
-                Expression::Cast(_, Cast::Float64) => ColumnType::Double,
+                Expression::Reduce(crate::graph::Reduction::Avg, _)
+                | Expression::Cast(_, Cast::Float64) => ColumnType::Double,
                 Expression::Cast(_, Cast::Boolean)
                 | Expression::Binary(..)
                 | Expression::Not(_)
@@ -386,12 +443,31 @@ pub(crate) fn table_descriptor(
     Ok(descriptor)
 }
 
+pub(in crate::engine::executor) enum GraphRows {
+    Resident(std::vec::IntoIter<Vec<Value>>),
+    Spooled(Box<dyn crate::engine::api::ResultCursor>),
+}
+impl GraphRows {
+    pub(in crate::engine::executor) fn next_row(
+        &mut self,
+    ) -> Result<Option<Vec<Value>>, QueryError> {
+        match self {
+            Self::Resident(iter) => Ok(iter.next()),
+            Self::Spooled(cursor) => cursor.next_row(),
+        }
+    }
+}
+
 pub(in crate::engine::executor) fn read_table(
     db: &Arc<Database>,
     descriptor: &Arc<crate::storage::TableSchema>,
     program: &Program,
     txn: TxnView,
-) -> Result<(Vec<Vec<Value>>, super::mem_budget::ScopedCharge), QueryError> {
+    filter: Option<&Expr>,
+    columns: &[Column],
+    row_goal: Option<usize>,
+    trace_key: Option<crate::planner::PlanNodeId>,
+) -> Result<(GraphRows, super::mem_budget::ScopedCharge), QueryError> {
     if program.writes() || program.result.is_none() {
         return Err(crate::mysql::errors::unsupported(
             "GRAPH_TABLE requires a read-only graph projection",
@@ -407,9 +483,34 @@ pub(in crate::engine::executor) fn read_table(
     }
     let mut store = storage::GraphStore::new(db, descriptor.clone(), txn)?;
     let _activity = GraphReadActivity::enter();
-    let QueryResponse::ResultSet(result) = matching::execute(&mut store, program)? else {
+    let seek = relational::indexed_filter(&mut store, program, filter, columns)?;
+    let program = seek.as_ref().unwrap_or(program);
+    if trace_key.is_some() {
+        store.enable_trace(program, filter.is_some(), seek.is_some())?;
+    }
+    let mut spool = None;
+    let QueryResponse::ResultSet(result) =
+        matching::execute(&mut store, program, row_goal, Some(&mut spool))?
+    else {
         unreachable!("read-only graph with a projection always returns rows");
     };
+    if let Some(key) = trace_key {
+        if let Some(trace) = store.finish_trace(
+            spool
+                .as_ref()
+                .map_or(result.rows.len(), |(_, count)| *count),
+        ) {
+            super::select::analyze_stats::record_graph(key, *trace);
+        }
+    }
+    if let Some((spool, _)) = spool {
+        drop(store);
+        let cursor = super::cte::spooled_cursor(spool.finish()?)?;
+        return Ok((
+            GraphRows::Spooled(cursor),
+            super::mem_budget::ScopedCharge::new(0),
+        ));
+    }
     let mut charge = store.into_charge();
     // Traversal workspace is gone. Transfer only the retained graph rows to
     // the SQL source so joins and RRF account for both input and output.
@@ -423,7 +524,7 @@ pub(in crate::engine::executor) fn read_table(
     let retained = charge.charged();
     charge.release_bytes(retained.saturating_sub(bytes));
     charge.add(bytes.saturating_sub(retained))?;
-    Ok((result.rows, charge))
+    Ok((GraphRows::Resident(result.rows.into_iter()), charge))
 }
 
 pub(super) fn validate_session(
@@ -433,14 +534,14 @@ pub(super) fn validate_session(
     if session.has_explicit_table_locks() {
         return Err(crate::mysql::errors::unsupported("GQL with LOCK TABLES"));
     }
-    if command.ddl()
+    if (command.ddl() || matches!(command, Command::Analyze(_)))
         && (!session.autocommit
             || session.explicit_txn
             || session.current_txn.is_some()
             || session.xa_branch.is_some())
     {
         return Err(crate::error::catalog::ER_LOCK_OR_ACTIVE_TRANSACTION
-            .error("Graph DDL requires autocommit outside a transaction"));
+            .error("Graph DDL or ANALYZE GRAPH requires autocommit outside a transaction"));
     }
     if command.writes() && session.sql_log_bin && crate::binlog::enabled() {
         return Err(crate::mysql::errors::unsupported(
@@ -466,19 +567,47 @@ pub(super) fn execute(
             session.sysvars.max_execution_time_ms,
         ))
     };
+    if matches!(command, Command::ShowGraphs) {
+        if session.current_database.is_empty() {
+            return Err(crate::error::catalog::ER_NO_DB_ERROR.error("No database selected"));
+        }
+        let mut rows = Vec::new();
+        let mut budget = super::mem_budget::ScopedCharge::new(0);
+        for table in db.catalog_read()?.tables.values() {
+            if table.table_type == crate::graph::STORAGE_TYPE
+                && table
+                    .database
+                    .eq_ignore_ascii_case(&session.current_database)
+            {
+                if let Some(graph) = table.name.strip_prefix(crate::graph::TABLE_PREFIX) {
+                    budget.add(graph.len() + 128)?;
+                    rows.push(vec![Value::String(graph.into())]);
+                }
+            }
+        }
+        return Ok(QueryResponse::ResultSet(ResultSet {
+            columns: columns(&command),
+            rows,
+        }));
+    }
     let (database, table) = target(session, &command)
         .ok_or_else(|| invalid("Select a property graph with SESSION SET GRAPH first"))?;
     if database.is_empty() {
         return Err(crate::error::catalog::ER_NO_DB_ERROR.error("No database selected"));
     }
-    if table.len() > 64
-        || !table
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    let public = table
+        .strip_prefix(crate::graph::TABLE_PREFIX)
+        .ok_or_else(missing_graph)?;
+    // Older development builds allowed two extra bytes. Leave DROP available
+    // for those existing objects without accepting new overlong names.
+    if !crate::graph::valid_name(public)
+        && !(matches!(command, Command::Drop { .. })
+            && (52..=53).contains(&public.len())
+            && public
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_'))
     {
-        return Err(invalid(
-            "Graph names must be ASCII identifiers of at most 51 bytes",
-        ));
+        return Err(invalid(crate::graph::GRAPH_NAME_ERROR));
     }
     let name = table_key(&database, &table);
     match command {
@@ -522,7 +651,9 @@ pub(super) fn execute(
             }
             if matches!(
                 command,
-                Command::CreateIndex { .. } | Command::CreateProjection { .. }
+                Command::CreateIndex { .. }
+                    | Command::CreateProjection { .. }
+                    | Command::RangeIndex { .. }
             ) {
                 let read_only = session.next_txn_read_only.unwrap_or(session.read_only_txn);
                 let isolation = session.autocommit_statement_isolation();
@@ -537,10 +668,28 @@ pub(super) fn execute(
                             .error("Graph writes require a read-write transaction"),
                     );
                 }
-                storage::build_online(db, descriptor, command, session.connection_id as u64)?;
+                if let Command::RangeIndex {
+                    property,
+                    incoming,
+                    create,
+                    ..
+                } = command
+                {
+                    storage::edge_range::alter_range(
+                        db,
+                        &descriptor,
+                        property,
+                        incoming,
+                        create,
+                        session.connection_id as u64,
+                    )?;
+                } else {
+                    storage::build_online(db, descriptor, command, session.connection_id as u64)?;
+                }
                 return Ok(QueryResponse::Ok);
             }
             let writes = command.writes();
+            let mut retired = None;
             let run = |db: &Arc<Database>, _: &mut SessionContext, txn: TxnView| {
                 if txn.isolation == IsolationLevel::ReadUncommitted {
                     return Err(crate::mysql::errors::unsupported(
@@ -553,21 +702,63 @@ pub(super) fn execute(
                             .error("Graph writes require a read-write transaction"),
                     );
                 }
-                if txn.isolation == IsolationLevel::Serializable && txn.txn_id != 0 && !writes {
+                // MATCH contributes a read set even when the same program writes.
+                // Wait for the table lock before choosing the visibility frontier.
+                let mut txn = txn;
+                let _guard;
+                if txn.isolation == IsolationLevel::Serializable
+                    && txn.txn_id != 0
+                    && matches!(&command, Command::Program(p) if p.clauses.iter().any(|c|matches!(c,Clause::Match{..}|Clause::Merge(_) | Clause::MergeEdge{..})))
+                {
                     db.acquire_table_shared(txn.txn_id, descriptor.id)?;
+                    let (view, guard) = db.session_statement_view_with_guard(
+                        txn.txn_id,
+                        txn.isolation,
+                        None,
+                        txn.read_only,
+                    );
+                    txn.snapshot_scn = view.snapshot_scn;
+                    _guard = guard;
                 }
                 let mut store = storage::GraphStore::new(db, descriptor, txn)?;
                 match command {
+                    Command::ShowRetirements(_) => Ok(QueryResponse::ResultSet(ResultSet {
+                        columns: columns(&command),
+                        rows: store.retirement_rows(),
+                    })),
+                    Command::ShowRanges(_) => Ok(QueryResponse::ResultSet(ResultSet {
+                        columns: columns(&command),
+                        rows: store.published_ranges(),
+                    })),
+                    Command::Analyze(_) => Ok(QueryResponse::ResultSet(ResultSet {
+                        columns: columns(&command),
+                        rows: vec![vec![store.analyze_graph()?]],
+                    })),
+                    Command::ShowIndexes(_)
+                    | Command::ShowEdgeIndexes(_)
+                    | Command::ShowProjections(_) => {
+                        let rows = store.published_objects(
+                            matches!(
+                                command,
+                                Command::ShowIndexes(_) | Command::ShowEdgeIndexes(_)
+                            ),
+                            matches!(command, Command::ShowEdgeIndexes(_)),
+                        )?;
+                        Ok(QueryResponse::ResultSet(ResultSet {
+                            columns: columns(&command),
+                            rows,
+                        }))
+                    }
                     Command::Program(program) => {
                         let _activity = (!writes).then(GraphReadActivity::enter);
-                        matching::execute(&mut store, &program)
+                        matching::execute(&mut store, &program, None, None)
                     }
                     Command::CreateProjection { name, spec, .. } => {
                         let _ = (name, spec);
                         unreachable!("online graph DDL dispatched before DML")
                     }
                     Command::DropProjection { name, .. } => {
-                        store.drop_projection(&name)?;
+                        retired = store.retire(&name, false)?;
                         Ok(QueryResponse::Ok)
                     }
                     Command::CreateIndex { name, spec, .. } => {
@@ -575,14 +766,19 @@ pub(super) fn execute(
                         unreachable!("online graph DDL dispatched before DML")
                     }
                     Command::DropIndex { name, .. } => {
-                        store.drop_index(&name)?;
+                        retired = store.retire(&name, true)?;
                         Ok(QueryResponse::Ok)
                     }
                     _ => unreachable!(),
                 }
             };
             if writes {
-                super::tx::execute_dml_in_transaction_with_session(db, session, run)
+                let response =
+                    super::tx::execute_dml_in_transaction_with_session(db, session, run)?;
+                if let Some(job) = retired {
+                    job.enqueue(db);
+                }
+                Ok(response)
             } else if super::tx::can_use_prepared_read(session, false) {
                 let (txn, _guard) = super::tx::prepared_select_read_view(db, session, false)?;
                 run(db, session, txn)

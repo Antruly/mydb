@@ -538,16 +538,30 @@ fn execute_explain_inner(
         ));
     };
     prepare_select_for_planning(db, &mut select)?;
-    if select.joins.iter().any(|join| {
-        join.lateral
-            && join
+    if analyze && select.for_update && super::super::dispatch::select_has_window_functions(&select)
+    {
+        return Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
+            .error("EXPLAIN ANALYZE cannot trace a locking window query. Use static EXPLAIN"));
+    }
+    if analyze
+        && select.joins.iter().any(|j| j.lateral)
+        && select.joins.iter().filter(|j| j.lateral).all(|j| {
+            matches!(
+                j.join_type,
+                crate::parser::JoinType::Inner
+                    | crate::parser::JoinType::Cross
+                    | crate::parser::JoinType::Left
+            ) && j
                 .derived
                 .as_ref()
                 .and_then(super::generate_series::source)
                 .is_some()
-    }) {
-        return Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
-            .error("EXPLAIN/ANALYZE for lateral generate_series joins is not supported"));
+        })
+    {
+        if select.for_update {
+            return Err(lateral::analyze_error());
+        }
+        return lateral::analyze_series(db, session, registry, select, format);
     }
     if !analyze && session.sysvars.sql_notes {
         crate::engine::api::push_statement_warning(
@@ -3661,23 +3675,17 @@ fn plan_select_with_inline_derived_for_explain(
             continue;
         }
         let mut prepared = inner;
-        if prepare_select_for_planning(db, &mut prepared).is_err() {
-            continue;
-        }
-        if prepared.table.is_none() {
-            continue;
-        }
-        let inner_plan = match plan_select_with_inline_derived_for_explain(
+        // VALUES and table functions also produce relations. Register
+        // their plan and materialization in the same scope as the stub.
+        prepare_select_for_planning(db, &mut prepared)?;
+        let inner_plan = plan_select_with_inline_derived_for_explain(
             db,
             &mut prepared,
             cte_plans,
             warnings,
             inline_derived,
             is_lossy,
-        ) {
-            Ok(plan) => plan,
-            Err(_) => continue,
-        };
+        )?;
         let est = planner::estimated_rows(&inner_plan);
         if let Some(existing) = super::cte::lookup_cte(&key) {
             super::cte::set_cte_result(
@@ -4248,7 +4256,15 @@ fn format_plan_tree_nodes(
                 planner::PhysicalPlan::GraphTableScan {
                     source, relation, ..
                 } => {
-                    format!("GraphTableScan on {} as {relation}", source.name)
+                    format!(
+                        "GraphTableScan on {} as {relation} [{}]{}",
+                        source.name,
+                        source.program.explain_shape(),
+                        stats
+                            .and_then(|s| s.graph(plan))
+                            .map(|t| t.tree())
+                            .unwrap_or_default()
+                    )
                 }
                 _ => "System table scan".into(),
             };
@@ -4832,7 +4848,7 @@ fn format_plan_tree_nodes(
         } => {
             let name = table_display_name(table);
             let mut out = format!(
-                "{indent}{arrow}Index aggregate on {name} using {idx} (cost={cost:.2} rows={estimated_rows:.0}, workers=1)",
+                "{indent}{arrow}Index aggregate on {name} using {idx} (cost={cost:.2} rows={estimated_rows:.0}, workers=1) [aggregate_access=boundary]",
                 idx = index.name
             );
             if let Some(condition) = index_range_condition(index, low, high) {
@@ -4868,7 +4884,7 @@ fn format_plan_tree_nodes(
         } => {
             let name = table_display_name(table);
             let mut out = format!(
-                "{indent}{arrow}Index aggregate on {name} using {idx} (cost={cost:.2} rows={estimated_rows:.0}, workers=1)",
+                "{indent}{arrow}Index aggregate on {name} using {idx} (cost={cost:.2} rows={estimated_rows:.0}, workers=1) [aggregate_access=covering]",
                 idx = index.name
             );
             if let Some(condition) = index_range_condition(index, low, high) {
@@ -5875,6 +5891,26 @@ fn format_plan_json_node(
             "{indent}  \"cost_info\": {{ \"total_cost\": \"{:.2}\" }},\n",
             cost.max(0.0)
         ));
+        use planner::PhysicalPlan as P;
+        let grouping = match plan {
+            P::StreamingRollupAggregate { .. } | P::StreamingGroupingSetsAggregate { .. } => {
+                Some(("ordered_prefix", 1, false))
+            }
+            P::HashRollupAggregate { .. } | P::HashGroupingSetsAggregate { .. } => {
+                Some(("hash", 1, true))
+            }
+            P::ParallelRollupAggregate { degree, .. }
+            | P::ParallelGroupingSetsAggregate { degree, .. } => {
+                Some(("parallel_hash", *degree, true))
+            }
+            _ => None,
+        };
+        if let Some((strategy, cap, blocking)) = grouping {
+            json_string_field(out, &indent, "grouping_strategy", strategy);
+            out.push_str(&format!(
+                "{indent}  \"worker_limit\": {cap}, \"blocking\": {blocking},\n"
+            ));
+        }
         append_child(out, "input", node.input, cte_plans, "");
         json_close_node(out, &indent, stats, plan);
         return;
@@ -6007,6 +6043,17 @@ fn format_plan_json_node(
             } = plan
             {
                 json_string_field(out, &indent, "graph", &source.name.to_string());
+                json_string_field(
+                    out,
+                    &indent,
+                    "graph_program",
+                    &source.program.explain_shape(),
+                );
+                if let Some(trace) = stats.and_then(|s| s.graph(plan)) {
+                    if let Ok(value) = serde_json::to_string(trace) {
+                        out.push_str(&format!("{indent}  \"graph_runtime\": {value},\n"));
+                    }
+                }
                 json_string_field(out, &indent, "table_name", relation);
             }
             out.push_str(&format!(
@@ -6240,6 +6287,7 @@ fn format_plan_json_node(
         } => {
             let name = table_display_name(table);
             out.push_str(&format!("{indent}\"index_aggregate\": {{\n"));
+            json_string_field(out, &indent, "aggregate_access", "covering");
             out.push_str(&format!("{indent}  \"table_name\": \"{name}\",\n"));
             out.push_str(&format!("{indent}  \"access_type\": \"index\",\n"));
             out.push_str(&format!("{indent}  \"key\": \"{}\",\n", index.name));
@@ -6689,6 +6737,7 @@ fn format_plan_json_node(
         } => {
             let name = table_display_name(table);
             out.push_str(&format!("{indent}\"index_aggregate\": {{\n"));
+            json_string_field(out, &indent, "aggregate_access", "boundary");
             out.push_str(&format!("{indent}  \"table_name\": \"{name}\",\n"));
             out.push_str(&format!("{indent}  \"access_type\": \"index\",\n"));
             out.push_str(&format!(
@@ -6836,6 +6885,7 @@ fn format_plan_json_node(
         } => {
             let name = table_display_name(table);
             out.push_str(&format!("{indent}\"parallel_index_aggregate\": {{\n"));
+            json_string_field(out, &indent, "aggregate_access", "covering");
             out.push_str(&format!("{indent}  \"table_name\": \"{name}\",\n"));
             out.push_str(&format!("{indent}  \"access_type\": \"index\",\n"));
             out.push_str(&format!("{indent}  \"workers\": {degree},\n"));

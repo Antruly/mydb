@@ -146,10 +146,20 @@ results or affected-row counts with MySQL:
 
 ### Table DDL
 
-**✅ Common `CREATE` / `ALTER` / `DROP TABLE` actions.**
+**Common `CREATE` / `ALTER` / `DROP TABLE` actions are supported with the following limitations.**
+
+#### Known table DDL limitations
+
+- Use only the documented [DROP TABLE](statement/ddl/drop-table.md) and [DROP INDEX](statement/ddl/drop-index.md) forms. An extra `ON` target or `PURGE` after a table name can still drop the table under the current recycle policy. `TEMPORARY` on DROP INDEX does not protect a persistent index.
+- A compound ALTER that also renames the table can leave the old name readable with stale rows after publication. Adding a column and changing its default in one ALTER can give existing rows incorrect values when either default depends on another column. See [ALTER limitations](statement/ddl/alter-table.md#known-limitations).
+- Keep LIKE separate from AS SELECT, partition clauses and table options. These additions can be silently ignored. If the source is a session temporary table, logical binlog replay of a persistent LIKE target can fail or copy a different persistent definition. Use a self-contained CREATE definition for this migration.
+- In explicit CTAS definitions, keep column names unique and at least one result column visible. Matching SELECT aliases can mask duplicate declarations. A table with only invisible columns can cause a client protocol error on `SELECT *`.
+- Use table-level FOREIGN KEY clauses. A column-level `REFERENCES` clause alone does not enforce a foreign key or emit a warning.
+
+#### Supported table DDL
 
 - **InnoDB-style table options** (`ROW_FORMAT` / `STATS_*` / `KEY_BLOCK_SIZE` / `MAX_ROWS` …): △ **accepted + persisted + echoed + physically ignored**. The `Row_Format` column of `SHOW TABLE STATUS` is backfilled from the persisted option (no longer hardcoded).
-- **CTAS** (`CREATE [TEMPORARY] TABLE [IF NOT EXISTS] [(columns/constraints)] ... AS SELECT`): ✅ full target-table options/partitioning are never lost; inferred columns stay faithful to catalog origin and outer-join nullability follows the join shape; persistent tables/temporary tables, declared columns, IGNORE/REPLACE, CTEs/set operations/derived tables load in unified chunks, and CTAS no longer actively materializes the entire result (query operators themselves may still materialize); unknown string upper bounds use the full LOB range. Persistent CTAS achieves crash atomicity via intent + deferred DD generation, and binlog puts the parsed CREATE and WRITE_ROWS into the same GTID/XID transaction.
+- **CTAS** supports declared columns, table options, partitions, IGNORE/REPLACE, CTEs, set operations, and derived tables. Both persistent and temporary targets load in chunks. Source operators can still materialize results. Inference uses catalog origin and outer-join nullability, with the full LOB range for unknown string bounds. Persistent CTAS uses an intent and deferred dictionary publication. The resolved CREATE and WRITE_ROWS share a GTID/XID transaction when binary logging is enabled.
 - **Naming and size limits**: table/column identifiers and indexes declared in CREATE/ALTER TABLE or standalone CREATE INDEX are validated up to 64 characters (errno 1059). Tables have at most 1017 live columns (errno 1117). Tables, views, and sequences share one relational-name namespace, and concurrent CREATEs are double-checked under the catalog write lock. See [limits and enforcement gaps](limits.md). Quoted table-name components containing a dot, including dotted schema components in qualified table references, are explicitly rejected to avoid ambiguous binding. Database names remain available to structured namespaces such as AI models.
 - **Generated columns** (`GENERATED ALWAYS AS`, VIRTUAL / STORED): ✅
 - **Qualified table references**: `[database.]table` supports independently quoted components and numeric-looking names after the database qualifier. Hand-written LOCK, LOAD, maintenance, and ALTER paths enforce the same component boundaries; additional components and string literals cannot select another table. Quoted identifiers remain distinct from SQL keywords in routine declarations, assignment targets, histogram lists, and RETURNING aliases.
@@ -179,7 +189,7 @@ results or affected-row counts with MySQL:
 - **Online publication admission**: `LOCK=NONE` retains short prepare/publication barriers. Supported online plans that require exclusive publication first fence new read-only statements while existing statement readers drain; new writers remain admitted until the full exclusive barrier begins. `performance_schema.metadata_locks` exposes this admission fence as pending `READ_DRAIN`, which never grants permission to modify metadata. Existing holders retain normal reentry rules. Final-tail retries may retain read admission fencing while replay permits writes; cancellation and metadata lock timeouts remove these fences.
 - **Online FULLTEXT / SPATIAL creation**: ➕ standalone CREATE INDEX and index-only ALTERs allow concurrent DML by default and with `LOCK=NONE`, including atomic BTREE/FULLTEXT/SPATIAL additions. FULLTEXT builds its corpus baseline outside the write barrier; old snapshots use the heap when postings do not cover their view. SPATIAL builds partition-local R-trees. Explicit SHARED/EXCLUSIVE lock contracts are retained.
 - **Online vector index creation**: ➕ HNSW and IVF CREATE INDEX and index-only ALTERs allow concurrent writes by default and with `LOCK=NONE`, including partition-local, typed, quantized and partial indexes. ANN graphs remain private until the committed tail and row registries are complete. Initial graph images are logged outside writer exclusion; candidate tails and Public catalog metadata share one commit decision. Construction or capture-budget failure aborts the DDL while retaining committed business data. `LOCK=SHARED` blocks writers and allows readers; `LOCK=EXCLUSIVE` retains exclusive access. Vector columns still require a declared dimension and NOT NULL.
-- **Online property-graph access paths**: ➕ `CREATE [UNIQUE] GRAPH INDEX` and `CREATE GRAPH PROJECTION` allow concurrent reads and writes by default, with short preparation/publication writer barriers. New constraints apply only after successful publication. Projections maintain inserts, updates, label membership changes and deletes transactionally after publication. Jobs and cancellation use `WB_DDL_JOBS` / `CANCEL DDL JOB`; see [graph DDL limits](graph-rag.md#online-graph-ddl-operations).
+- **Online property-graph access paths**: ➕ `CREATE [UNIQUE] GRAPH INDEX` and `CREATE GRAPH PROJECTION` allow concurrent reads and writes by default, with short preparation/publication writer barriers. New constraints apply only after successful publication. Projections maintain inserts, updates, label membership changes and deletes transactionally after publication. Jobs and cancellation use `WB_DDL_JOBS` / `CANCEL DDL JOB`; see [graph DDL limits](graph-rag.md#online-graph-ddl-operations). Node indexes accept one to eight typed properties. [Directional edge ranges](graph-queries.md#index-an-edge-range) use the online B-tree builder. Graph statements and `GRAPH_TABLE` are wodenbase extensions. Graph writes require session binary logging to be off.
 - **DDL read concurrency**: ➕ ADD COLUMN without heap rewrite, encoding-compatible MODIFY, same-name
   CHANGE, and NOT NULL changes that only scan for validation under strict mode can run in parallel with existing ordinary reads and not-yet-consumed
   streaming cursors; FIRST/AFTER within the supported range and column changes are published atomically.
@@ -195,8 +205,7 @@ results or affected-row counts with MySQL:
   parallel scanning, tokenization, sorting, spill consolidation, and leaf writes;
   explicit parallel requests for other index types return 1235.
 - **`RENAME TABLE`**: ✅ cross-database renames supported; an existing source renamed to the same normalized name returns 1050, and a missing source returns 1146. Multiple pairs remain atomic.
-- **Atomic recovery**: CREATE/DROP/TRUNCATE/COPY/partition reorganization and RENAME TABLE/INDEX all use
-  fsync intents; RENAME startup recovery rolls file moves forward or back based on the stable table identity in the DD.
+- **DDL recovery** uses the data dictionary and WAL, with operation-specific journals for CTAS, COPY, and partition reorganization. Persistent RENAME TABLE and RENAME INDEX update catalog names while stable IDs preserve physical paths. TRUNCATE publishes a fresh empty physical identity. DROP and TRUNCATE can retain the old data in the [recycle bin](recycle-bin.md) or retire it for cleanup after publication.
 - **Temporary table DDL**: CREATE/DROP TEMPORARY do not implicitly commit, but the object operations are not rollbackable (ROLLBACK
   warnings 1751/1752); ALTER/CREATE INDEX/TRUNCATE do implicitly commit.
 - **Temporary table scope**: session-private and taking precedence over same-name persistent tables, supporting LIKE/CTAS, generated columns, CHECK,
@@ -248,8 +257,9 @@ changes. See [FULLTEXT backup queries](backup-and-recovery.md#51-fulltext-querie
 online physical rebuild that reclaims heap, B-tree, and LOB space left behind
 by DELETE/UPDATE, rebuilds FULLTEXT, SPATIAL, and HNSW/IVF indexes, collapses
 the INSTANT row layout, and refreshes statistics and Zone Maps. Ordinary
-tables, partitions, and subpartitions are supported; table IDs, definitions,
-constraints, and auto-increment counters are preserved. Each successful table
+tables, partitions, and subpartitions are supported. Whole-table OPTIMIZE
+rejects tables with GLOBAL indexes. Supported rebuilds preserve table IDs,
+definitions, constraints, and auto-increment counters. Each successful table
 returns `status / OK`; a failure returns the error plus `Operation failed`
 while the remaining targets continue; cancellation aborts the statement. Binlog
 records only successful targets, LOCAL/NO_WRITE_TO_BINLOG skips logging the
@@ -313,7 +323,7 @@ for syntax and operational limits.
 - **Read-side views**: multi-table UPDATE/DELETE may materialize aggregate or otherwise non-updatable views used only as read sources; writing such a view remains an error. Correlated WHERE subqueries in single-table views remain a supported extension: DML selects candidates from the statement read view, and CHECK OPTION evaluates candidate post-images.
 - **Maintenance**: CHECK TABLE validates view dependencies; ANALYZE/OPTIMIZE/REPAIR report that a view is not a base table. FLUSH TABLES accepts view names.
 - **Non-recursive CTE views**: multiple references share the materialized result; recursive CTE views still fail explicitly with 1235.
-- **Locking reads**: simple updatable views, mergeable INNER/LEFT/RIGHT JOIN views, and their supported joins with base tables support real row locks and NOWAIT/SKIP LOCKED; complex locking-join shapes involving aggregation, window functions, NATURAL/USING, LATERAL, etc. are still explicitly rejected. Lock clauses inside a view definition fail explicitly with 1235 at CREATE/ALTER instead of being silently ignored.
+- **Locking reads**: simple updatable views, mergeable INNER/LEFT/RIGHT JOIN views, and their supported joins with base tables support real row locks and NOWAIT/SKIP LOCKED; supported NATURAL and USING joins preserve separate lock targets. Window queries lock contributing inputs before ranking. Lateral sources and unsupported grouped or derived shapes are rejected. Lock clauses inside a view definition fail explicitly with 1235 at CREATE/ALTER instead of being silently ignored.
 - **Dependency revalidation**: ALTER/REPLACE VIEW propagates invalidation and rebinds dependent views; DROP DATABASE invalidates cross-database dependencies; missing dependencies report 1356.
 - **Normalized definition echo**: `SHOW CREATE VIEW` / `IS.views.VIEW_DEFINITION` echo the normalized definition (identifier backquoting, `db.tbl` qualification, `*` expansion, adding `AS alias`); constructs that cannot round-trip (subqueries/windows/CTE/MATCH/GROUP_CONCAT) conservatively fall back to the original text.
 - **Column types frozen at CREATE**: expression column types and nullability are determined when the view is created.
@@ -512,7 +522,7 @@ Closing the loop on MySQL 8.0 semantics:
 | `generate_series(start, stop [, step])` | ➕ wodenbase extension; integer/exact decimal/temporal families, scalar-subquery arguments, lateral INNER/CROSS/LEFT joins, and `WITH ORDINALITY`; see [boundaries](generate-series.md) |
 | Window functions + ROWS/RANGE frames | ✅/◑; including exact numeric and temporal INTERVAL bounds and prepared frame rebinding |
 | Window frame `GROUPS` / `EXCLUDE` | ➕ wodenbase extensions |
-| `FOR UPDATE` / `FOR SHARE [NOWAIT\|SKIP LOCKED]` | ✅; `OF` alias lists and multiple clauses support per-source lock modes and NOWAIT/SKIP LOCKED; NATURAL/USING, lateral, and grouped locking-join shapes retain explicit restrictions; unsupported aggregate/DISTINCT SKIP LOCKED shapes return 1235 |
+| `FOR UPDATE` / `FOR SHARE [NOWAIT\|SKIP LOCKED]` | ✅; `OF` alias lists and multiple clauses support per-source lock modes and NOWAIT/SKIP LOCKED; supported NATURAL/USING and window queries retain base row identity. See [locking reads](mvcc-and-locking.md#locking-reads-wait-strategies-and-deadlocks) for lock scope and restrictions |
 | `SELECT ... INTO OUTFILE` / `INTO DUMPFILE` | ✅ |
 
 Correlated numeric and temporal values retain their declared types while remaining
@@ -533,7 +543,9 @@ per-row path. Plans and results are not shared across statement invocations.
 Static EXPLAIN (traditional, TREE and JSON) describes LATERAL derived joins as
 structural dependent blocks. Inner access paths are chosen during execution,
 so these blocks do not advertise a fixed index or row estimate.
-Direct EXPLAIN ANALYZE of these joins returns 1235 without executing the query.
+Direct EXPLAIN ANALYZE reports actual bindings and expansion counts for
+[dependent series](generate-series.md). Other lateral derived joins return
+1235 without executing the query.
 LATERAL inside materialized CTE definitions continues to use the CTE ANALYZE path.
 
 Aggregates inside correlated scalar subqueries belong to the enclosing block

@@ -372,6 +372,7 @@ pub enum PhysicalPlan {
     },
     /// Read an explicitly named graph in the enclosing SQL transaction view.
     GraphTableScan {
+        row_goal: Option<GraphRowGoal>,
         source: Arc<crate::parser::GraphTableSource>,
         descriptor: Arc<TableSchema>,
         relation: String,
@@ -1616,7 +1617,7 @@ impl PlanTable {
 
 fn plan_table_for_ref_if_resolved(db: &Database, table_ref: &TableRef) -> Option<PlanTable> {
     if table_ref.graph_table.is_some() {
-        return graph_plan_table(table_ref).ok();
+        return graph_plan_table(db, table_ref).ok();
     }
     if let Some(PhysicalPlan::CteScan { columns, .. }) = try_plan_cte_scan(table_ref) {
         let schema = TableSchema::synthetic_for_planning(&table_ref.name, &columns);
@@ -6734,7 +6735,8 @@ fn build_physical_plan(db: &Database, select: &Select) -> Result<PhysicalPlan, Q
     }
     if select.joins.is_empty() {
         if base.graph_table.is_some() {
-            let scan = plan_graph_table(db, base, select.selection.clone())?;
+            let mut scan = plan_graph_table(db, base, select.selection.clone())?;
+            push_graph_row_goal(db, select, &mut scan);
             return finish_plan(db, &cbo_ctx, select, scan);
         }
         if let Some(spec) = base.generate_series.as_deref() {
@@ -10827,7 +10829,7 @@ fn validate_table_index_hints(table: &TableRef, schema: &TableSchema) -> Result<
 
 fn plan_table(db: &Database, table: &TableRef) -> Result<PlanTable, QueryError> {
     if table.graph_table.is_some() {
-        return graph_plan_table(table);
+        return graph_plan_table(db, table);
     }
     if table.sample.is_some()
         && (table.generate_series.is_some()
@@ -12871,18 +12873,20 @@ fn vector_brute_scan_enabled() -> bool {
     resolve()
 }
 
-fn graph_plan_table(table: &TableRef) -> Result<PlanTable, QueryError> {
+fn graph_plan_table(db: &Database, table: &TableRef) -> Result<PlanTable, QueryError> {
     let columns = crate::engine::executor::graph::table_columns(table)?;
     let mut schema = TableSchema::synthetic_for_planning(&table.name, &columns);
-    schema.stats.row_count = graph_table_estimates(table).0 as u64;
+    let source = table.graph_table.as_ref().expect("graph table reference");
+    let descriptor = crate::engine::executor::graph::table_descriptor(db, source)?;
+    schema.stats.row_count = graph_table_estimates(db, &descriptor, table).0 as u64;
     schema.stats.analyzed_at_unix_ms = Some(0);
     Ok(PlanTable::new(0, Arc::new(schema), table.alias.clone()))
 }
 
-fn graph_table_estimates(table: &TableRef) -> (f64, f64) {
+fn graph_table_estimates(db: &Database, descriptor: &TableSchema, table: &TableRef) -> (f64, f64) {
     use crate::graph::{Clause, Direction, Expression};
-    // Open property graphs do not yet publish degree histograms. Scale the
-    // fallback by the visible traversal shape without reading graph data at plan time.
+    let statistics = crate::engine::executor::graph::graph_statistics(db, descriptor);
+    // Planning must never scan a graph, including on a cache miss.
     const FALLBACK_NODE_SCAN: f64 = 100.0;
     const FALLBACK_DEGREE: f64 = 2.0;
     const ESTIMATE_CAP: f64 = 1_000_000.0;
@@ -12892,6 +12896,21 @@ fn graph_table_estimates(table: &TableRef) -> (f64, f64) {
     let mut bound = std::collections::HashSet::new();
     for clause in &source.program.clauses {
         match clause {
+            Clause::ForTable(_, slot) => {
+                let count = match source.program.atoms.get(*slot) {
+                    Some(Expr::Subquery(query)) => {
+                        limit_usize(query.limit.as_ref()).map(|v| v as f64)
+                    }
+                    _ => None,
+                };
+                rows = (rows * count.unwrap_or(FALLBACK_NODE_SCAN)).min(ESTIMATE_CAP);
+                work += rows;
+            }
+            Clause::ForJson(..) => {
+                // The array is an execution-time input, not a cached literal list.
+                rows = (rows * FALLBACK_NODE_SCAN).min(ESTIMATE_CAP);
+                work += rows;
+            }
             Clause::For(_, values) => {
                 rows = (rows * values.len() as f64).min(ESTIMATE_CAP);
                 work += rows;
@@ -12901,24 +12920,36 @@ fn graph_table_estimates(table: &TableRef) -> (f64, f64) {
             } => {
                 let input = rows;
                 for pattern in patterns {
-                    let anchored = !pattern.start.properties.is_empty()
-                        || pattern
-                            .start
-                            .variable
-                            .as_ref()
-                            .is_some_and(|name| bound.contains(name));
+                    let anchored = pattern
+                        .start
+                        .variable
+                        .as_ref()
+                        .is_some_and(|name| bound.contains(name));
                     if !anchored {
-                        rows = (rows * FALLBACK_NODE_SCAN).min(ESTIMATE_CAP);
+                        let nodes = statistics
+                            .as_ref()
+                            .map(|stats| stats.cardinality(&pattern.start, &source.program.atoms))
+                            .unwrap_or(if pattern.start.properties.is_empty() {
+                                FALLBACK_NODE_SCAN
+                            } else {
+                                1.
+                            });
+                        rows = (rows * nodes).min(ESTIMATE_CAP);
                     }
                     work += rows;
                     bound.extend(pattern.start.variable.iter());
+                    let mut previous = &pattern.start;
                     for step in &pattern.steps {
-                        let degree = match step.direction {
-                            Direction::Either => 2.0 * FALLBACK_DEGREE,
-                            Direction::Out | Direction::In | Direction::Undirected => {
-                                FALLBACK_DEGREE
-                            }
-                        };
+                        let degree = statistics
+                            .as_ref()
+                            .map(|stats| stats.fanout(previous, step))
+                            .unwrap_or(match step.direction {
+                                Direction::Either => 2.0 * FALLBACK_DEGREE,
+                                Direction::Out | Direction::In | Direction::Undirected => {
+                                    FALLBACK_DEGREE
+                                }
+                            });
+                        previous = &step.node;
                         let expansion = (step.lower..=step.upper)
                             .map(|hops| degree.powi(i32::from(hops)))
                             .sum::<f64>();
@@ -12939,7 +12970,14 @@ fn graph_table_estimates(table: &TableRef) -> (f64, f64) {
         .result
         .as_ref()
         .and_then(|projection| projection.limit.as_ref());
-    let limit = match limit {
+    let per_input = matches!(limit, Some(Expression::PerInputLimit(_)));
+    let limit = match limit.map(|v| {
+        if let Expression::PerInputLimit(inner) = v {
+            inner.as_ref()
+        } else {
+            v
+        }
+    }) {
         Some(Expression::Atom(index)) => match source.program.atoms.get(*index) {
             Some(Expr::Literal(crate::parser::Literal::UInt(n))) => Some(*n as f64),
             Some(Expr::Literal(crate::parser::Literal::Int(n))) if *n >= 0 => Some(*n as f64),
@@ -12950,11 +12988,103 @@ fn graph_table_estimates(table: &TableRef) -> (f64, f64) {
         },
         _ => None,
     };
+    let limit = limit.map(|n| {
+        if per_input {
+            n * match source.program.clauses.first() {
+                Some(Clause::For(_, items)) => items.len() as f64,
+                _ => FALLBACK_NODE_SCAN,
+            }
+        } else {
+            n
+        }
+    });
+    // An ungrouped aggregate has one row even when the traversal is empty.
+    if source
+        .program
+        .result
+        .as_ref()
+        .is_some_and(|p| p.items.iter().all(|(expr, _)| expr.is_aggregate()))
+    {
+        rows = 1.0;
+    }
     // A grouped graph projection can still publish a COUNT of zero.
     (
         rows.max(1.0).min(limit.unwrap_or(ESTIMATE_CAP)),
         work.clamp(1.0, ESTIMATE_CAP),
     )
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GraphRowGoal {
+    limit: usize,
+    offset: usize,
+    binding: LimitBinding,
+}
+
+impl GraphRowGoal {
+    pub fn resolve(self) -> usize {
+        let (limit, offset) = self.binding.resolve_limit_offset(self.limit, self.offset);
+        limit.saturating_add(offset)
+    }
+}
+
+/// Leave SQL LIMIT in place. Only propagate a rebindable row goal past
+/// simple, total projections. Never bake execution parameters into a plan.
+fn push_graph_row_goal(db: &Database, select: &Select, scan: &mut PhysicalPlan) {
+    use crate::graph::Expression;
+    if select.selection.is_some()
+        || select.sql_calc_found_rows
+        || !select.grouping_sets.is_empty()
+        || !select.projection.iter().all(|item| {
+            matches!(
+                item,
+                SelectItem::Wildcard
+                    | SelectItem::QualifiedWildcard(_)
+                    | SelectItem::Expr {
+                        expr: Expr::Identifier(_) | Expr::CompoundIdentifier(_),
+                        ..
+                    }
+            )
+        })
+    {
+        return;
+    }
+    let Some(goal) = plain_limit_row_goal(db, select) else {
+        return;
+    };
+    let PhysicalPlan::GraphTableScan {
+        row_goal,
+        source,
+        estimated_rows,
+        ..
+    } = scan
+    else {
+        return;
+    };
+    let Some(result) = &source.program.result else {
+        return;
+    };
+    if result.limit.is_some()
+        || result.distinct
+        || !result.order.is_empty()
+        || !result.items.iter().all(|(expr, _)| {
+            matches!(
+                expr,
+                Expression::Property(..)
+                    | Expression::ElementId(_)
+                    | Expression::PathLength(_)
+                    | Expression::Cast(_, crate::graph::Cast::Int64)
+            )
+        })
+    {
+        return;
+    }
+    *row_goal = Some(GraphRowGoal {
+        limit: limit_usize(select.limit.as_ref()).expect("plain limit"),
+        offset: limit_usize(select.offset.as_ref()).unwrap_or(0),
+        binding: limit_binding_of(select),
+    });
+    *estimated_rows = estimated_rows.min(goal as f64);
 }
 
 fn plan_graph_table(
@@ -12965,8 +13095,28 @@ fn plan_graph_table(
     let source = table.graph_table.as_ref().expect("graph table reference");
     let descriptor = crate::engine::executor::graph::table_descriptor(db, source)?;
     let columns = crate::engine::executor::graph::table_columns(table)?;
-    let (estimated_rows, estimated_work) = graph_table_estimates(table);
+    if let Some(crate::graph::Clause::ForTable(_, slot)) = source.program.clauses.first() {
+        let Some(Expr::Subquery(query)) = source.program.atoms.get(*slot) else {
+            return Err(crate::mysql::errors::unsupported(
+                "invalid GRAPH_TABLE seed SELECT",
+            ));
+        };
+        crate::engine::executor::select::describe_select_columns(db, query)?;
+    }
+    let (mut estimated_rows, estimated_work) = graph_table_estimates(db, &descriptor, table);
+    if let Some((field, values)) = filter.as_ref().and_then(|expr| {
+        crate::engine::executor::graph::filter_key(&source.program, expr, &columns)
+    }) {
+        if let Some(crate::graph::Clause::Match { patterns, .. }) = source.program.clauses.first() {
+            if let Some(count) = crate::engine::executor::graph::graph_statistics(db, &descriptor)
+                .and_then(|stats| stats.key_rows(&patterns[0].start, field, values))
+            {
+                estimated_rows = estimated_rows.min(count);
+            }
+        }
+    }
     Ok(PhysicalPlan::GraphTableScan {
+        row_goal: None,
         source: Arc::new((**source).clone()),
         descriptor,
         relation: table.optimizer_hint_name().to_owned(),
@@ -28512,22 +28662,31 @@ fn try_covering_index_aggregate_pushdown(
         // but finalize through the schema-preserving hash aggregate.
         return None;
     }
-    // The covering path currently feeds raw index keys into DISTINCT state.
-    // Numeric keys are already canonical; character keys require the
-    // expression evaluator's explicit collation-key wrapper, so retain the
-    // semantic oracle for those until that wrapper is compiled into the index
-    // sink.
+    // A standalone text COUNT(DISTINCT) has a separate constant-space
+    // leading-key path. A mixed aggregate instead compiles the argument's
+    // comparison key into its covering sink. SUM/AVG need original values.
     for aggregate in &aggregates {
         let Expr::Function {
+            name,
             args,
             distinct: true,
-            ..
         } = aggregate
         else {
             continue;
         };
         let column = expr_column_name(args.first()?)?;
         let column_index = table.schema.column_index(column).ok()?;
+        if aggregates.len() > 1
+            && name.eq_ignore_ascii_case("COUNT")
+            && matches!(
+                table.schema.columns[column_index].data_type,
+                crate::storage::DataTypeKind::Char { .. }
+                    | crate::storage::DataTypeKind::VarChar { .. }
+            )
+            && crate::engine::expr::expr_collation(&args[0], &table.schema).is_some()
+        {
+            continue;
+        }
         if !matches!(
             table.schema.columns[column_index].data_type,
             crate::storage::schema::DataTypeKind::TinyInt

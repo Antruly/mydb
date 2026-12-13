@@ -904,7 +904,7 @@ impl Database {
         owner: u64,
         allow_dml: bool,
     ) -> Result<(), QueryError> {
-        self.build_indexes_online(table_name, indexes, options, owner, allow_dml, None)
+        self.build_indexes_online(self.table(table_name)?, indexes, options, owner, allow_dml, None)
     }
 
     pub(crate) fn replace_index_scope_online(
@@ -940,7 +940,7 @@ impl Database {
                 return Err(error(crate::error::catalog::ER_WRONG_AUTO_KEY, "AUTO_INCREMENT column must remain indexed"));
             }
         }
-        self.build_indexes_online(table_name, vec![index.clone()], options, owner, allow_dml,
+        self.build_indexes_online(source.clone(), vec![index.clone()], options, owner, allow_dml,
             Some((old.clone(), index.name)))
     }
 
@@ -960,16 +960,31 @@ impl Database {
             self.ensure_table_id_highwater(self.current_next_table_id()?)?;
             replacement.global.as_mut().unwrap().file_generation = generation;
             self.build_indexes_online(
-                table_name, vec![replacement], options, owner, true,
+                self.table(table_name)?, vec![replacement], options, owner, true,
                 Some((old.clone(), old.name.clone())),
             )?;
         }
         Ok(())
     }
 
+    pub(crate) fn add_graph_range_index(
+        &self,
+        table: &TableSchema,
+        index: IndexSchema,
+        owner: u64,
+    ) -> Result<(), QueryError> {
+        let source = self.graph_descriptor(&table.qualified_name())?;
+        if source.id != table.id || !index.name.starts_with("g_range_") {
+            return Err(crate::error::catalog::ER_CHECKREAD.error("Invalid graph range target"));
+        }
+        self.build_indexes_online(source, vec![index], IndexBuildOptions::from_environment(), owner, true, None)
+    }
+
+    // Resolve the allowed object at each entry point before touching any
+    // storage. SQL callers cannot resolve a graph through Database::table.
     fn build_indexes_online(
         &self,
-        table_name: &str,
+        source: Arc<TableSchema>,
         mut indexes: Vec<IndexSchema>,
         options: IndexBuildOptions,
         owner: u64,
@@ -990,7 +1005,7 @@ impl Database {
         }
         let has_global_indexes = indexes.iter().any(IndexSchema::is_global);
         let _capture = self.guard_global_index_publication(has_global_indexes)?;
-        let source = self.table(table_name)?;
+        let table_name = &*source.qualified_name();
         if !allow_dml {
             // Retain both DDL ownership (SU) and writer exclusion (SNW) for
             // LOCK=SHARED builds. A table S lock alone lets SQL writers hold
@@ -1147,7 +1162,7 @@ impl Database {
                 snapshot_registered: statistics_snapshot.is_some() || ddl_txn.snapshot_registered,
                 ..ddl_txn
             };
-            let prepared_schema = self.table(table_name)?;
+            let prepared_schema = self.table_descriptor(table_name)?;
             for index in prepared_schema
                 .indexes
                 .iter()
@@ -1376,7 +1391,7 @@ impl Database {
                 cutover_budget.check()?;
                 Self::enter_alter_copy_finalizing(&job)?;
                 {
-                    let current = self.table(table_name)?;
+                    let current = self.table_descriptor(table_name)?;
                     if current.schema_version != prepared_version
                         || current.active_generation != source.active_generation
                     {
@@ -1581,7 +1596,7 @@ impl Database {
             }
         }
         if result.is_err() && !publication_started {
-            if let Ok(current) = self.table(table_name) {
+            if let Ok(current) = self.table_descriptor(table_name) {
                 for index in &current.indexes {
                     if index.state == IndexState::Building
                         && !source
@@ -1664,7 +1679,7 @@ impl Database {
         table_name: &str,
         names: &[String],
     ) -> Result<(), QueryError> {
-        let schema = self.table(table_name)?;
+        let schema = self.table_descriptor(table_name)?;
         let mut storage_ids = schema.storage_ids();
         storage_ids.push(schema.id);
         storage_ids.sort_unstable();

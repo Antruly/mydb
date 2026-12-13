@@ -1867,6 +1867,21 @@ pub(in crate::engine::executor) fn collect_select_table_uses(
     out: &mut Vec<StatementTableUse>,
 ) {
     let locking = write || select.for_update;
+    // The relational seed SELECT has its own privileges and metadata locks,
+    // in addition to the explicitly named graph's database privilege.
+    for table in select
+        .from
+        .iter()
+        .chain(select.joins.iter().map(|j| &j.table))
+    {
+        if let Some(graph) = &table.graph_table {
+            for atom in &graph.program.atoms {
+                if let Expr::Subquery(query) = atom {
+                    collect_select_table_uses(query, false, cte_names, out);
+                }
+            }
+        }
+    }
     for table in &select.from {
         // For the primary inline-derived relation the TableRef name is its
         // query-local alias, not a catalog object. Its real base-table uses
@@ -1983,8 +1998,25 @@ pub(in crate::engine::executor) fn acquire_serializable_select_table_locks<'q>(
     let cte_names = std::collections::HashSet::new();
     let query = select.into();
     collect_statement_table_uses_scoped(query, &cte_names, &mut uses);
-    struct Unlocked(Vec<StatementTableUse>);
-    impl crate::parser::visit::AstVisitor for Unlocked {
+    struct Unlocked<'a> {
+        db: &'a Database,
+        tables: Vec<StatementTableUse>,
+        ids: Result<std::collections::BTreeSet<u64>, QueryError>,
+    }
+    impl crate::parser::visit::AstVisitor for Unlocked<'_> {
+        fn enter_table_ref(&mut self, table: &crate::parser::TableRef) {
+            // A table function has no ordinary table use. Acquire the graph
+            // lock here, before a lazy source can escape the retry loop.
+            if let (Some(source), Ok(ids)) = (&table.graph_table, &mut self.ids) {
+                match crate::engine::executor::graph::table_descriptor(self.db, source) {
+                    Ok(schema) => {
+                        ids.insert(schema.id);
+                    }
+                    Err(error) => self.ids = Err(error),
+                }
+            }
+        }
+
         fn enter_select(&mut self, select: &Select) {
             if !select.for_update {
                 return;
@@ -1999,7 +2031,7 @@ pub(in crate::engine::executor) fn acquire_serializable_select_table_locks<'q>(
                     .as_ref()
                     .map_or(true, |clause| clause.for_reference(table).is_some());
                 if !locked {
-                    self.0.push(StatementTableUse {
+                    self.tables.push(StatementTableUse {
                         table: table.name.clone(),
                         alias: table.alias.clone(),
                         write: false,
@@ -2008,8 +2040,12 @@ pub(in crate::engine::executor) fn acquire_serializable_select_table_locks<'q>(
             }
         }
     }
-    let mut extra = Unlocked(Vec::new());
-    fn inspect(visitor: &mut Unlocked, query: crate::parser::QueryRef<'_>) {
+    let mut extra = Unlocked {
+        db,
+        tables: Vec::new(),
+        ids: Ok(Default::default()),
+    };
+    fn inspect(visitor: &mut Unlocked<'_>, query: crate::parser::QueryRef<'_>) {
         use crate::parser::QueryRef as Q;
         match query {
             Q::Select(select) => crate::parser::visit::visit_select(visitor, select),
@@ -2029,8 +2065,8 @@ pub(in crate::engine::executor) fn acquire_serializable_select_table_locks<'q>(
         }
     }
     inspect(&mut extra, query);
-    uses.extend(extra.0);
-    let mut locked = std::collections::BTreeSet::new();
+    uses.extend(extra.tables);
+    let mut locked = extra.ids?;
     for table_use in uses {
         if table_use.write || is_session_temp_table_ref(session, &table_use.table) {
             continue;
@@ -2041,9 +2077,10 @@ pub(in crate::engine::executor) fn acquire_serializable_select_table_locks<'q>(
         if table.system || is_system_database(&table.database) {
             continue;
         }
-        if locked.insert(table.id) {
-            db.acquire_table_shared(txn.txn_id, table.id)?;
-        }
+        locked.insert(table.id);
+    }
+    for id in locked {
+        db.acquire_table_shared(txn.txn_id, id)?;
     }
     Ok(())
 }

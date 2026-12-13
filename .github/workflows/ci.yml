@@ -136,8 +136,10 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-results-${{ matrix.shard }}
+          # Keep retries distinct so downloads cannot select an older same-name report.
+          name: test-results-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
           path: /tmp/mydb/test-results
+          if-no-files-found: error
           retention-days: 7
 
   # Retain the aggregate status check, including when a build/shard fails.

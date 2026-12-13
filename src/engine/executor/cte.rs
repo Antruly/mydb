@@ -1936,6 +1936,11 @@ fn is_mergeable_aggregate_item(item: &SelectItem) -> bool {
     !distinct && matches!(name.to_ascii_uppercase().as_str(), "SUM" | "COUNT") && !args.is_empty()
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static LAZY_UNION_MERGES: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+}
+
 fn materialize_aggregate_over_lazy_union(
     db: &Arc<Database>,
     session: &mut SessionContext,
@@ -1988,6 +1993,8 @@ fn materialize_aggregate_over_lazy_union(
         }
     }
     let rows = merge_union_aggregate_partials(partials, group_cols, &columns)?;
+    #[cfg(test)]
+    LAZY_UNION_MERGES.with(|count| count.set(count.get() + 1));
     crate::engine::status_counters::record_internal_temp_table(false);
     let mut result = CteResult::materialized(columns, rows);
     apply_column_aliases(&mut result, &consumer.columns, &consumer.name)?;
@@ -3491,6 +3498,26 @@ fn decimal_lane_fits(values: impl Iterator<Item = i128>, precision: u8) -> bool 
 /// result handle, so a spill file and its quota reservation remain alive until
 /// the last consumer finishes. In-memory rows are cloned one at a time; a
 /// spilled result retains only the decoder buffer for its current row.
+impl std::fmt::Debug for CteResultRowCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CteResultRowCursor")
+            .field("spilled", &self.spill.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl crate::engine::api::ResultCursor for CteResultRowCursor {
+    fn next_row(&mut self) -> Result<Option<Vec<Value>>, QueryError> {
+        CteResultRowCursor::next_row(self)
+    }
+}
+
+pub(super) fn spooled_cursor(
+    result: CteResult,
+) -> Result<Box<dyn crate::engine::api::ResultCursor>, QueryError> {
+    Ok(Box::new(CteResultRowCursor::open(Arc::new(result))?))
+}
+
 struct CteResultRowCursor {
     result: Arc<CteResult>,
     index: usize,
@@ -4581,7 +4608,23 @@ fn subquery_references_cte(sub: &SubQuery, name: &str) -> bool {
     }
 }
 
+fn graph_seed_queries(select: &Select) -> impl Iterator<Item = &Select> {
+    select
+        .from
+        .iter()
+        .chain(select.joins.iter().map(|join| &join.table))
+        .filter_map(|table| table.graph_table.as_deref())
+        .flat_map(|source| &source.program.atoms)
+        .filter_map(|expr| match expr {
+            Expr::Subquery(q) => Some(q.as_ref()),
+            _ => None,
+        })
+}
+
 fn select_references_cte(select: &Select, name: &str) -> bool {
+    if graph_seed_queries(select).any(|seed| select_references_cte(seed, name)) {
+        return true;
+    }
     if select
         .from
         .iter()
@@ -8222,13 +8265,16 @@ fn collect_cte_aliases_stmt<'q>(
 }
 
 fn collect_cte_aliases_select(s: &Select, name: &str, out: &mut Vec<String>) {
+    for seed in graph_seed_queries(s) {
+        collect_cte_aliases_select(seed, name, out);
+    }
     for t in &s.from {
-        if t.name.eq_ignore_ascii_case(name) {
+        if t.graph_table.is_none() && t.name.eq_ignore_ascii_case(name) {
             out.push(t.alias.clone().unwrap_or_else(|| t.name.clone()));
         }
     }
     for j in &s.joins {
-        if j.table.name.eq_ignore_ascii_case(name) {
+        if j.table.graph_table.is_none() && j.table.name.eq_ignore_ascii_case(name) {
             out.push(
                 j.table
                     .alias
@@ -8315,6 +8361,9 @@ fn collect_used_stmt<'q>(
 }
 
 fn collect_used_select(s: &Select, aliases: &[String], used: &mut UsedCols) {
+    for seed in graph_seed_queries(s) {
+        collect_used_select(seed, aliases, used);
+    }
     for window in &s.named_windows {
         for expr in &window.partition_by {
             collect_used_expr(expr, aliases, used);
@@ -9040,17 +9089,19 @@ fn count_subquery_refs(sub: &SubQuery, name: &str) -> usize {
 }
 
 fn count_select_refs(select: &Select, name: &str) -> usize {
-    let mut n = 0;
+    let mut n = graph_seed_queries(select)
+        .map(|seed| count_select_refs(seed, name))
+        .sum::<usize>();
     if let Some(derived) = &select.derived {
         n += count_subquery_refs(derived, name);
     }
     for table in &select.from {
-        if table.name.eq_ignore_ascii_case(name) {
+        if table.graph_table.is_none() && table.name.eq_ignore_ascii_case(name) {
             n += 1;
         }
     }
     for join in &select.joins {
-        if join.table.name.eq_ignore_ascii_case(name) {
+        if join.table.graph_table.is_none() && join.table.name.eq_ignore_ascii_case(name) {
             n += 1;
         }
         if let Some(derived) = &join.derived {

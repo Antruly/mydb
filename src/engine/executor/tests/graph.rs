@@ -2398,3 +2398,5 @@ fn graph_table_zero_rrf_window_keeps_branch_inactive_until_rebound() {
         query(&engine, &mut session, "DEALLOCATE PREPARE q");
     }
 }
+
+mod consistency;

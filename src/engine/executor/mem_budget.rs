@@ -245,6 +245,10 @@ thread_local! {
 
 thread_local! {
     static STORAGE_LATCH_ADMISSION_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+
+    #[cfg(test)]
+    static BEFORE_RECLAIM_LOCK: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Prevent synchronous database reclamation while storage latches are held.
@@ -566,6 +570,10 @@ fn charge_controlled_impl(
     }
 
     let admission = RECLAIM_ADMISSION.get_or_init(|| Mutex::new(()));
+    #[cfg(test)]
+    if let Some(started) = BEFORE_RECLAIM_LOCK.take() {
+        let _ = started.send(());
+    }
     let mut admission_guard = admission
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3241,14 +3249,23 @@ mod tests {
         .unwrap();
         let admission = RECLAIM_ADMISSION.get_or_init(|| Mutex::new(()));
         let held = admission.lock().unwrap();
-        let worker = crate::util::thread_spawn::spawn(|| {
+        let before = admission_reclaim_snapshot();
+        let (started, waiting) = std::sync::mpsc::channel();
+        let worker = crate::util::thread_spawn::spawn(move || {
+            BEFORE_RECLAIM_LOCK.set(Some(started));
             ControlledMemoryCharge::try_new(ControlledMemoryCategory::Executor, 64 * 1024)
         });
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        // Keep the quota full until the worker has failed its first charge.
+        // The admission lock prevents the retry until the peer releases memory.
+        let entered = waiting.recv_timeout(std::time::Duration::from_secs(5));
         drop(filler);
         drop(held);
-        let charge = worker.join().unwrap().unwrap();
-        assert!(admission_reclaim_snapshot().retry_successes > 0);
+        let result = worker.join().unwrap();
+        entered.expect("worker did not reach slow admission");
+        let charge = result.unwrap();
+        let after = admission_reclaim_snapshot();
+        assert_eq!(after.retry_successes, before.retry_successes + 1);
+        assert_eq!(after.attempts, before.attempts);
         drop(charge);
         assert_eq!(controlled_memory_snapshot().0, 0);
 

@@ -2091,6 +2091,7 @@ pub(in crate::engine::executor::select) fn vec_rollup_finest_groups(
     group_by: &[Expr],
     slots: &[crate::engine::executor::select::aggregate::AggregateSlot],
     allow_compact: bool,
+    degree: usize,
 ) -> Result<Option<VecRollupFinest>, QueryError> {
     use crate::engine::executor::vec::hash_agg::{
         self as vec_hash_agg, AggregateKind, AggregateSpec,
@@ -2286,7 +2287,7 @@ pub(in crate::engine::executor::select) fn vec_rollup_finest_groups(
     // not scale with `WB_PARALLEL_DEGREE`). The parallel driver internally
     // falls back to a single in-process aggregator below the scheduler row
     // threshold, so small inputs keep the original serial cost profile.
-    let worker_count = scheduler_hash_agg_workers();
+    let worker_count = scheduler_hash_agg_workers().min(degree.max(1));
     let compact_consumer =
         allow_compact && super::super::plan::compact_rollup_topk_applicable(group_by, slots);
     if crate::util::env::var_os("WB_DEBUG_COMPACT_ROLLUP").is_some() {

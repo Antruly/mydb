@@ -1,5 +1,6 @@
 use super::super::*;
 use super::*;
+use crate::engine::executor::memory_footprint::AllocatedBytes;
 use crate::engine::session_registry::SessionRegistry;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -1922,17 +1923,115 @@ type SubqueryMemo<V> = hashbrown::HashMap<SubqueryCacheKey, V, ahash::RandomStat
 /// outer-key combinations would not gain from per-key memoisation anyway.
 const SUBQUERY_CACHE_MAX_ENTRIES: usize = 4096;
 
-/// Insert into a per-query subquery memo, evicting one arbitrary entry
-/// at the soft cap. The previous policy — refuse inserts once full —
-/// meant that whichever 4096 outer keys arrived first stayed pinned and
-/// every later key re-executed its subquery for the rest of the query.
-fn memo_insert<V>(map: &mut SubqueryMemo<V>, key: SubqueryCacheKey, value: V) {
-    if map.len() >= SUBQUERY_CACHE_MAX_ENTRIES {
-        if let Some(victim) = map.keys().next().cloned() {
-            map.remove(&victim);
-        }
+impl AllocatedBytes for InSubqueryValueSet {
+    fn allocated_bytes(&self) -> usize {
+        let keys = crate::engine::executor::memory_footprint::hash_table_capacity_bytes::<ValueKey>(
+            self.keys.capacity(),
+        );
+        self.values
+            .allocated_bytes()
+            .saturating_add(keys)
+            .saturating_add(
+                self.keys
+                    .iter()
+                    .map(AllocatedBytes::allocated_bytes)
+                    .sum::<usize>(),
+            )
     }
-    map.insert(key, value);
+}
+impl AllocatedBytes for Arc<ResultSet> {
+    fn allocated_bytes(&self) -> usize {
+        self.rows
+            .allocated_bytes()
+            .saturating_add(
+                self.columns
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Column>()),
+            )
+            .saturating_add(
+                self.columns
+                    .iter()
+                    .map(|col| col.name.capacity())
+                    .sum::<usize>(),
+            )
+    }
+}
+impl AllocatedBytes for (Vec<Value>, Vec<Option<u16>>) {
+    fn allocated_bytes(&self) -> usize {
+        self.0.allocated_bytes().saturating_add(
+            self.1
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Option<u16>>()),
+        )
+    }
+}
+impl AllocatedBytes for bool {
+    fn allocated_bytes(&self) -> usize {
+        0
+    }
+}
+
+/// One retention grant across all six result maps. Optional entries may
+/// bypass the cache, but an independent table-function argument is a
+/// statement constant and must never be silently re-evaluated.
+#[derive(Default)]
+struct MemoBudget(Option<crate::engine::executor::mem_budget::ScopedCharge>);
+impl MemoBudget {
+    fn insert<V: AllocatedBytes>(
+        &mut self,
+        map: &mut SubqueryMemo<V>,
+        key: SubqueryCacheKey,
+        value: V,
+        required: bool,
+    ) -> Result<(), QueryError> {
+        use crate::engine::executor::mem_budget;
+        let charge = self
+            .0
+            .get_or_insert_with(|| mem_budget::ScopedCharge::new(0));
+        let cap = mem_budget::current_budget()
+            .map_or_else(mem_budget::query_mem_limit_bytes, |b| b.limit())
+            / 4;
+        let payload =
+            |k: &SubqueryCacheKey, v: &V| k.1.allocated_bytes().saturating_add(v.allocated_bytes());
+        let bytes = payload(&key, &value);
+        if !required && bytes > cap {
+            return Ok(());
+        }
+        if map.len() >= SUBQUERY_CACHE_MAX_ENTRIES && !required {
+            if let Some(victim) = map.keys().find(|k| !k.1.is_empty()).cloned() {
+                if let Some(old) = map.remove(&victim) {
+                    charge.release_bytes(payload(&victim, &old));
+                }
+            } else {
+                return Ok(());
+            }
+        }
+        // Reserve table growth before insertion. Retain bucket charges
+        // across evictions because removing a key does not shrink the map.
+        let mut bytes = bytes;
+        if map.len() == map.capacity() {
+            let current = map.capacity();
+            let next = match current {
+                0 => 3,
+                3 => 7,
+                _ => current.saturating_mul(2),
+            };
+            let table_bytes = crate::engine::executor::memory_footprint::hash_table_capacity_bytes::<
+                (SubqueryCacheKey, V),
+            >;
+            bytes = bytes.saturating_add(table_bytes(next).saturating_sub(table_bytes(current)));
+        }
+        if required {
+            charge.add_non_spillable(bytes)?;
+        } else if !charge.add_within(
+            bytes,
+            cap.min(charge.charged().saturating_add(charge.remaining())),
+        ) {
+            return Ok(());
+        }
+        map.insert(key, value);
+        Ok(())
+    }
 }
 
 /// Per-outer-key subquery result memoisation is on by default. Set
@@ -1966,6 +2065,7 @@ pub(super) struct EvalQueryContext {
     /// Effective comparison collation per binary AST node. This is likewise
     /// a row-schema property, not a row-value property.
     binary_collations: hashbrown::HashMap<usize, Option<u16>, ahash::RandomState>,
+    memo_budget: MemoBudget,
     in_subqueries: SubqueryMemo<InSubqueryValueSet>,
     in_literal_projections: hashbrown::HashMap<usize, bool, ahash::RandomState>,
     tuple_in_subqueries: SubqueryMemo<Arc<ResultSet>>,
@@ -2230,9 +2330,11 @@ fn in_subquery_result_3vl(
     values: &InSubqueryValueSet,
     value: &Value,
     negated: bool,
-    literal_probe: bool,
+    probe: &Expr,
+    subquery: &Select,
 ) -> Result<Value, QueryError> {
-    let numeric_probe = (literal_probe && values.numeric_domain)
+    let numeric_probe = (crate::engine::expr::expr_is_numeric_hexbit_literal(probe)
+        && values.numeric_domain)
         .then(|| crate::engine::expr::coerce_hex_bytes_to_uint(value.clone()));
     let value = numeric_probe.as_ref().unwrap_or(value);
     let value_is_null = matches!(value, Value::Null);
@@ -2245,10 +2347,23 @@ fn in_subquery_result_3vl(
                 .keys
                 .contains(&ValueKey::from_with_collation(value, values.collation));
         } else {
+            // Mixed domains cannot use the hash key. Preserve the same
+            // numeric context as a scalar comparison, including exact
+            // DECIMAL/string comparisons beyond double precision.
+            let rhs = match subquery.projection.first() {
+                Some(SelectItem::Expr { expr, .. }) => expr,
+                _ => &Expr::Literal(crate::parser::Literal::Null),
+            };
             for candidate in &values.values {
                 if !matches!(candidate, Value::Null)
                     && crate::engine::expr::with_compare_collation(values.collation, || {
-                        crate::engine::expr::compare_values(value, candidate)
+                        crate::engine::expr::with_numeric_comparison_context(
+                            probe,
+                            rhs,
+                            value,
+                            candidate,
+                            || crate::engine::expr::compare_values(value, candidate),
+                        )
                     })? == Ordering::Equal
                 {
                     found = true;
@@ -2372,7 +2487,12 @@ fn eval_plan_expr_with_db_inner(
                     }
                     let result = Arc::new(result);
                     if cacheable {
-                        memo_insert(&mut eval_ctx.tuple_in_subqueries, key, Arc::clone(&result));
+                        eval_ctx.memo_budget.insert(
+                            &mut eval_ctx.tuple_in_subqueries,
+                            key,
+                            Arc::clone(&result),
+                            false,
+                        )?;
                     }
                     result
                 };
@@ -2425,12 +2545,7 @@ fn eval_plan_expr_with_db_inner(
                 let mut domain = Vec::new();
                 in_comparison_key(&mut domain, &numeric);
                 if let Some(values) = eval_ctx.in_subqueries.get(&(sub_ptr, domain)) {
-                    return in_subquery_result_3vl(
-                        values,
-                        &value,
-                        *negated,
-                        crate::engine::expr::expr_is_numeric_hexbit_literal(expr),
-                    );
+                    return in_subquery_result_3vl(values, &value, *negated, expr, subquery);
                 }
             }
             let call = prepare_subquery_call(db, txn, eval_ctx, subquery, row)?;
@@ -2448,12 +2563,7 @@ fn eval_plan_expr_with_db_inner(
                     if is_uncorrelated {
                         eval_ctx.uncorrelated_subqueries.insert(sub_ptr);
                     }
-                    return in_subquery_result_3vl(
-                        values,
-                        &value,
-                        *negated,
-                        crate::engine::expr::expr_is_numeric_hexbit_literal(expr),
-                    );
+                    return in_subquery_result_3vl(values, &value, *negated, expr, subquery);
                 }
             }
             let QueryResponse::ResultSet(result) =
@@ -2504,14 +2614,11 @@ fn eval_plan_expr_with_db_inner(
                         | crate::engine::expr_type::ExprTypeKind::Year
                 ),
             };
-            let result = in_subquery_result_3vl(
-                &values,
-                &value,
-                *negated,
-                crate::engine::expr::expr_is_numeric_hexbit_literal(expr),
-            )?;
+            let result = in_subquery_result_3vl(&values, &value, *negated, expr, subquery)?;
             if use_cache {
-                memo_insert(&mut eval_ctx.in_subqueries, key, values);
+                eval_ctx
+                    .memo_budget
+                    .insert(&mut eval_ctx.in_subqueries, key, values, false)?;
             }
             if is_uncorrelated {
                 eval_ctx.uncorrelated_subqueries.insert(sub_ptr);
@@ -2549,7 +2656,12 @@ fn eval_plan_expr_with_db_inner(
                     };
                     let result = Arc::new(result);
                     if use_cache {
-                        memo_insert(&mut eval_ctx.tuple_in_subqueries, key, result.clone());
+                        eval_ctx.memo_budget.insert(
+                            &mut eval_ctx.tuple_in_subqueries,
+                            key,
+                            result.clone(),
+                            false,
+                        )?;
                     }
                     result
                 };
@@ -2686,7 +2798,12 @@ fn eval_plan_expr_with_db_inner(
                         },
                     )?;
                     if use_cache {
-                        memo_insert(&mut eval_ctx.quantified_subqueries, key, values);
+                        eval_ctx.memo_budget.insert(
+                            &mut eval_ctx.quantified_subqueries,
+                            key,
+                            values,
+                            false,
+                        )?;
                     }
                     if is_uncorrelated {
                         eval_ctx.uncorrelated_subqueries.insert(sub_ptr);
@@ -2752,7 +2869,12 @@ fn eval_plan_expr_with_db_inner(
                     .unwrap_or(Value::Null)
             };
             if use_cache {
-                memo_insert(&mut eval_ctx.scalar_subqueries, key, value.clone());
+                eval_ctx.memo_budget.insert(
+                    &mut eval_ctx.scalar_subqueries,
+                    key,
+                    value.clone(),
+                    is_uncorrelated && eval_ctx.materialize_independent_arguments,
+                )?;
             }
             if use_cache && is_uncorrelated {
                 eval_ctx.uncorrelated_subqueries.insert(sub_ptr);
@@ -2788,7 +2910,9 @@ fn eval_plan_expr_with_db_inner(
             };
             let exists = !result.rows.is_empty();
             if use_cache {
-                memo_insert(&mut eval_ctx.exists_subqueries, key, exists);
+                eval_ctx
+                    .memo_budget
+                    .insert(&mut eval_ctx.exists_subqueries, key, exists, false)?;
             }
             if is_uncorrelated {
                 eval_ctx.uncorrelated_subqueries.insert(sub_ptr);
@@ -3574,11 +3698,12 @@ fn eval_row_subquery_comparison(
                     .unwrap_or_else(|| vec![Value::Null; tuple.len()])
             };
             if use_cache {
-                memo_insert(
+                eval_ctx.memo_budget.insert(
                     &mut eval_ctx.row_subqueries,
                     key,
                     (values.clone(), collations.clone()),
-                );
+                    false,
+                )?;
             }
             (values, collations)
         }
@@ -8216,4 +8341,25 @@ mod lateral_rescan_tests {
         }
         db.commit_txn(txn.txn_id).unwrap();
     }
+}
+
+#[test]
+fn subquery_memo_grant_is_shared_and_released() {
+    use crate::engine::executor::mem_budget::{with_query_budget, MemBudget};
+    let budget = Arc::new(MemBudget::new(64 * 1024));
+    with_query_budget(budget.clone(), || {
+        let mut grant = MemoBudget::default();
+        let mut a = SubqueryMemo::default();
+        let mut b = SubqueryMemo::default();
+        let wide = || Value::String("x".repeat(10 * 1024));
+        grant.insert(&mut a, (1, vec![]), wide(), false).unwrap();
+        assert_eq!(a.len(), 1);
+        assert!((10 * 1024..=16 * 1024).contains(&budget.used()));
+        grant.insert(&mut b, (2, vec![]), wide(), false).unwrap();
+        assert!(b.is_empty());
+        grant.insert(&mut b, (2, vec![]), wide(), true).unwrap();
+        assert_eq!(b.len(), 1);
+        assert!(budget.used() >= 20 * 1024);
+    });
+    assert_eq!(budget.used(), 0);
 }

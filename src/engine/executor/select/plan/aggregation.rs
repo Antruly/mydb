@@ -2,6 +2,47 @@
 
 use super::*;
 
+// A retry can only reopen the same snapshot and repeat deterministic work.
+// Inspect scan residuals as well as join keys. New sources must explicitly
+// opt in; a volatile expression anywhere in the chain is evaluated once.
+pub(super) fn hash_aggregate_can_replay(
+    input: &PhysicalPlan,
+    group_by: &[Expr],
+    having: Option<&Expr>,
+    aggregates: &[Expr],
+) -> bool {
+    use crate::planner::expr_is_deterministic as safe;
+    group_by.iter().chain(aggregates).chain(having).all(safe)
+        && !input.any(|node| !match node {
+            PhysicalPlan::HashJoin {
+                left_keys,
+                right_keys,
+                residual,
+                ..
+            } => left_keys.iter().chain(right_keys).chain(residual).all(safe),
+            PhysicalPlan::NestedLoopJoin { condition, .. }
+            | PhysicalPlan::IndexNestedLoopJoin { condition, .. } => {
+                condition.as_ref().is_none_or(safe)
+            }
+            PhysicalPlan::SeqScan { filter, .. }
+            | PhysicalPlan::ZoneMapScan { filter, .. }
+            | PhysicalPlan::ParallelSeqScan { filter, .. }
+            | PhysicalPlan::ParallelZoneMapScan { filter, .. }
+            | PhysicalPlan::IndexLookup { filter, .. }
+            | PhysicalPlan::IndexFastScan { filter, .. }
+            | PhysicalPlan::IndexRangeScan { filter, .. }
+            | PhysicalPlan::ParallelIndexRangeScan { filter, .. }
+            | PhysicalPlan::ParallelIndexFastScan { filter, .. } => {
+                filter.as_ref().is_none_or(safe)
+            }
+            PhysicalPlan::Filter { predicate, .. } => safe(predicate),
+            PhysicalPlan::Exchange { merge_keys, .. } => {
+                merge_keys.iter().all(|key| safe(&key.expr))
+            }
+            _ => false,
+        })
+}
+
 pub(in crate::engine::executor::select) fn execute_hash_aggregate_keyed(
     db: &Arc<Database>,
     txn: TxnView,
@@ -90,13 +131,14 @@ pub(in crate::engine::executor::select) fn execute_hash_aggregate_keyed(
     // materialization point at the chain tail. Group-state memory still goes through the group_charge budget as usual.
     //
     if crate::engine::executor::select::join_stream::chain_applicable(db, input) {
-        // Estimate-INDEPENDENT spill: try the in-memory streaming agg, but
-        // if its group table overflows the budget at runtime (CBO
-        // under-estimated the cardinality — TPC-DS Q14/Q23), retry through
-        // the disk-spilling path. The input plan is re-streamable, so this
-        // degrades a 1037 into a one-time re-scan + spill.
+        // For non-repeatable work spill evaluated values on the first pass.
+        // A scalar aggregate has no group table and needs no overflow retry.
+        let retry = !group_by.is_empty();
+        if retry && !hash_aggregate_can_replay(input, group_by, having, aggregates) {
+            return aggregate_plan_stream_spilled(db, txn, input, group_by, having, &slots);
+        }
         match aggregate_plan_stream_in_memory(db, txn, input, group_by, having, &slots) {
-            Err(e) if is_hash_agg_stream_overflow(&e) => {
+            Err(e) if retry && is_hash_agg_stream_overflow(&e) => {
                 record_row_hash_agg_adaptive_spill();
                 return aggregate_plan_stream_spilled(db, txn, input, group_by, having, &slots);
             }

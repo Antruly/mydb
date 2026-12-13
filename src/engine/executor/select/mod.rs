@@ -5422,7 +5422,7 @@ pub(crate) fn describe_subquery_columns(
     }
 }
 
-pub(super) fn describe_select_columns(
+pub(crate) fn describe_select_columns(
     db: &Database,
     stmt: &Select,
 ) -> Result<Vec<Column>, QueryError> {
@@ -5934,22 +5934,155 @@ pub(super) fn json_table_doc_arg(value: &Value) -> Result<Vec<u8>, QueryError> {
     }
 }
 
-pub(super) fn json_table_eval_path(doc: &[u8], path: &str) -> Result<Vec<Vec<u8>>, QueryError> {
-    use crate::engine::json::JsonbRef;
-    let root = JsonbRef::new(doc)?;
-    let path = crate::engine::func_cache::cached_json_path(path)?;
-    Ok(path
-        .eval(root)
-        .into_iter()
-        .map(|node| node.to_owned_bytes())
-        .collect())
+// All matches are ranges into the same immutable binary document. Keep one
+// parent per active NESTED PATH, never a queue of all its expanded rows.
+struct JsonTableRows<'a> {
+    doc: Vec<u8>,
+    level: JsonTableLevel<'a>,
+    _charge: super::mem_budget::ScopedCharge,
 }
 
-pub(super) fn json_table_rows_for_columns(
+type JsonNested<'a> = (usize, usize, &'a str, &'a [JsonTableColumnDef]);
+
+struct JsonTableLevel<'a> {
+    columns: &'a [JsonTableColumnDef],
+    matches: std::vec::IntoIter<std::ops::Range<usize>>,
+    ordinal: u64,
+    parent: Option<JsonTableParent<'a>>,
+    _charge: super::mem_budget::ScopedCharge,
+}
+
+struct JsonTableParent<'a> {
+    context: std::ops::Range<usize>,
+    base: Vec<Value>,
+    nested: std::vec::IntoIter<JsonNested<'a>>,
+    child: Option<(usize, usize, Box<JsonTableLevel<'a>>)>,
+    matched: bool,
+    _charge: super::mem_budget::ScopedCharge,
+}
+
+impl<'a> JsonTableRows<'a> {
+    fn new(source: &'a crate::parser::JsonTableSource) -> Result<Self, QueryError> {
+        let value = crate::engine::expr::eval_const(&source.expr)?;
+        let doc = if matches!(value, Value::Null) {
+            Vec::new()
+        } else {
+            json_table_doc_arg(&value)?
+        };
+        let mut charge = super::mem_budget::ScopedCharge::new(0);
+        charge.add_non_spillable(doc.capacity())?;
+        let level = JsonTableLevel::new(&doc, 0..doc.len(), &source.path, &source.columns)?;
+        Ok(Self {
+            doc,
+            level,
+            _charge: charge,
+        })
+    }
+
+    fn next(&mut self) -> Result<Option<Vec<Value>>, QueryError> {
+        self.level.next(&self.doc)
+    }
+}
+
+impl<'a> JsonTableLevel<'a> {
+    fn new(
+        doc: &[u8],
+        context: std::ops::Range<usize>,
+        path: &str,
+        columns: &'a [JsonTableColumnDef],
+    ) -> Result<Self, QueryError> {
+        let mut charge = super::mem_budget::ScopedCharge::new(0);
+        let matches = if doc.is_empty() {
+            Vec::new()
+        } else {
+            let root = crate::engine::json::JsonbRef::new(&doc[context])?;
+            let path = crate::engine::func_cache::cached_json_path(path)?;
+            let nodes = path.eval(root);
+            charge.add_non_spillable(
+                nodes
+                    .len()
+                    .saturating_mul(std::mem::size_of::<std::ops::Range<usize>>()),
+            )?;
+            nodes
+                .into_iter()
+                .map(|node| {
+                    // Path evaluation only returns borrowed nodes of this document.
+                    let start = node.identity() - doc.as_ptr() as usize;
+                    start..start + node.as_bytes().len()
+                })
+                .collect()
+        };
+        Ok(Self {
+            columns,
+            matches: matches.into_iter(),
+            ordinal: 0,
+            parent: None,
+            _charge: charge,
+        })
+    }
+
+    fn next(&mut self, doc: &[u8]) -> Result<Option<Vec<Value>>, QueryError> {
+        loop {
+            crate::engine::cancel::check_cancelled()?;
+            if self.parent.is_none() {
+                let Some(context) = self.matches.next() else {
+                    return Ok(None);
+                };
+                self.ordinal += 1;
+                let (base, nested) =
+                    json_table_base(&doc[context.clone()], self.columns, self.ordinal)?;
+                if nested.is_empty() {
+                    return Ok(Some(base));
+                }
+                let mut charge = super::mem_budget::ScopedCharge::new(0);
+                charge.add_non_spillable(
+                    super::mem_budget::estimate_row_bytes(&base).saturating_add(
+                        nested
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<JsonNested>()),
+                    ),
+                )?;
+                self.parent = Some(JsonTableParent {
+                    context,
+                    base,
+                    nested: nested.into_iter(),
+                    child: None,
+                    matched: false,
+                    _charge: charge,
+                });
+            }
+            let parent = self.parent.as_mut().expect("active JSON_TABLE parent");
+            // Sibling paths are a union. Inactive sibling fields stay NULL.
+            if let Some((offset, width, child)) = &mut parent.child {
+                if let Some(row) = child.next(doc)? {
+                    debug_assert_eq!(row.len(), *width);
+                    parent.matched = true;
+                    let mut output = parent.base.clone();
+                    for (cell, value) in output[*offset..*offset + *width].iter_mut().zip(row) {
+                        *cell = value;
+                    }
+                    return Ok(Some(output));
+                }
+                parent.child = None;
+            }
+            if let Some((offset, width, path, columns)) = parent.nested.next() {
+                let level = Self::new(doc, parent.context.clone(), path, columns)?;
+                parent.child = Some((offset, width, Box::new(level)));
+                continue;
+            }
+            let parent = self.parent.take().expect("exhausted JSON_TABLE parent");
+            if !parent.matched {
+                return Ok(Some(parent.base));
+            }
+        }
+    }
+}
+
+fn json_table_base<'a>(
     context: &[u8],
-    columns: &[JsonTableColumnDef],
+    columns: &'a [JsonTableColumnDef],
     ordinality: u64,
-) -> Result<Vec<Vec<Value>>, QueryError> {
+) -> Result<(Vec<Value>, Vec<JsonNested<'a>>), QueryError> {
     let total_width = columns.iter().map(json_table_column_width).sum();
     let mut base = Vec::with_capacity(total_width);
     let mut nested = Vec::new();
@@ -5979,44 +6112,11 @@ pub(super) fn json_table_rows_for_columns(
                 let offset = base.len();
                 let width: usize = nested_columns.iter().map(json_table_column_width).sum();
                 base.resize(offset + width, Value::Null);
-                nested.push((offset, width, path, nested_columns));
+                nested.push((offset, width, path.as_str(), nested_columns.as_slice()));
             }
         }
     }
-    if nested.is_empty() {
-        return Ok(vec![base]);
-    }
-
-    // MySQL treats sibling NESTED PATH clauses as a union (sum of rows),
-    // with every inactive sibling's columns NULL-complemented. Sequentially
-    // multiplying child row sets produces an incorrect Cartesian product.
-    let mut rows = Vec::new();
-    for (offset, width, path, nested_columns) in nested {
-        let matches = json_table_eval_path(context, path)?;
-        let child_rows = if matches.is_empty() {
-            Vec::new()
-        } else {
-            let mut out = Vec::new();
-            for (idx, child) in matches.iter().enumerate() {
-                out.extend(json_table_rows_for_columns(
-                    child,
-                    nested_columns,
-                    (idx + 1) as u64,
-                )?);
-            }
-            out
-        };
-        for child in child_rows {
-            debug_assert_eq!(child.len(), width);
-            let mut row = base.clone();
-            row[offset..offset + width].clone_from_slice(&child);
-            rows.push(row);
-        }
-    }
-    if rows.is_empty() {
-        rows.push(base);
-    }
-    Ok(rows)
+    Ok((base, nested))
 }
 
 fn json_table_column_width(column: &JsonTableColumnDef) -> usize {
@@ -6037,7 +6137,8 @@ fn json_table_column_value(
     on_empty: &JsonTableOnResponse,
     on_error: &JsonTableOnResponse,
 ) -> Result<Value, QueryError> {
-    let matches = json_table_eval_path(context, path)?;
+    let path = crate::engine::func_cache::cached_json_path(path)?;
+    let matches = path.eval(crate::engine::json::JsonbRef::new(context)?);
     if exists {
         return Ok(Value::Int((!matches.is_empty()) as i64));
     }
@@ -6046,11 +6147,12 @@ fn json_table_column_value(
     };
     if matches.len() != 1 {
         if matches!(data_type, crate::parser::DataType::Json) {
-            return Ok(Value::Json(crate::engine::json::build_array(&matches)));
+            let values: Vec<_> = matches.iter().map(|node| node.to_owned_bytes()).collect();
+            return Ok(Value::Json(crate::engine::json::build_array(&values)));
         }
         return json_table_on_response(on_error, data_type, unsigned, false, None);
     }
-    match json_table_jsonb_to_value(first, data_type, unsigned) {
+    match json_table_jsonb_to_value(first.as_bytes(), data_type, unsigned) {
         Ok(value) => Ok(value),
         Err(conversion_error) => {
             json_table_on_response(on_error, data_type, unsigned, false, Some(conversion_error))

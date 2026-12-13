@@ -7248,10 +7248,10 @@ fn convert_table_factor(
                         }
                         error
                     })?;
+                let mut rebase =
+                    crate::parser::visit::ParameterRebaser::new(fragment.first_parameter);
                 for atom in &mut program.atoms {
-                    if let Expr::Placeholder(index) = atom {
-                        *index += fragment.first_parameter;
-                    }
+                    crate::parser::visit::visit_expr_mut(&mut rebase, atom);
                 }
                 let relation = alias
                     .as_ref()

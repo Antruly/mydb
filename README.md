@@ -368,7 +368,10 @@ Open property graphs support GQL pattern matching, bounded traversals, and graph
 updates over the existing MySQL connection. Use the same SQL transaction for
 vector retrieval, graph expansion, and document lookups. See the
 [property graph and GraphRAG guide](docs/graph-rag.md) for the supported GQL
-subset and runnable example.
+subset. The [single-statement example](examples/graph-rag/table-seeds.sql)
+feeds SQL vector results directly into a graph traversal. The
+[graph query guide](docs/graph-queries.md) covers weighted paths, unique-key
+merges, statistics and logical graph copies.
 
 ### Native vectors: from storage to large-scale similarity search
 

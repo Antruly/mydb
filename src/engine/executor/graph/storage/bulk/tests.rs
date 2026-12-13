@@ -169,3 +169,53 @@ fn graph_edge_range_prunes_direction_and_rechecks_visible_property() {
     assert_eq!(count(run(boundary)), vec![vec![Value::Int(0)]]);
     engine.shutdown().unwrap();
 }
+
+#[test]
+fn graph_edge_range_rr_multiple_historical_keys() {
+    let tmp = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let manifest = manifest(tmp.path(), "from|to|year\n1|2|5\n1|2|5\n");
+    let mut spec: Json = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    spec["edges"][0]["undirected"] = Json::Bool(false);
+    spec["edge_ranges"] = serde_json::json!([{"property":"year","direction":"in"},{"property":"year","direction":"out"}]);
+    std::fs::write(&manifest, serde_json::to_vec(&spec).unwrap()).unwrap();
+    let data = tmp.path().join("store");
+    crate::graph::import_database(&data, &manifest, 2, vec![]).unwrap();
+    let engine = StorageQueryEngine::open(&data).unwrap();
+    let mut reader = SessionContext::default();
+    let mut writer = SessionContext::default();
+    writer.connection_id = 2;
+    engine
+        .execute_with_session(&mut writer, "SESSION SET GRAPH demo")
+        .unwrap();
+    let mut run = |sql: &str| engine.execute_with_session(&mut reader, sql).unwrap();
+    run("SESSION SET GRAPH demo");
+    run("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+    run("START TRANSACTION READ ONLY");
+    for next in [None, Some(9), Some(11), Some(5)] {
+        if let Some(y) = next {
+            engine
+                .execute_with_session(
+                    &mut writer,
+                    &format!(
+                        "MATCH (:Person {{id:1}})-[e:KNOWS]->(:Person {{id:2}}) SET e.year={y}"
+                    ),
+                )
+                .unwrap();
+        }
+        for pattern in [
+            "(:Person {id:1})-[e:KNOWS WHERE e.year>0]->(m:Person)",
+            "(:Person {id:2})<-[e:KNOWS WHERE e.year>0]-(m:Person)",
+        ] {
+            let QueryResponse::ResultSet(r) = run(&format!(
+                "MATCH {pattern} RETURN ELEMENT_ID(e), CAST(e.year AS INT64)"
+            )) else {
+                panic!()
+            };
+            assert_eq!(r.rows.len(), 2, "{next:?} {pattern}");
+            assert_ne!(r.rows[0][0], r.rows[1][0]);
+            assert!(r.rows.iter().all(|row| row[1] == Value::Int(5)));
+        }
+    }
+    run("ROLLBACK");
+    engine.shutdown().unwrap();
+}

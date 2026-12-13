@@ -6179,7 +6179,7 @@ impl Database {
     }
 
     pub fn drop_index(&self, table_name: &str, index_name: &str) -> Result<(), QueryError> {
-        self.retire_index(table_name, Some(index_name), None)
+        self.retire_index(table_name, Some(index_name), None, None)
     }
 
     pub(crate) fn drop_sql_index(
@@ -6188,7 +6188,19 @@ impl Database {
         index_name: Option<&str>,
         owner: u64,
     ) -> Result<(), QueryError> {
-        self.retire_index(table_name, index_name, Some(owner))
+        self.retire_index(table_name, index_name, Some(owner), None)
+    }
+
+    pub(crate) fn drop_graph_range_index(
+        &self,
+        table: &TableSchema,
+        name: &str,
+        owner: u64,
+    ) -> Result<(), QueryError> {
+        if !name.starts_with("g_range_") {
+            return Err(crate::error::catalog::ER_CHECKREAD.error("Invalid graph range index"));
+        }
+        self.retire_index(&table.qualified_name(), Some(name), Some(owner), Some(table.id))
     }
 
     fn retire_index(
@@ -6196,15 +6208,16 @@ impl Database {
         table_name: &str,
         secondary_name: Option<&str>,
         owner: Option<u64>,
+        graph: Option<u64>,
     ) -> Result<(), QueryError> {
         let index_name = secondary_name.unwrap_or("PRIMARY");
         let primary = secondary_name.is_none();
         #[cfg(test)]
         let _hold = FulltextDropHoldTimer(Instant::now());
-        let _definition = self.pin_ddl_table(table_name)?;
+        let _definition = self.pin_index_ddl_target(table_name, graph)?;
         let _role = self.zone_map_gate.read_recursive();
         self.ensure_writable()?;
-        let source = self.table(table_name)?;
+        let source = self.table_descriptor(table_name)?;
         let mdl = owner.map(|owner| OnlineIndexMdlGuard { db: self, owner });
         if let Some(owner) = owner {
             self.online_index_barrier(&source, owner, false)?;
@@ -6410,7 +6423,7 @@ impl Database {
     }
 
     pub fn drop_primary_key(&self, table_name: &str) -> Result<(), QueryError> {
-        self.retire_index(table_name, None, None)
+        self.retire_index(table_name, None, None, None)
     }
 
     /// `ALTER TABLE … PCTFREE=N PCTUSED=N`: persist Oracle-style

@@ -150,7 +150,7 @@ pub(in crate::engine::executor) fn execute_set_operation_dispatch(
         let limit = stmt.limit.take();
         let offset = stmt.offset.take();
         let response = execute_set_operation_unlimited(db, session, stmt, registry)?;
-        return super::calc_found_rows_response(response, limit, offset);
+        return super::calc_found_rows_response(db, response, limit, offset);
     }
     execute_set_operation_unlimited(db, session, stmt, registry)
 }
