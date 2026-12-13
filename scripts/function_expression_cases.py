@@ -750,6 +750,22 @@ def build_cases():
                 mysql_unavailable="wb_extension",
             )
         )
+    # The unsigned workload column includes zero. Factorization requires
+    # positive inputs, while primality and next-prime accept zero.
+    for name, expression in {
+        "IS_PRIME": "IS_PRIME(u)",
+        "PRIME": "PRIME(u)",
+        "PRIME_FACTORS": "PRIME_FACTORS(u+1)",
+    }.items():
+        cases.append(
+            make_case(
+                name,
+                "numeric-bit",
+                expression,
+                oracle_class="wb_extension",
+                mysql_unavailable="wb_extension",
+            )
+        )
     # XML functions have a dedicated fixture rather than per-function JSON.
     for name in ('EXTRACTVALUE', 'UPDATEXML'):
         if not any(case['name'] == name for case in cases):

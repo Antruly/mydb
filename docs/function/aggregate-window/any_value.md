@@ -2,7 +2,8 @@
 
 ## Description
 
-Returns its argument unchanged; the current implementation does not exempt ungrouped columns from `ONLY_FULL_GROUP_BY`.
+Returns its argument in a scalar query. In a grouped query, it allows a
+value from an unspecified row of the group under `ONLY_FULL_GROUP_BY`.
 
 ## Syntax
 
@@ -18,11 +19,12 @@ ANY_VALUE(expr)
 
 ## Return Value
 
-Returns its argument unchanged, including its type and SQL NULL. ANY_VALUE
-alone is a scalar identity, not an aggregate: an empty source produces no
-output rows. The current grouping validator does not implement MySQL's
-ONLY_FULL_GROUP_BY exemption; an otherwise ungrouped column inside ANY_VALUE
-still returns 1055. It is not a window function.
+In a query without grouping or aggregates, `ANY_VALUE(expr)` preserves the
+value of `expr`, including SQL NULL. An empty source produces no rows.
+In a query with `GROUP BY` or an aggregate, the planner can select a sample
+value for an ungrouped column inside `ANY_VALUE`. The sample can be NULL.
+An aggregate inside the argument still operates on the group. There is no
+window form.
 
 ## Examples
 
@@ -38,7 +40,9 @@ Result:
 
 ## Notes
 
-- Use ordinary grouping or a proven functional dependency when ONLY_FULL_GROUP_BY requires it; wrapping a column in ANY_VALUE does not bypass validation in this implementation.
+- Use `ANY_VALUE` when any row in the group is acceptable. An outer
+  `ORDER BY` sorts the results after selection. Use `MIN` or `MAX` when
+  the choice must follow the value's ordering.
 
 ## Related Functions
 

@@ -1825,6 +1825,71 @@ impl ExprProgram {
         ))
     }
 
+    /// Cached IN programs must retain placeholders across executions. Bind
+    /// only exact, diagnostic-free integer keys in the current batch scope.
+    fn integer_in_bindings(&self) -> Option<(usize, &[ExprNode], bool)> {
+        let ExprNode::InList {
+            expr,
+            list,
+            negated,
+            integer_column: true,
+            ..
+        } = &self.root
+        else {
+            return None;
+        };
+        let ExprNode::Column(column) = expr.as_ref() else {
+            return None;
+        };
+        if list.is_empty()
+            || !list
+                .iter()
+                .all(|item| matches!(item, ExprNode::Placeholder(_) | ExprNode::Const(_)))
+        {
+            return None;
+        }
+        Some((*column, list, *negated))
+    }
+
+    pub(crate) fn has_integer_in_bindings(&self) -> bool {
+        self.integer_in_bindings().is_some()
+    }
+
+    pub(crate) fn bind_integer_in_keys(
+        &self,
+        keys: &mut [i128],
+    ) -> Option<(usize, usize, bool, bool)> {
+        let (column, list, negated) = self.integer_in_bindings()?;
+        if list.len() > keys.len() {
+            return None;
+        }
+        let mut len = 0;
+        let mut has_null = false;
+        let mut add = |value: Option<&Value>| {
+            match value? {
+                Value::Null => {
+                    has_null = true;
+                    return Some(());
+                }
+                Value::Int(v) => keys[len] = i128::from(*v),
+                Value::UInt(v) => keys[len] = i128::from(*v),
+                _ => return None,
+            }
+            len += 1;
+            Some(())
+        };
+        for node in list {
+            match node {
+                ExprNode::Placeholder(index) => {
+                    crate::engine::params::with_current_param(*index, &mut add)?
+                }
+                ExprNode::Const(value) => add(Some(value))?,
+                _ => return None,
+            }
+        }
+        Some((column, len, has_null, negated))
+    }
+
     /// Root program is an integer column `[NOT] IN` a fixed integral set.
     /// `Int` and `UInt` constants share `ValueKey::Int`, so signed/unsigned
     /// equality stays exact without invoking the scalar coercion oracle.
@@ -7067,7 +7132,9 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
                 }
                 _ => None,
             };
-            let collation_id = if crate::engine::expr::is_case_map_function(name) {
+            let collation_id = if crate::engine::expr::is_case_map_function(name)
+                || name.eq_ignore_ascii_case("INSERT")
+            {
                 args.first()
                     .and_then(|arg| input_expr_type(arg, schema).collation_id)
             } else if name.eq_ignore_ascii_case("GREATEST") {
@@ -7075,6 +7142,7 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
             } else if name.eq_ignore_ascii_case("LEAST") {
                 aggregate_input_collation(args, schema, "least")?
             } else if name.eq_ignore_ascii_case("STRCMP")
+                || name.eq_ignore_ascii_case("NULLIF")
                 || name.eq_ignore_ascii_case("FIND_IN_SET")
                 || (name.eq_ignore_ascii_case("FIELD")
                     && crate::engine::expr::field_comparison_domain(
@@ -7214,7 +7282,7 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
                                 crate::engine::expr::hexbit_literal_cast_to_integer(b, true),
                             ));
                         }
-                        "DECIMAL" | "DOUBLE" | "FLOAT" => {
+                        "DECIMAL" | "DOUBLE" | "FLOAT" | "YEAR" => {
                             return compile_node(
                                 &Expr::Function {
                                     name: name.clone(),
@@ -8690,6 +8758,11 @@ fn eval_case_node(
 ) -> Result<Value, QueryError> {
     if let Some(operand) = operand {
         let op_val = operand.eval_ref(row, scratch)?;
+        if op_val.is_null() {
+            return else_result
+                .as_deref()
+                .map_or(Ok(Value::Null), |branch| branch.eval(row, scratch));
+        }
         for (cond, result) in conditions.iter().zip(results.iter()) {
             if crate::engine::expr::compare_case_values(
                 op_val.as_value(),
@@ -9013,8 +9086,11 @@ impl FunctionKernel {
                 let second = args[1].eval_ref(row, scratch)?;
                 let equal = if crate::engine::params::has_active_params()
                     && matches!(args[0], ExprNode::Placeholder(_))
-                {
-                    crate::charset::default_compare_strings(
+                    && matches!(
+                        second.as_value(),
+                        Value::String(_) | Value::SmallString(_) | Value::Bytes(_)
+                    ) {
+                    crate::engine::expr::compare_strings_with_scope(
                         &crate::engine::expr::string_value(&first_for_comparison),
                         &crate::engine::expr::string_value(second.as_value()),
                     ) == Ordering::Equal

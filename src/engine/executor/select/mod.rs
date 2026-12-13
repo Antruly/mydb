@@ -286,6 +286,21 @@ fn expression_column_source_for_expr(
             }
         }
     }
+    // Computed integer fields use a 64-bit result packet even when CTAS
+    // can prove that the expression fits in a stored INT.
+    if matches!(
+        descriptor.kind,
+        crate::engine::expr_type::ExprTypeKind::Integer {
+            width: crate::engine::expr_type::IntegerWidth::Int,
+            ..
+        }
+    ) && matches!(expr,Expr::Function { name,.. } if matches!(crate::engine::sys_schema::NormalizedFuncName::new(name).as_str(),
+        "YEAR" | "DATEDIFF" | "DAYOFWEEK" | "DAYOFMONTH" | "DAYOFYEAR" | "QUARTER"
+        | "MONTH" | "WEEKDAY" | "WEEK" | "WEEKOFYEAR" | "ASCII" | "STRCMP"
+        | "CHAR_LENGTH" | "CHARACTER_LENGTH" | "CRC32"))
+    {
+        source.wire_type = Some(8);
+    }
     source.dynamic_parameter |= crate::engine::expr::xml::parameter_dependent_result(expr);
     source
 }
@@ -3266,6 +3281,20 @@ pub(super) fn prepare_select_for_planning(
         && (stmt.table.is_some() || stmt.derived.is_some())
     {
         planner::validate_select_column_references(db, stmt)?;
+    } else if stmt.table.is_none()
+        && stmt.from.is_empty()
+        && stmt.derived.is_none()
+        && stmt.values.is_none()
+        && stmt.json_table.is_none()
+        && stmt.joins.is_empty()
+    {
+        // A constant predicate may disappear during normalization. Bind its names first.
+        if let Some(column) = stmt.selection.as_ref().and_then(first_column_ref) {
+            return Err(error(
+                crate::error::catalog::ER_BAD_FIELD_ERROR,
+                format!("Unknown column '{column}' in 'where clause'"),
+            ));
+        }
     }
     warn_group_by_resolution_diagnostics(db, stmt);
     // Resolve typed comparisons before normalization can prune an empty
@@ -7532,6 +7561,42 @@ pub(crate) fn execute_const_select(
             crate::error::catalog::ER_BAD_FIELD_ERROR,
             "wildcard requires a table",
         ));
+    }
+    // LIMIT can suppress evaluation, but never column binding or result metadata.
+    // The source-free input contributes at most one row (also for an implicit group).
+    if !stmt.sql_calc_found_rows
+        && (select_limit(stmt)? == Some(0) || select_offset(stmt)? > 0)
+        && stmt.grouping_sets.is_empty()
+        && stmt.group_by.is_empty()
+    {
+        for item in &stmt.projection {
+            if let SelectItem::Expr { expr, .. } = item {
+                if let Some(column) = first_column_ref(expr) {
+                    return Err(error(
+                        crate::error::catalog::ER_BAD_FIELD_ERROR,
+                        format!("Unknown column '{column}' in 'field list'"),
+                    ));
+                }
+            }
+        }
+        for (expr, clause) in stmt
+            .selection
+            .iter()
+            .map(|e| (e, "where"))
+            .chain(stmt.order_by.iter().map(|order| (&order.expr, "order")))
+            .chain(stmt.having.iter().map(|e| (e, "having")))
+        {
+            if let Some(column) = first_column_ref(expr) {
+                return Err(error(
+                    crate::error::catalog::ER_BAD_FIELD_ERROR,
+                    format!("Unknown column '{column}' in '{clause} clause'"),
+                ));
+            }
+        }
+        return Ok(QueryResponse::ResultSet(ResultSet {
+            columns: describe_const_select_columns_with_db(Some(db), stmt)?,
+            rows: Vec::new(),
+        }));
     }
     // Issue #56: a FROM-less / `FROM DUAL` / single-row-constant-derived-table
     // query whose projection or HAVING contains an aggregate is an implicit

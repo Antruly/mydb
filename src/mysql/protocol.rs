@@ -1447,7 +1447,15 @@ pub fn binary_row_packet_into_with_charset(
         if matches!(value, Value::Null) {
             continue;
         }
-        let column_type = columns.get(idx).map(|column| column.column_type);
+        let column_type = columns.get(idx).map(|column| {
+            if column.source.wire_type == Some(MYSQL_TYPE_LONGLONG)
+                && column.column_type == ColumnType::Long
+            {
+                ColumnType::LongLong
+            } else {
+                column.column_type
+            }
+        });
         let shaped = column_type
             .filter(|_| {
                 columns
@@ -1467,73 +1475,41 @@ pub fn binary_row_packet_into_with_charset(
         }
         match value {
             Value::Null => unreachable!("Null filtered above"),
-            Value::Int(value) => write_binary_signed_integer(
-                payload,
-                columns.get(idx).map(|column| column.column_type),
-                *value,
-            ),
-            Value::UInt(value) => write_binary_unsigned_integer(
-                payload,
-                columns.get(idx).map(|column| column.column_type),
-                *value,
-            ),
-            Value::Float(number) => write_binary_floating(
-                payload,
-                columns.get(idx).map(|column| column.column_type),
-                value,
-                f64::from(*number),
-            ),
-            Value::Double(number) => write_binary_floating(
-                payload,
-                columns.get(idx).map(|column| column.column_type),
-                value,
-                *number,
-            ),
+            Value::Int(value) => write_binary_signed_integer(payload, column_type, *value),
+            Value::UInt(value) => write_binary_unsigned_integer(payload, column_type, *value),
+            Value::Float(number) => {
+                write_binary_floating(payload, column_type, value, f64::from(*number))
+            }
+            Value::Double(number) => write_binary_floating(payload, column_type, value, *number),
             Value::String(text) => write_binary_string(
                 payload,
                 text,
-                columns.get(idx).map(|column| column.column_type),
+                column_type,
                 result_charset_for_column(charset, columns.get(idx)),
             ),
             value @ Value::SmallString(_) => write_binary_string(
                 payload,
                 crate::types::value_str(value).expect("matched string value"),
-                columns.get(idx).map(|column| column.column_type),
+                column_type,
                 result_charset_for_column(charset, columns.get(idx)),
             ),
-            Value::Decimal(value)
-                if matches!(
-                    columns.get(idx).map(|column| column.column_type),
-                    Some(ColumnType::Float)
-                ) =>
-            {
+            Value::Decimal(value) if matches!(column_type, Some(ColumnType::Float)) => {
                 let parsed = value.parse::<f32>().unwrap_or(0.0);
                 payload.extend_from_slice(&parsed.to_le_bytes());
             }
-            Value::Decimal(value)
-                if matches!(
-                    columns.get(idx).map(|column| column.column_type),
-                    Some(ColumnType::Double)
-                ) =>
-            {
+            Value::Decimal(value) if matches!(column_type, Some(ColumnType::Double)) => {
                 let parsed = value.parse::<f64>().unwrap_or(0.0);
                 payload.extend_from_slice(&parsed.to_le_bytes());
             }
             Value::Decimal(value) => write_lenenc_string(payload, value.as_bytes()),
             value @ (Value::Decimal128(..) | Value::DecimalWide(..))
-                if matches!(
-                    columns.get(idx).map(|column| column.column_type),
-                    Some(ColumnType::Float)
-                ) =>
+                if matches!(column_type, Some(ColumnType::Float)) =>
             {
                 let parsed = value.to_display_string().parse::<f32>().unwrap_or(0.0);
                 payload.extend_from_slice(&parsed.to_le_bytes());
             }
             value @ (Value::Decimal128(..) | Value::DecimalWide(..))
-                if matches!(
-                    columns.get(idx).map(|column| column.column_type),
-                    Some(ColumnType::Double)
-                ) =>
+                if matches!(column_type, Some(ColumnType::Double)) =>
             {
                 let parsed = value.to_display_string().parse::<f64>().unwrap_or(0.0);
                 payload.extend_from_slice(&parsed.to_le_bytes());
@@ -1547,20 +1523,12 @@ pub fn binary_row_packet_into_with_charset(
             // round-trip that a `to_display_string()` + Value::String
             // fallback would incur, which is the whole point of
             // carrying these as binary variants in the first place.
-            Value::DecimalCompact(mag, scale)
-                if matches!(
-                    columns.get(idx).map(|column| column.column_type),
-                    Some(ColumnType::Float)
-                ) =>
-            {
+            Value::DecimalCompact(mag, scale) if matches!(column_type, Some(ColumnType::Float)) => {
                 let parsed = (*mag as f32) / 10f32.powi(*scale as i32);
                 payload.extend_from_slice(&parsed.to_le_bytes());
             }
             Value::DecimalCompact(mag, scale)
-                if matches!(
-                    columns.get(idx).map(|column| column.column_type),
-                    Some(ColumnType::Double)
-                ) =>
+                if matches!(column_type, Some(ColumnType::Double)) =>
             {
                 let parsed = (*mag as f64) / 10f64.powi(*scale as i32);
                 payload.extend_from_slice(&parsed.to_le_bytes());
@@ -1576,10 +1544,7 @@ pub fn binary_row_packet_into_with_charset(
             }
             value
             @ (Value::Date(_) | Value::DateTime(_) | Value::Timestamp(_) | Value::Time(_))
-                if matches!(
-                    columns.get(idx).map(|column| column.column_type),
-                    Some(ColumnType::VarString | ColumnType::Blob)
-                ) =>
+                if matches!(column_type, Some(ColumnType::VarString | ColumnType::Blob)) =>
             {
                 let column = columns.get(idx);
                 write_text_value(
@@ -5046,6 +5011,30 @@ mod tests {
         assert_eq!(packet[6], 7);
         assert_eq!(&packet[7..9], &2026_u16.to_le_bytes());
         assert_eq!(&packet[9..14], &[5, 4, 14, 14, 47]);
+    }
+
+    #[test]
+    fn binary_row_uses_explicit_integer_wire_width_for_computed_fields() {
+        let field = |tag| Column {
+            source: crate::types::ColumnSource {
+                wire_type: tag,
+                ..Default::default()
+            },
+            name: "v".into(),
+            column_type: ColumnType::Long,
+        };
+        let bytes = binary_row_packet(
+            &[
+                field(Some(MYSQL_TYPE_LONGLONG)),
+                field(Some(MYSQL_TYPE_LONGLONG)),
+                field(None),
+            ],
+            &[Value::Int(-9), Value::UInt(3421780262), Value::Int(42)],
+        );
+        assert_eq!(bytes.len(), 2 + 8 + 8 + 4);
+        assert_eq!(&bytes[2..10], &(-9i64).to_le_bytes());
+        assert_eq!(&bytes[10..18], &3421780262u64.to_le_bytes());
+        assert_eq!(&bytes[18..], &42i32.to_le_bytes());
     }
 
     #[test]

@@ -551,7 +551,7 @@ scalar_catalog! {
             [("PI", "pi")] => (IntegerArith, Double, None, true);
             [("BIN", "bin")] => (CheapString, VarString, (Bin, 1, 1, Immutable, fixed_string_result(None, true)), true);
             [("OCT", "oct")] => (CheapString, VarString, None, true);
-            [("UNHEX", "unhex")] => (CheapString, Blob, None, false);
+            [("UNHEX", "unhex")] => (CheapString, Blob, None, true);
             [("FIND_IN_SET", "find_in_set"), ("BIT_LENGTH", "bit_length")] => (CheapString, LongLong, None, false);
             [("ELT", "elt"), ("FORMAT", "format"), ("QUOTE", "quote")] => (CheapString, VarString, None, false);
             [("EXTRACT", "extract"), ("TIME_TO_SEC", "time_to_sec")] => (DateTimeImmutable, LongLong, None, false);

@@ -684,6 +684,11 @@ fn contract(node: &ExprNode, schema: &BatchSchema) -> Option<Contract> {
                     parallel: true,
                 });
             }
+            if matches!(kernel, FunctionKernel::LegacyDeterministic("CAST")) {
+                if let Some(read) = JsonRead::bind(node, schema) {
+                    return Some(read.contract());
+                }
+            }
             if matches!(
                 kernel,
                 FunctionKernel::JsonExtract

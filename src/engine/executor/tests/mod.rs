@@ -14,6 +14,7 @@ mod ddl_publish_lock;
 mod distinct_order_by;
 mod dml_metadata_audit_1109;
 mod engine_status;
+mod expression_contract;
 mod final_release_audit_1107;
 mod five_audit_1123;
 mod four_audit_1125;

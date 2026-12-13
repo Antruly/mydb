@@ -3067,7 +3067,13 @@ fn convert_select(
                     } else {
                         // sqlparser 0.61 gives RLIKE an empty span. Its left
                         // operand still identifies the source expression.
-                        let start = match sql_expr {
+                        // A binary expression starting with RLIKE inherits
+                        // only the RHS span. Recover the leftmost real token.
+                        let mut first = sql_expr;
+                        while let SqlExpr::BinaryOp { left, .. } = first {
+                            first = left;
+                        }
+                        let start = match first {
                             SqlExpr::RLike { expr, .. } => expr.span().start,
                             _ => sql_expr.span().start,
                         };
