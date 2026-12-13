@@ -3223,6 +3223,24 @@ pub(crate) fn resolve_order_by_output_refs(
         }
         Ok(target.clone())
     };
+    // Qualifying an output binding is only needed when the bare name would
+    // otherwise be mistaken for a *different* output alias. For a normal
+    // `SELECT x ... ORDER BY x`, the binding is the same bare source column;
+    // qualifying it to `t.x` changes the AST used by DISTINCT/TopK checks and
+    // makes valid `SELECT DISTINCT x ... ORDER BY x` queries fail or lose
+    // their bounded-plan shape. Keep the original expression in that case.
+    let needs_scope_qualification = |target: &Expr| -> bool {
+        let Expr::Identifier(name) = target else {
+            return false;
+        };
+        let Some(Some(mapped)) = output.get(&name.to_ascii_lowercase()) else {
+            return false;
+        };
+        match mapped.as_ref() {
+            Expr::Identifier(mapped_name) => !mapped_name.eq_ignore_ascii_case(name),
+            other => !expr_semantically_eq(other, target),
+        }
+    };
     for order in &mut select.order_by {
         if order.names_bound {
             continue;
@@ -3231,7 +3249,9 @@ pub(crate) fn resolve_order_by_output_refs(
             if let Some(target) = output.get(&name.to_ascii_lowercase()) {
                 let mut target = clone_target(target.as_ref().ok_or_else(|| ambiguous(name))?)?;
                 if let Some(scope) = &scope {
-                    qualify_scope_column(&mut target, scope);
+                    if needs_scope_qualification(&target) {
+                        qualify_scope_column(&mut target, scope);
+                    }
                 }
                 order.expr = target;
             }
@@ -3251,7 +3271,9 @@ pub(crate) fn resolve_order_by_output_refs(
                         let mut target =
                             clone_target(target.as_ref().ok_or_else(|| ambiguous(name))?)?;
                         if let Some(scope) = &scope {
-                            qualify_scope_column(&mut target, scope);
+                            if needs_scope_qualification(&target) {
+                                qualify_scope_column(&mut target, scope);
+                            }
                         }
                         *node = target;
                     }
