@@ -17,6 +17,7 @@ pub(super) struct StorageBatchStream {
     pub(super) txn: TxnView,
     pub(super) table: crate::planner::PlanTable,
     pub(super) schema_cols: Vec<usize>,
+    _task_charge: Option<Arc<mem_budget::ScopedCharge>>,
     pub(super) tasks:
         std::collections::VecDeque<crate::engine::executor::select::parallel::ScanTask>,
     pub(super) morsel_pages: u64,
@@ -148,7 +149,7 @@ pub(super) fn build_batch_scan_tasks(
     filter: Option<&Expr>,
     use_zone_map: bool,
     parallel_degree: Option<u32>,
-) -> Result<Vec<crate::engine::executor::select::parallel::ScanTask>, QueryError> {
+) -> Result<crate::engine::executor::select::parallel::ScanTasks, QueryError> {
     if let Some(degree) = parallel_degree.filter(|degree| *degree > 1) {
         return Ok(crate::engine::executor::select::parallel::scan_morsels(
             db,
@@ -160,15 +161,22 @@ pub(super) fn build_batch_scan_tasks(
         )?
         .0);
     }
+    if use_zone_map {
+        // Serial sources already split ranges lazily in pop_bounded_scan_task.
+        // Keep one task per contiguous interval until the consumer asks.
+        return crate::engine::executor::select::parallel::scan_tasks(db, txn, table, filter, true);
+    }
     let morsel_pages = scan_morsel_pages(false);
-    Ok(
-        crate::engine::executor::select::parallel::scan_tasks(
+    Ok(crate::engine::executor::select::parallel::ScanTasks {
+        charge: None,
+        items: crate::engine::executor::select::parallel::scan_tasks(
             db,
             txn,
             table,
             filter,
             use_zone_map,
         )?
+        .items
         .into_iter()
         .flat_map(|task| {
             (task.page_lo..task.page_hi)
@@ -182,7 +190,7 @@ pub(super) fn build_batch_scan_tasks(
                 )
         })
         .collect(),
-    )
+    })
 }
 
 pub(crate) fn scan_batch_rows() -> usize {
@@ -246,6 +254,7 @@ impl StorageBatchStream {
             txn,
             table: table.clone(),
             schema_cols,
+            _task_charge: None,
             tasks: tasks.into(),
             morsel_pages: morsel_pages.max(1),
             pending: std::collections::VecDeque::new(),
@@ -457,6 +466,7 @@ pub(super) struct FilteredStorageBatchStream {
     pub(super) decoded: Option<crate::engine::executor::select::plan::DecodedPredicateProgram>,
     pub(super) runtime_probes:
         Vec<Option<crate::engine::executor::select::plan::CompiledRuntimeFilterProbe>>,
+    _task_charge: Option<Arc<mem_budget::ScopedCharge>>,
     pub(super) tasks:
         std::collections::VecDeque<crate::engine::executor::select::parallel::ScanTask>,
     pub(super) morsel_pages: u64,
@@ -702,6 +712,7 @@ impl FilteredStorageBatchStream {
             compiled: Some(compiled),
             decoded,
             runtime_probes: Vec::new(),
+            _task_charge: None,
             tasks: tasks.iter().copied().collect(),
             morsel_pages: morsel_pages.max(1),
             pending: std::collections::VecDeque::new(),
@@ -736,6 +747,7 @@ impl FilteredStorageBatchStream {
             compiled: None,
             decoded: None,
             runtime_probes: Vec::new(),
+            _task_charge: None,
             tasks: tasks.iter().copied().collect(),
             morsel_pages: morsel_pages.max(1),
             pending: std::collections::VecDeque::new(),
@@ -786,8 +798,8 @@ impl BatchOperator for FilteredStorageBatchStream {
             return false;
         };
         self.runtime_probes.push(Some(compiled));
-        if let Some(ranges) =
-            super::super::plan::runtime_filter_zone_ranges(&self.db, self.txn, &self.table, &filter)
+        if let Some(probe) =
+            super::super::plan::runtime_filter_zone_probe(&self.db, self.txn, &self.table, &filter)
         {
             #[cfg(test)]
             let before = self
@@ -795,7 +807,20 @@ impl BatchOperator for FilteredStorageBatchStream {
                 .iter()
                 .map(|task| task.page_hi - task.page_lo)
                 .sum::<u64>();
+            // Tasks normally arrive grouped by heap. Retain only one charged
+            // range set even if work stealing has interleaved partitions.
+            let mut current = None;
+            let mut ranges = None;
             self.tasks.retain_mut(|task| {
+                if current != Some(task.storage_id) {
+                    current = Some(task.storage_id);
+                    ranges = self
+                        .db
+                        .zone_map_ranges_for_probe(self.txn, &probe, task.storage_id);
+                }
+                let Some(ranges) = &ranges else {
+                    return true;
+                };
                 let first = ranges.partition_point(|(_, hi)| *hi <= task.page_lo);
                 let end = ranges.partition_point(|(lo, _)| *lo < task.page_hi);
                 if first >= end {
@@ -2221,7 +2246,8 @@ pub(super) fn try_build_direct_batch_scan<'a>(
                     use_zone_map,
                     parallel_degree.map(|degree| degree as u32),
                 )?;
-                stream.tasks = scan_tasks.into();
+                stream._task_charge = scan_tasks.charge.map(Arc::new);
+                stream.tasks = scan_tasks.items.into();
                 if use_zone_map {
                     ZONE_MAP_BATCH_SCAN_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -2289,6 +2315,7 @@ pub(super) fn try_build_direct_batch_scan<'a>(
             use_zone_map,
             parallel_degree.map(|degree| degree as u32),
         )?;
+        let copy_charge = scan_tasks.reserve_copy()?;
         if runtime_filtered_candidate.is_none() {
             runtime_filtered_candidate =
                 Some(FilteredStorageBatchStream::runtime_filter_candidate(
@@ -2301,14 +2328,16 @@ pub(super) fn try_build_direct_batch_scan<'a>(
                 )?);
         }
         if let Some(candidate) = runtime_filtered_candidate.as_mut() {
+            candidate._task_charge = copy_charge;
             for runtime_filter in runtime_filters {
                 if !candidate.install_runtime_filter(runtime_filter.clone()) {
                     return Ok(None);
                 }
             }
         }
-        let source =
-            StorageBatchStream::new(db, txn, table, proj, scan_tasks.clone(), morsel_pages)?;
+        let mut source =
+            StorageBatchStream::new(db, txn, table, proj, scan_tasks.items, morsel_pages)?;
+        source._task_charge = scan_tasks.charge.map(Arc::new);
         let upstream: Box<dyn BatchOperator + 'a> =
             match (parallel_degree, runtime_filtered_candidate) {
                 (Some(degree), Some(filtered)) if degree > 1 && !runtime_filters.is_empty() => {
@@ -2382,8 +2411,10 @@ pub(super) fn try_build_direct_batch_scan<'a>(
         use_zone_map,
         parallel_degree.map(|degree| degree as u32),
     )?;
+    let copy_charge = scan_tasks.reserve_copy()?;
     let mut stream =
-        StorageBatchStream::new(db, txn, table, proj, scan_tasks.clone(), morsel_pages)?;
+        StorageBatchStream::new(db, txn, table, proj, scan_tasks.to_vec(), morsel_pages)?;
+    stream._task_charge = copy_charge;
     if !use_zone_map && runtime_filters.is_empty() {
         stream.track_full_heap_scans(&scan_tasks)?;
     }
@@ -2395,6 +2426,7 @@ pub(super) fn try_build_direct_batch_scan<'a>(
         &scan_tasks,
         morsel_pages,
     )?;
+    runtime_filtered_candidate._task_charge = scan_tasks.charge.map(Arc::new);
     for runtime_filter in runtime_filters {
         if !runtime_filtered_candidate.install_runtime_filter(runtime_filter.clone()) {
             return Ok(None);
@@ -2679,8 +2711,12 @@ pub(super) fn try_build_direct_index_batch_scan<'a>(
             // Small ordered pages often finish in their first candidate window.
             // Delay the relation-wide zone-map probe until a window is rejected;
             // sparse scans retain pruning without charging every first page for it.
-            let defer_zone_map = scan_row_goal().is_some_and(|rows| rows <= 256);
-            let candidate_heap_ranges = if defer_zone_map {
+            let allow_zone_map = table.zone_map_hint != Some(false)
+                && table.system_time.is_none()
+                && !txn.dirty_read
+                && crate::storage::schema::zone_map_optimizer_enabled();
+            let defer_zone_map = allow_zone_map && scan_row_goal().is_some_and(|rows| rows <= 256);
+            let candidate_heap_ranges = if !allow_zone_map || defer_zone_map {
                 None
             } else {
                 db.zone_map_candidate_ranges_for_read(txn, &table.schema, predicate)

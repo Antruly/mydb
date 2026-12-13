@@ -117,18 +117,23 @@ pub(super) fn open(
         super::super::analyze_stats::add_rowid_work(rowid_key, work);
     }
     let mut tasks = VecDeque::new();
+    let mut candidate_charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
     if ids.is_none() {
         let zone_map = matches!(
             plan,
             PhysicalPlan::ZoneMapScan { .. } | PhysicalPlan::ParallelZoneMapScan { .. }
         );
+        let scan = super::super::parallel::scan_tasks(db, txn, table, filter.as_ref(), zone_map)?;
+        candidate_charge.add_non_spillable(scan.len().saturating_mul(std::mem::size_of::<(
+            u64,
+            u64,
+            u64,
+        )>()))?;
         tasks.extend(
-            super::super::parallel::scan_tasks(db, txn, table, filter.as_ref(), zone_map)?
-                .into_iter()
+            scan.iter()
                 .map(|task| (task.storage_id, task.page_lo, task.page_hi)),
         );
     }
-    let mut candidate_charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
     candidate_charge.add_force(ids.as_ref().map_or(0, |ids| {
         ids.capacity() * std::mem::size_of::<crate::storage::DmlRowRef>()
     }))?;

@@ -378,6 +378,7 @@ pub(crate) struct NodeStats {
     /// Populated for partitioned scan nodes from the storage-layer visit
     /// counter; zero means either non-partitioned or not applicable.
     pub partitions: u64,
+    pub(super) zone_evidence: ZoneEvidence,
     pub zone_metadata_ns: u64,
     pub zone_candidate_ns: u64,
     pub zone_heap_scan_ns: u64,
@@ -1738,8 +1739,56 @@ pub(super) fn add_partitions_key(key: PlanNodeId, partitions: u64) {
     });
 }
 
+/// Leaf rejections can overlap across branches of a disjunction. Metadata
+/// exclusions count physical zones, and fallbacks count physical heaps.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct ZoneEvidence {
+    pub bounds_rejects: u64,
+    pub null_rejects: u64,
+    pub member_rejects: u64,
+    pub unknown_zones: u64,
+    pub snapshot_zones: u64,
+    pub memory_fallbacks: u64,
+    pub untrusted_fallbacks: u64,
+    pub unsupported_fallbacks: u64,
+    pub read_fallbacks: u64,
+}
+
+impl ZoneEvidence {
+    fn merge(&mut self, other: Self) {
+        self.bounds_rejects = self.bounds_rejects.saturating_add(other.bounds_rejects);
+        self.null_rejects = self.null_rejects.saturating_add(other.null_rejects);
+        self.member_rejects = self.member_rejects.saturating_add(other.member_rejects);
+        self.unknown_zones = self.unknown_zones.saturating_add(other.unknown_zones);
+        self.snapshot_zones = self.snapshot_zones.saturating_add(other.snapshot_zones);
+        self.memory_fallbacks = self.memory_fallbacks.saturating_add(other.memory_fallbacks);
+        self.untrusted_fallbacks = self
+            .untrusted_fallbacks
+            .saturating_add(other.untrusted_fallbacks);
+        self.unsupported_fallbacks = self
+            .unsupported_fallbacks
+            .saturating_add(other.unsupported_fallbacks);
+        self.read_fallbacks = self.read_fallbacks.saturating_add(other.read_fallbacks);
+    }
+
+    pub(super) fn metrics(&self) -> [(&'static str, u64); 9] {
+        [
+            ("zone_bounds_rejects", self.bounds_rejects),
+            ("zone_null_rejects", self.null_rejects),
+            ("zone_member_rejects", self.member_rejects),
+            ("zone_unknown_zones", self.unknown_zones),
+            ("zone_snapshot_zones", self.snapshot_zones),
+            ("zone_memory_fallbacks", self.memory_fallbacks),
+            ("zone_untrusted_fallbacks", self.untrusted_fallbacks),
+            ("zone_unsupported_fallbacks", self.unsupported_fallbacks),
+            ("zone_read_fallbacks", self.read_fallbacks),
+        ]
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct ZoneMapRuntimeStats {
+    pub evidence: ZoneEvidence,
     pub metadata_ns: u64,
     pub candidate_ns: u64,
     pub heap_scan_ns: u64,
@@ -1755,6 +1804,7 @@ pub(super) fn add_zone_map_runtime_key(key: PlanNodeId, stats: ZoneMapRuntimeSta
         if let Some(collector) = cell.borrow().as_ref().cloned() {
             if let Ok(mut map) = collector.stats.lock() {
                 let entry = map.entry(key).or_default();
+                entry.zone_evidence.merge(stats.evidence);
                 entry.zone_metadata_ns = entry.zone_metadata_ns.saturating_add(stats.metadata_ns);
                 entry.zone_candidate_ns =
                     entry.zone_candidate_ns.saturating_add(stats.candidate_ns);
@@ -2088,6 +2138,7 @@ pub(super) fn mirror_key(from_key: PlanNodeId, to_key: PlanNodeId) {
                         .sort_merge_passes
                         .saturating_add(stats.sort_merge_passes);
                     entry.partitions = entry.partitions.saturating_add(stats.partitions);
+                    entry.zone_evidence.merge(stats.zone_evidence);
                     entry.zone_metadata_ns = entry
                         .zone_metadata_ns
                         .saturating_add(stats.zone_metadata_ns);
@@ -2450,8 +2501,11 @@ pub(super) fn format_tree_suffix(stats: Option<NodeStats>) -> String {
                 ("zone_skipped", s.zone_pages_skipped),
                 ("zone_fallbacks", s.zone_fallbacks),
                 ("zone_workers", s.zone_workers),
-            ] {
-                if value > 0 {
+            ]
+            .into_iter()
+            .chain(s.zone_evidence.metrics())
+            {
+                if value > 0 || (name == "zone_pages" && s.zone_pages_skipped > 0) {
                     suffix.push_str(&format!(" {name}={value}"));
                 }
             }

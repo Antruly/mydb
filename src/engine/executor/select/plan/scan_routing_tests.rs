@@ -447,8 +447,8 @@ fn dirty_read_scan_tasks_keep_all_physical_heaps() {
         };
         assert!(!expected.is_empty());
         assert_eq!(
-            ranges(actual),
-            ranges(expected),
+            ranges(actual.items),
+            ranges(expected.items),
             "dirty-read ranges: {name}"
         );
     }

@@ -1020,6 +1020,11 @@ struct ReorgStorageLocation {
 type HeapCacheMap = hashbrown::HashMap<u64, HeapHandle, ahash::RandomState>;
 type IndexCacheMap = hashbrown::HashMap<(u64, String), IndexHandle, ahash::RandomState>;
 type OverflowCacheMap = hashbrown::HashMap<u64, OverflowHandle, ahash::RandomState>;
+#[derive(Default)]
+struct ZoneFileResidency {
+    counts: HashMap<Arc<BufferPageFileKey>, (u64, u64)>,
+    lease: ZoneScratchLease,
+}
 type BufferFrameMap = hashbrown::HashMap<PageKey, Arc<Frame>, ahash::RandomState>;
 /// Values are shared atomic cells so the hot paths (per-miss load, per-flush
 /// generation check) read them with one atomic load under the map's read
@@ -3062,6 +3067,29 @@ pub(crate) struct BufferStats {
 pub(crate) struct QueryBufferStats {
     hits: AtomicU64,
     misses: AtomicU64,
+    // The operator sink follows nested opens and worker handoffs. Process
+    // status counters cannot attribute two concurrent scans to their owners.
+    pub(crate) zone: ZoneOperatorStats,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ZoneOperatorStats {
+    pub(crate) bounds_rejects: AtomicU64,
+    pub(crate) null_rejects: AtomicU64,
+    pub(crate) member_rejects: AtomicU64,
+    pub(crate) unknown_zones: AtomicU64,
+    pub(crate) snapshot_zones: AtomicU64,
+    pub(crate) memory_fallbacks: AtomicU64,
+    pub(crate) untrusted_fallbacks: AtomicU64,
+    pub(crate) unsupported_fallbacks: AtomicU64,
+    pub(crate) read_fallbacks: AtomicU64,
+    pub(crate) metadata_ns: AtomicU64,
+    pub(crate) candidate_ns: AtomicU64,
+    pub(crate) tasks: AtomicU64,
+    pub(crate) pages: AtomicU64,
+    pub(crate) skipped: AtomicU64,
+    pub(crate) fallbacks: AtomicU64,
+    pub(crate) workers: AtomicU64,
 }
 
 struct QueryIoContext {

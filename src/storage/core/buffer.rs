@@ -6858,8 +6858,45 @@ impl BufferPool {
         Ok(shard.get(&key).cloned())
     }
 
-    /// Metadata-only per-file residency, without cloning one Arc for every
-    /// resident frame. Used by diagnostics and bounded summary costing.
+    /// One pass per diagnostic query. Full file identity prevents a
+    /// dropped/recreated heap from inheriting its predecessor's counters.
+    fn zone_file_residency(&self) -> Result<ZoneFileResidency, QueryError> {
+        let mut residency = ZoneFileResidency::default();
+        for shard in &self.shards {
+            crate::engine::cancel::check_cancelled()?;
+            let frames = shard.frames.read().map_err(|_| {
+                error(
+                    crate::error::catalog::ER_GET_ERRNO,
+                    "buffer pool shard lock poisoned",
+                )
+            })?;
+            for (key, frame) in frames.iter() {
+                if matches!(key.file.kind, BufferPageFileKind::ZoneMap { .. }) {
+                    let counts = &mut residency.counts;
+                    let entry = if let Some(entry) = counts.get_mut(&key.file) {
+                        entry
+                    } else {
+                        // Optional scratch admission does not reclaim while
+                        // the shard read guard is held. Include hash slack.
+                        if counts.len() == counts.capacity() {
+                            let extra = counts.capacity().max(4);
+                            residency.lease.reserve(extra.saturating_mul(64))?;
+                            counts
+                                .try_reserve(extra)
+                                .map_err(|_| ZoneScratchLease::denied())?;
+                        }
+                        counts.entry(Arc::clone(&key.file)).or_default()
+                    };
+                    entry.0 += 1;
+                    entry.1 += u64::from(frame.dirty.load(Ordering::Acquire));
+                }
+            }
+        }
+        Ok(residency)
+    }
+
+    /// Inspect a single heap for the online exchange fixtures.
+    #[cfg(test)]
     fn file_residency_stats(&self, file: &BufferPageFileKey) -> Result<(u64, u64), QueryError> {
         let mut resident = 0u64;
         let mut dirty = 0u64;

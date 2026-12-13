@@ -103,7 +103,7 @@ The table lists canonical statement entry points; slash-separated names share a 
 
 | Group | Statements |
 | --- | --- |
-| Table maintenance | [ANALYZE TABLE](admin/analyze-table.md), [CHECK TABLE](admin/check-table.md), [REPAIR TABLE](admin/repair-table.md), [OPTIMIZE TABLE](admin/optimize-table.md), [CHECKSUM TABLE](admin/checksum-table.md) |
+| Table maintenance | [ANALYZE TABLE](admin/analyze-table.md), [CHECK TABLE](admin/check-table.md), [REPAIR TABLE](admin/repair-table.md), [REPAIR ZONE MAP](admin/repair-zone-map.md), [OPTIMIZE TABLE](admin/optimize-table.md), [CHECKSUM TABLE](admin/checksum-table.md) |
 | FLUSH | [PRIVILEGES](admin/flush-privileges.md), [USER_RESOURCES](admin/flush-user-resources.md), [HOSTS](admin/flush-hosts.md), [STATUS](admin/flush-status.md), [TABLES](admin/flush-tables.md), [LOGS](admin/flush-logs.md), [QUERY CACHE](admin/flush-query-cache.md) |
 | Server administration | [KILL](admin/kill.md), [SHUTDOWN](admin/shutdown.md), [RESTART](admin/restart.md), [CHECKPOINT](admin/alter-system-checkpoint.md), [FLUSH DATA_CACHE](admin/alter-system-flush-data-cache.md), [FLUSH SQL_CACHE](admin/alter-system-flush-sql-cache.md), [CANCEL DDL JOB](admin/cancel-ddl-job.md) |
 | Resource group (unsupported: 1235) / built-in component | [CREATE](admin/create-resource-group.md), [ALTER](admin/alter-resource-group.md), [DROP RESOURCE GROUP](admin/drop-resource-group.md), [INSTALL COMPONENT](admin/install-component.md), [UNINSTALL COMPONENT](admin/uninstall-component.md) |

@@ -379,6 +379,10 @@ impl BitsWriter<'_> {
     }
 }
 
+pub(in crate::storage::core) fn membership_present(bytes: &[u8]) -> Result<bool, QueryError> {
+    Ok(MembershipView::open(bytes)?.kind != 0)
+}
+
 /// Heap capacity required by an owned decode, after bounded structural
 /// validation. A compressed record can expand to a complete 8 KiB bitmap.
 pub(in crate::storage::core) fn membership_owned_bytes(bytes: &[u8]) -> Result<usize, QueryError> {

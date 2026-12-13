@@ -1071,12 +1071,17 @@ pub(super) fn parallel_exchange_unordered_stream(
         );
     }
     if use_zone_map {
-        super::parallel::record_parallel_task_partition_visits(table, &[tasks.clone()]);
+        super::parallel::record_parallel_task_partition_visits(table, &tasks);
     }
     if worker_count > 1 {
         super::parallel::PARALLEL_SEQ_SCAN_COUNT.fetch_add(1, Ordering::Relaxed);
         if use_zone_map {
             super::parallel::PARALLEL_ZONE_MAP_SCAN_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(io) = crate::storage::current_shared_operator_buffer_stats() {
+            io.zone
+                .workers
+                .fetch_add(worker_count as u64, Ordering::Relaxed);
         }
         super::parallel::PARALLEL_WORKERS_SPAWNED.fetch_add(worker_count as u64, Ordering::Relaxed);
     }
@@ -1425,47 +1430,25 @@ pub(super) fn parallel_exchange_partitioned_stream(
                             }
                             Ok(())
                         };
-                        for storage_id in db.scan_storage_ids(&table_owned.schema) {
-                            let ranges = use_zone_map
-                                .then(|| filter_owned.as_ref())
-                                .flatten()
-                                .and_then(|expr| {
-                                    db.zone_map_candidate_ranges_for_storage_for_plan(
-                                        txn,
-                                        &table_owned.schema,
-                                        storage_id,
-                                        expr,
-                                    )
-                                });
-                            if let Some(ranges) = ranges {
-                                for (lo, hi) in ranges {
-                                    super::plan::scan_projected_range(
-                                        &db,
-                                        &table_owned.schema,
-                                        storage_id,
-                                        txn,
-                                        &projection,
-                                        lo,
-                                        hi,
-                                        outside_latch,
-                                        &mut visit,
-                                    )?;
-                                }
-                            } else {
-                                let pages = db.heap_page_count_for_storage(storage_id)?;
+                        super::plan::scan_partition_ranges(
+                            &db,
+                            txn,
+                            &table_owned.schema,
+                            filter_owned.as_ref().filter(|_| use_zone_map),
+                            |storage_id, lo, hi| {
                                 super::plan::scan_projected_range(
                                     &db,
                                     &table_owned.schema,
                                     storage_id,
                                     txn,
                                     &projection,
-                                    0,
-                                    pages,
+                                    lo,
+                                    hi,
                                     outside_latch,
                                     &mut visit,
-                                )?;
-                            }
-                        }
+                                )
+                            },
+                        )?;
                         Ok(())
                     },
                 )?;

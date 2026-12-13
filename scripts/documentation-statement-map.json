@@ -229,6 +229,12 @@
     ],
     "kind": "statement"
   },
+  "RepairZoneMap": {
+    "references": [
+      "docs/statement/admin/repair-zone-map.md"
+    ],
+    "kind": "statement"
+  },
   "OptimizeTable": {
     "references": [
       "docs/statement/admin/optimize-table.md"

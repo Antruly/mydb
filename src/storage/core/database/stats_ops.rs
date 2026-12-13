@@ -1544,7 +1544,14 @@ impl Database {
                 stored.stats.modified_rows_since_analyze = 0;
             }
         }
-        self.publish_stats_candidate(table, candidate)
+        drop(snapshot);
+        self.publish_stats_candidate(table, candidate)?;
+        // The ANALYZE lock and the caller's partition DDL guard still bind
+        // these physical IDs. Keep unrelated heaps and their epochs intact.
+        if let Some(_operation) = self.zone_map_operation() {
+            self.rebuild_zone_map_leaves(table, storage_ids)?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]

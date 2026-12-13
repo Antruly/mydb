@@ -116,6 +116,7 @@ macro_rules! define_walk {
                 | Statement::AnalyzeTable { .. }
                 | Statement::CheckTable { .. }
                 | Statement::RepairTable { .. }
+                | Statement::RepairZoneMap { .. }
                 | Statement::OptimizeTable { .. }
                 | Statement::ChecksumTable { .. }
                 | Statement::CreateTablespace { .. }

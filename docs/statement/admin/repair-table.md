@@ -38,5 +38,6 @@ REPAIR TABLE orders;
 
 ## See Also
 
+- [REPAIR ZONE MAP](repair-zone-map.md) for summary maintenance
 - [Maintenance and administration index](README.md)
 - [Syntax conventions](../syntax-conventions.md)

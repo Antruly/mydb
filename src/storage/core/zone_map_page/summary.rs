@@ -91,7 +91,7 @@ pub(in crate::storage::core) fn decode_bounds(
 mod membership;
 use membership::MembershipView;
 pub(in crate::storage::core) use membership::{
-    decode_membership, encode_membership, membership_owned_bytes,
+    decode_membership, encode_membership, membership_owned_bytes, membership_present,
     merge_membership_record_foreground,
 };
 
@@ -247,6 +247,8 @@ pub(in crate::storage::core) struct Reader<'a> {
     file: &'a PageFile,
     root: directory::Root,
     safe_read_scn: u64,
+    observer: Option<std::sync::Arc<QueryBufferStats>>,
+    feedback: Option<&'a std::cell::RefCell<ZoneProbeSample>>,
     leaf_hints: std::cell::RefCell<[Option<directory::LeafHint>; 16]>,
     next_hint: std::cell::Cell<usize>,
 }
@@ -262,6 +264,8 @@ impl<'a> Reader<'a> {
             file,
             root: directory::Root::open(file, schema, zone_pages)?,
             safe_read_scn,
+            observer: current_shared_operator_buffer_stats(),
+            feedback: None,
             leaf_hints: std::cell::RefCell::new([None; 16]),
             next_hint: std::cell::Cell::new(0),
         })
@@ -332,12 +336,14 @@ impl<'a> Reader<'a> {
         schema: u64,
         zone_pages: u32,
         safe_read_scn: u64,
+        feedback: Option<&'a std::cell::RefCell<ZoneProbeSample>>,
         zones: impl IntoIterator<Item = u64>,
         predicate: &ZonePredicateProgram,
         consume: impl FnMut(u64, bool, u64) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
-        Self::open(file, schema, zone_pages, safe_read_scn)?
-            .visit_matches_inner(zones, predicate, consume)
+        let mut reader = Self::open(file, schema, zone_pages, safe_read_scn)?;
+        reader.feedback = feedback;
+        reader.visit_matches_inner(zones, predicate, consume)
     }
 
     /// Reused readers must also check for changes since they were opened.
@@ -396,6 +402,33 @@ impl<'a> Reader<'a> {
         self.validate_generation()
     }
 
+    fn record_unavailable(&self, unknown: u64, snapshot: u64) {
+        if let Some(io) = &self.observer {
+            if unknown > 0 {
+                io.zone.unknown_zones.fetch_add(unknown, Ordering::Relaxed);
+            }
+            if snapshot > 0 {
+                io.zone
+                    .snapshot_zones
+                    .fetch_add(snapshot, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn record_rejections(&self, bounds: u64, nulls: u64, members: u64) {
+        if let Some(io) = &self.observer {
+            for (count, counter) in [
+                (bounds, &io.zone.bounds_rejects),
+                (nulls, &io.zone.null_rejects),
+                (members, &io.zone.member_rejects),
+            ] {
+                if count > 0 {
+                    counter.fetch_add(count, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
     fn probe_batch(
         &self,
         first: u64,
@@ -408,6 +441,7 @@ impl<'a> Reader<'a> {
         }
         let all = u64::MAX >> (64 - len);
         let mut trusted = 0u64;
+        let mut snapshot = 0u64;
         self.root.visit_range(
             self.file,
             key(0, Kind::ZoneMeta, first),
@@ -418,10 +452,13 @@ impl<'a> Reader<'a> {
                 let meta = decode_meta(value)?;
                 if meta_allows_pruning(&meta, self.safe_read_scn) {
                     trusted |= 1u64 << index;
+                } else if meta.rebuild_scn > self.safe_read_scn {
+                    snapshot += 1;
                 }
                 Ok(true)
             },
         )?;
+        self.record_unavailable((all & !trusted).count_ones() as u64 - snapshot, snapshot);
         Ok((all & !trusted) | self.probe_mask(predicate, first, len, trusted, bytes)?)
     }
 
@@ -451,6 +488,7 @@ impl<'a> Reader<'a> {
             | NullSafeNull { column_id }
             | IsNull { column_id, .. }
             | Between { column_id, .. }
+            | NotInList { column_id, .. }
             | InList { column_id, .. }
             | LikePrefix { column_id, .. } => {
                 self.probe_leaf_mask(predicate, *column_id, first, len, active, bytes)
@@ -473,6 +511,7 @@ impl<'a> Reader<'a> {
         let mut lease = ZoneScratchLease::default();
         let mut bounds: [Option<ZoneColumnSummary>; 64] = std::array::from_fn(|_| None);
         let mut retained = active;
+        let mut null_rejects = 0u64;
         let mut membership = 0u64;
         self.root.visit_range(
             self.file,
@@ -485,7 +524,6 @@ impl<'a> Reader<'a> {
                     return Ok(true);
                 }
                 bytes[index] += value.len() as u64;
-                lease.reserve(value.len().saturating_mul(4))?;
                 let summary = decode_bounds(value)?;
                 let mut needs_membership = false;
                 if !predicate.column_may_match(&summary, |_| {
@@ -493,18 +531,41 @@ impl<'a> Reader<'a> {
                     None
                 }) {
                     retained &= !bit;
+                    if !summary.has_non_null
+                        || matches!(
+                            predicate,
+                            ZonePredicateProgram::IsNull { .. }
+                                | ZonePredicateProgram::NullSafeNull { .. }
+                        )
+                    {
+                        null_rejects += 1;
+                    }
                 } else if needs_membership {
+                    // The reader's four-page scratch covers a transient decode.
+                    // Only heap storage kept across records needs another lease.
+                    lease.reserve_unreported(zone_column_owned_bytes(&summary))?;
                     membership |= bit;
                     bounds[index] = Some(summary);
                 }
                 Ok(true)
             },
         )?;
+        let bounded = retained;
         if membership != 0 {
+            let mut verified = 0u64;
+            let mut read_bytes = 0;
             self.root.visit_range(
                 self.file,
-                key(column, Kind::Membership, first),
-                key(column, Kind::Membership, first + len as u64),
+                key(
+                    column,
+                    Kind::Membership,
+                    first + u64::from(membership.trailing_zeros()),
+                ),
+                key(
+                    column,
+                    Kind::Membership,
+                    first + u64::from(64 - membership.leading_zeros()),
+                ),
                 |key, value| {
                     let index = (key.zone - first) as usize;
                     let bit = 1u64 << index;
@@ -512,19 +573,40 @@ impl<'a> Reader<'a> {
                         return Ok(true);
                     }
                     bytes[index] += value.len() as u64;
+                    read_bytes += value.len() as u64;
                     let view = MembershipView::open(value)?;
                     if !predicate.column_may_match(
                         bounds[index]
                             .as_ref()
                             .expect("membership requested for decoded bounds"),
-                        |hash| view.probe(hash),
+                        |hash| {
+                            let result = view.probe(hash);
+                            if result.is_some() {
+                                verified |= bit;
+                            }
+                            result
+                        },
                     ) {
                         retained &= !bit;
                     }
                     Ok(true)
                 },
             )?;
+            if let Some(sample) = self.feedback {
+                sample.borrow_mut().add(
+                    column,
+                    membership.count_ones(),
+                    verified.count_ones(),
+                    (bounded & !retained).count_ones(),
+                    read_bytes,
+                );
+            }
         }
+        self.record_rejections(
+            (active & !bounded).count_ones() as u64 - null_rejects,
+            null_rejects,
+            (bounded & !retained).count_ones() as u64,
+        );
         Ok(retained)
     }
 
@@ -543,12 +625,14 @@ impl<'a> Reader<'a> {
             }
             bytes.map(decode_meta).transpose()
         })?;
-        if meta.is_none_or(|meta| {
+        if meta.as_ref().is_none_or(|meta| {
             // A source-side rebuild does not know which older snapshots a
             // physical replica still serves. Historical views opened after
             // rebuilding need the same protection on the source itself.
-            !meta_allows_pruning(&meta, self.safe_read_scn)
+            !meta_allows_pruning(meta, self.safe_read_scn)
         }) {
+            let snapshot = u64::from(meta.is_some_and(|m| m.rebuild_scn > self.safe_read_scn));
+            self.record_unavailable(1 - snapshot, snapshot);
             return Ok((true, inspected_bytes.get()));
         }
         let mut failure = None;
@@ -560,24 +644,66 @@ impl<'a> Reader<'a> {
                 bytes.map(decode_bounds).transpose()
             });
             match bounds {
-                Ok(Some(summary)) => leaf.column_may_match(&summary, |hash| {
+                Ok(Some(summary)) => {
+                    // As in the batched reader, do not pin a membership page
+                    // until a value survives its envelope. Then probe the
+                    // entire list within that single page borrow.
+                    let mut requested = false;
+                    let matched = leaf.column_may_match(&summary, |_| {
+                        requested = true;
+                        None
+                    });
+                    if !matched {
+                        let nulls = u64::from(
+                            !summary.has_non_null
+                                || matches!(
+                                    leaf,
+                                    ZonePredicateProgram::IsNull { .. }
+                                        | ZonePredicateProgram::NullSafeNull { .. }
+                                ),
+                        );
+                        self.record_rejections(1 - nulls, nulls, 0);
+                    }
+                    if !matched || !requested {
+                        return matched;
+                    }
+                    let mut verified = false;
+                    let mut read_bytes = 0;
                     match self.get(key(column, Kind::Membership, zone), |bytes| {
-                        if let Some(bytes) = bytes {
-                            inspected_bytes
-                                .set(inspected_bytes.get().saturating_add(bytes.len() as u64));
-                        }
-                        bytes
-                            .map(MembershipView::open)
-                            .transpose()
-                            .map(|view| view.and_then(|view| view.probe(hash)))
+                        let Some(bytes) = bytes else {
+                            return Ok(true);
+                        };
+                        inspected_bytes
+                            .set(inspected_bytes.get().saturating_add(bytes.len() as u64));
+                        let view = MembershipView::open(bytes)?;
+                        read_bytes = bytes.len() as u64;
+                        Ok(leaf.column_may_match(&summary, |hash| {
+                            let result = view.probe(hash);
+                            verified |= result.is_some();
+                            result
+                        }))
                     }) {
-                        Ok(result) => result,
+                        Ok(result) => {
+                            if let Some(sample) = self.feedback {
+                                sample.borrow_mut().add(
+                                    column,
+                                    1,
+                                    u32::from(verified),
+                                    u32::from(!result),
+                                    read_bytes,
+                                );
+                            }
+                            if !result {
+                                self.record_rejections(0, 0, 1);
+                            }
+                            result
+                        }
                         Err(err) => {
                             failure = Some(err);
-                            None
+                            true
                         }
                     }
-                }),
+                }
                 Ok(None) => true,
                 Err(err) => {
                     failure = Some(err);
@@ -735,8 +861,9 @@ mod tests {
             let mut summary = ZoneColumnSummary::default();
             summary.enable_membership_with_layout(ZoneMembershipLayout::default());
             summary.merge_null();
-            summary.merge_value(ZoneScalar::Signed(id as i64));
-            summary.merge_value(ZoneScalar::Signed(id as i64 + 200));
+            // Populate the optional exact set as well as its endpoints.
+            summary.observe_scalar(ZoneScalar::Signed(id as i64));
+            summary.observe_scalar(ZoneScalar::Signed(id as i64 + 200));
             let mut zone = ZoneSummary {
                 rebuild_scn: 100,
                 ..ZoneSummary::default()
@@ -771,6 +898,34 @@ mod tests {
             op: crate::parser::BinaryOp::Eq,
             query: ZoneScalar::Signed(-1),
         };
+        // Fixed-width summaries never need a retained heap allocation.
+        // A single surviving tail zone must still inspect its membership.
+        {
+            struct RestoreLimit(u64);
+            impl Drop for RestoreLimit {
+                fn drop(&mut self) {
+                    ZONE_MAP_TEST_SCRATCH_LIMIT.store(self.0, Ordering::Release);
+                }
+            }
+            let _restore = RestoreLimit(ZONE_MAP_TEST_SCRATCH_LIMIT.swap(0, Ordering::AcqRel));
+            let tail = ZonePredicateProgram::Compare {
+                membership_hash: None,
+                column_id: 0,
+                op: crate::parser::BinaryOp::Eq,
+                query: ZoneScalar::Signed(299),
+            };
+            assert!(tail.may_match(&zones[&99]));
+            let mut hits = Vec::new();
+            reader
+                .visit_matches(0..100, &tail, |zone, matched, _| {
+                    if matched {
+                        hits.push(zone);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(hits, [99]);
+        }
         let older = Reader::open(&file, 99, 64, 99).unwrap();
         assert_eq!(
             older.may_match_with_cost(0, &impossible_now).unwrap(),
@@ -916,7 +1071,7 @@ mod tests {
                 .unwrap();
         }
         let hits = pool.buffer_stats().hits;
-        Reader::open_and_visit_matches(&file, 99, 64, u64::MAX, [], &range, |_, _, _| Ok(()))
+        Reader::open_and_visit_matches(&file, 99, 64, u64::MAX, None, [], &range, |_, _, _| Ok(()))
             .unwrap();
         assert_eq!(
             pool.buffer_stats().hits - hits,
@@ -924,13 +1079,20 @@ mod tests {
             "fresh traversal needs only opening and final root checks"
         );
         // Invalidation during a fresh traversal must still fail its final fence.
-        assert!(
-            Reader::open_and_visit_matches(&file, 99, 64, u64::MAX, [0], &range, |_, _, _| {
+        assert!(Reader::open_and_visit_matches(
+            &file,
+            99,
+            64,
+            u64::MAX,
+            None,
+            [0],
+            &range,
+            |_, _, _| {
                 reader.invalidate()?;
                 Ok(())
-            },)
-            .is_err()
-        );
+            },
+        )
+        .is_err());
         assert!(reader.may_match(0, &range).is_err());
         assert!(Reader::open(&file, 99, 64, u64::MAX).is_err());
         file.flush().unwrap();

@@ -8058,21 +8058,7 @@ pub(super) fn execute_system_select(
             }
         })
         .collect();
-    let pushed = stmt.selection.as_ref().and_then(zone_map_diagnostic_filter);
-    let scan_request = crate::engine::information_schema::SystemScanRequest {
-        table_schema: pushed
-            .as_ref()
-            .and_then(|filter| filter.table_schema.clone()),
-        table_name: pushed.as_ref().and_then(|filter| filter.table_name.clone()),
-        column_name: pushed
-            .as_ref()
-            .and_then(|filter| filter.column_name.clone()),
-        storage_id: pushed.as_ref().and_then(|filter| filter.storage_id),
-        equalities: pushed
-            .as_ref()
-            .map(|filter| filter.equalities.clone())
-            .unwrap_or_default(),
-    };
+    let scan_request = diagnostic_scan_request(stmt.selection.as_ref());
     if system_count_star_fast_path(&stmt)
         && stmt
             .selection
@@ -8290,6 +8276,21 @@ fn system_rows_capacity_bytes(rows: &Vec<Vec<Value>>) -> usize {
     bytes
 }
 
+fn diagnostic_scan_request(
+    filter: Option<&Expr>,
+) -> crate::engine::information_schema::SystemScanRequest {
+    let filter = filter
+        .and_then(zone_map_diagnostic_filter)
+        .unwrap_or_default();
+    crate::engine::information_schema::SystemScanRequest {
+        table_schema: filter.table_schema,
+        table_name: filter.table_name,
+        column_name: filter.column_name,
+        storage_id: filter.storage_id,
+        equalities: filter.equalities,
+    }
+}
+
 #[derive(Debug, Default)]
 struct ZoneMapDiagnosticFilter {
     table_schema: Option<String>,
@@ -8446,13 +8447,29 @@ pub(super) fn system_table_rows(
     registry: &SessionRegistry,
     request: &crate::engine::information_schema::SystemScanRequest,
 ) -> Result<GovernedSystemRows, QueryError> {
+    system_table_rows_limited(db, table_name, registry, request, None)
+}
+
+fn system_table_rows_limited(
+    db: &Database,
+    table_name: &str,
+    registry: &SessionRegistry,
+    request: &crate::engine::information_schema::SystemScanRequest,
+    limit: Option<usize>,
+) -> Result<GovernedSystemRows, QueryError> {
     use crate::engine::executor::mem_budget::{ControlledMemoryCategory, ControlledMemoryCharge};
     let estimate = estimate_system_rows_capacity_bytes(db, table_name, registry, request);
     let mut charge =
         ControlledMemoryCharge::try_new(ControlledMemoryCategory::SystemMetadata, estimate)?;
     let rows = crate::engine::information_schema::rows_for_table_name_with_request(
-        db, table_name, registry, request,
+        db,
+        table_name,
+        registry,
+        request,
+        &mut charge,
+        limit,
     )?;
+    let estimate = charge.bytes();
     let actual = system_rows_capacity_bytes(&rows);
     if actual > estimate {
         charge.try_grow(actual - estimate)?;

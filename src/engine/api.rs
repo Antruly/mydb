@@ -544,11 +544,39 @@ fn diagnostic_input_message(message: String) -> String {
     message
 }
 
+thread_local! {
+    static PROBE_WARNING: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Speculative predicate conversion must neither publish nor consume a SQL
+/// diagnostic. Reject the proof instead, before deduplication or worker routing.
+pub(crate) fn try_silent_conversion<T>(probe: impl FnOnce() -> Option<T>) -> Option<T> {
+    crate::util::scoped_cell::with_value(&PROBE_WARNING, Some(false), || {
+        let result = probe();
+        if PROBE_WARNING.get() == Some(true) {
+            None
+        } else {
+            result
+        }
+    })
+}
+
+fn capture_probe_warning() -> bool {
+    if PROBE_WARNING.get().is_some() {
+        PROBE_WARNING.set(Some(true));
+        return true;
+    }
+    false
+}
+
 pub(crate) fn push_statement_warning(
     level: crate::error::ConditionLevel,
     spec: crate::error::ErrorSpec,
     message: impl Into<String>,
 ) {
+    if capture_probe_warning() {
+        return;
+    }
     if level == crate::error::ConditionLevel::Warning
         && crate::engine::expr::capture_functional_index_condition(spec.code().get())
     {
@@ -591,6 +619,9 @@ pub(crate) fn push_static_statement_warning(
     spec: crate::error::ErrorSpec,
     message: &'static str,
 ) {
+    if capture_probe_warning() {
+        return;
+    }
     if level == crate::error::ConditionLevel::Warning
         && crate::engine::expr::capture_functional_index_condition(spec.code().get())
     {
@@ -602,6 +633,9 @@ pub(crate) fn push_static_statement_warning(
 }
 
 pub(crate) fn push_sql_warning(warning: SqlWarning) {
+    if capture_probe_warning() {
+        return;
+    }
     if warning.level() == crate::error::ConditionLevel::Warning
         && crate::engine::expr::capture_functional_index_condition(warning.code())
     {

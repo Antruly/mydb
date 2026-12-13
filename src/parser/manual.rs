@@ -1895,6 +1895,62 @@ pub(super) fn parse_manual_lock_tables_statement(
     Ok(Some(Statement::LockTables(specs)))
 }
 
+fn parse_zone_map_repair(body: &str) -> Option<Statement> {
+    fn number(cursor: &mut GrammarCursor<'_>) -> Option<u64> {
+        let token = cursor.next().ok()??;
+        let text = cursor.text(&token);
+        text.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| text.parse().ok())
+            .flatten()
+    }
+    let mut cursor = GrammarCursor::new(body);
+    let table = cursor.qualified_name().ok()?.to_string();
+    let target = if cursor.keyword(b"PARTITION").ok()? {
+        ZoneRepairTarget::Partition(cursor.identifier().ok()?)
+    } else if cursor.keyword(b"STORAGE").ok()? {
+        ZoneRepairTarget::Storage(number(&mut cursor)?)
+    } else {
+        ZoneRepairTarget::Table
+    };
+    let action = if cursor.keyword(b"PAUSE").ok()? {
+        ZoneRepairAction::Pause
+    } else if cursor.keyword(b"CANCEL").ok()? {
+        ZoneRepairAction::Cancel
+    } else if cursor.keyword(b"STATUS").ok()? {
+        ZoneRepairAction::Status
+    } else {
+        let resume = cursor.keyword(b"RESUME").ok()?;
+        let zones = if !resume && cursor.keyword(b"ZONES").ok()? {
+            let first = number(&mut cursor)?;
+            cursor.expect_keyword(b"TO").ok()?;
+            let last = number(&mut cursor)?;
+            if last < first {
+                return None;
+            }
+            Some((first, last))
+        } else {
+            None
+        };
+        let limit = if cursor.keyword(b"LIMIT").ok()? {
+            Some(number(&mut cursor).filter(|n| *n > 0)?)
+        } else {
+            None
+        };
+        if resume {
+            ZoneRepairAction::Resume { limit }
+        } else {
+            ZoneRepairAction::Start { zones, limit }
+        }
+    };
+    cursor.finish().ok()?;
+    Some(Statement::RepairZoneMap {
+        table,
+        target,
+        action,
+    })
+}
+
 fn parse_admin_object_name_list(sql: &str) -> Option<Vec<String>> {
     let mut cursor = GrammarCursor::new(sql);
     let mut names = Vec::new();
@@ -2272,6 +2328,14 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
             tables,
             no_write_to_binlog,
         });
+    }
+
+    if upper.starts_with("REPAIR ZONE MAP ") {
+        return Some(
+            parse_zone_map_repair(&normalized["REPAIR ZONE MAP ".len()..]).unwrap_or_else(|| {
+                unsupported_admin(sql, "malformed REPAIR ZONE MAP target, range or action")
+            }),
+        );
     }
 
     // P0-C1: CHECK / REPAIR TABLE <name1>, <name2>, ...
