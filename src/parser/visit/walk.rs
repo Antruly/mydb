@@ -147,6 +147,7 @@ macro_rules! define_walk {
                 | Statement::ShowPlugins
                 | Statement::ShowProcesslist { .. }
                 | Statement::ShowGrants
+                | Statement::ShowWbAuth(_)
                 | Statement::ShowGrantsFor { .. }
                 | Statement::ShowCreateUser { .. }
                 | Statement::Kill { .. }

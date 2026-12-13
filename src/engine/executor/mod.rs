@@ -1407,6 +1407,29 @@ pub(crate) fn credential_safe_binlog_sql_from_catalog(
             })
     };
     match statement {
+        Statement::SetDefaultRole(stmt) => {
+            let crate::parser::DefaultRoleTargets::Alter {
+                account: None,
+                if_exists,
+            } = stmt.targets()
+            else {
+                return Ok(sql.to_string());
+            };
+            let target = account.role_sql_name();
+            let condition = if *if_exists { "IF EXISTS " } else { "" };
+            let choice = match &stmt {
+                crate::parser::SetDefaultRole::All { .. } => "ALL".to_owned(),
+                crate::parser::SetDefaultRole::None { .. } => "NONE".to_owned(),
+                crate::parser::SetDefaultRole::Roles { roles, .. } => roles
+                    .iter()
+                    .map(|r| AccountKey::new(&r.user, &r.host).role_sql_name())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            };
+            Ok(format!(
+                "ALTER USER {condition}{target} DEFAULT ROLE {choice}"
+            ))
+        }
         Statement::Grant(grant) => bind_binlog_account_targets(
             sql,
             &grant.targets,

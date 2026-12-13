@@ -122,6 +122,7 @@ results or affected-row counts with MySQL:
 | `mysql_native_password` | ✅ | Classic scramble path |
 | `sha256_password` | ✅ | RSA public key exchange when not using TLS |
 
+- The `default_auth_plugin` startup setting controls the plugin advertised during the handshake and the default for new accounts. The read-only `default_authentication_plugin` variable reports this setting. Existing accounts keep their own plugins.
 - **TLS / mTLS**: advertised by default; `REQUIRE X509 / SUBJECT / ISSUER / CIPHER` supported. cert/key are used when provided, otherwise a temporary self-signed certificate is generated (providing only one of them fails at startup).
 - **Hybrid post-quantum TLS**: TLS 1.3 supports the standardized `X25519MLKEM768` key exchange group when the client TLS provider supports it. Classical X25519/P-256/P-384 and TLS 1.2 remain available. Connector/J uses its JVM's JSSE capabilities; no MySQL protocol extension is required. This does not claim post-quantum certificate signatures. See [TLS configuration](configuration.md#tls).
 - **Authentication transport security**: `caching_sha2_password` and `sha256_password` full authentication require RSA-encrypted passwords on non-TLS connections; plaintext full authentication is accepted only over TLS.
@@ -739,7 +740,8 @@ validate the format (1231 on invalid input) and warn with 1287 because
 wodenbase authenticates with a single factor.
 
 Component installation survives restart and is visible in `mysql.component`.
-Dictionary files are unsupported: setting a nonempty
+`STRONG` currently applies the same composition checks as `MEDIUM`.
+Dictionary files are unsupported. Setting a nonempty
 `validate_password.dictionary_file` returns a clear unsupported-feature error.
 Password rotation preserves a failed-login temporary lock; use
 `ALTER USER ... ACCOUNT UNLOCK` to clear it explicitly.
@@ -1379,7 +1381,8 @@ defined above. For account, TLS, credential, and network configuration, follow
 the [security deployment guide](security-deployment.md) and validate the
 deployment against the application's security requirements.
 
-- Static + dynamic privileges (`SHOW PRIVILEGES` exposes the full set, ~60+ rows).
+- [SHOW PRIVILEGES](statement/account/show-privileges.md) lists static privileges and registered dynamic names. Registration alone does not establish support for an associated product feature.
+- [SHOW WB AUTH](statement/account/show-wb-auth.md) provides role paths, credential-free assignment export and aggregate status as wodenbase extensions.
 - **Roles**: `CREATE ROLE`, `GRANT`/`REVOKE` (requires `ROLE_ADMIN` or `WITH ADMIN OPTION`, otherwise 3523), `SET ROLE ALL EXCEPT`, `SET DEFAULT ROLE`, `mandatory_roles`, `activate_all_roles_on_login`. The role closure is reflected in `SHOW GRANTS`.
 - **Account-management atomicity**: multi-account `CREATE/DROP/RENAME` fully validates before committing; statement-wide SSL/resource/password options apply to all accounts, and `IF [NOT] EXISTS` produces a 3162/3163 Note; target conflicts never overwrite accounts.
 - **Dynamic and system privileges**: `SYSTEM_USER`, `ROLE_ADMIN`, `CONNECTION_ADMIN`, and friends are unified as registered dynamic privileges; the SQL system account is separated from the internal recovery/apply principal, and modifying the system account requires `SYSTEM_USER`.

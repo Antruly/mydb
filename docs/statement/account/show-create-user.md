@@ -2,7 +2,7 @@
 
 ## Description
 
-Returns the CREATE USER text that can rebuild an account's authentication and policy attributes.
+Displays the account's authentication plugin and policy attributes as `CREATE USER` text.
 
 ## Syntax
 
@@ -13,12 +13,14 @@ Returns the CREATE USER text that can rebuild an account's authentication and po
 
 ## Behavior and Limitations
 
-- Sensitive credentials are shown as the plugin-format authentication string; the plaintext password is never returned.
-- Viewing another account requires SELECT on the mysql schema; a nonexistent account returns an error. Viewing your own matched account does not need that additional grant.
+- Viewing another account requires `SELECT` on the `mysql` schema. You can view your own matched account without that privilege.
+- The authentication field contains the plugin-format authentication string when the viewer has `SELECT` on `mysql.user`. Otherwise it displays `<secret>`, a placeholder that cannot be replayed. The statement never returns a plaintext password.
 
 ## Privileges and Result Details
 
-Returns one VARCHAR column named `CREATE USER for <user>@<host>` for the exact account. It includes plugin-format authentication material, never the plaintext password. Access to another account needs SELECT on mysql; protect the result as credential metadata. An absent account is an account-operation error, not an empty success. Role/default-role grants are inspected separately with SHOW GRANTS. Reading this definition does not commit or change the account.
+Returns one VARCHAR column named `CREATE USER for <user>@<host>` for the exact account. Protect the result as credential metadata. An absent account returns an error. Reading this definition does not commit or change the account.
+
+Inspect role grants with [SHOW GRANTS](show-grants.md). Default assignments are stored separately in `mysql.default_roles`. For your own applicable roles, check `IS_DEFAULT` in `information_schema.APPLICABLE_ROLES`.
 
 ## Examples
 

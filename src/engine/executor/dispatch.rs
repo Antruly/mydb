@@ -685,6 +685,7 @@ pub(crate) fn statement_is_pure_read<'q>(
         | crate::parser::QueryRef::Other(Statement::ShowOpenTables { .. })
         | crate::parser::QueryRef::Other(Statement::ShowProcesslist { .. })
         | crate::parser::QueryRef::Other(Statement::ShowGrants)
+        | crate::parser::QueryRef::Other(Statement::ShowWbAuth(_))
         | crate::parser::QueryRef::Other(Statement::ShowGrantsFor { .. })
         | crate::parser::QueryRef::Other(Statement::ShowCreateUser { .. })
         | crate::parser::QueryRef::Other(Statement::BinlogAdmin { .. })
@@ -1069,7 +1070,8 @@ fn enforce_stored_function_table_restrictions(
 fn statement_uses_query_memory(statement: &Statement) -> bool {
     matches!(
         statement,
-        Statement::Graph(_)
+        Statement::ShowWbAuth(_)
+            | Statement::Graph(_)
             | Statement::Select(_)
             | Statement::SetOperation(_)
             | Statement::WithCte(_)
@@ -4639,6 +4641,11 @@ fn auth_statement_privileges(
         {
             Vec::new()
         }
+        Statement::ShowWbAuth(kind) => match kind {
+            crate::parser::WbAuthShow::Status => vec![global(Privilege::Process)],
+            crate::parser::WbAuthShow::Sources => Vec::new(),
+            crate::parser::WbAuthShow::Export(_) => vec![database(Privilege::Select, "mysql")],
+        },
         Statement::ShowGrantsFor { .. } => vec![table(Privilege::Select, "mysql.user")],
         Statement::ShowCreateUser { .. } => vec![database(Privilege::Select, "mysql")],
         Statement::CreateRole { .. } => vec![global(Privilege::CreateRole)],
@@ -4667,18 +4674,9 @@ fn auth_statement_privileges(
         }
         Statement::SetPassword { .. } => vec![global(Privilege::CreateUser)],
         Statement::SetDefaultRole(stmt) => {
-            // MySQL requires CREATE USER to set default roles for
-            // *other* accounts. Setting your own default roles (among roles
-            // already granted to you — enforced in execute_set_default_role)
-            // needs no special privilege.
-            let targets = match stmt {
-                SetDefaultRole::All { to }
-                | SetDefaultRole::None { to }
-                | SetDefaultRole::Roles { to, .. } => to,
-            };
-            if targets
+            if default_role_targets(stmt, session)
                 .iter()
-                .all(|acct| account_ident_matches_session(acct, session))
+                .all(|key| *key == session.authenticated_as)
             {
                 Vec::new()
             } else {
@@ -4922,14 +4920,18 @@ pub(super) fn authorize_prepared_statement_with_epoch(
         _ => {}
     }
     let generation = crate::engine::auth::authorization_generation();
+    // Keep only the column binding for this statement, never the decision.
+    let recipe = StatementRecipe::new();
     let bound = if matches!(statement,Statement::Update(u) if !u.joins.is_empty())
         || matches!(statement,Statement::Delete(d) if !d.joins.is_empty())
     {
-        super::auth_recipe::BoundAccessRecipe::build(db, session, statement)
+        recipe
+            .get_or_init(|| super::auth_recipe::BoundAccessRecipe::build(db, session, statement))
+            .as_ref()
     } else {
         None
     };
-    let bound_required = bound.as_ref().map(|r| {
+    let bound_required = bound.map(|r| {
         let mut requirements = r.requirements();
         // Column binding refines ordinary table access, but cannot replace
         // independent dynamic privileges or protected system-object checks.
@@ -5009,9 +5011,9 @@ pub(super) fn authorize_prepared_statement_with_epoch(
             {
                 continue;
             }
-            if view_security_override_allows(db, auth, session, statement, &required)
+            if view_security_override_allows(db, auth, session, statement, &required, &recipe)
                 || auth.account_has_privilege(&ctx, &required, false)
-                || column_privilege_fallback(db, auth, &ctx, session, statement, &required)
+                || column_privilege_fallback(db, auth, &ctx, session, statement, &required, &recipe)
             {
                 continue;
             }
@@ -5039,9 +5041,12 @@ pub(super) fn authorize_prepared_statement_with_epoch(
             {
                 continue;
             }
-            if let Some(column) =
-                super::auth_recipe::BoundAccessRecipe::build(db, session, statement)
-                    .and_then(|recipe| recipe.denied_column(auth, &ctx, required))
+            if let Some(column) = recipe
+                .get_or_init(|| {
+                    super::auth_recipe::BoundAccessRecipe::build(db, session, statement)
+                })
+                .as_ref()
+                .and_then(|recipe| recipe.denied_column(auth, &ctx, required))
             {
                 return Err(error(
                     crate::error::catalog::ER_COLUMNACCESS_DENIED_ERROR,
@@ -5202,12 +5207,15 @@ fn explain_dml_view_privileges(
     }]
 }
 
+type StatementRecipe = std::cell::OnceCell<Option<super::auth_recipe::BoundAccessRecipe>>;
+
 fn view_security_override_allows(
     db: &Database,
     auth: &crate::engine::auth::AuthCatalog,
     session: &SessionContext,
     statement: &Statement,
     required: &crate::engine::auth::RequiredPrivilege,
+    recipe: &StatementRecipe,
 ) -> bool {
     if required.privilege != Privilege::Select {
         return false;
@@ -5222,7 +5230,15 @@ fn view_security_override_allows(
         return false;
     };
     auth.account_has_privilege(&override_.context, required, false)
-        || column_privilege_fallback(db, auth, &override_.context, session, statement, required)
+        || column_privilege_fallback(
+            db,
+            auth,
+            &override_.context,
+            session,
+            statement,
+            required,
+            recipe,
+        )
 }
 
 fn required_privilege_targets_session_temp(
@@ -5246,6 +5262,7 @@ fn column_privilege_fallback(
     session: &SessionContext,
     statement: &Statement,
     required: &crate::engine::auth::RequiredPrivilege,
+    recipe: &StatementRecipe,
 ) -> bool {
     if let PrivilegeScope::Table { database, table } = &required.scope {
         if matches!(
@@ -5294,11 +5311,21 @@ fn column_privilege_fallback(
             | Statement::SelectIntoVars { .. }
             | Statement::SelectIntoFile { .. }
     ) {
-        return super::auth_recipe::BoundAccessRecipe::build(db, session, statement)
+        return recipe
+            .get_or_init(|| super::auth_recipe::BoundAccessRecipe::build(db, session, statement))
+            .as_ref()
             .is_some_and(|recipe| recipe.allows(auth, ctx, required));
     }
     if let Statement::Explain { target, .. } = statement {
-        return column_privilege_fallback(db, auth, ctx, session, target, required);
+        return column_privilege_fallback(
+            db,
+            auth,
+            ctx,
+            session,
+            target,
+            required,
+            &StatementRecipe::new(),
+        );
     }
     let PrivilegeScope::Table { database, table } = &required.scope else {
         return false;
@@ -5659,7 +5686,7 @@ fn execute_create_user(
             .default_roles
             .iter()
             .map(account_key)
-            .collect::<Vec<_>>();
+            .collect::<BTreeSet<_>>();
         for role in &default_roles {
             if !auth.accounts.get(&account_id(role)).is_some() {
                 return Err(error(
@@ -7538,8 +7565,7 @@ fn execute_revoke(
                         if matches!(scope, PrivilegeScope::Global) || revoke_all {
                             continue;
                         }
-                        let has_grant = auth.grants.iter().any(|g| {
-                            if &g.grantee != grantee { return false; }
+                        let has_grant = auth.grants_for(grantee).any(|g| {
                             if matches!(privilege, Privilege::GrantOption) || (stmt.grant_option_only && !matches!(privilege, Privilege::Dynamic(_))) {
                                 !matches!(g.privilege, Privilege::Dynamic(_))
                                     && (g.grant_option || matches!(g.privilege, Privilege::GrantOption))
@@ -7549,7 +7575,7 @@ fn execute_revoke(
                             }
                         });
                         let may_restrict = partial && !stmt.grant_option_only && matches!(scope, PrivilegeScope::Database { .. })
-                            && auth.grants.iter().any(|g| &g.grantee == grantee && &g.privilege == privilege && matches!(g.scope, PrivilegeScope::Global));
+                            && auth.grants_for(grantee).any(|g| &g.privilege == privilege && matches!(g.scope, PrivilegeScope::Global));
                         if !has_grant && !may_restrict {
                             return Err(error(crate::error::catalog::ER_NONEXISTING_GRANT, format!("There is no such grant defined for user {}", grantee.display())));
                         }
@@ -7561,12 +7587,11 @@ fn execute_revoke(
                             let PrivilegeScope::Database { database } = scope else {
                                 continue;
                             };
-                            let has_global = auth.grants.iter().any(|g| {
-                                &g.grantee == grantee
-                                    && &g.privilege == privilege
+                            let has_global = auth.grants_for(grantee).any(|g| {
+                                &g.privilege == privilege
                                     && matches!(g.scope, PrivilegeScope::Global)
                             });
-                            let has_schema = auth.grants.iter().any(|g| &g.grantee == grantee && &g.privilege == privilege && crate::engine::auth::scope_equal(&g.scope, scope));
+                            let has_schema = auth.grants_for(grantee).any(|g| &g.privilege == privilege && crate::engine::auth::scope_equal(&g.scope, scope));
                             if has_global && !has_schema && !stmt.grant_option_only {
                                 let already_restricted = auth.restrictions.iter().any(|r| {
                                     &r.grantee == grantee
@@ -7859,82 +7884,90 @@ fn execute_set_role(
     Ok(QueryResponse::Ok)
 }
 
+fn default_role_targets(stmt: &SetDefaultRole, session: &SessionContext) -> BTreeSet<AccountKey> {
+    use crate::parser::DefaultRoleTargets;
+    match stmt.targets() {
+        DefaultRoleTargets::Set(to) => to.iter().map(account_key).collect(),
+        DefaultRoleTargets::Alter { account, .. } => BTreeSet::from([account
+            .as_ref()
+            .map(account_key)
+            .unwrap_or_else(|| session.authenticated_as.clone())]),
+    }
+}
+
 fn execute_set_default_role(
     db: &Arc<Database>,
     session: &SessionContext,
     stmt: SetDefaultRole,
 ) -> Result<QueryResponse, QueryError> {
+    let targets = default_role_targets(&stmt, session);
     db.mutate_auth_catalog(|auth| {
-        let targets = match &stmt {
-            SetDefaultRole::All { to }
-            | SetDefaultRole::None { to }
-            | SetDefaultRole::Roles { to, .. } => to,
-        };
-        let keys: Vec<_> = targets.iter().map(account_key).collect();
-        ensure_system_account_access(auth, session, keys.iter())?;
-        if !matches!(&stmt, SetDefaultRole::None { .. }) {
-            for key in &keys {
-                if !auth.accounts.contains_key(&account_id(key)) {
-                    return Err(error(
-                        crate::error::catalog::ER_UNKNOWN_AUTHID,
-                        format!("Unknown authorization ID {}", key.display()),
-                    ));
+        ensure_system_account_access(auth, session, targets.iter())?;
+        for target in &targets {
+            if auth.accounts.contains_key(&account_id(target)) {
+                continue;
+            }
+            if let crate::parser::DefaultRoleTargets::Alter { if_exists, .. } = stmt.targets() {
+                if *if_exists {
+                    crate::engine::api::push_statement_warning(
+                        crate::error::ConditionLevel::Note,
+                        crate::error::catalog::ER_USER_DOES_NOT_EXIST,
+                        format!("Authorization ID {} does not exist.", target.display()),
+                    );
+                    return Ok(());
                 }
+                return Err(error(
+                    crate::error::catalog::ER_CANNOT_USER,
+                    format!("Operation ALTER USER failed for {}", target.display()),
+                ));
+            }
+            // Standalone SET DEFAULT ROLE NONE is idempotent for absent accounts.
+            if !matches!(stmt, SetDefaultRole::None { .. }) {
+                return Err(error(
+                    crate::error::catalog::ER_UNKNOWN_AUTHID,
+                    format!("Unknown authorization ID {}", target.display()),
+                ));
             }
         }
-        match stmt {
-            SetDefaultRole::All { to } => {
-                for target in to {
-                    let to_account = account_key(&target);
-                    auth.default_roles.retain(|e| e.to_account != to_account);
-                    // Snapshot first to release the immutable borrow before
-                    // we push into auth.default_roles.
-                    let new_edges: Vec<_> = auth
-                        .role_edges
-                        .iter()
-                        .filter(|e| e.to_account == to_account)
-                        .cloned()
-                        .collect();
-                    for edge in new_edges {
-                        auth.default_roles.push(edge);
+
+        let selected = match &stmt {
+            SetDefaultRole::Roles { roles, .. } => {
+                let roles = roles.iter().map(account_key).collect::<BTreeSet<_>>();
+                for target in &targets {
+                    let granted = auth.applicable_roles(target);
+                    if let Some(missing) = roles.difference(&granted).next() {
+                        return Err(error(
+                            crate::error::catalog::ER_ROLE_NOT_GRANTED,
+                            format!(
+                                "Role {} has not been granted to {}",
+                                missing.display(),
+                                target.display()
+                            ),
+                        ));
                     }
                 }
+                Some(roles)
             }
-            SetDefaultRole::None { to } => {
-                let targets: std::collections::BTreeSet<_> = to.iter().map(account_key).collect();
-                auth.default_roles
-                    .retain(|e| !targets.contains(&e.to_account));
-            }
-            SetDefaultRole::Roles { roles, to } => {
-                let roles: Vec<_> = roles.iter().map(account_key).collect();
-                for target in to {
-                    let to_account = account_key(&target);
-                    // L19: validate that every role being set as default
-                    // is actually granted to the target account. Without
-                    // this check, an admin could set an unrelated role as
-                    // default and the user would silently activate it
-                    // (with the role's privileges) on every login.
-                    let granted = auth.applicable_roles(&to_account);
-                    for role in &roles {
-                        if !granted.contains(role) {
-                            return Err(error(
-                                crate::error::catalog::ER_ROLE_NOT_GRANTED,
-                                format!(
-                                    "Role {} has not been granted to {}",
-                                    role.display(),
-                                    to_account.display()
-                                ),
-                            ));
-                        }
+            _ => None,
+        };
+        auth.default_roles
+            .retain(|edge| !targets.contains(&edge.to_account));
+        if !matches!(stmt, SetDefaultRole::None { .. }) {
+            for target in targets {
+                let direct;
+                let roles = match &selected {
+                    Some(roles) => roles,
+                    None => {
+                        direct = auth.roles_granted_directly(&target);
+                        &direct
                     }
-                    auth.default_roles.retain(|e| e.to_account != to_account);
-                    for role in &roles {
-                        auth.default_roles.push(RoleEdge {
-                            from_role: role.clone(),
-                            to_account: to_account.clone(),
-                            admin_option: false,
-                        });
-                    }
+                };
+                for role in roles {
+                    auth.default_roles.push(RoleEdge {
+                        from_role: role.clone(),
+                        to_account: target.clone(),
+                        admin_option: false,
+                    });
                 }
             }
         }
@@ -11294,6 +11327,7 @@ fn execute_qualified_command(
         Statement::ShowProcesslist { full } => {
             Ok(show_processlist_result(db, session, registry, full))
         }
+        Statement::ShowWbAuth(kind) => crate::engine::show::auth_admin::execute(db, session, &kind),
         Statement::ShowGrants => show_grants_result(db, session, None, &[]),
         Statement::ShowGrantsFor {
             account,

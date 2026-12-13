@@ -5248,6 +5248,7 @@ fn applicable_roles_rows(db: &Database, administrable_only: bool) -> Vec<Vec<Val
         return Vec::new();
     };
     let mandatory = auth.mandatory_role_keys();
+    let defaults = auth.active_default_roles(&ctx.authenticated_as);
     auth.applicable_roles(&ctx.authenticated_as)
         .into_iter()
         .filter_map(|role| {
@@ -5255,10 +5256,7 @@ fn applicable_roles_rows(db: &Database, administrable_only: bool) -> Vec<Vec<Val
             if administrable_only && !admin {
                 return None;
             }
-            let is_default = auth
-                .default_roles
-                .iter()
-                .any(|edge| edge.to_account == ctx.authenticated_as && edge.from_role == role);
+            let is_default = defaults.contains(&role);
             vec![
                 s(&ctx.authenticated_as.user),
                 s(&ctx.authenticated_as.host),
@@ -5281,17 +5279,14 @@ fn enabled_roles_rows(db: &Database) -> Vec<Vec<Value>> {
         return Vec::new();
     };
     let mandatory = auth.mandatory_role_keys();
+    let defaults = auth.active_default_roles(&ctx.authenticated_as);
     auth.role_closure(&ctx.active_roles)
         .into_iter()
         .map(|role| {
             vec![
                 s(&role.user),
                 s(&role.host),
-                yes_no(
-                    auth.default_roles.iter().any(|edge| {
-                        edge.to_account == ctx.authenticated_as && edge.from_role == role
-                    }),
-                ),
+                yes_no(defaults.contains(&role)),
                 yes_no(mandatory.contains(&role)),
             ]
         })

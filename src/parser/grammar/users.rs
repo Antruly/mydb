@@ -28,6 +28,7 @@ fn ssl_requirement(cursor: &mut Cursor<'_>) -> Result<UserSslRequirement, ParseE
         return Ok(UserSslRequirement::X509);
     }
     let (mut cipher, mut issuer, mut subject) = (None, None, None);
+    let mut after_and = false;
     loop {
         if cursor.keyword(b"CIPHER")? {
             cipher = Some(cursor.account_text()?);
@@ -35,10 +36,12 @@ fn ssl_requirement(cursor: &mut Cursor<'_>) -> Result<UserSslRequirement, ParseE
             issuer = Some(cursor.account_text()?);
         } else if cursor.keyword(b"SUBJECT")? {
             subject = Some(cursor.account_text()?);
+        } else if after_and {
+            return Err(cursor.expected("CIPHER, ISSUER or SUBJECT after AND"));
         } else {
             break;
         }
-        let _ = cursor.keyword(b"AND")?;
+        after_and = cursor.keyword(b"AND")?;
     }
     if cipher.is_none() && issuer.is_none() && subject.is_none() {
         return Err(cursor.expected("NONE, SSL, X509, CIPHER, ISSUER or SUBJECT"));
@@ -54,6 +57,7 @@ fn resource_options(
     cursor: &mut Cursor<'_>,
     out: &mut ResourceOptionsPatch,
 ) -> Result<(), ParseError> {
+    let mut consumed = false;
     loop {
         if cursor.keyword(b"MAX_QUERIES_PER_HOUR")? {
             out.max_queries_per_hour = Some(number(cursor)?);
@@ -63,9 +67,12 @@ fn resource_options(
             out.max_connections_per_hour = Some(number(cursor)?);
         } else if cursor.keyword(b"MAX_USER_CONNECTIONS")? {
             out.max_user_connections = Some(number(cursor)?);
-        } else {
+        } else if consumed {
             return Ok(());
+        } else {
+            return Err(cursor.expected("account resource limit after WITH"));
         }
+        consumed = true;
     }
 }
 
@@ -325,7 +332,10 @@ pub(in crate::parser) fn parse_user_statement(sql: &str) -> Result<Option<Statem
         };
         if !create && users.is_empty() && cursor.keyword(b"DEFAULT")? {
             cursor.expect_keyword(b"ROLE")?;
-            let to = vec![account];
+            let to = DefaultRoleTargets::Alter {
+                account: (!current_user).then_some(account),
+                if_exists: optional,
+            };
             let roles = if cursor.keyword(b"ALL")? {
                 crate::parser::SetDefaultRole::All { to }
             } else if cursor.keyword(b"NONE")? {

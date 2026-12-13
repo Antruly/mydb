@@ -2,25 +2,26 @@
 
 ## Description
 
-Shows the replayable grant statements for the current account or a specified account.
+Displays grants for the current authorization account or a specified account.
 
 ## Syntax
 
 ```ebnf
 <show-grants> ::= 'SHOW GRANTS'
-                  [ 'FOR' ( <account> | 'CURRENT_USER' [ '()' ] ) ]
-                  [ 'USING' <role-list> ]
+                  [ 'FOR' ( <account> | 'CURRENT_USER' [ '()' ] )
+                    [ 'USING' <role-list> ] ]
 ```
 
 ## Behavior and Limitations
 
-- Without FOR, the current account is shown; viewing another account requires SELECT on mysql.user.
-- USING computes the effective privileges for the given granted roles.
-- The output is canonical SQL text such as GRANT/SET DEFAULT ROLE and does not modify privileges.
+- `SHOW GRANTS` includes privileges inherited through the current account's active, applicable roles and lists mandatory roles.
+- `SHOW GRANTS FOR CURRENT_USER()` shows direct assignments. Add `USING` after `FOR` to expand the selected roles and their inherited grants without changing the active roles.
+- To inspect default assignments, check `IS_DEFAULT` in `information_schema.APPLICABLE_ROLES` for the current account or read `mysql.default_roles` with appropriate privileges. The output omits `SET DEFAULT ROLE`.
+- Use [SHOW WB AUTH EXPORT](show-wb-auth.md#export-and-restore-assignments) for a replayable assignment graph. [SHOW WB AUTH SOURCES](show-wb-auth.md#inspect-the-current-role-graph) describes one inheritance path per source.
 
 ## Privileges and Result Details
 
-Returns one string column named for the displayed account, containing canonical GRANT/SET DEFAULT ROLE/restriction statements. No FOR means the current authorization account. USING requires roles applicable to that account (otherwise 3530) and expands effective grants; it is not a role-activation operation. Looking at another account needs SELECT on mysql.user. Empty privileges can still produce a USAGE statement; result text is not a numeric privilege bitset.
+Returns one string column named for the displayed account. Rows can include `GRANT USAGE`, object and role grants, and database restrictions. Viewing another account requires `SELECT` on `mysql.user`. A role in `USING` must be applicable to the account or the statement returns error 3530.
 
 ## Examples
 
