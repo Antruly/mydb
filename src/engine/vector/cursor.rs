@@ -274,11 +274,15 @@ pub(crate) struct VectorSearchCursor {
     #[cfg(test)]
     pub(crate) raw_navigation: bool,
     pub(crate) hnsw: HnswCursorState,
-    pub(crate) probes: Vec<usize>,
+    pub(crate) probes: Vec<Scored<usize>>,
+    pub(crate) ordered_probes: usize,
+    // Reuse the candidate heap's allocation while scanning a new list.
+    ivf_rows: Vec<Reverse<Scored<RowId>>>,
     pub(crate) probe_position: usize,
     pub(crate) probe_offset: usize,
     pub(crate) resume_work: bool,
     pub(crate) max_navigation: usize,
+    pub(crate) admitted_ef: usize,
     pub(crate) navigation_incomplete: bool,
     pub(crate) scan_position: usize,
     pub(crate) scan_ids: Vec<u64>,
@@ -328,10 +332,13 @@ impl VectorSearchCursor {
             raw_navigation: false,
             hnsw,
             probes: Vec::new(),
+            ordered_probes: 0,
+            ivf_rows: Vec::new(),
             probe_position: 0,
             probe_offset: 0,
             resume_work: false,
             max_navigation: usize::MAX,
+            admitted_ef: 0,
             navigation_incomplete: false,
             scan_position: 0,
             scan_ids: Vec::new(),
@@ -348,12 +355,24 @@ impl VectorSearchCursor {
             },
         })
     }
-    /// None requests heap completion, including a change to the pinned graph.
+    #[cfg(test)]
     pub(crate) fn next_batch(
         &mut self,
         effort: usize,
         limit: usize,
         bounded_refinement: bool,
+    ) -> Result<Option<Vec<(RowId, f64)>>, QueryError> {
+        self.next_batch_guarded(effort, limit, bounded_refinement, |_| Ok(Some(())))
+    }
+
+    /// Revalidate and pin the backing pages for each bounded navigation slice.
+    /// None requests heap completion after a generation change.
+    pub(crate) fn next_batch_guarded<G>(
+        &mut self,
+        effort: usize,
+        limit: usize,
+        bounded_refinement: bool,
+        mut acquire: impl FnMut(&Arc<VectorGraph>) -> Result<Option<G>, QueryError>,
     ) -> Result<Option<Vec<(RowId, f64)>>, QueryError> {
         let graph = Arc::clone(&self.graph);
         graph.ensure_valid()?;
@@ -362,12 +381,17 @@ impl VectorSearchCursor {
         let valid = loop {
             crate::engine::cancel::check_cancelled()?;
             self.resume_work = false;
+            self.admitted_ef = self.admitted_ef.max(navigation_effort);
+            let Some(lease) = acquire(&graph)? else {
+                return Ok(None);
+            };
             let valid = match graph.as_ref() {
                 VectorGraph::NativeHnsw(g) => g.advance_cursor(self, navigation_effort)?,
                 VectorGraph::NativeIvf(g) => g.advance_cursor(self, effort)?,
                 VectorGraph::Memory(g) => g.advance_cursor(self, navigation_effort)?,
                 VectorGraph::Paged(g) => g.advance_cursor(self, navigation_effort)?,
             };
+            drop(lease);
             if !valid {
                 break valid;
             }
@@ -403,11 +427,51 @@ impl VectorSearchCursor {
             // A capped single-pass caller may still consume its candidates.
             self.hnsw.flush_deferred_rows()?;
         }
-        Ok(valid.then(|| self.hnsw.take(limit)))
+        if !valid {
+            return Ok(None);
+        }
+        if !self.ivf_rows.is_empty() {
+            // Heapify once, in linear time, then emit only the requested
+            // prefix. Most callers stop long before they consume every row.
+            self.hnsw.pending = BinaryHeap::from(std::mem::take(&mut self.ivf_rows));
+        }
+        Ok(Some(self.hnsw.take(limit)))
+    }
+
+    /// A search may widen later, but it cannot consume more rows than the
+    /// statement's entire candidate budget. Keep the best such prefix and
+    /// discard only a provably unconsumable tail. Charge actual capacity.
+    pub(super) fn offer_ivf(&mut self, row: RowId, dist: f64) -> Result<(), QueryError> {
+        let cap = self.max_navigation.max(1);
+        let ceiling = cap.saturating_mul(2);
+        if self.ivf_rows.is_empty() && self.hnsw.pending.capacity() != 0 {
+            self.ivf_rows = std::mem::take(&mut self.hnsw.pending).into_vec();
+        }
+        let len = self.ivf_rows.len();
+        if len == ceiling {
+            self.ivf_rows
+                .select_nth_unstable_by(cap, |a, b| a.0.cmp(&b.0));
+            self.ivf_rows.truncate(cap);
+        } else if len == self.ivf_rows.capacity() {
+            let grow = len.max(8).min(ceiling - len);
+            self.hnsw
+                .charge
+                .try_grow_recoverable(grow.saturating_mul(std::mem::size_of::<Scored<RowId>>()))?;
+            self.ivf_rows.try_reserve_exact(grow).map_err(|_| {
+                crate::error::catalog::ER_OUTOFMEMORY
+                    .error("IVF cursor candidate allocation failed")
+            })?;
+        }
+        self.ivf_rows.push(Reverse(Scored { id: row, dist }));
+        Ok(())
+    }
+
+    pub(crate) fn pending_len(&self) -> usize {
+        self.hnsw.pending_len() + self.ivf_rows.len()
     }
     pub(crate) fn exhausted(&self) -> bool {
         self.hnsw.frontier_distance().is_none()
-            && self.hnsw.pending_len() == 0
+            && self.pending_len() == 0
             && (self.probes.is_empty() || self.probe_position >= self.probes.len())
     }
 }
@@ -660,4 +724,47 @@ mod tests {
             assert!(cursor.next_batch(effort, 3, false).unwrap().is_none());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ivf_rechecks_the_reader_lease_between_slices_and_bounds_postings() {
+    use super::{codec, native_ivf::NativeIvf, IvfParams, Metric};
+    use crate::vector::VectorDataType;
+    let graph = NativeIvf::new(
+        VectorDataType::Float32,
+        2,
+        Metric::L2,
+        IvfParams::default(),
+        None,
+    )
+    .unwrap();
+    for id in 0..2500 {
+        graph
+            .insert(RowId::new(id, 0), codec::from_f32(&[id as f32, 0.]))
+            .unwrap();
+    }
+    let graph = Arc::new(VectorGraph::NativeIvf(graph));
+    let q = codec::from_f32(&[2499., 0.]);
+    let mut cursor = VectorSearchCursor::new(graph.clone(), &q, 1, None).unwrap();
+    cursor.max_navigation = 3;
+    let mut slices = 0;
+    let out = cursor
+        .next_batch_guarded(1, 3, false, |_| {
+            slices += 1;
+            Ok((slices < 2).then_some(()))
+        })
+        .unwrap();
+    assert!(out.is_none());
+    assert_eq!(cursor.work.visited, 1024);
+    assert!(cursor.pending_len() <= 6);
+    let mut cursor = VectorSearchCursor::new(graph, &q, 1, None).unwrap();
+    cursor.max_navigation = 3;
+    let out = cursor.next_batch(1, 3, false).unwrap().unwrap();
+    assert_eq!(
+        out.iter().map(|r| r.0.page_id).collect::<Vec<_>>(),
+        vec![2499, 2498, 2497]
+    );
+    assert_eq!(cursor.work.visited, 2500);
+    assert!(cursor.pending_len() <= 3);
 }

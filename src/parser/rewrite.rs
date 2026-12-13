@@ -1095,6 +1095,25 @@ fn parse_manual_alter_actions(sql: &str) -> Result<Option<Statement>, ParseError
                 .actions
                 .push(AlterAction::ConvertToCharset { charset, collation });
         } else if is_check && word_is(&words[1], "INDEX") {
+            if words.get(3).is_some_and(|w| word_is(w, "REBUILD")) {
+                let partition = match words.as_slice() {
+                    [_, _, _, _] => None,
+                    [_, _, _, _, part, name] if word_is(part, "PARTITION") => {
+                        Some(parse_single_identifier(&clause[name.0.span.clone()])?)
+                    }
+                    _ => {
+                        return Err(parse_error_full_span(
+                            sql,
+                            "ALTER INDEX name REBUILD expects an optional PARTITION name",
+                        ))
+                    }
+                };
+                result.actions.push(AlterAction::RebuildVectorIndex {
+                    name: parse_single_identifier(&clause[words[2].0.span.clone()])?,
+                    partition,
+                });
+                continue;
+            }
             if words.len() != 4
                 || !(word_is(&words[3], "VISIBLE") || word_is(&words[3], "INVISIBLE"))
             {

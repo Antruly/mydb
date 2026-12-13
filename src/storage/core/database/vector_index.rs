@@ -199,7 +199,7 @@ enum HnswColdBuildMode {
 /// crash-safe through the physical WAL, exactly like the heap/B-tree. Set
 /// `WB_VECTOR_STORAGE=memory` to opt back into the in-memory slab graph +
 /// `.hnsw` snapshot — faster when the whole index fits in RAM, but bounded by
-/// memory and rebuilt (not WAL-recovered) on restart.
+/// memory and restored from its required snapshot and committed WAL.
 ///
 /// Read on every build (cheap env read); a graph already cached in
 /// `vector_indexes` keeps whatever backend it was built with until it is
@@ -211,11 +211,8 @@ fn vector_storage_paged() -> bool {
     )
 }
 
-/// Resolve IVF build/query parameters: index COMMENT tokens
-/// (`NLIST=`/`NPROBE=`/`KMEANS_ITERS=`/`TRAIN_SAMPLE=`) take priority, then
-/// env-var build defaults (`WB_IVF_*`), then the built-in defaults. `nlist=0`
-/// means "auto (√N)". Query-time nprobe is resolved separately from the
-/// live session, hint and per-index metadata.
+/// WITH options and environment defaults are frozen in the index metadata.
+/// Zero selects automatic list sizing. Search effort is resolved separately.
 fn ivf_params_from_meta(meta: &crate::storage::schema::VectorIndexMeta) -> IvfParams {
     let def = IvfParams::default();
     IvfParams {
@@ -1376,16 +1373,22 @@ impl Database {
         }
         // Assign lists in parallel over bounded batches; appends stay in scan
         // order, so lists and vids match a row-at-a-time build.
-        let batch_bytes = vector::native_ivf::BULK_INSERT_BATCH
-            .saturating_mul(datatype.payload_len(dimension).saturating_add(96));
+        let row_bytes = datatype.payload_len(dimension).saturating_add(96);
+        let batch_rows = vector::native_ivf::BULK_INSERT_BATCH.min(count).min(
+            (crate::engine::executor::mem_budget::memory_target_bytes() / 32 / row_bytes).max(1),
+        );
+        let batch_bytes = batch_rows.saturating_mul(row_bytes);
         let clustered_codes = graph.can_cluster_build_codes();
         let built = (|| {
+            if batch_rows == 0 {
+                return Ok(());
+            }
             let _batch_charge =
                 crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
                     crate::engine::executor::mem_budget::ControlledMemoryCategory::StorageScratch,
                     batch_bytes,
                 )?;
-            let mut batch = Vec::with_capacity(vector::native_ivf::BULK_INSERT_BATCH);
+            let mut batch = Vec::with_capacity(batch_rows);
             let mut inserting = std::time::Duration::ZERO;
             let mut insert = |batch: Vec<_>| {
                 let start = std::time::Instant::now();
@@ -1403,10 +1406,10 @@ impl Database {
                 &mut |row, values| {
                     if let Some(Value::Vector(value)) = values.first() {
                         batch.push((row, value.clone()));
-                        if batch.len() == vector::native_ivf::BULK_INSERT_BATCH {
+                        if batch.len() == batch_rows {
                             insert(std::mem::replace(
                                 &mut batch,
-                                Vec::with_capacity(vector::native_ivf::BULK_INSERT_BATCH),
+                                Vec::with_capacity(batch_rows),
                             ))?;
                             crate::engine::cancel::check_cancelled()?;
                         }
@@ -2781,24 +2784,51 @@ impl Database {
         };
         crate::engine::cancel::check_cancelled()?;
         if let [index] = table.indexes.as_slice() {
-            if index.is_vector() && index.predicate.is_some() {
-                let full_columns = (0..table.columns.len()).collect::<Vec<_>>();
+            if let Some(predicate) = index.predicate.as_ref().filter(|_| index.is_vector()) {
+                let mut needed = columns.to_vec();
+                let referenced = if predicate.program.is_some() {
+                    predicate
+                        .referenced_columns
+                        .iter()
+                        .map(|name| table.column_index(name))
+                        .collect::<Result<Vec<_>, _>>()?
+                } else {
+                    (0..table.columns.len()).collect()
+                };
+                let mut inputs = Vec::with_capacity(referenced.len());
+                for col in referenced {
+                    let pos = needed
+                        .iter()
+                        .position(|value| *value == col)
+                        .unwrap_or_else(|| {
+                            needed.push(col);
+                            needed.len() - 1
+                        });
+                    inputs.push((col, pos));
+                }
+                let mut scratch = vec![Value::Null; table.columns.len()];
                 let mut stopped = false;
+                let mut observed = 0usize;
                 return self.scan_rows_columns_storage_streaming_range_with_ids_impl(
                     table,
                     storage_id,
                     txn,
-                    &full_columns,
+                    &needed,
                     lo,
                     hi,
                     false,
                     |row_id, values| {
-                        if !stopped && table.index_contains_row(index, values)? {
-                            let projected = columns
-                                .iter()
-                                .map(|i| values[*i].clone())
-                                .collect::<Vec<_>>();
-                            stopped = visit(row_id, &projected)?;
+                        if observed % 1024 == 0 {
+                            crate::engine::cancel::check_cancelled()?;
+                        }
+                        observed += 1;
+                        if !stopped {
+                            for &(col, pos) in &inputs {
+                                scratch[col].clone_from(&values[pos]);
+                            }
+                            if table.index_contains_row(index, &scratch)? {
+                                stopped = visit(row_id, &values[..columns.len()])?;
+                            }
                         }
                         Ok(())
                     },
@@ -3558,6 +3588,15 @@ impl Database {
                 crate::engine::cancel::check_cancelled()?;
             }
         }
+        if build {
+            // Prepare before either publishing the manifest or acquiring the
+            // global map write lock. Tail writes revoke derived navigation.
+            #[cfg(test)]
+            self.vector_persist_failpoint(7)?;
+            if matches!(graph, VectorGraph::NativeHnsw(_)) {
+                graph.prepare_query_navigation()?;
+            }
+        }
         let mut map = self.vector_indexes.write();
         if self
             .vector_build_epoch
@@ -3576,13 +3615,14 @@ impl Database {
             }
         }
         if let Some(registration) = &registration {
-            let (_, batch) = registration.ops_since(applied)?;
+            let (next, batch) = registration.ops_since(applied)?;
             if batch.len() > 4096 {
                 return Err(error(
                     crate::error::catalog::ER_GET_ERRNO,
                     "vector build publication tail exceeded its work budget",
                 ));
             }
+            applied = next;
             for (row_id, vector) in batch {
                 build_guard.invalidate_persistent = true;
                 graph.replace_row(row_id, vector)?;
@@ -3640,7 +3680,6 @@ impl Database {
                 map.get(&key),
                 prepared_snapshot,
             )?;
-            graph.prepare_query_navigation()?;
             if applied != 0 {
                 self.vector_table_snapshot_floor(table.id).fetch_max(
                     self.next_scn_atomic
@@ -3919,23 +3958,22 @@ impl Database {
         limit: usize,
         bounded_refinement: bool,
     ) -> Result<Option<Vec<(RowId, f64)>>, QueryError> {
-        let _lease = self.acquire_vector_read(table.id)?;
-        let current = self.vector_graph_get_or_build_for_partition(table, index, cursor.sid)?;
-        if !Arc::ptr_eq(&current, &cursor.graph) {
-            return Ok(None);
-        }
-        drop(_lease);
-        cursor.next_batch(effort, limit, bounded_refinement)
+        let sid = cursor.sid;
+        cursor.next_batch_guarded(effort, limit, bounded_refinement, |graph| {
+            let lease = self.acquire_vector_read(table.id)?;
+            let current = self.vector_graph_get_or_build_for_partition(table, index, sid)?;
+            Ok(Arc::ptr_eq(&current, graph).then_some(lease))
+        })
     }
 
-    pub(crate) fn vector_index_search_for_partition(
+    fn with_vector_search_graph<R>(
         &self,
         table: &TableSchema,
         index: &IndexSchema,
         storage_id: u64,
         query: &crate::vector::VectorValue,
-        request: crate::engine::vector::VectorSearchRequest,
-    ) -> Result<crate::engine::vector::VectorSearchResult, QueryError> {
+        search: impl FnOnce(&VectorGraph) -> Result<R, QueryError>,
+    ) -> Result<R, QueryError> {
         let _lease = self.acquire_vector_read(table.id)?;
         let graph = self.vector_graph_get_or_build_for_partition(table, index, storage_id)?;
         let dim = graph.dim();
@@ -3944,9 +3982,7 @@ impl Database {
                 crate::error::catalog::WB_ER_VECTOR_DIMENSION_MISMATCH,
                 format!(
                     "query vector has {} dimensions but index '{}' is {}-dimensional",
-                    query.len(),
-                    index.name,
-                    dim
+                    query.dimension, index.name, dim
                 ),
             ));
         }
@@ -3955,12 +3991,55 @@ impl Database {
                 paged.file().disable_navigation_mapping();
             }
         }
-        let result = graph.search(query, request);
-        if let Ok(r) = &result {
-            graph.record_query_stats(r.candidates.len() as u64, 0, false);
-        }
+        search(&graph)
+    }
 
-        result
+    /// Direct storage inspection must see all physical entries, including
+    /// untrained postings. SQL has a separate exact-completion policy.
+    #[cfg(test)]
+    pub(crate) fn vector_index_search_for_partition(
+        &self,
+        table: &TableSchema,
+        index: &IndexSchema,
+        storage_id: u64,
+        query: &crate::vector::VectorValue,
+        request: vector::VectorSearchRequest,
+    ) -> Result<vector::VectorSearchResult, QueryError> {
+        self.with_vector_search_graph(table, index, storage_id, query, |graph| {
+            graph.search(query, request)
+        })
+    }
+
+    pub(crate) fn vector_index_query_for_partition(
+        &self,
+        table: &TableSchema,
+        index: &IndexSchema,
+        storage_id: u64,
+        query: &crate::vector::VectorValue,
+        request: vector::VectorSearchRequest,
+    ) -> Result<vector::VectorSearchResult, QueryError> {
+        self.with_vector_search_graph(table, index, storage_id, query, |graph| {
+            if graph.training_pending() {
+                return Ok(vector::VectorSearchResult {
+                    training_pending: true,
+                    ..Default::default()
+                });
+            }
+            let mut result = graph.search(query, request)?;
+            graph.record_query_stats(result.candidates.len() as u64, 0, false);
+            result.effective_effort = match request.effort {
+                vector::VectorSearchEffort::Ivf { nprobe } => match graph {
+                    VectorGraph::NativeIvf(ivf) => nprobe.max(1).min(ivf.nlist()),
+                    _ => unreachable!(),
+                },
+                vector::VectorSearchEffort::Hnsw { ef } => ef
+                    .max(request.rerank_limit)
+                    .max(request.candidate_limit)
+                    .min(graph.node_count()),
+            };
+            result.complete_pool = result.candidates.len() >= graph.len();
+            Ok(result)
+        })
     }
 
     /// Dimensionless columns still obey a fixed dimension once indexed.
@@ -4850,6 +4929,35 @@ impl Database {
         }
     }
 
+    /// Cost signal only. A cold, busy or partly loaded index uses the
+    /// catalog estimate and never delays planning behind a graph writer.
+    pub(crate) fn loaded_ivf_list_count(
+        &self,
+        table: &TableSchema,
+        index: &IndexSchema,
+    ) -> Option<f64> {
+        if index.vector_algo() != VectorAlgo::Ivf {
+            return None;
+        }
+        let sids = table.storage_ids();
+        let mut key = (
+            table.id,
+            table.id,
+            table.active_generation.max(1),
+            normalize_name(&index.name),
+        );
+        let graphs = self.vector_indexes.try_read()?;
+        let mut count = 0usize;
+        for &sid in &sids {
+            key.1 = sid;
+            let VectorGraph::NativeIvf(ivf) = graphs.get(&key)?.as_ref() else {
+                return None;
+            };
+            count = count.saturating_add(ivf.try_nlist()?);
+        }
+        Some(count as f64 / sids.len().max(1) as f64)
+    }
+
     pub(crate) fn vector_index_runtime_stats(
         &self,
     ) -> HashMap<(u64, String), vector::VectorIndexRuntimeStats> {
@@ -5060,6 +5168,94 @@ impl Database {
         Ok(())
     }
 
+    fn vector_rebuild_target<'a>(
+        table: &'a TableSchema,
+        name: &str,
+        partition: Option<&str>,
+    ) -> Result<(&'a IndexSchema, u64), QueryError> {
+        let index = table
+            .iter_public_indexes()
+            .find(|index| index.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                error(
+                    crate::error::catalog::ER_CANT_DROP_FIELD_OR_KEY,
+                    format!("index '{name}' does not exist"),
+                )
+            })?;
+        if !index.is_vector() {
+            return Err(error(
+                crate::error::catalog::ER_NOT_SUPPORTED_YET,
+                "ALTER INDEX REBUILD requires an HNSW or IVF index",
+            ));
+        }
+        let sid = match (&table.partitioning, partition) {
+            (None, None) => table.id,
+            (Some(parts), Some(name)) => {
+                let ids = parts.storage_ids_for_name(name).ok_or_else(|| {
+                    error(
+                        crate::error::catalog::ER_UNKNOWN_PARTITION,
+                        format!("unknown partition '{name}'"),
+                    )
+                })?;
+                let [id] = ids.as_slice() else {
+                    return Err(error(
+                        crate::error::catalog::ER_NOT_SUPPORTED_YET,
+                        "ALTER INDEX REBUILD must name a single leaf partition",
+                    ));
+                };
+                *id
+            }
+            _ => {
+                return Err(error(
+                    crate::error::catalog::ER_NOT_SUPPORTED_YET,
+                    "name one PARTITION for a partitioned vector index, omit it otherwise",
+                ))
+            }
+        };
+        Ok((index, sid))
+    }
+
+    /// The ALTER dispatcher owns exclusive table MDL. Publish exactly one
+    /// replacement so a failure cannot expose a partially rebuilt leaf set.
+    pub(crate) fn rebuild_vector_index(
+        &self,
+        table_name: &str,
+        name: &str,
+        partition: Option<&str>,
+    ) -> Result<(), QueryError> {
+        self.ensure_writable()?;
+        let _maintenance = self.backup_maintenance_gate.try_read().ok_or_else(|| {
+            error(
+                crate::error::catalog::ER_LOCK_WAIT_TIMEOUT,
+                "vector rebuild blocked by backup maintenance",
+            )
+        })?;
+        if self.capture.active.load(Ordering::Acquire)
+            || self.physical_replica_mode()
+            || self.is_snapshot_read_only()
+        {
+            return Err(error(crate::error::catalog::ER_NOT_SUPPORTED_YET,
+                "cannot rebuild a vector index during backup capture or on a read-only image or physical replica"));
+        }
+        let table = self.table(table_name)?;
+        let (index, sid) = Self::vector_rebuild_target(&table, name, partition)?;
+        if self.vector_table_has_prepared_writes(&table) {
+            return Err(error(
+                crate::error::catalog::ER_LOCK_WAIT_TIMEOUT,
+                "vector rebuild blocked by prepared writes",
+            ));
+        }
+        self.vector_graph_get_or_build_for_partition(&table, index, sid)?;
+        let key = (
+            table.id,
+            sid,
+            table.active_generation.max(1),
+            normalize_name(&index.name),
+        );
+        self.vector_graph_build_and_publish(&table, index, sid, key, true)?;
+        self.clear_vector_maintenance_job_error(&table, index, sid)
+    }
+
     /// Background maintenance refreshes requested navigation codes and
     /// retires/repairs tombstones. Compaction has admitted, bounded delta work;
     /// searches keep using the existing graph until a replacement is ready.
@@ -5114,7 +5310,20 @@ impl Database {
                 memory.refresh_requested_quant();
             }
             let failed_job = self.vector_job_failed(&table, index, storage_id)?;
+            // A crash after the heap decision can precede the first model
+            // record. Do not require another user write to resume training.
+            let due_training = graph.training_pending()
+                && index.vector.as_ref().is_some_and(|config| {
+                    let minimum = match config.quantization {
+                        crate::storage::vector_config::QuantizationConfig::Pq { bits, .. } => {
+                            1usize << bits
+                        }
+                        _ => 1,
+                    };
+                    graph.len() >= minimum
+                });
             let force_rebuild = failed_job
+                || due_training
                 || match graph.as_ref() {
                     VectorGraph::NativeHnsw(native) => native.retraining_requested(),
                     VectorGraph::NativeIvf(native) => native.retraining_requested(),

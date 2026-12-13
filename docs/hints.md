@@ -631,7 +631,10 @@ recall and higher scan cost. The precedence is:
 3. `nprobe` in the index WITH options;
 4. the built-in default of 8.
 
-This hint affects IVF only; HNSW remains controlled by `HNSW_EF`.
+This hint affects IVF only. HNSW remains controlled by `HNSW_EF`.
+The candidate row budget applies separately from the list count, even
+when the query has a filter and iterative scanning is off. A hint cannot
+override the exact-completion rule for pending quantizer training.
 Full probing of unquantized IVF scores all lists using native values.
 Quantized IVF retains approximate candidate scores, so probing every list
 with a finite re-ranking pool does not guarantee the global exact TopK.

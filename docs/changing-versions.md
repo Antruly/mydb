@@ -14,6 +14,14 @@ these semantics;
 directories, physical backups and native replication peers using the preceding
 semantics are rejected. Transfer logical schema and data into a fresh directory.
 
+The development vector state format is now version 3. Index definitions
+persist the build population, calibration exceptions and initial raw-record
+state. The core format fingerprint changes for every data directory,
+including directories without vector indexes. Use a compatible source
+binary for logical export, load into a fresh directory, and create new
+physical backups and replicas with the destination build. The old directory
+cannot be upgraded by running an index rebuild with the new binary.
+
 Verify physical format compatibility before reusing data. Pin a release archive
 and its checksum or an image digest to identify a recoverable deployment.
 Use the [format registry](storage-format-versions.md) from the matching Git tag
