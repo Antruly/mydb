@@ -966,6 +966,16 @@ fn add_ddl_table_mdl_targets(
                 add(tbl, MdlLockType::SharedUpgradable);
             }
         }
+        Statement::RepairZoneMap { table, action, .. } => {
+            // Control requests must reach a running repair while its shared
+            // upgradable ticket serializes it with ANALYZE and structural DDL.
+            let mode = match action {
+                crate::parser::ZoneRepairAction::Start { .. }
+                | crate::parser::ZoneRepairAction::Resume { .. } => MdlLockType::SharedUpgradable,
+                _ => MdlLockType::SharedRead,
+            };
+            add(table, mode);
+        }
         Statement::RepairTable { tables, .. } => {
             for tbl in tables {
                 add(tbl, MdlLockType::SharedUpgradable);
@@ -1842,7 +1852,8 @@ pub(super) fn collect_statement_table_uses_scoped<'q>(
                 write: true,
             })
         }
-        crate::parser::QueryRef::Other(Statement::DropIndex { table, .. }) => {
+        crate::parser::QueryRef::Other(Statement::RepairZoneMap { table, .. })
+        | crate::parser::QueryRef::Other(Statement::DropIndex { table, .. }) => {
             out.push(StatementTableUse {
                 table: table.clone(),
                 alias: None,

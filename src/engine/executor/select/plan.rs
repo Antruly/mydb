@@ -2074,25 +2074,38 @@ pub(super) fn execute_plan_rows(
     super::stream::collect_plan_stream(db, txn, plan)
 }
 
-pub(super) fn zone_map_runtime_snapshot() -> (u64, u64, u64, u64, u64, u64, u64) {
+pub(super) fn record_zone_operator(
+    key: crate::planner::PlanNodeId,
+    io: &crate::storage::QueryBufferStats,
+    elapsed: u128,
+) {
     use std::sync::atomic::Ordering::Relaxed;
-    (
-        crate::storage::ZONE_MAP_METADATA_DECODE_NS.load(Relaxed),
-        super::parallel::ZONE_MAP_CANDIDATE_BUILD_NS
-            .load(Relaxed)
-            .saturating_add(crate::storage::ZONE_MAP_RUNTIME_CANDIDATE_NS.load(Relaxed)),
-        super::parallel::ZONE_MAP_SCAN_TASKS_SCHEDULED
-            .load(Relaxed)
-            .saturating_add(crate::storage::ZONE_MAP_RUNTIME_TASKS.load(Relaxed)),
-        super::parallel::ZONE_MAP_SCAN_PAGES_SCHEDULED
-            .load(Relaxed)
-            .saturating_add(crate::storage::ZONE_MAP_RUNTIME_PAGES.load(Relaxed)),
-        super::parallel::ZONE_MAP_SCAN_PAGES_SKIPPED
-            .load(Relaxed)
-            .saturating_add(crate::storage::ZONE_MAP_RUNTIME_PAGES_SKIPPED.load(Relaxed)),
-        super::parallel::ZONE_MAP_RUNTIME_FALLBACKS.load(Relaxed),
-        super::parallel::PARALLEL_WORKERS_SPAWNED.load(Relaxed),
-    )
+    let stats = &io.zone;
+    let candidate_ns = stats.candidate_ns.load(Relaxed);
+    super::analyze_stats::add_zone_map_runtime_key(
+        key,
+        super::analyze_stats::ZoneMapRuntimeStats {
+            evidence: super::analyze_stats::ZoneEvidence {
+                bounds_rejects: stats.bounds_rejects.load(Relaxed),
+                null_rejects: stats.null_rejects.load(Relaxed),
+                member_rejects: stats.member_rejects.load(Relaxed),
+                unknown_zones: stats.unknown_zones.load(Relaxed),
+                snapshot_zones: stats.snapshot_zones.load(Relaxed),
+                memory_fallbacks: stats.memory_fallbacks.load(Relaxed),
+                untrusted_fallbacks: stats.untrusted_fallbacks.load(Relaxed),
+                unsupported_fallbacks: stats.unsupported_fallbacks.load(Relaxed),
+                read_fallbacks: stats.read_fallbacks.load(Relaxed),
+            },
+            metadata_ns: stats.metadata_ns.load(Relaxed),
+            candidate_ns,
+            heap_scan_ns: (elapsed.min(u64::MAX as u128) as u64).saturating_sub(candidate_ns),
+            tasks: stats.tasks.load(Relaxed),
+            pages_scanned: stats.pages.load(Relaxed),
+            pages_skipped: stats.skipped.load(Relaxed),
+            fallbacks: stats.fallbacks.load(Relaxed),
+            workers: stats.workers.load(Relaxed),
+        },
+    );
 }
 
 fn scan_node_has_partitions(plan: &PhysicalPlan) -> bool {
@@ -2704,7 +2717,7 @@ pub(super) fn execute_plan_rows_inner(
                 db,
                 name,
                 &registry,
-                &super::vec_bridge::system_scan_request(filter.as_ref()),
+                &super::vec_bridge::system_scan_request(name, filter.as_ref()),
             )?;
             let (values, _system_metadata_charge) = governed.into_parts();
             let mut out = Vec::with_capacity(values.len());
@@ -4198,7 +4211,7 @@ struct AnalyzedPlanStream {
         PlanNodeId,
         Vec<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     )>,
-    zone_before: Option<(u64, u64, u64, u64, u64, u64, u64)>,
+    zone_scan: bool,
     inner: Option<Box<dyn PlanStream>>,
 }
 
@@ -4246,11 +4259,10 @@ impl AnalyzedPlanStream {
             .flatten(),
             partition_visits,
             runtime_filter_rejected,
-            zone_before: matches!(
+            zone_scan: matches!(
                 plan,
                 PhysicalPlan::ZoneMapScan { .. } | PhysicalPlan::ParallelZoneMapScan { .. }
-            )
-            .then(zone_map_runtime_snapshot),
+            ),
             inner: Some(inner),
         }
     }
@@ -4294,27 +4306,11 @@ impl AnalyzedPlanStream {
         if let Some(child_key) = self.transparent_child_key {
             super::analyze_stats::mirror_key_if_absent(self.plan_key, child_key);
         }
-        if let Some(before) = self.zone_before {
-            let after = zone_map_runtime_snapshot();
-            let candidate_ns = after.1.saturating_sub(before.1);
-            let observed_fallbacks = after.5.saturating_sub(before.5);
-            super::analyze_stats::add_zone_map_runtime_key(
+        if self.zone_scan {
+            record_zone_operator(
                 self.plan_key,
-                super::analyze_stats::ZoneMapRuntimeStats {
-                    metadata_ns: after.0.saturating_sub(before.0),
-                    candidate_ns,
-                    heap_scan_ns: self
-                        .open_ns
-                        .saturating_add(self.active_ns)
-                        .min(u64::MAX as u128)
-                        .saturating_sub(candidate_ns as u128)
-                        as u64,
-                    tasks: after.2.saturating_sub(before.2),
-                    pages_scanned: after.3.saturating_sub(before.3),
-                    pages_skipped: after.4.saturating_sub(before.4),
-                    fallbacks: observed_fallbacks + u64::from(candidate_ns == 0),
-                    workers: after.6.saturating_sub(before.6),
-                },
+                &self.operator_io,
+                self.open_ns.saturating_add(self.active_ns),
             );
         }
         if let Some((key, counter)) = &self.partition_visits {

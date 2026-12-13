@@ -1845,6 +1845,9 @@ const ZONE_MAPS_COLUMNS: &[SystemColumn] = &[
     i32c!("MEMBERSHIP_HASH_VERSION").comment("Membership hash version."),
     i32c!("MEMBERSHIP_LAYOUT_VERSION").comment("Membership layout version."),
     i32c!("IS_MEMBERSHIP_SATURATED").comment("Whether the zone membership filter is saturated."),
+    i32c!("MEMBERSHIP_SELECTED").comment("Current target membership layout for this heap column."),
+    i64c!("MEMBERSHIP_PROBE_SCANS")
+        .comment("Decayed count of in-range membership probe scans for this heap column."),
 ];
 
 const ZONE_MAP_STORAGE_COLUMNS: &[SystemColumn] = &[
@@ -1854,7 +1857,7 @@ const ZONE_MAP_STORAGE_COLUMNS: &[SystemColumn] = &[
     i64c!("STORAGE_ID").comment("Physical storage identity, including partition leaf storage."),
     i32c!("FORMAT_VERSION").comment("Format version."),
     i64c!("GENERATION").comment("Generation."),
-    i64c!("TRUSTED_LSN").comment("Trusted WAL log sequence number."),
+    i64c!("TRUSTED_LSN").comment("Whole-tree WAL watermark, NULL when unavailable."),
     i64c!("FILE_BYTES").comment("File size in bytes."),
     i64c!("LIVE_BYTES").comment("Live size in bytes."),
     i64c!("OBSOLETE_BYTES").comment("Obsolete size in bytes."),
@@ -2510,12 +2513,19 @@ pub(crate) fn rows_for_table_name_with_request(
     table_name: &str,
     registry: &SessionRegistry,
     request: &SystemScanRequest,
+    charge: &mut crate::engine::executor::mem_budget::ControlledMemoryCharge,
+    limit: Option<usize>,
 ) -> Result<Vec<Vec<Value>>, QueryError> {
     let (schema, table) = split_table_name(DEFAULT_DATABASE, table_name);
     if crate::engine::mysql_schema::is_hidden_dd_table(&schema, &table) {
         return Err(crate::engine::mysql_schema::inaccessible_table_error(
             &table,
         ));
+    }
+    if schema.eq_ignore_ascii_case("information_schema")
+        && table.eq_ignore_ascii_case("wb_zone_maps")
+    {
+        return zone_map_rows(db, request, Some(charge), limit);
     }
     rows(db, &schema, &table, registry, request)
 }
@@ -2753,22 +2763,13 @@ fn rows(
             Ok(wb_temporal_history_rows(db))
         }
         ("information_schema", "wb_stats_health") => Ok(wb_stats_health_rows(db)),
-        ("information_schema", "wb_zone_maps") => Ok(filter_visible_value_rows(
-            db,
-            db.zone_map_diagnostic_rows_filtered(
-                request.table_schema.as_deref(),
-                request.table_name.as_deref(),
-                request.storage_id,
-                request.column_name.as_deref(),
-            ),
-            0,
-            1,
-        )),
+        ("information_schema", "wb_zone_maps") => zone_map_rows(db,request,None,None),
         ("information_schema", "wb_zone_map_storage") => Ok(filter_visible_object_rows(
-            db,
-            db.zone_map_storage_rows(),
-            0,
-            1,
+            db, db.zone_map_storage_rows_filtered(
+                zone_text_constraint(request,"table_schema",request.table_schema.as_deref()),
+                zone_text_constraint(request,"table_name",request.table_name.as_deref()),
+                request.storage_id,
+            )?, 0, 1,
         )),
         ("mysql", table) if find_system_table("mysql", table).is_some() => {
             crate::engine::mysql_schema::rows(db, table)
@@ -5396,32 +5397,87 @@ fn role_routine_grants_rows(db: &Database) -> Vec<Vec<Value>> {
         .collect()
 }
 
-fn filter_visible_value_rows(
+// A numeric comparison against a name uses SQL numeric conversion. Its
+// display text cannot serve as an object identity.
+fn zone_text_constraint<'a>(
+    request: &SystemScanRequest,
+    key: &str,
+    text: Option<&'a str>,
+) -> Option<&'a str> {
+    if request.equalities.iter().any(|(name, value)| {
+        name == key && !matches!(value, Value::String(_) | Value::SmallString(_))
+    }) {
+        return None;
+    }
+    text
+}
+
+fn zone_map_rows(
     db: &Database,
-    rows: Vec<Vec<Value>>,
-    schema_idx: usize,
-    table_idx: usize,
-) -> Vec<Vec<Value>> {
+    request: &SystemScanRequest,
+    mut charge: Option<&mut crate::engine::executor::mem_budget::ControlledMemoryCharge>,
+    limit: Option<usize>,
+) -> Result<Vec<Vec<Value>>, QueryError> {
+    if limit == Some(0) {
+        return Ok(Vec::new());
+    }
     let visibility = Visibility::compute(db);
-    rows.into_iter()
-        .filter(|row| {
-            let schema = row[schema_idx].to_display_string();
-            let name = row[table_idx].to_display_string();
-            let Ok(table) = db.table(&format!("{schema}.{name}")) else {
-                return false;
-            };
-            let column = row[7].to_display_string();
-            visibility.rls_values_visible(db, &table)
+    let zone_id = request.equalities.iter().find_map(|(name, value)| {
+        if name != "zone_id" {
+            return None;
+        }
+        match value {
+            Value::UInt(id) => Some(*id),
+            Value::Int(id) => u64::try_from(*id).ok(),
+            _ => None,
+        }
+    });
+    let mut rows = Vec::new();
+    let mut payload = 0usize;
+    db.visit_zone_map_diagnostics(
+        zone_text_constraint(request, "table_schema", request.table_schema.as_deref()),
+        zone_text_constraint(request, "table_name", request.table_name.as_deref()),
+        request.storage_id,
+        zone_text_constraint(request, "column_name", request.column_name.as_deref()),
+        zone_id,
+        |table, column| {
+            visibility.rls_values_visible(db, table)
                 && visibility.has_privilege(
                     Privilege::Select,
                     PrivilegeScope::Column {
-                        database: schema,
-                        table: name,
-                        column,
+                        database: table.database.clone(),
+                        table: table.name.clone(),
+                        column: column.name.clone(),
                     },
                 )
-        })
-        .collect()
+        },
+        |row| {
+            // At most one transient row exists before admission. Grow the
+            // retained vector only after its payload and capacity are covered.
+            if let Some(charge) = charge.as_deref_mut() {
+                payload = payload
+                    .saturating_add(row.capacity().saturating_mul(std::mem::size_of::<Value>()));
+                for value in &row {
+                    if let Value::String(text) = value {
+                        payload = payload.saturating_add(text.capacity());
+                    }
+                }
+                let capacity = if rows.len() == rows.capacity() {
+                    rows.capacity().max(2).saturating_mul(2)
+                } else {
+                    rows.capacity()
+                };
+                let bytes = payload
+                    .saturating_add(capacity.saturating_mul(std::mem::size_of::<Vec<Value>>()));
+                if bytes > charge.bytes() {
+                    charge.try_grow(bytes - charge.bytes())?;
+                }
+            }
+            rows.push(row);
+            Ok(limit.is_none_or(|n| rows.len() < n))
+        },
+    )?;
+    Ok(rows)
 }
 
 fn column_statistics_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {

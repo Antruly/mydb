@@ -4476,7 +4476,7 @@ fn format_plan_tree_nodes(
             details.push((
                 "zone map",
                 format!(
-                    "pages={}/{} ranges={} zones={} metadata_bytes={} cache_misses={} storages={} estimate={}",
+                    "pages={}/{} ranges={} zones={} metadata_bytes={} cache_misses={} storages={} estimate={} columns=[{}]",
                     zone_map.surviving_pages,
                     zone_map.total_pages,
                     zone_map.ranges,
@@ -4484,7 +4484,8 @@ fn format_plan_tree_nodes(
                     zone_map.metadata_read_bytes,
                     zone_map.metadata_cache_misses,
                     zone_map.storage_objects,
-                    if zone_map.estimate_exact { "exact" } else { "sampled" }
+                    if zone_map.estimate_exact { "exact" } else { "sampled" },
+                    zone_map.pruning_columns
                 ),
             ));
             if let Some(note) = hint_note {
@@ -5101,14 +5102,16 @@ fn format_plan_tree_nodes(
             details.push((
                 "zone map",
                 format!(
-                    "pages={}/{} ranges={} zones={} metadata_bytes={} cache_misses={} storages={}",
+                    "pages={}/{} ranges={} zones={} metadata_bytes={} cache_misses={} storages={} estimate={} columns=[{}]",
                     zone_map.surviving_pages,
                     zone_map.total_pages,
                     zone_map.ranges,
                     zone_map.zones_examined,
                     zone_map.metadata_read_bytes,
                     zone_map.metadata_cache_misses,
-                    zone_map.storage_objects
+                    zone_map.storage_objects,
+                    if zone_map.estimate_exact { "exact" } else { "sampled" },
+                    zone_map.pruning_columns
                 ),
             ));
             if let Some(note) = hint_note {
@@ -5852,7 +5855,11 @@ fn json_close_node_with_actual(out: &mut String, indent: &str, actual: Option<No
                 s.build_rows, s.probe_rows, s.match_rows
             ));
         }
-        if s.zone_candidate_ns > 0 || s.zone_tasks > 0 || s.zone_fallbacks > 0 {
+        if s.zone_candidate_ns > 0
+            || s.zone_pages_skipped > 0
+            || s.zone_tasks > 0
+            || s.zone_fallbacks > 0
+        {
             extra.push_str(&format!(
                 ", \"zone_metadata_ms\": {:.3}, \"zone_candidate_ms\": {:.3}, \"zone_heap_ms\": {:.3}, \"zone_tasks\": {}, \"zone_pages\": {}, \"zone_skipped\": {}, \"zone_fallbacks\": {}, \"zone_workers\": {}",
                 s.zone_metadata_ns as f64 / 1_000_000.0,
@@ -5864,6 +5871,11 @@ fn json_close_node_with_actual(out: &mut String, indent: &str, actual: Option<No
                 s.zone_fallbacks,
                 s.zone_workers,
             ));
+            for (name, count) in s.zone_evidence.metrics() {
+                if count != 0 {
+                    extra.push_str(&format!(", \"{name}\": {count}"));
+                }
+            }
         }
         if s.is_streaming {
             extra.push_str(", \"streaming\": true");

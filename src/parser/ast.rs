@@ -657,6 +657,35 @@ pub enum Statement {
     CloseSqlCursor {
         name: String,
     },
+    /// Physical Zone Map maintenance, independent of statistics collection.
+    RepairZoneMap {
+        table: String,
+        target: ZoneRepairTarget,
+        action: ZoneRepairAction,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ZoneRepairTarget {
+    Table,
+    Partition(String),
+    Storage(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ZoneRepairAction {
+    Start {
+        zones: Option<(u64, u64)>,
+        limit: Option<u64>,
+    },
+    Resume {
+        limit: Option<u64>,
+    },
+    Pause,
+    Cancel,
+    Status,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]

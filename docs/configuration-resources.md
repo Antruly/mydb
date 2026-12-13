@@ -825,7 +825,9 @@ explicitly specifying `LOCK=NONE` raises an error. RANGE/LIST ADD PARTITION also
 supports `LOCK=NONE`; the new empty leaves are initialized privately before
 publication, and failures are recovered through the intent log. TRUNCATE / REPAIR
 PARTITION use a shared build with exclusive publication and do not accept
-`LOCK=NONE`; CHECK/ANALYZE PARTITION also allow reads and exclude writes. Partition
+`LOCK=NONE`. See [partition maintenance](statement/ddl/alter-table.md) for
+concurrency during CHECK and ANALYZE. ANALYZE PARTITION also rebuilds enabled
+Zone Maps for the selected physical leaves. Partition
 truncation uses an empty shadow generation and does not reset the whole table's
 AUTO_INCREMENT; ordinary tables cannot run TRUNCATE PARTITION ALL. Background
 maintenance reclaims old files asynchronously; failures retain a persistent intent
@@ -902,6 +904,11 @@ Vector retrieval separates persisted index configuration from query-time setting
 ### Automatic Zone Maps
 
 See the [Zone Maps guide](zone-maps.md) for query behavior and verification.
+[Independent range repair](zone-maps.md#independent-range-repair) can run
+while automatic maintenance is off. It preserves table statistics.
+[Membership selection](zone-maps.md#membership-column-selection) uses bounded
+per-heap feedback at full rebuilds. The feedback is charged with the
+storage handle and is discarded when the handle is released.
 
 Zone Map is an optional skip-scan structure enabled by default for persistent
 user tables; temporary and system tables do not enable it. Table creation or
@@ -970,16 +977,19 @@ unknown system variable error, and old MB parameters are not reinterpreted as
 percentages. The old append-frame compaction-ratio/version-count policy no longer
 applies.
 
-Background maintenance waits for a default 30-second quiet window measured from a
-zone's last write. Each round checks and repairs at most 64 zones per physical
-storage object and additionally inspects the base metadata of at most 64 zones to
-confirm contiguous coverage. Repair cursors rotate independently, so continuously
-writing one zone does not block repairs of other cold zones; regions already
-completed and not stale are not rescanned from the heap. This bounds the per-round
-work scope, not the disk I/O rate. Missing base summaries are rebuilt in batches
+Background maintenance normally waits for a 30-second quiet window measured from
+a zone's last write. A tracked hot zone can become eligible after five minutes.
+Each pass checks a window of up to 64 zones per physical storage object,
+limited to 64 MiB of nominal heap coverage. A separate cursor checks up to 64
+zone metadata records for contiguous coverage. The repair cursor rotates past
+hot zones so that cold zones can still be repaired. These limits bound work
+per pass. Actual disk I/O depends on the workload and cache residency.
+Missing base summaries are rebuilt in batches
 and written to shared pool pages; unfinished regions stay Unknown. Cancellation
 keeps completed summaries and coverage progress; after a reset, old coverage proof
-is invalidated. Explicit ANALYZE still performs a full rebuild in bounded batches.
+is invalidated. Explicit ANALYZE rebuilds the selected heaps in batches of
+up to 64 zones and at most 64 MiB of nominal heap coverage per batch.
+A scan and the preceding batch publication can overlap.
 Progress updates by covered zone; queries read summary pages on demand and never
 rescan the whole table because of a cache miss. When cache admission fails or page
 contents cannot be verified, queries fall back conservatively. A per-table
@@ -1011,22 +1021,19 @@ SET PERSIST wb_zone_map_enabled = ON;
 
 Once disabled, all tables (including existing tables, partitions, and tables with
 explicit `ZONE_MAP=ON`) stop summary computation, construction, incremental
-maintenance, and summary file writes; neither new plans nor cached plans use Zone
-Map pruning, and even a forced `ZONE_MAP` hint cannot bypass this. `ANALYZE TABLE`
-still updates ordinary statistics, and background partition cleanup keeps
+maintenance, and pruning. This also applies to cached plans and forced
+`ZONE_MAP` hints. Writes can still log and persist summary invalidations.
+`ANALYZE TABLE` still updates ordinary statistics, and background partition cleanup keeps
 running. Table-level configuration, `optimizer_switch`, and
 `wb_zone_map_maintenance` keep their values and jointly constrain the
 corresponding features again after re-enabling.
 
-A dynamic disable waits for admitted summary tasks to finish, durably revokes
-trust in old roots through the standard page WAL, and only then stops
-maintenance. Existing summary files may remain but cannot be used to restore old
-boundaries. After re-enabling, full scans are used first and pruning resumes only
-once a safe rebuild completes; uncommitted transactions spanning the switch miss
-no rows. min/max and membership are not computed while disabled. The
-`zone_map_enabled` value in `information_schema.WB_ENGINE_STATUS` reports the master switch;
-when off, the Zone Map diagnostics table is empty.
-
+A dynamic disable waits for admitted summary tasks to finish. Writes during
+the disabled interval revoke trust in affected roots through the standard page
+WAL. After re-enabling, unchanged trusted roots can be used immediately.
+Revoked roots require a safe rebuild. The `zone_map_enabled` value in
+`information_schema.WB_ENGINE_STATUS` reports the master switch. Both Zone Map
+diagnostic views are empty while it is off.
 
 - When a single bulk write reaches 256 rows, the touched zones may defer
   all-column summary maintenance and be marked Unknown to bound writer-side
@@ -1052,35 +1059,40 @@ when off, the Zone Map diagnostics table is empty.
 - `wb_zone_map_maintenance_quiet_ms` and `wb_zone_map_maintenance_retry_ms`
   are dynamic GLOBAL variables controlling the quiet window and the failure retry
   interval respectively; both default to 30000 ms with a range of `0..86400000`.
-  Setting 0 schedules the next maintenance round immediately, but the snapshot and
-  concurrent-write barriers must still be satisfied.
-- In the background, each round runs at most 10 consecutive maintenance passes;
-  each pass checks at most 64 zones per storage object, each batch releases its
-  temporary memory independently, and deferral conditions such as cancellation,
-  foreground imports, and ANALYZE are checked. Every pass gives every table a
-  turn, so one large table cannot monopolize a whole round's batches; after a
-  round it waits 10 seconds. The batch sizes and scheduling interval are currently
-  source constants and are not controlled by the quiet-window or failure-retry
-  variables above.
+  Setting either interval to 0 removes the corresponding delay at the next
+  maintenance pass. The worker keeps its normal wake interval and still checks
+  snapshot and concurrent-write barriers.
+- In the background, each round runs at most 10 consecutive maintenance passes.
+  The worker checks a one-second time budget between complete passes. An
+  individual pass can exceed one second. Each batch releases its
+  temporary memory independently. Cancellation, foreground imports, and
+  ANALYZE can defer maintenance. A complete pass gives every eligible table
+  a turn before starting a new pass. A round can finish early when all repair
+  cursors wrap and coverage is complete. The worker waits 10 seconds between
+  rounds. Batch sizes and the scheduling interval are source constants.
 - `information_schema.WB_ZONE_MAP_STORAGE.MEMORY_FALLBACKS_GLOBAL` is a
   process-cumulative counter; the diagnostics row of every table shows the same
   global value and must not be summed per table. The remaining storage usage
   columns are still accounted per storage object.
-- `information_schema.WB_ZONE_MAP_STORAGE.STATE=PENDING` means the trusted sidecar
-  has Unknown zones awaiting maintenance. `WB_ZONE_MAPS` outputs `Unknown` and NULL
-  bounds for columns not yet built and no longer misreports imported data as zero
-  summaries; `READY` means the base is trusted but does not guarantee a prunable
-  summary for every column.
+- `information_schema.WB_ZONE_MAP_STORAGE.STATE=PENDING` can reflect incomplete
+  coverage, Unknown or Building records, or a nonzero persisted stale count.
+  A stale count below the repair threshold can coexist with usable bounds.
+  `WB_ZONE_MAPS` reports `Unknown` and NULL bounds for columns awaiting a build.
+  `READY` indicates a trusted base. Individual columns can still lack usable bounds.
+- `TRUSTED_LSN` is NULL. A leaf can change without a corresponding root
+  change, so a single root LSN cannot represent whole-tree durability.
+  Use recovery and checkpoint diagnostics to assess WAL progress.
+  Reading the bounds of a revoked root reports `Unknown`.
 - `wb_zone_maps.page_start/page_end` is a half-open interval `[start,end)` in pages;
   `page_end` is the zone's theoretical upper bound and may exceed the heap's
   actual page count, truncated to the actual count at execution. Time bounds are
   shown by column type, with TIMESTAMP diagnostic values in UTC; text bounds
   remain sort weights.
-- `zone_map_zones_skipped` in `information_schema.WB_ENGINE_STATUS` accumulates zones excluded
-  during candidate generation, including planning probes;
-  `zone_map_scan_pages_skipped` accumulates pages excluded at runtime. The two
-  must not be directly subtracted from each other or treated as a hit rate in the
-  same unit.
+- `zone_map_zones_skipped` in `information_schema.WB_ENGINE_STATUS` counts
+  exclusions during candidate range generation, including auxiliary probes
+  for index scans. Cost sampling alone does not increment this counter.
+  `zone_map_scan_pages_skipped` counts skipped pages in the selected scan path.
+  The counters have different units and scopes.
 - Internal ENUM/SET comparisons can map ordinal matches to textual membership
   probes; at most 1024 possible values are expanded at a time (ENUM including the
   error empty value, SET including the empty set), and larger definitions still
@@ -1313,9 +1325,9 @@ including indexes whose structure is not yet damaged. This path first writes a
 persistent rebuild marker and then skips the logical replay of that tree; the
 marker requires a later rebuild from the authoritative heap data and must not be
 treated as repair via skipped replay. Setting `WB_RECOVERY_INDEX_REBUILD=0`
-disables this cost-based choice. Zone Map recovery merges compatible increments;
-summaries whose trusted state was revoked do not become trusted again by
-replaying increments.
+disables this cost-based choice. Zone Map recovery applies physical page images
+and validated page deltas. Legacy logical Zone Map merge records are rejected.
+See [Zone Map replication and recovery](native-replication.md).
 
 Recovery time depends on the volume of WAL, data pages, and index repairs.
 Recovery also requires writable disk headroom for REDO and UNDO. If startup

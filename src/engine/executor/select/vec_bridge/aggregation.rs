@@ -784,13 +784,11 @@ pub(super) fn try_build_vec_hash_agg_input_with_count_topk<'a>(
                     first_row_ns: None,
                     activated: false,
                     operator_io: Arc::new(crate::storage::QueryBufferStats::default()),
-                    started: std::time::Instant::now(),
                     output_rows: 0,
                     batches: 0,
                     recorded: false,
                     runtime_filter_key: None,
                     range_plan_key: None,
-                    zone_before: None,
                     partition_visits: None,
                 });
             }

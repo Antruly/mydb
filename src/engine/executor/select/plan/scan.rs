@@ -3,52 +3,29 @@
 use super::fulltext_source::{collect_heap_documents, heap_document_id, FtSearchSource};
 use super::*;
 
-/// A runtime integer domain is a conservative page predicate. Keep membership
+/// A runtime exact numeric domain is a conservative page predicate. Keep membership
 /// and join checks in place: gaps within the domain are deliberately admitted.
-pub(crate) fn runtime_filter_zone_ranges(
+pub(crate) fn runtime_filter_zone_probe<'a>(
     db: &Arc<Database>,
     txn: TxnView,
-    table: &PlanTable,
+    table: &'a PlanTable,
     runtime_filter: &RuntimeFilter,
-) -> Option<crate::storage::ZoneMapRanges> {
+) -> Option<crate::storage::ZoneMapProbe<'a>> {
     if txn.dirty_read
         || table.system_time.is_some()
-        || table.schema.is_partitioned()
         || table.zone_map_hint == Some(false)
         || (table.zone_map_hint != Some(true)
             && !crate::storage::schema::zone_map_optimizer_enabled())
     {
         return None;
     }
-    let (keys, null_safe, bounds) = match runtime_filter {
+    let (keys, null_safe) = match runtime_filter {
         RuntimeFilter::ExactIntKey {
-            keys,
-            null_safe,
-            filter,
-            ..
-        } => (keys, null_safe, filter.bounds()),
-        RuntimeFilter::KeySet {
-            keys,
-            null_safe,
-            values,
-            ..
-        } => {
-            let mut bounds: Option<(i128, i128)> = None;
-            for row in values.iter() {
-                let [value] = row.as_slice() else {
-                    return None;
-                };
-                let value = match value {
-                    Value::Null => continue,
-                    Value::Int(value) => i128::from(*value),
-                    Value::UInt(value) => i128::from(*value),
-                    _ => return None,
-                };
-                bounds =
-                    Some(bounds.map_or((value, value), |(lo, hi)| (lo.min(value), hi.max(value))));
-            }
-            (keys, null_safe, bounds)
+            keys, null_safe, ..
         }
+        | RuntimeFilter::KeySet {
+            keys, null_safe, ..
+        } => (keys, null_safe),
         RuntimeFilter::BloomKey { .. } => return None,
     };
     if keys.len() != 1 || null_safe.iter().any(|safe| *safe) {
@@ -59,26 +36,111 @@ pub(crate) fn runtime_filter_zone_ranges(
         return None;
     };
     let column = &table.schema.columns[*column];
-    if column.unsigned
-        || !matches!(
-            column.data_type,
-            crate::storage::DataTypeKind::TinyInt
-                | crate::storage::DataTypeKind::SmallInt
-                | crate::storage::DataTypeKind::MediumInt
-                | crate::storage::DataTypeKind::Int
-                | crate::storage::DataTypeKind::BigInt
-        )
-    {
+    let decimal = matches!(
+        column.data_type,
+        crate::storage::DataTypeKind::Decimal { .. }
+    );
+    if !decimal && !column.data_type.is_integer() {
         return None;
     }
-    let (lo, hi) = bounds?;
-    let predicate = Expr::Between {
-        expr: Box::new(Expr::Identifier(column.name.clone())),
-        low: Box::new(Expr::BoundValue(Value::Int(i64::try_from(lo).ok()?))),
-        high: Box::new(Expr::BoundValue(Value::Int(i64::try_from(hi).ok()?))),
-        negated: false,
+    let expr = Box::new(Expr::Identifier(column.name.clone()));
+    let integer = |n: i128| {
+        if column.unsigned {
+            u64::try_from(n).ok().map(Value::UInt)
+        } else {
+            i64::try_from(n).ok().map(Value::Int)
+        }
     };
-    let ranges = db.zone_map_candidate_ranges_for_plan(txn, &table.schema, &predicate)?;
+    // Discrete keys preserve gaps which a single min/max would erase.
+    // Bound both the temporary predicate and the number of membership probes.
+    const MAX_DISCRETE: usize = 32;
+    let mut exact = Vec::new();
+    let mut bounds: Option<(i128, i128)> = None;
+    match runtime_filter {
+        RuntimeFilter::ExactIntKey { filter, .. } if !decimal => {
+            let (lo, hi) = filter.bounds()?;
+            if hi - lo + 1 > filter.len() as i128 && filter.len() <= MAX_DISCRETE {
+                let mut keys = Vec::with_capacity(filter.len());
+                filter.for_each_key(|n| keys.push(n));
+                for n in keys {
+                    exact.push(Expr::BoundValue(integer(n)?));
+                }
+            } else {
+                bounds = Some((lo, hi));
+            }
+        }
+        RuntimeFilter::KeySet { values, .. } => {
+            if decimal && values.len() > MAX_DISCRETE {
+                return None;
+            }
+            for row in values.iter() {
+                let [value] = row.as_slice() else {
+                    return None;
+                };
+                if matches!(value, Value::Null) {
+                    continue;
+                }
+                if decimal {
+                    if !matches!(
+                        value,
+                        Value::Int(_)
+                            | Value::UInt(_)
+                            | Value::Decimal(_)
+                            | Value::DecimalCompact(..)
+                            | Value::Decimal128(..)
+                            | Value::DecimalWide(_)
+                    ) {
+                        return None;
+                    }
+                    exact.push(Expr::BoundValue(Value::Decimal(value.to_display_string())));
+                    continue;
+                }
+                let n = match value {
+                    Value::Int(v) => i128::from(*v),
+                    Value::UInt(v) => i128::from(*v),
+                    _ => return None,
+                };
+                if values.len() <= MAX_DISCRETE {
+                    exact.push(Expr::BoundValue(integer(n)?));
+                } else {
+                    bounds = Some(bounds.map_or((n, n), |(lo, hi)| (lo.min(n), hi.max(n))));
+                }
+            }
+        }
+        _ => return None,
+    }
+    let predicate = if let Some((lo, hi)) = bounds {
+        Expr::Between {
+            expr,
+            low: Box::new(Expr::BoundValue(integer(lo)?)),
+            high: Box::new(Expr::BoundValue(integer(hi)?)),
+            negated: false,
+        }
+    } else if !exact.is_empty() {
+        Expr::InList {
+            expr,
+            list: exact,
+            negated: false,
+        }
+    } else {
+        return None;
+    };
+    db.zone_map_probe(&table.schema, &predicate, None, true)
+}
+
+// A bare RowId has no storage identity. Only a scan task can safely
+// intersect a partitioned table's page numbers with a physical leaf.
+pub(crate) fn runtime_filter_zone_ranges(
+    db: &Arc<Database>,
+    txn: TxnView,
+    table: &PlanTable,
+    runtime_filter: &RuntimeFilter,
+) -> Option<crate::storage::ZoneMapRanges> {
+    if table.schema.is_partitioned() {
+        return None;
+    }
+    let probe = runtime_filter_zone_probe(db, txn, table, runtime_filter)?;
+    let ranges = db.zone_map_ranges_for_probe(txn, &probe, table.schema.id)?;
     let pages = db.heap_page_count_for_storage(table.schema.id).ok()?;
     ranges
         .iter()
@@ -278,23 +340,42 @@ pub(in crate::engine::executor::select) fn scan_plan_table(
 /// Visit selected partition heaps in storage order. An empty candidate set
 /// skips that heap; only unavailable candidates fall back to its full range.
 /// The owning candidate iterator keeps its scratch reservation through errors.
-fn scan_partition_ranges(
+pub(in crate::engine::executor::select) fn scan_partition_ranges(
     db: &Database,
     txn: TxnView,
     schema: &TableSchema,
     zone_map_filter: Option<&Expr>,
     mut visit: impl FnMut(u64, u64, u64) -> Result<(), QueryError>,
 ) -> Result<(), QueryError> {
-    for storage_id in db.scan_storage_ids(schema) {
-        let ranges = zone_map_filter.and_then(|expr| {
-            db.zone_map_candidate_ranges_for_storage_for_plan(txn, schema, storage_id, expr)
-        });
+    let storage_ids = db.scan_storage_ids(schema);
+    let probe = zone_map_filter
+        .filter(|_| !txn.dirty_read)
+        .and_then(|expr| db.zone_map_probe(schema, expr, Some(&storage_ids), true));
+    for storage_id in storage_ids {
+        let ranges = probe
+            .as_ref()
+            .and_then(|probe| db.zone_map_ranges_for_probe(txn, probe, storage_id));
+        crate::engine::cancel::check_cancelled()?;
         if let Some(ranges) = ranges {
             for (lo, hi) in ranges {
                 visit(storage_id, lo, hi)?;
             }
         } else {
             let pages = db.heap_page_count_for_storage(storage_id)?;
+            if zone_map_filter.is_some() {
+                if let Some(io) = crate::storage::current_shared_operator_buffer_stats() {
+                    if probe.is_none() {
+                        io.zone.fallbacks.fetch_add(1, Ordering::Relaxed);
+                        io.zone
+                            .unsupported_fallbacks
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    io.zone.pages.fetch_add(pages, Ordering::Relaxed);
+                    io.zone
+                        .tasks
+                        .fetch_add(u64::from(pages > 0), Ordering::Relaxed);
+                }
+            }
             visit(storage_id, 0, pages)?;
         }
     }

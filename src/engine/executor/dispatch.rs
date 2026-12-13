@@ -4188,6 +4188,10 @@ fn auth_statement_privileges(
         Statement::TruncateTable { name } => vec![table(Privilege::Drop, name)],
         Statement::CreateIndex(stmt) => vec![table(Privilege::Index, &stmt.table)],
         Statement::DropIndex { table: name, .. } => vec![table(Privilege::Index, name)],
+        Statement::RepairZoneMap { table: name, .. } => vec![
+            table(Privilege::Select, name),
+            table(Privilege::Insert, name),
+        ],
         Statement::AnalyzeTable { tables, .. }
         | Statement::RepairTable { tables, .. }
         | Statement::OptimizeTable { tables, .. } => tables
@@ -10858,6 +10862,35 @@ fn execute_qualified_command(
             // structural failures in MySQL's four-column maintenance format.
             implicit_commit_for_ddl(db, session)?;
             execute_table_maintenance_status(db, session, &tables, "check", extended)
+        }
+        Statement::RepairZoneMap {
+            table,
+            target,
+            action,
+        } => {
+            implicit_commit_for_ddl(db, session)?;
+            if session.has_temp_table(&table) {
+                return Err(error(
+                    crate::error::catalog::ER_NOT_SUPPORTED_YET,
+                    "REPAIR ZONE MAP does not support temporary tables",
+                ));
+            }
+            let table = qualify_table_name(session, &table);
+            let row = db.repair_zone_map(&table, &target, action)?;
+            use crate::types::ColumnType::{LongLong, VarString};
+            Ok(QueryResponse::ResultSet(crate::engine::api::ResultSet {
+                memory: Default::default(),
+                columns: vec![
+                    col("Storage_id", LongLong),
+                    col("State", VarString),
+                    col("First_zone", LongLong),
+                    col("End_exclusive", LongLong),
+                    col("Next_zone", LongLong),
+                    col("Replaced", LongLong),
+                    col("Deferred", LongLong),
+                ],
+                rows: vec![row],
+            }))
         }
         Statement::RepairTable { tables, .. } => {
             implicit_commit_for_ddl(db, session)?;

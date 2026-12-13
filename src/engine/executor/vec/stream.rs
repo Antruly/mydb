@@ -89,6 +89,11 @@ pub trait ParallelBatchWorker: Send {
 
 pub trait BatchOperator {
     fn schema(&self) -> &Arc<BatchSchema>;
+    /// The consumer needs only the first N visible output rows, including
+    /// its OFFSET. Only transparent, cardinality-preserving wrappers may
+    /// forward this hard bound. Filters, joins and sorts decline by default.
+    fn restrict_output_prefix(&mut self, _rows: usize) {}
+
     /// An unopened ordered source may locate a snapshot-visible OFFSET
     /// without decoding discarded payloads. Return only the proven skipped
     /// count; filters and other semantic boundaries decline by default.

@@ -301,6 +301,7 @@ pub(super) struct SystemBatchStream<'a> {
     pub(super) name: &'a str,
     pub(super) registry: crate::engine::session_registry::SessionRegistry,
     pub(super) request: crate::engine::information_schema::SystemScanRequest,
+    prefix: Option<usize>,
     pub(super) projected_columns: Vec<usize>,
     pub(super) schema: Arc<BatchSchema>,
     pub(super) output: Option<std::vec::IntoIter<Batch>>,
@@ -308,6 +309,12 @@ pub(super) struct SystemBatchStream<'a> {
 }
 
 impl BatchOperator for SystemBatchStream<'_> {
+    fn restrict_output_prefix(&mut self, rows: usize) {
+        if self.output.is_none() {
+            self.prefix = Some(self.prefix.map_or(rows, |limit| rows.min(limit)));
+        }
+    }
+
     fn schema(&self) -> &Arc<BatchSchema> {
         &self.schema
     }
@@ -319,11 +326,12 @@ impl BatchOperator for SystemBatchStream<'_> {
     fn next_batch(&mut self) -> Result<Option<Batch>, QueryError> {
         crate::engine::cancel::check_cancelled()?;
         if self.output.is_none() {
-            let governed = crate::engine::executor::select::system_table_rows(
+            let governed = crate::engine::executor::select::system_table_rows_limited(
                 self.db,
                 self.name,
                 &self.registry,
                 &self.request,
+                self.prefix,
             )?;
             let (rows, charge) = governed.into_parts();
             let rows = rows
@@ -343,8 +351,16 @@ impl BatchOperator for SystemBatchStream<'_> {
 }
 
 pub(in crate::engine::executor::select) fn system_scan_request(
+    name: &str,
     filter: Option<&Expr>,
 ) -> crate::engine::information_schema::SystemScanRequest {
+    // The display form of a bound number is not a safe text equality.
+    if name.rsplit('.').next().is_some_and(|table| {
+        table.eq_ignore_ascii_case("wb_zone_maps")
+            || table.eq_ignore_ascii_case("wb_zone_map_storage")
+    }) {
+        return crate::engine::executor::select::diagnostic_scan_request(filter);
+    }
     fn value(expr: &Expr) -> Option<String> {
         match expr {
             Expr::Literal(crate::parser::Literal::String(value)) => Some(value.clone()),
@@ -441,7 +457,8 @@ pub(super) fn try_build_system_batch<'a>(
         db,
         name,
         registry,
-        request: system_scan_request(filter.as_ref()),
+        request: system_scan_request(name, filter.as_ref()),
+        prefix: None,
         projected_columns: projected,
         schema: schema.clone(),
         output: None,

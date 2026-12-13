@@ -24209,6 +24209,16 @@ pub(crate) fn eval_bool(
 }
 
 pub(crate) fn expr_is_constant(expr: &Expr) -> bool {
+    expr_is_constant_in_scope(expr, false)
+}
+
+/// Execution-only proofs can use an installed binding. Plan-time folding
+/// must still reject placeholders so a cached plan never freezes a value.
+pub(crate) fn expr_is_constant_for_binding(expr: &Expr) -> bool {
+    expr_is_constant_in_scope(expr, true)
+}
+
+fn expr_is_constant_in_scope(expr: &Expr, bound: bool) -> bool {
     crate::parser::visit::try_inspect_value_expr(expr, |node| {
         match node {
             Expr::Function { name, args, .. } => {
@@ -24235,6 +24245,8 @@ pub(crate) fn expr_is_constant(expr: &Expr) -> bool {
                     return Err(());
                 }
             }
+            Expr::Placeholder(index)
+                if bound && crate::engine::params::has_active_param(*index) => {}
             Expr::Placeholder(_)
             | Expr::Wildcard
             | Expr::Identifier(_)

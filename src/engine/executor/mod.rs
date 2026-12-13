@@ -986,13 +986,17 @@ fn response_row_count(response: &QueryResponse) -> i64 {
 fn should_log_table_ddl(session: &SessionContext, statement: &Statement) -> bool {
     !matches!(
         statement,
-        Statement::CheckTable {
-            no_write_to_binlog: true,
-            ..
-        } | Statement::RepairTable {
-            no_write_to_binlog: true,
-            ..
-        }
+        // Zone IDs and repair cursors are local to a physical heap.
+        // Native replication carries published summaries through WAL.
+        Statement::RepairZoneMap { .. }
+            | Statement::CheckTable {
+                no_write_to_binlog: true,
+                ..
+            }
+            | Statement::RepairTable {
+                no_write_to_binlog: true,
+                ..
+            }
     ) && !statement_is_temp_ddl(session, statement)
 }
 

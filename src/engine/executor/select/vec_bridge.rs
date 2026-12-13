@@ -2621,14 +2621,11 @@ struct AnalyzedBatchOperator<'a> {
     first_row_ns: Option<u128>,
     activated: bool,
     operator_io: std::sync::Arc<crate::storage::QueryBufferStats>,
-    // Kept separately for ZoneMap's metadata/candidate/heap decomposition.
-    started: std::time::Instant,
     output_rows: u64,
     batches: u64,
     recorded: bool,
     runtime_filter_key: Option<crate::planner::PlanNodeId>,
     range_plan_key: Option<crate::planner::PlanNodeId>,
-    zone_before: Option<(u64, u64, u64, u64, u64, u64, u64)>,
     partition_visits: Option<(
         crate::planner::PlanNodeId,
         std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -2713,29 +2710,12 @@ impl AnalyzedBatchOperator<'_> {
                 scalar_expression_rows,
             );
         }
-        if let Some(before) = self.zone_before {
-            let after = super::plan::zone_map_runtime_snapshot();
-            let candidate_ns = after.1.saturating_sub(before.1);
+        if matches!(
+            self.plan,
+            PhysicalPlan::ZoneMapScan { .. } | PhysicalPlan::ParallelZoneMapScan { .. }
+        ) {
             if let Some(key) = analyze_stats::plan_key(self.plan) {
-                analyze_stats::add_zone_map_runtime_key(
-                    key,
-                    analyze_stats::ZoneMapRuntimeStats {
-                        metadata_ns: after.0.saturating_sub(before.0),
-                        candidate_ns,
-                        heap_scan_ns: self
-                            .started
-                            .elapsed()
-                            .as_nanos()
-                            .min(u64::MAX as u128)
-                            .saturating_sub(candidate_ns as u128)
-                            as u64,
-                        tasks: after.2.saturating_sub(before.2),
-                        pages_scanned: after.3.saturating_sub(before.3),
-                        pages_skipped: after.4.saturating_sub(before.4),
-                        fallbacks: after.5.saturating_sub(before.5) + u64::from(candidate_ns == 0),
-                        workers: after.6.saturating_sub(before.6),
-                    },
-                );
+                super::plan::record_zone_operator(key, &self.operator_io, self.active_ns);
             }
         }
         if let Some((key, counter)) = &self.partition_visits {
@@ -2748,6 +2728,10 @@ impl AnalyzedBatchOperator<'_> {
 }
 
 impl BatchOperator for AnalyzedBatchOperator<'_> {
+    fn restrict_output_prefix(&mut self, rows: usize) {
+        self.inner.restrict_output_prefix(rows);
+    }
+
     fn seek_visible_offset(&mut self, offset: usize, fetch: usize) -> Result<usize, QueryError> {
         let started = std::time::Instant::now();
         let io = Arc::clone(&self.operator_io);
@@ -2936,12 +2920,13 @@ fn try_native_vec_input_stream_checked<'a>(
     plan: &'a PhysicalPlan,
 ) -> Result<Option<VecBatchInput<'a>>, QueryError> {
     let analyze_started = std::time::Instant::now();
-    let zone_before = (analyze_stats::is_recording()
+    // Candidate generation can finish during open, including the empty case.
+    let zone_io = (analyze_stats::is_recording()
         && matches!(
             plan,
             PhysicalPlan::ZoneMapScan { .. } | PhysicalPlan::ParallelZoneMapScan { .. }
         ))
-    .then(super::plan::zone_map_runtime_snapshot);
+    .then(|| Arc::new(crate::storage::QueryBufferStats::default()));
     let partition_visits = if analyze_stats::is_recording() {
         match plan {
             PhysicalPlan::SeqScan { table, .. }
@@ -2967,7 +2952,11 @@ fn try_native_vec_input_stream_checked<'a>(
         .map(|(_, counter)| std::sync::Arc::clone(counter));
     let compiled = crate::engine::executor::partition_router::with_partition_visit_collector(
         compile_collector,
-        || NativeVecCompiler::compile(db, txn, plan),
+        || {
+            crate::storage::with_shared_operator_buffer_stats_if_present(zone_io.clone(), || {
+                NativeVecCompiler::compile(db, txn, plan)
+            })
+        },
     )?;
     match compiled {
         NativeCompileOutcome::Native(mut input) => {
@@ -2990,8 +2979,7 @@ fn try_native_vec_input_stream_checked<'a>(
                     active_ns: analyze_started.elapsed().as_nanos(),
                     first_row_ns: None,
                     activated: false,
-                    operator_io: std::sync::Arc::new(crate::storage::QueryBufferStats::default()),
-                    started: analyze_started,
+                    operator_io: zone_io.unwrap_or_default(),
                     output_rows: 0,
                     batches: 0,
                     recorded: false,
@@ -3012,7 +3000,6 @@ fn try_native_vec_input_stream_checked<'a>(
                     )
                     .then(|| analyze_stats::plan_key(plan))
                     .flatten(),
-                    zone_before,
                     partition_visits,
                 });
             }
@@ -4497,11 +4484,18 @@ fn try_build_vec_limit_input<'a>(
     // topology and is captured while the scan source is constructed.
     let row_target = (target <= DEFAULT_BATCH_ROWS && scan_row_goal_pushdown_safe(input))
         .then_some(target.max(1));
-    let Some(VecBatchInput { stream, template }) =
-        with_scan_limit_hint(row_target, || try_native_vec_input_stream(db, txn, input))?
+    let Some(VecBatchInput {
+        mut stream,
+        template,
+    }) = with_scan_limit_hint(row_target, || try_native_vec_input_stream(db, txn, input))?
     else {
         return Ok(None);
     };
+    // Unlike the batch-size hint, an output cap must stop at every
+    // cardinality or ordering boundary, including residual predicates.
+    if target != usize::MAX {
+        stream.restrict_output_prefix(target);
+    }
     let schema = stream.schema().clone();
     let properties = stream.properties();
     Ok(Some(VecBatchInput {
@@ -4699,6 +4693,10 @@ struct ProjectColumnsBatchStream<'a> {
 }
 
 impl BatchOperator for ProjectColumnsBatchStream<'_> {
+    fn restrict_output_prefix(&mut self, rows: usize) {
+        self.upstream.restrict_output_prefix(rows);
+    }
+
     fn prefer_key_locality(&mut self, columns: &[usize]) -> bool {
         let Some(columns) = columns
             .iter()

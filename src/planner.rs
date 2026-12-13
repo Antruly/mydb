@@ -186,8 +186,9 @@ pub enum SeriesKind {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZoneMapPlanInfo {
+    pub pruning_columns: Arc<str>,
     pub surviving_pages: u64,
     pub total_pages: u64,
     pub ranges: u64,
@@ -4435,7 +4436,7 @@ fn validate_query_hints(db: &Database, select: &Select) -> Vec<String> {
                         if !db.zone_map_enabled() || !schema.zone_map_enabled() {
                             warnings.push(format!("ZONE_MAP: zone map is disabled on \"{table}\""));
                         } else if select.selection.as_ref().is_some_and(|filter| {
-                            db.zone_map_cost_estimate_forced(&schema, filter).is_none()
+                            db.zone_map_probe(&schema, filter, None, true).is_none()
                         }) {
                             warnings.push(format!(
                                 "ZONE_MAP: predicate on \"{table}\" cannot be safely pruned"
@@ -9853,7 +9854,7 @@ fn parallelize_seq_scans(
                 projected_columns: projected_columns.clone(),
                 output_columns_in_projection: None,
                 degree,
-                zone_map: *zone_map,
+                zone_map: zone_map.clone(),
             };
             let est = *estimated_rows;
             *plan = PhysicalPlan::Exchange {
@@ -13632,9 +13633,17 @@ fn choose_scan_checked(
         .map(|index| index.name.clone())
         .collect::<Vec<_>>();
     let table_total_rows = table_row_estimate(db, table)?;
-    let pruned_population = filter
-        .as_ref()
-        .and_then(|filter| static_partition_population(&table.schema, filter));
+    // A parameterized routing program runs again at execution. Only price
+    // leaves already fixed by static pruning or an explicit PARTITION list.
+    let static_storage_ids = match table.partition_pruning {
+        crate::storage::PartitionPruningPlan::Static(_) => {
+            table.resolved_partition_storage_ids(None)
+        }
+        _ => table.explicit_partition_storage_ids.clone(),
+    };
+    let pruned_population = static_storage_ids
+        .as_deref()
+        .and_then(|ids| static_partition_population(&table.schema, ids));
     let total_rows = pruned_population
         .map(|(rows, _)| rows)
         .unwrap_or(table_total_rows);
@@ -13849,13 +13858,19 @@ fn choose_scan_checked(
             if let Some(choice) = &global_choice {
                 frontier.consider(choice.cost.weighted_total());
             }
-            let estimate = if forced {
-                db.zone_map_cost_details_forced(&table.schema, expr)
-            } else if zone_map_sampling_cpu_floor_from_stats(&table.schema)
-                .is_some_and(|floor| !frontier.should_expand(floor, false))
+            let probe = if !forced
+                && zone_map_sampling_cpu_floor_from_stats(&table.schema)
+                    .is_some_and(|floor| !frontier.should_expand(floor, false))
             {
                 None
-            } else if let Some(lower_bound) = db.zone_map_cost_lower_bound(&table.schema, expr) {
+            } else {
+                db.zone_map_probe(&table.schema, expr, static_storage_ids.as_deref(), forced)
+            };
+            let estimate = probe.as_ref().and_then(|probe| {
+                if forced {
+                    return db.zone_map_probe_cost(probe);
+                }
+                let lower_bound = db.zone_map_probe_floor(probe)?;
                 let metadata_cpu = lower_bound.zones_examined as f64
                     * crate::engine::cbo::cbo_consts().cpu_operator_cost();
                 // Price only pages the estimator is guaranteed to retain:
@@ -13883,12 +13898,10 @@ fn choose_scan_checked(
                 };
                 frontier
                     .should_expand(scan_floor + metadata_cpu, false)
-                    .then(|| db.zone_map_cost_details(&table.schema, expr))
+                    .then(|| db.zone_map_probe_cost(probe))
                     .flatten()
-            } else {
-                None
-            };
-            if let Some(estimate) = estimate {
+            });
+            if let (Some(estimate), Some(probe)) = (estimate, probe.as_ref()) {
                 let physical_surviving_pages = estimate.surviving_pages as f64;
                 let physical_total_pages = estimate.total_pages as f64;
                 let surviving_fraction = if physical_total_pages > 0.0 {
@@ -13941,6 +13954,7 @@ fn choose_scan_checked(
                         seq_cost = zone_cost;
                         selected_seq_access_rows *= surviving_fraction;
                         selected_zone_map = Some(ZoneMapPlanInfo {
+                            pruning_columns: probe.column_names(),
                             surviving_pages: estimate.surviving_pages,
                             total_pages: estimate.total_pages,
                             ranges: estimate.ranges as u64,
@@ -15098,18 +15112,11 @@ fn build_partition_pruning_plan(
 /// Prepared parameters are intentionally excluded: their execution-time
 /// bitmap may shrink scans, but it must not alter cached access paths, join
 /// order or parallel topology.
-fn static_partition_population(table: &TableSchema, filter: &Expr) -> Option<(f64, f64)> {
-    if expr_has_placeholder(filter) {
-        return None;
-    }
-    let storage_ids = crate::engine::executor::partition_router::pruned_storage_ids_from_filter(
-        table,
-        Some(filter),
-    )?;
+fn static_partition_population(table: &TableSchema, storage_ids: &[u64]) -> Option<(f64, f64)> {
     let mut rows = 0u64;
     let mut pages = 0u64;
     for storage_id in storage_ids {
-        let stats = table.stats.partition_stats.get(&storage_id)?;
+        let stats = table.stats.partition_stats.get(storage_id)?;
         rows = rows.saturating_add(stats.row_count);
         pages = pages.saturating_add(stats.heap_page_count);
     }
@@ -17118,7 +17125,7 @@ impl AccessPathFrontier {
 /// heap-page count is already the common population used to cost the incumbent
 /// sequential and index paths. Derive the optimizer's bounded sampling work
 /// from that same snapshot before touching live Zone Map metadata. Ambiguous
-/// cases fall through to `Database::zone_map_cost_lower_bound`, which uses the
+/// cases fall through to `Database::zone_map_probe_floor`, which uses the
 /// actual storage objects and trust state but still does not inspect zones.
 fn zone_map_sampling_cpu_floor_from_stats(table: &TableSchema) -> Option<f64> {
     if table.is_partitioned() || table.stats.heap_page_count == 0 {
@@ -17131,13 +17138,7 @@ fn zone_map_sampling_cpu_floor_from_stats(table: &TableSchema) -> Option<f64> {
     if total_zones == 0 {
         return Some(0.0);
     }
-    let sample_cap = if total_zones < 64 {
-        total_zones
-    } else {
-        4096.min(total_zones)
-    };
-    let step = total_zones.div_ceil(sample_cap).max(1);
-    let samples = total_zones.div_ceil(step);
+    let samples = total_zones.min(crate::storage::ZONE_SAMPLE_CAP);
     Some(samples as f64 * crate::engine::cbo::cbo_consts().cpu_operator_cost())
 }
 

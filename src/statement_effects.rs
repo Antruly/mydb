@@ -181,9 +181,10 @@ pub(crate) fn statement_effects(statement: &Statement) -> StatementEffects {
 
         S::Insert(_) | S::Update(_) | S::Delete(_) | S::LoadData(_) | S::Call(_) => DATA_WRITE,
 
-        S::AnalyzeTable { .. } | S::RepairTable { .. } | S::OptimizeTable { .. } => {
-            MAINTENANCE_WRITE
-        }
+        S::AnalyzeTable { .. }
+        | S::RepairTable { .. }
+        | S::RepairZoneMap { .. }
+        | S::OptimizeTable { .. } => MAINTENANCE_WRITE,
         S::CheckTable { .. } => MAINTENANCE_READ,
         S::CancelDdlJob(_)
         | S::ResetPersist { .. }
