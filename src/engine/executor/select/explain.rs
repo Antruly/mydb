@@ -2667,7 +2667,7 @@ pub(super) fn execute_derived_explain(
     // unchanged.
     let recursed = derived.derived.is_some() || needs_multi_source_explain(derived);
     let mut rows = if let crate::parser::QueryExpr::Rrf(rrf) = sub {
-        planner::explain_rows(&super::hybrid::plan_for_explain(db, rrf)?)
+        planner::explain_rows(&super::hybrid::plan_fusion(db, rrf)?)
     } else if recursed {
         explain_select_node(db, derived)?
     } else {
@@ -3622,7 +3622,6 @@ struct InlineDerivedSelect {
     /// ANALYZE materializes it through the ordinary CTE path, which yields
     /// exactly the column layout its consumer was planned against.
     body: Option<crate::parser::SubQuery>,
-    fusion: Option<std::sync::Arc<crate::parser::RrfFusion>>,
     window_topk: Option<(String, usize)>,
     rollup_topk: Option<super::plan::RollupWindowTopKHint>,
 }
@@ -3637,21 +3636,14 @@ fn materialize_analyzed_inline(
 ) -> Result<crate::engine::api::CteResult, QueryError> {
     let _window = super::super::dispatch::set_window_topk_hint(input.window_topk.clone());
     let _rollup = super::plan::set_rollup_window_topk_hint(input.rollup_topk.clone());
-    let run = || {
-        super::cte::materialize_inline_derived_for_analyze(
-            db,
-            txn,
-            alias,
-            &input.select,
-            plan,
-            registry,
-        )
-    };
-    if let Some(fusion) = &input.fusion {
-        super::hybrid::with_analyzed_sources(db, txn, fusion, plan, registry, run)
-    } else {
-        run()
-    }
+    super::cte::materialize_inline_derived_for_analyze(
+        db,
+        txn,
+        alias,
+        &input.select,
+        plan,
+        registry,
+    )
 }
 
 /// Recursive worker for formatted EXPLAIN of a SELECT that may carry inline
@@ -3678,15 +3670,7 @@ fn plan_select_with_inline_derived_for_explain(
 
     let stub_inner = |alias: String,
                       sub: &crate::parser::SubQuery|
-     -> Result<
-        (
-            String,
-            Select,
-            Option<planner::PhysicalPlan>,
-            Option<std::sync::Arc<crate::parser::RrfFusion>>,
-        ),
-        QueryError,
-    > {
+     -> Result<(String, Select, Option<planner::PhysicalPlan>), QueryError> {
         let inner = sub
             .leftmost_select()
             .ok_or_else(|| {
@@ -3706,7 +3690,7 @@ fn plan_select_with_inline_derived_for_explain(
         super::cte::set_cte_result(&key, Arc::new(CteResult::stub_for_explain(columns, 0.0)));
         let complete_plan = match sub {
             crate::parser::SubQuery::Rrf(rrf) => Some(planner::materialize_plan(
-                super::hybrid::plan_for_explain(db, rrf)?,
+                super::hybrid::plan_fusion(db, rrf)?,
                 format!("derived:{alias}"),
             )),
             query @ (crate::parser::SubQuery::SetOp(_) | crate::parser::SubQuery::WithCte(_)) => {
@@ -3715,12 +3699,7 @@ fn plan_select_with_inline_derived_for_explain(
             }
             crate::parser::SubQuery::Select(_) => None,
         };
-        let fusion = if let crate::parser::QueryExpr::Rrf(fusion) = sub {
-            Some(std::sync::Arc::new((**fusion).clone()))
-        } else {
-            None
-        };
-        Ok((key, inner, complete_plan, fusion))
+        Ok((key, inner, complete_plan))
     };
 
     let derived_window_topk = select.derived.as_ref().and_then(|source| {
@@ -3758,7 +3737,7 @@ fn plan_select_with_inline_derived_for_explain(
         if sub.as_select().is_none() && !matches!(sub, crate::parser::QueryExpr::Rrf(_)) {
             *is_lossy = true;
         }
-        let (key, inner, complete_plan, fusion) = stub_inner(alias.clone(), &sub)?;
+        let (key, inner, complete_plan) = stub_inner(alias.clone(), &sub)?;
         if let Some(t) = select.from.get_mut(0) {
             t.name = key.clone();
             t.alias = Some(alias);
@@ -3767,7 +3746,6 @@ fn plan_select_with_inline_derived_for_explain(
             key,
             inner,
             complete_plan,
-            fusion,
             derived_window_topk,
             derived_rollup_topk,
             sub,
@@ -3785,13 +3763,13 @@ fn plan_select_with_inline_derived_for_explain(
         if sub.as_select().is_none() && !matches!(sub, crate::parser::QueryExpr::Rrf(_)) {
             *is_lossy = true;
         }
-        let (key, inner, complete_plan, fusion) = stub_inner(alias.clone(), &sub)?;
+        let (key, inner, complete_plan) = stub_inner(alias.clone(), &sub)?;
         join.table.name = key.clone();
         join.table.alias = Some(alias);
-        local_inners.push((key, inner, complete_plan, fusion, None, None, sub));
+        local_inners.push((key, inner, complete_plan, None, None, sub));
     }
 
-    for (key, inner, complete_plan, fusion, window_topk, rollup_topk, sub) in local_inners {
+    for (key, inner, complete_plan, window_topk, rollup_topk, sub) in local_inners {
         let _window_hint = super::super::dispatch::set_window_topk_hint(window_topk.clone());
         if let Some(inner_plan) = complete_plan {
             let est = planner::estimated_rows(&inner_plan);
@@ -3801,9 +3779,8 @@ fn plan_select_with_inline_derived_for_explain(
                     Arc::new(CteResult::stub_for_explain(existing.columns.clone(), est)),
                 );
             }
-            // RRF fusion runs its analyzed sources around the physical plan;
-            // set-operation and WITH bodies materialize through the CTE path.
-            let body = fusion.is_none().then_some(sub);
+            // Fusion opens its own branch-local sources on the measured plan.
+            let body = (!matches!(sub, crate::parser::QueryExpr::Rrf(_))).then_some(sub);
             inline_derived.push((
                 key.clone(),
                 InlineDerivedSelect {
@@ -3814,7 +3791,6 @@ fn plan_select_with_inline_derived_for_explain(
                         ..Select::default()
                     },
                     body,
-                    fusion,
                     window_topk,
                     rollup_topk,
                 },
@@ -3851,7 +3827,6 @@ fn plan_select_with_inline_derived_for_explain(
             InlineDerivedSelect {
                 select: prepared,
                 body: None,
-                fusion: None,
                 window_topk,
                 rollup_topk,
             },
@@ -5742,12 +5717,11 @@ fn json_close_node_with_actual(out: &mut String, indent: &str, actual: Option<No
             || s.filtered_vector.predicate_evaluations > 0
         {
             let w = s.filtered_vector;
-            let work = serde_json::json!({"lists_probed": w.lists_probed, "max_ef":w.max_ef, "training_fallbacks":w.training_fallbacks, "ann_candidates": w.ann_candidates, "quality_rounds": w.quality_rounds, "topk_updates": w.topk_updates, "predicate_evaluations": w.predicate_evaluations, "navigation_visits": w.navigation_visits, "navigation_distances": w.navigation_distances, "navigation_predicate_skips": w.navigation_predicate_skips, "navigation_connectors": w.navigation_connectors, "heap_reranks": w.reranks, "fused_reranks": w.fused_reranks, "materialized": w.materialized, "batches": w.batches, "exact_fallbacks": w.fallbacks});
+            let work = serde_json::json!({"lists_probed": w.lists_probed, "max_ef":w.max_ef, "training_fallbacks":w.training_fallbacks, "ann_candidates": w.ann_candidates, "quality_rounds": w.quality_rounds, "topk_updates": w.topk_updates, "predicate_evaluations": w.predicate_evaluations, "navigation_visits": w.navigation_visits, "navigation_distances": w.navigation_distances, "navigation_predicate_skips": w.navigation_predicate_skips, "navigation_connectors": w.navigation_connectors, "heap_reranks": w.reranks, "fused_reranks": w.fused_reranks, "materialized": w.materialized, "batches": w.batches, "exact_fallbacks": w.fallbacks, "secondary_preflights": w.secondary_preflights, "secondary_incomplete": w.secondary_incomplete});
             extra.push_str(&format!(", \"filtered_vector_work\": {work}"));
         }
-        if s.rrf_branches > 0 {
-            let n = usize::from(s.rrf_branches);
-            let work = serde_json::json!({"input_rows": &s.rrf_input_rows[..n], "unique_rows": &s.rrf_unique_rows[..n], "union_rows": s.rrf_union_rows, "overlap_rows": s.rrf_overlap_rows, "fusion_ms": s.rrf_fusion_ns as f64 / 1_000_000.0});
+        if s.rrf.branches > 0 {
+            let work = s.rrf.json();
             extra.push_str(&format!(", \"rrf\": {work}"));
         }
         if s.peak_memory_bytes > 0 {

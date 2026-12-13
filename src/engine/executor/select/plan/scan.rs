@@ -7030,8 +7030,13 @@ pub(super) fn execute_vector_index_scan(
                 *sid,
                 &query,
                 request,
+                secondary,
             ) {
-                Ok(result) => result,
+                Ok(Some(result)) => result,
+                Ok(None) => {
+                    work.secondary_preflights += 1;
+                    break 'candidate_search true;
+                }
                 Err(index_error) if vector::persistence::is_maintenance_pending(&index_error) => {
                     break 'candidate_search true;
                 }
@@ -7052,6 +7057,7 @@ pub(super) fn execute_vector_index_scan(
                 // Only an exhaustive exact list scan proves a lower bound
                 // for rows omitted by the distance-only candidate heap.
                 if !(is_ivf && part_result.exhausted && part_result.exact_order) {
+                    work.secondary_incomplete += 1;
                     break 'candidate_search true;
                 }
                 let Some((_, last)) = part_result.candidates.last() else {
@@ -7367,6 +7373,7 @@ pub(super) fn execute_vector_index_scan(
                 .count()
                 < k
             {
+                work.secondary_incomplete += 1;
                 break true;
             }
         }

@@ -478,6 +478,16 @@ searches and partitions. The largest HNSW frontier budget is distinct from
 the number of distances evaluated. JSON reports this work in
 `actual.filtered_vector_work` for both indexed execution paths.
 
+A secondary sort key, including one appended by [RRF](hybrid-search.md),
+can require an exact ordered scan. `vector_secondary_preflights` counts
+decisions to skip an index search whose candidate limit cannot establish
+the required ordering. `vector_secondary_incomplete` counts cases where
+the search ran but its coverage or distance bound proved insufficient.
+JSON exposes these as `secondary_preflights` and `secondary_incomplete`.
+Both decisions contribute to `exact_fallbacks`. For example, an exact
+fallback with zero ANN candidates can be the expected outcome of the
+coverage check.
+
 ```sql
 SHOW CREATE TABLE embeddings;
 

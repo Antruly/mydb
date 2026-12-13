@@ -1450,6 +1450,8 @@ pub struct PhysicalWindowSpec {
     pub frame: Option<crate::parser::WindowFrame>,
     pub output_alias: String,
     pub output_type: crate::types::ColumnType,
+    /// Preserve the inferred domain across materialization and empty inputs.
+    pub output_source: Arc<crate::types::ColumnSource>,
     /// Top-N pushdown: when `Some(k)`, the enclosing query filters this
     /// window's output column with `alias <= k` (or `< k+1`) and the window
     /// is `RANK`/`DENSE_RANK`/`ROW_NUMBER`, so the operator may keep only the
@@ -12030,7 +12032,9 @@ pub(crate) fn resolve_order_alias<'a>(expr: &'a Expr, projection: &'a [SelectIte
 ///   * `DISTANCE(a, b, 'METRIC')` — metric from a constant string 3rd arg.
 /// One operand must be a plain column and the other free of column refs (a
 /// constant query vector). Returns `None` for any other shape.
-fn match_distance_call(expr: &Expr) -> Option<(&str, &Expr, crate::engine::vector::Metric)> {
+pub(crate) fn match_distance_call(
+    expr: &Expr,
+) -> Option<(&str, &Expr, crate::engine::vector::Metric)> {
     use crate::engine::vector::Metric;
     // pgvector's `<#>` parser rewrite is `(0 - DOT_PRODUCT(col, query))`.
     // Accept that shape, the equivalent unary-minus form, and the explicit
@@ -12108,7 +12112,9 @@ fn match_distance_call(expr: &Expr) -> Option<(&str, &Expr, crate::engine::vecto
 /// Recognise the similarity form accepted for descending DOT KNN:
 /// `DOT_PRODUCT(col, const) DESC` / `INNER_PRODUCT(col, const) DESC`.
 /// A descending similarity is equivalent to ascending negative inner product.
-fn match_dot_similarity_call(expr: &Expr) -> Option<(&str, &Expr, crate::engine::vector::Metric)> {
+pub(crate) fn match_dot_similarity_call(
+    expr: &Expr,
+) -> Option<(&str, &Expr, crate::engine::vector::Metric)> {
     let Expr::Function {
         name,
         args,
