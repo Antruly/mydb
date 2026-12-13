@@ -157,8 +157,18 @@ fn btree_extended_check_detects_content_drift_in_a_valid_tree() {
         result.rows[0][3].to_display_string()
     };
     assert_eq!(check("CHECK TABLE drift EXTENDED"), "OK");
+    let writer = db.begin_dml_txn().unwrap();
+    db.insert_rows(
+        writer,
+        "test.drift",
+        vec![vec![Value::Int(2), Value::String("world".into())]],
+    )
+    .unwrap();
+    assert_eq!(check("CHECK TABLE drift EXTENDED"), "OK");
     handle.write().delete(key.clone(), row_id).unwrap();
     assert_eq!(check("CHECK TABLE drift"), "OK");
+    assert!(check("CHECK TABLE drift EXTENDED").contains("missing index entry"));
+    db.rollback_txn(writer.txn_id).unwrap();
     assert!(check("CHECK TABLE drift EXTENDED").contains("missing index entry"));
     match &mut key.0[0] {
         KeyPart::String(value) | KeyPart::CollatedString { value, .. } => {

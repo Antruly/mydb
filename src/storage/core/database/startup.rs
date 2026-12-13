@@ -772,7 +772,7 @@ impl Database {
                     if index_supports_delete_mark(index) {
                         let mut filtered = Vec::with_capacity(actual_rows.len());
                         for row_id in actual_rows {
-                            if !self.is_retained_index_entry(&table, index, &key, row_id)? {
+                            if !self.is_retained_index_entry(&table, table.id, index, &key, row_id)? {
                                 filtered.push(row_id);
                             }
                         }
@@ -814,7 +814,7 @@ impl Database {
                 for (key, row_id) in entries {
                     let Some(values) = live_by_row_id.get(&row_id) else {
                         if index_supports_delete_mark(index)
-                            && self.is_retained_index_entry(&table, index, &key, row_id)?
+                            && self.is_retained_index_entry(&table, table.id, index, &key, row_id)?
                         {
                             continue;
                         }
@@ -844,6 +844,7 @@ impl Database {
     fn is_retained_index_entry(
         &self,
         table: &TableSchema,
+        storage_id: u64,
         index: &IndexSchema,
         key: &IndexKey,
         row_id: RowId,
@@ -851,7 +852,7 @@ impl Database {
         if self.retained_index_deletes.load(Ordering::Acquire) == 0 {
             return Ok(false);
         }
-        let Some(mut row) = self.read_mvcc_row(table.id, row_id)? else {
+        let Some(mut row) = self.read_mvcc_row(storage_id, row_id)? else {
             return Ok(false);
         };
         if !row.header.is_deleted()
@@ -859,7 +860,7 @@ impl Database {
             || !row.header.undo_ptr.is_some_and(|ptr| {
                 self.undo
                     .read()
-                    .is_retained_index_delete(ptr, table.id, row_id)
+                    .is_retained_index_delete(ptr, storage_id, row_id)
             })
         {
             return Ok(false);

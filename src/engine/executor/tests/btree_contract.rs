@@ -321,6 +321,41 @@ fn global_tuple_ranges_and_points_keep_partition_row_identity() {
 }
 
 #[test]
+fn extended_check_uses_a_snapshot_during_indexed_writes() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut writer = SessionContext::default();
+    for suffix in [
+        ")",
+        ", KEY g (n) GLOBAL) PARTITION BY HASH(id) PARTITIONS 2",
+    ] {
+        engine.execute(&format!(
+            "CREATE TABLE checking(id INT PRIMARY KEY, n INT, v VARCHAR(20) COLLATE utf8mb4_0900_ai_ci, KEY k(n), KEY s(v){suffix}"
+        )).unwrap();
+        engine.execute("INSERT INTO checking VALUES (1,7,'one'),(2,7,'two'),(3,NULL,'three'),(4,NULL,'four')").unwrap();
+        let check = || {
+            let rows = result_rows(engine.execute("CHECK TABLE checking EXTENDED").unwrap());
+            assert_eq!(rows[0][3].to_display_string(), "OK", "{suffix}: {rows:?}");
+        };
+        for end in ["ROLLBACK", "COMMIT"] {
+            for sql in [
+                "BEGIN",
+                "UPDATE checking SET n=11, v='ONE' WHERE id=1",
+                "UPDATE checking SET n=2 WHERE id=3",
+                "DELETE FROM checking WHERE id=2",
+                "INSERT INTO checking VALUES (5,7,'five')",
+            ] {
+                engine.execute_with_session(&mut writer, sql).unwrap();
+            }
+            check();
+            engine.execute_with_session(&mut writer, end).unwrap();
+            check();
+        }
+        engine.execute("DROP TABLE checking").unwrap();
+    }
+}
+
+#[test]
 fn mixed_index_limit_matches_sort_across_prefix_boundaries() {
     use crate::engine::executor::vec::config::{with_vec_mode, VecMode};
     let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();

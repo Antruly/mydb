@@ -1421,6 +1421,14 @@ impl IndexRepairState {
         self.exact_candidates_for(&repair_key, |_| true)
     }
 
+    /// Probe a specific retirement without copying all owners of a common key.
+    pub(crate) fn has_retirement(&self, key: &IndexRepairKey, writer: u64, row: RowId) -> bool {
+        self.entry_shard(key)
+            .read()
+            .get(key)
+            .is_some_and(|entries| entries.contains(writer, row))
+    }
+
     /// Physical placement hint for a replacement of this writer's retired key.
     pub(crate) fn writer_retired_row(&self, key: &IndexRepairKey, writer: u64) -> Option<RowId> {
         self.entry_shard(key)
