@@ -368,3 +368,120 @@ pub(super) fn alter_table_statement_mdl(
         AlterLock::Default | AlterLock::None => MdlLockType::SharedUpgradable,
     })
 }
+
+pub(in crate::engine::executor) fn alter_explain_columns() -> Vec<Column> {
+    [
+        "Table",
+        "Plan",
+        "Algorithm",
+        "Requested_lock",
+        "Build_mdl",
+        "Row_estimate",
+        "Heap_pages",
+        "Schema_version",
+        "Actions",
+    ]
+    .into_iter()
+    .map(|name| crate::engine::show::col(name, crate::types::ColumnType::VarString))
+    .collect()
+}
+
+/// A capability check under shared MDL. No candidate generation, file,
+/// transaction commit or DDL job may be created while describing a plan.
+pub(super) fn explain_alter_table(
+    db: &Database,
+    session: &SessionContext,
+    stmt: &AlterTable,
+) -> Result<QueryResponse, QueryError> {
+    let name = qualify_table_name(session, &stmt.table);
+    let table = db.table(&name)?;
+    Database::validate_alter_identifiers(&stmt.actions)?;
+    if stmt.algorithm == AlterAlgorithm::Instant && stmt.lock != AlterLock::Default {
+        return Err(error(
+            crate::error::catalog::ER_WRONG_USAGE,
+            "Incorrect usage of ALGORITHM=INSTANT and LOCK=NONE/SHARED/EXCLUSIVE",
+        ));
+    }
+    let (kind, algo, mdl) = if session.has_temp_table(&stmt.table) {
+        (
+            "TEMPORARY",
+            temporary_alter_algorithm(db, &name, stmt)?,
+            "SESSION",
+        )
+    } else if Database::compound_generation_supported(stmt) {
+        let mode = match stmt.lock {
+            AlterLock::Exclusive => MdlLockType::Exclusive,
+            AlterLock::Shared => MdlLockType::SharedNoWrite,
+            _ => MdlLockType::SharedUpgradable,
+        };
+        ("COMPOUND", AlterAlgorithm::Copy, mode.as_str())
+    } else {
+        db.validate_alter_table_actions(&name, &stmt.actions)?;
+        if replaces_index_scope(stmt, &table, replacement_index_name(stmt).as_deref()) {
+            (
+                "INDEX_SCOPE",
+                AlterAlgorithm::Inplace,
+                alter_table_statement_mdl(db, session, stmt)
+                    .unwrap_or(MdlLockType::Exclusive)
+                    .as_str(),
+            )
+        } else {
+            let plan = plan_persistent_alter(db, session, stmt)?;
+            let kind = if !stmt.partition_actions.is_empty() {
+                "PARTITION"
+            } else if plan.physical_copy {
+                "COPY"
+            } else if plan.constraints {
+                "CONSTRAINT"
+            } else if plan.index_retirement {
+                "INDEX_RETIREMENT"
+            } else if plan.online_drop_column {
+                "DROP_COLUMN"
+            } else if stmt.actions.iter().any(|action| {
+                matches!(
+                    action,
+                    AlterAction::AddIndex(_) | AlterAction::RebuildVectorIndex { .. }
+                )
+            }) {
+                "INDEX_BUILD"
+            } else {
+                "METADATA"
+            };
+            (
+                kind,
+                if plan.physical_copy {
+                    AlterAlgorithm::Copy
+                } else {
+                    plan.required
+                },
+                plan.mdl.as_str(),
+            )
+        }
+    };
+    validate_alter_algorithm_for_required(stmt.algorithm, algo)?;
+    let mut actions = stmt
+        .actions
+        .iter()
+        .map(alter_action_label)
+        .collect::<Vec<_>>();
+    actions.extend(stmt.partition_actions.iter().map(|_| "PARTITION"));
+    let row = vec![
+        table.qualified_name(),
+        kind.into(),
+        algorithm_label(algo).into(),
+        alter_lock_label(stmt.lock).into(),
+        mdl.into(),
+        table
+            .stats
+            .row_count
+            .saturating_add_signed(db.table_live_row_delta(table.id))
+            .to_string(),
+        table.stats.heap_page_count.to_string(),
+        table.schema_version.to_string(),
+        actions.join(", "),
+    ];
+    Ok(QueryResponse::ResultSet(ResultSet {
+        columns: alter_explain_columns(),
+        rows: vec![row.into_iter().map(Value::String).collect()],
+    }))
+}

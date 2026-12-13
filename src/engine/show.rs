@@ -1002,6 +1002,16 @@ pub(crate) fn show_create_table(
         )?;
         if is_temporary {
             create_sql = create_sql.replacen("CREATE TABLE", "CREATE TEMPORARY TABLE", 1);
+            if let Some(temp) = session
+                .temp_tables
+                .get(&session.temp_visible_key(table_name))
+            {
+                create_sql.push_str(match temp.on_commit {
+                    crate::parser::TempTableOnCommit::DeleteRows => " ON COMMIT DELETE ROWS",
+                    crate::parser::TempTableOnCommit::Drop => " ON COMMIT DROP",
+                    crate::parser::TempTableOnCommit::PreserveRows => "",
+                });
+            }
         }
         return Ok(QueryResponse::ResultSet(ResultSet {
             columns: show_create_table_columns(),

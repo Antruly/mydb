@@ -164,8 +164,16 @@ pub(super) fn convert_statement(sql: &str, stmt: SqlStatement) -> Result<Stateme
             temporary,
             table,
             if_exists,
-            ..
+            purge,
         } => match object_type {
+            _ if purge => unsupported("DROP ... PURGE"),
+            _ if temporary && object_type != ObjectType::Table => {
+                unsupported("DROP TEMPORARY requires TABLE")
+            }
+            _ if table.is_some() && object_type != ObjectType::Index => {
+                unsupported("DROP ... ON requires INDEX")
+            }
+            ObjectType::Index if cascade || restrict => unsupported("DROP INDEX CASCADE/RESTRICT"),
             ObjectType::Table => Ok(Statement::DropTable {
                 names: names
                     .into_iter()
@@ -273,7 +281,21 @@ pub(super) fn convert_statement(sql: &str, stmt: SqlStatement) -> Result<Stateme
             }
             let mut algorithm = AlterAlgorithm::Default;
             let mut lock = AlterLock::Default;
+            let (mut seen_algorithm, mut seen_lock) = (false, false);
             for option in alter_options {
+                match &option {
+                    sqlparser::ast::AlterTableOperation::Algorithm { .. }
+                        if std::mem::replace(&mut seen_algorithm, true) =>
+                    {
+                        return Err(parse_error_at_zero("duplicate ALGORITHM clause"))
+                    }
+                    sqlparser::ast::AlterTableOperation::Lock { .. }
+                        if std::mem::replace(&mut seen_lock, true) =>
+                    {
+                        return Err(parse_error_at_zero("duplicate LOCK clause"))
+                    }
+                    _ => {}
+                }
                 match option {
                     sqlparser::ast::AlterTableOperation::Algorithm { algorithm: a, .. } => {
                         algorithm = match a {
@@ -1154,6 +1176,19 @@ fn convert_create_table(
             kind: "ON COMMIT on non-temporary table".to_string(),
             sql: sql.to_string(),
         });
+    }
+    if table.like.is_some()
+        && (table.query.is_some()
+            || table.clone.is_some()
+            || table.partition_of.is_some()
+            || !matches!(
+                &table.table_options,
+                sqlparser::ast::CreateTableOptions::None
+            ) && !matches!(&table.table_options, sqlparser::ast::CreateTableOptions::Plain(options) if options.is_empty()))
+    {
+        return Err(parse_error_at_zero(
+            "CREATE TABLE LIKE cannot include a query or table options",
+        ));
     }
     if let Some(query) = table.query.take() {
         let explicit_definition = !table.columns.is_empty() || !table.constraints.is_empty();
@@ -3998,10 +4033,16 @@ fn convert_column_parts(
             ColumnOption::Srid(expr) => {
                 set_column_srid(&mut srid, &expr)?;
             }
-            // Inline column-level `REFERENCES other(col)` is parsed but
-            // ignored — matching MySQL/InnoDB, which only enforces
-            // table-level `FOREIGN KEY (...) REFERENCES ...` clauses.
-            ColumnOption::ForeignKey(_) => {}
+            ColumnOption::ForeignKey(_) => {
+                return Err(ParseError::unsupported_at(
+                    sql,
+                    Span {
+                        start: 0,
+                        end: sql.len(),
+                    },
+                    "column-level REFERENCES is not enforced; use a table-level FOREIGN KEY",
+                ));
+            }
             _ => {
                 return Err(ParseError::unsupported_at(
                     sql,

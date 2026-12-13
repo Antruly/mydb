@@ -507,18 +507,34 @@ fn check_constraint_names_in_schema(
         {
             continue;
         }
-        let table = if header.columns.is_empty() {
-            db.load_table_descriptor_from_dd(header.id)?
-                .ok_or_else(|| ddl_table_not_found(key))?
+        if header.columns.is_empty() {
+            // Only the constraint name is relevant here. Loading a cold
+            // descriptor also reads every column, index, statistic and FK.
+            let rows = db.catalog_rows_for_selector_at(
+                crate::storage::data_dictionary::DD_CHECK_CONSTRAINTS,
+                CatalogRowSelector::PrefixValues(vec![Value::UInt(header.id)]),
+                TxnView::read_only(db.visible_scn(), IsolationLevel::ReadCommitted),
+            )?;
+            for row in rows {
+                let name = row
+                    .get(1)
+                    .and_then(crate::types::value_str)
+                    .ok_or_else(|| {
+                        error(
+                            crate::error::catalog::ER_GET_ERRNO,
+                            "invalid CHECK constraint name in dictionary",
+                        )
+                    })?;
+                names.insert(normalize_name(name));
+            }
         } else {
-            header.clone()
-        };
-        names.extend(
-            table
-                .check_constraints
-                .iter()
-                .map(|check| normalize_name(&check.name)),
-        );
+            names.extend(
+                header
+                    .check_constraints
+                    .iter()
+                    .map(|check| normalize_name(&check.name)),
+            );
+        }
     }
     Ok(names)
 }

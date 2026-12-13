@@ -147,6 +147,7 @@ pub enum Statement {
     /// `--check-tables`, ORM probes). One result row per table.
     CheckTable {
         tables: Vec<String>,
+        no_write_to_binlog: bool,
     },
     /// `REPAIR TABLE name [, name ...]` — accepted for parity. wodenbase has
     /// no MyISAM-style repair surface; we emit a Note row pointing
@@ -154,6 +155,7 @@ pub enum Statement {
     /// restore), same shape MySQL's InnoDB returns.
     RepairTable {
         tables: Vec<String>,
+        no_write_to_binlog: bool,
     },
     /// Online physical rebuild of the named tables, followed by statistics
     /// refresh. Bulk copying permits DML; prepare/publish use brief barriers.
@@ -1681,6 +1683,7 @@ pub enum AlterAction {
     /// surfaces the optional diagnostic so the client sees the same
     /// SHOW WARNINGS output as InnoDB.
     Noop {
+        order_column: Option<String>,
         warning: Option<(String, u16, String)>,
     },
     /// MySQL 8.0.23+ `ALTER TABLE t ALTER COLUMN c SET {VISIBLE|INVISIBLE}`.

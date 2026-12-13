@@ -268,6 +268,7 @@ impl Database {
         crate::repl::replica::progress::load_progress(data_dir).map_err(io_err)?;
         if !read_only {
             Self::validate_ctas_intents(data_dir)?;
+            validate_ddl_journals(data_dir)?;
         }
         Ok(())
     }

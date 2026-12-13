@@ -630,6 +630,7 @@ impl Database {
         }
         check_online_copy_deadline(deadline)?;
         Self::set_alter_copy_job_replay_watermark(job, read.snapshot_scn);
+        job.progress.lock().unwrap_or_else(|p| p.into_inner()).replayed_rows += count as u64;
         Ok(count)
     }
 
@@ -1119,6 +1120,7 @@ impl Database {
         let snapshot = StorageReadSnapshot::new(self);
         let read = snapshot.txn;
         let rows = self.take_online_copy_ready_rows(job, read)?;
+        let count = rows.rows.len();
         let mut auto_values = BTreeMap::new();
         let _auto_charge = crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
             crate::engine::executor::mem_budget::ControlledMemoryCategory::DdlOnlineLog,
@@ -1240,6 +1242,7 @@ impl Database {
         check_online_copy_deadline(deadline)?;
         Self::set_alter_copy_job_replay_watermark(job, read.snapshot_scn);
         retained.watermark = read;
+        job.progress.lock().unwrap_or_else(|p| p.into_inner()).replayed_rows += count as u64;
         Ok(dirty)
     }
 
@@ -1458,6 +1461,7 @@ impl Database {
             .map(|index| index.name.clone())
             .collect::<Vec<_>>();
         let mut journal = PartitionReorgJournal {
+            version: DdlJournalVersion,
             rebound_table_id: (target.id != source.id).then_some(target.id),
             private_global_paths,
             global_index_cleanup: Default::default(),
@@ -1848,6 +1852,7 @@ impl Database {
                     }
                     self.release_mdl_duration(owner, MdlDuration::Transaction);
                     self.notify_non_row_lock_waiters();
+                    job.progress.lock().unwrap_or_else(|p| p.into_inner()).cutover_retries += 1;
                     if attempt == 31 {
                         return Err(error(
                             crate::error::catalog::ER_LOCK_WAIT_TIMEOUT,

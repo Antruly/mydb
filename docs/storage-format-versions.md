@@ -28,6 +28,7 @@ The current development format is incompatible with earlier versions. If version
 | replica progress / replication slot | 2 / 2 |
 | MySQL channel / relay record | 2 / 3 |
 | WAL retention / persisted variables / AI keyring | 2 / 2 / 1 |
+| DROP, TRUNCATE and partition DDL journals | 1 |
 | CTAS intent / native base-backup install journal | 2 / 1 |
 | native replication metadata / protocol | 4 / 5 |
 | commit clock watermark | 2 |

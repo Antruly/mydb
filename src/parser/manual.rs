@@ -2295,6 +2295,7 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
             " LOCAL",
         ];
         let mut body = rest.to_string();
+        let mut no_write_to_binlog = false;
         loop {
             let upper_body = body.to_ascii_uppercase();
             let mut stripped = false;
@@ -2303,6 +2304,7 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
                     if remaining.trim_end().ends_with(',') || remaining.trim().is_empty() {
                         continue;
                     }
+                    no_write_to_binlog |= matches!(*opt, " NO_WRITE_TO_BINLOG" | " LOCAL");
                     body = body[..remaining.len()].trim_end().to_string();
                     stripped = true;
                     break;
@@ -2319,8 +2321,14 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
             });
         };
         return Some(match *head {
-            "CHECK TABLE " => Statement::CheckTable { tables },
-            "REPAIR TABLE " => Statement::RepairTable { tables },
+            "CHECK TABLE " => Statement::CheckTable {
+                tables,
+                no_write_to_binlog,
+            },
+            "REPAIR TABLE " => Statement::RepairTable {
+                tables,
+                no_write_to_binlog,
+            },
             _ => unreachable!(),
         });
     }

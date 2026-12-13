@@ -106,35 +106,26 @@ impl CompoundRowPlan {
 
     fn convert(&mut self, before: &TableSchema, after: &TableSchema) -> Result<(), QueryError> {
         let table = self.snapshot(after)?;
-        // Compile default expressions once, sharing the same rules as COPY.
-        let mut expressions = Vec::new();
-        for (position, column) in after.columns.iter().enumerate().skip(before.columns.len()) {
-            if let Some(sql) = &column.default_expr {
-                let expr = crate::parser::parse_catalog_expr(sql)
-                    .map_err(|e| error(crate::error::catalog::ER_PARSE_ERROR, e.to_string()))?;
-                if crate::parser::visit::try_for_each_expr(&expr, |node| {
-                    if matches!(node, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
-                        Err(())
-                    } else {
-                        Ok(true)
-                    }
-                })
-                .is_err()
-                {
-                    expressions.push((position, expr));
-                }
-            }
-        }
+        let expressions = added_column_expressions(before, after)?;
         let coercion: Vec<bool> = after
             .columns
             .iter()
             .enumerate()
             .map(|(position, column)| {
                 before.columns.get(position).is_none_or(|old| {
-                    match (serde_json::to_vec(old), serde_json::to_vec(column)) {
-                        (Ok(old), Ok(new)) => old != new,
-                        _ => true,
-                    }
+                    // Only changes to stored values need coercion. Compare
+                    // typed fields directly rather than serializing two
+                    // complete descriptors including comments and ordering.
+                    old.column_id != column.column_id
+                        || old.state != column.state
+                        || old.data_type != column.data_type
+                        || old.nullable != column.nullable
+                        || old.unsigned != column.unsigned
+                        || old.auto_increment != column.auto_increment
+                        || old.charset != column.charset
+                        || old.collation != column.collation
+                        || old.generated_expr != column.generated_expr
+                        || old.generated_stored != column.generated_stored
                 })
             })
             .collect();
@@ -1087,6 +1078,33 @@ impl Database {
     }
 
     pub(crate) fn compound_generation_supported(statement: &crate::parser::AlterTable) -> bool {
+        use crate::parser::AlterAction as A;
+        // A final schema alone cannot describe intermediate coercions or
+        // the expression that filled a new column before SET/DROP DEFAULT.
+        let mut modified = HashSet::new();
+        let mut added = HashMap::new();
+        let mut ordered = false;
+        for action in &statement.actions {
+            match action {
+                A::AddColumn(c) => {
+                    added.insert(normalize_name(&c.name), c);
+                }
+                A::ModifyColumn(c) => {
+                    let name = normalize_name(&c.name);
+                    ordered |= added.contains_key(&name) || !modified.insert(name);
+                }
+                A::SetColumnDefault { column, default } => {
+                    if let Some(c) = added.get(&normalize_name(column)) {
+                        ordered |= c
+                            .default
+                            .iter()
+                            .chain(default.iter())
+                            .any(default_uses_columns);
+                    }
+                }
+                _ => {}
+            }
+        }
         let dependency_change = statement.actions.iter().any(|action| {
             matches!(
                 action,
@@ -1109,8 +1127,10 @@ impl Database {
             statement.algorithm,
             crate::parser::AlterAlgorithm::Instant | crate::parser::AlterAlgorithm::Inplace
         ) || !statement.partition_actions.is_empty()
-            || dependency_change)
+            || dependency_change
+            || ordered)
             && (dependency_change
+                || ordered
                 || !statement.partition_actions.is_empty()
                 || statement.actions.iter().any(|a| {
                     matches!(

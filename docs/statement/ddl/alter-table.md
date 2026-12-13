@@ -26,7 +26,7 @@ Modifies table structure, constraints, indexes, partitions, and table options.
 ## Behavior and Limitations
 
 - `FORCE` performs a physical rebuild through the COPY generation pipeline. It preserves the logical definition and data; unsupported storage/lock combinations fail explicitly.
-- Use the documented action grammar. Some malformed option tails can currently be accepted. See [known limitations](#known-limitations).
+- An ALTER option cannot include an AS SELECT query. ORDER BY validates the requested column and reports a warning because the heap has no clustered order.
 - Online DDL uses jobs to manage progress; COPY uses a shadow generation, and online index builds retain the heap while building private trees or ANN graphs. Progress can be monitored through information_schema.WB_DDL_JOBS.
 - `ADD INDEX` and `ADD UNIQUE INDEX` support a trailing `WHERE <expr>` for [partial membership](../../partial-indexes.md), including the supported special-index families. The index method still determines online/locking support. Renaming a predicate column rewrites its references; drop dependent indexes before dropping that column.
 - `ADD PRIMARY KEY` supports DML during the build phase by default and also accepts `ALGORITHM=INPLACE, LOCK=NONE`; prepare and publish use brief writer barriers that allow readers. It can be built together with regular and unique BTREE indexes, all published together once every validation passes.
@@ -68,12 +68,33 @@ Column add/modify/change accepts FIRST or AFTER column where valid. Index action
 
 INSTANT applies to eligible metadata changes. See [DDL compatibility](../../mysql80-compatibility.md#table-ddl) for online column and partition forms.
 
-## Known limitations
+## Previewing an ALTER
 
-- Combining a table rename with a physical rewrite can leave the old name visible with stale data. Before a cross-schema rename, also check for CHECK constraint names already present in the destination.
-- Avoid changing an added column's default again in the same statement when either default references a column. Existing rows can receive NULL or the final expression's value. A sequence of MODIFY actions on one column can also skip an intermediate conversion. Separate statements have separate commit boundaries.
-- With SHARED or EXCLUSIVE locking, a multi-index addition can report a duplicate outside the predicate of a partial unique index.
-- On temporary tables, adding a column with a row-dependent default can return NULL for existing rows even on a NOT NULL column. MODIFY and CHANGE may physically rewrite the table despite an explicit INSTANT or INPLACE request.
+`EXPLAIN [FORMAT=TRADITIONAL] ALTER TABLE ...` reports a capability plan without
+running the DDL, committing earlier changes or creating a job. It uses a shared
+read lock on the persistent source. The result includes the plan family,
+algorithm, requested lock, build MDL, row estimate, recorded heap page count,
+schema version and action summary. Row and page statistics may be stale or
+unknown. Prepare and publish may require stronger locks than the build.
+EXPLAIN ANALYZE and TREE/JSON output are unsupported for ALTER.
+
+For [vector index rebuilds](../../vector-indexes.md#rebuilding-a-vector-index),
+the preview checks the index and partition target and reports INDEX_BUILD,
+INPLACE and EXCLUSIVE build MDL.
+
+The preview does not scan existing data, reserve storage or guarantee that all
+dependencies and data will validate. Execution checks the current schema again.
+
+```sql
+EXPLAIN ALTER TABLE orders ADD INDEX ix_created(created_at), LOCK=NONE;
+```
+
+## Column and constraint changes
+
+- A row-dependent ADD default is evaluated at its position in the action list. A subsequent SET or DROP DEFAULT affects future inserts. Repeated column conversions respect intermediate type checks.
+- Temporary tables can add generated columns and columns with row-dependent defaults through a rewrite. Temporary MODIFY and CHANGE require COPY capability. Pure default, comment and visibility changes use a private definition without copying table files.
+- Cross-schema moves check CHECK names in the destination. Table-qualified CHECK expressions follow renames. RENAME KEY and RENAME INDEX are equivalent.
+- Unique validation inside a multi-index build uses the same partial membership rules with NONE, SHARED and EXCLUSIVE locks.
 
 ## Privileges, Transactions, and Dependencies
 

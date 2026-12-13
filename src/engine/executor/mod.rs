@@ -983,6 +983,19 @@ fn response_row_count(response: &QueryResponse) -> i64 {
     }
 }
 
+fn should_log_table_ddl(session: &SessionContext, statement: &Statement) -> bool {
+    !matches!(
+        statement,
+        Statement::CheckTable {
+            no_write_to_binlog: true,
+            ..
+        } | Statement::RepairTable {
+            no_write_to_binlog: true,
+            ..
+        }
+    ) && !statement_is_temp_ddl(session, statement)
+}
+
 /// Routine and SQL EXECUTE bodies own their DDL context, just like top-level SQL.
 fn execute_child_statement(
     db: &Arc<Database>,
@@ -997,7 +1010,7 @@ fn execute_child_statement(
             statement,
             Statement::OptimizeTable { .. } | Statement::RecycleBin(_)
         )
-        && !statement_is_temp_ddl(session, &statement);
+        && should_log_table_ddl(session, &statement);
     let _context = (binloggable && session.sql_log_bin && crate::binlog::enabled()).then(|| {
         crate::binlog::enter_ddl_txn_context(
             &session.current_database,
@@ -7625,7 +7638,7 @@ impl StorageQueryEngine {
                 statement,
                 Statement::OptimizeTable { .. } | Statement::RecycleBin(_) | Statement::Graph(_)
             )
-            && !statement_is_temp_ddl(session, &statement);
+            && should_log_table_ddl(session, &statement);
         let ddl_binlog_context =
             (binloggable_ddl && session.sql_log_bin && crate::binlog::enabled()).then(|| {
                 let ctx = binlog_ctx_from_session(&self.db, session);
@@ -7698,7 +7711,7 @@ impl StorageQueryEngine {
                 statement,
                 Statement::OptimizeTable { .. } | Statement::RecycleBin(_) | Statement::Graph(_)
             )
-            && !statement_is_temp_ddl(session, &statement);
+            && should_log_table_ddl(session, &statement);
         let ddl_binlog_context =
             (binloggable_ddl && session.sql_log_bin && crate::binlog::enabled()).then(|| {
                 let ctx = binlog_ctx_from_session(&self.db, session);
@@ -7740,7 +7753,7 @@ impl StorageQueryEngine {
                 statement,
                 Statement::OptimizeTable { .. } | Statement::RecycleBin(_) | Statement::Graph(_)
             )
-            && !statement_is_temp_ddl(session, &statement);
+            && should_log_table_ddl(session, &statement);
         let ddl_binlog_context =
             (binloggable_ddl && session.sql_log_bin && crate::binlog::enabled()).then(|| {
                 let ctx = binlog_ctx_from_session(&self.db, session);
