@@ -5308,6 +5308,9 @@ pub(super) fn describe_statement_columns<'q>(
         crate::parser::QueryRef::Other(Statement::ShowProcesslist { .. }) => {
             Ok(processlist_columns())
         }
+        crate::parser::QueryRef::Other(Statement::ShowWbAuth(kind)) => {
+            Ok(crate::engine::show::auth_admin::columns(kind))
+        }
         crate::parser::QueryRef::Other(Statement::ShowGrants) => {
             Ok(crate::engine::show::show_grants_result(db, session, None, &[])?.columns())
         }

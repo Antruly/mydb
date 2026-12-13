@@ -416,6 +416,7 @@ pub enum Statement {
         full: bool,
     },
     ShowGrants,
+    ShowWbAuth(WbAuthShow),
     ShowGrantsFor {
         account: AccountIdent,
         using_roles: Vec<AccountIdent>,
@@ -1398,17 +1399,44 @@ pub enum SetRole {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+pub enum WbAuthShow {
+    Status,
+    Sources,
+    Export(Vec<AccountIdent>),
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum DefaultRoleTargets {
+    Set(Vec<AccountIdent>),
+    Alter {
+        /// None denotes the current authenticated account, including its matched host.
+        account: Option<AccountIdent>,
+        if_exists: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum SetDefaultRole {
     All {
-        to: Vec<AccountIdent>,
+        to: DefaultRoleTargets,
     },
     None {
-        to: Vec<AccountIdent>,
+        to: DefaultRoleTargets,
     },
     Roles {
         roles: Vec<AccountIdent>,
-        to: Vec<AccountIdent>,
+        to: DefaultRoleTargets,
     },
+}
+
+impl SetDefaultRole {
+    pub fn targets(&self) -> &DefaultRoleTargets {
+        match self {
+            Self::All { to } | Self::None { to } | Self::Roles { to, .. } => to,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

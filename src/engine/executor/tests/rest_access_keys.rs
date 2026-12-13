@@ -264,3 +264,79 @@ fn rest_api_key_master_rotation_and_authenticated_envelopes() {
         .is_err());
     assert!(crate::engine::access_keys::validate_keys(engine.db_handle()).is_err());
 }
+
+#[test]
+fn mysql_and_service_logins_follow_default_roles_across_rename_and_restart() {
+    let _key = test_master_key();
+    use crate::engine::auth;
+    let dir = tempfile::tempdir().unwrap();
+    for initial in [true, false] {
+        let e = open_strict_test_engine(dir.path());
+        let mut s = root();
+        if initial {
+            e.execute_with_session(&mut s, "CREATE ROLE service_reader, service_reporter")
+                .unwrap();
+            e.execute_with_session(
+                &mut s,
+                "CREATE USER service_user DEFAULT ROLE service_reader",
+            )
+            .unwrap();
+            e.execute_with_session(&mut s, "GRANT service_reporter TO service_user")
+                .unwrap();
+        }
+        let token = if initial {
+            rows(
+                &e,
+                &mut s,
+                "CREATE API KEY 'reports' FOR 'service_user'@'%'",
+            )[0][6]
+                .to_display_string()
+        } else {
+            rows(
+                &e,
+                &mut s,
+                "SHOW API KEY 'reports' FOR 'renamed_service'@'%'",
+            )[0][6]
+                .to_display_string()
+        };
+        let user = if initial {
+            "service_user"
+        } else {
+            "renamed_service"
+        };
+        let check = |role: &str| {
+            let req = auth::AuthRequest::legacy("", "127.0.0.1", &[], None);
+            let (_, api) = e.authenticate_api_key(&token, &req).unwrap();
+            let mysql = e.authenticate(user, "127.0.0.1", &[], None).unwrap();
+            assert_eq!(api.context.authenticated_as, mysql.authenticated_as);
+            assert_eq!(api.context.active_roles, mysql.active_roles);
+            assert_eq!(
+                mysql
+                    .active_roles
+                    .iter()
+                    .map(|k| k.user.as_str())
+                    .collect::<Vec<_>>(),
+                [role]
+            );
+            auth::release_connection(&mysql.authenticated_as);
+        };
+        if initial {
+            check("service_reader");
+            e.execute_with_session(
+                &mut s,
+                "ALTER USER service_user DEFAULT ROLE service_reporter",
+            )
+            .unwrap();
+            check("service_reporter");
+            e.execute_with_session(&mut s, "RENAME USER service_user TO renamed_service")
+                .unwrap();
+            e.db.checkpoint().unwrap();
+        } else {
+            check("service_reporter");
+            e.execute_with_session(&mut s, "DROP API KEY 'reports' FOR 'renamed_service'@'%'")
+                .unwrap();
+            let req = auth::AuthRequest::legacy("", "127.0.0.1", &[], None);
+            assert!(e.authenticate_api_key(&token, &req).is_err());
+        }
+    }
+}

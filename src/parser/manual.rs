@@ -29,6 +29,9 @@ fn manual_auth_route(
         return Ok(cursor.eat_keyword(b"DEFAULT")? && cursor.eat_keyword(b"ROLE")?);
     }
     if cursor.eat_keyword(b"SHOW")? {
+        if cursor.eat_keyword(b"WB")? {
+            return cursor.eat_keyword(b"AUTH");
+        }
         if cursor.eat_keyword(b"GRANTS")? {
             return Ok(true);
         }
@@ -1826,9 +1829,6 @@ pub(super) fn parse_manual_auth_statement(sql: &str) -> Option<Statement> {
         return None;
     }
     let trimmed = sql.trim().trim_end_matches(';').trim();
-    if let Some(statement) = parse_user_statement(trimmed).ok()? {
-        return Some(statement);
-    }
     if let Some(statement) = parse_account_statement(trimmed).ok()? {
         return Some(statement);
     }

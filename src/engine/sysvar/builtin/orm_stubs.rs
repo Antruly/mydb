@@ -487,9 +487,18 @@ fn register_misc_stubs(reg: &mut Registry) {
         SysVarValue::Bool(false),
     ));
 
+    reg.register(SysVar::runtime_read_only(
+        SysVarDef::new(
+            "default_authentication_plugin",
+            Scope::Global,
+            DataType::String { max_len: None },
+        )
+        .with_doc("Authentication plugin advertised at startup and used for new accounts."),
+        || SysVarValue::String(crate::engine::auth::default_auth_plugin()),
+    ));
+
     // Read-only "feature" strings probed by mysqldump/ORMs.
     let ro_str: &[(&'static str, &'static str)] = &[
-        ("default_authentication_plugin", "caching_sha2_password"),
         // password_history / password_reuse_interval / password_require_current
         // are registered for real in `replication::register` — they drive the
         // global password-reuse and require-current policy fallback.

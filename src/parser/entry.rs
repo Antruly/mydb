@@ -689,6 +689,11 @@ fn parse_statement_source(
         }
     }
     if head_is(b"CREATE") || head_is(b"ALTER") {
+        // Once the native account grammar recognizes USER, retain its
+        // syntax errors instead of falling through to a generic statement.
+        if let Some(statement) = parse_user_statement(sql)? {
+            return Ok(statement);
+        }
         if let Some(statement) = parse_view_statement(sql)? {
             return Ok(statement);
         }

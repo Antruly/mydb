@@ -316,6 +316,7 @@ pub(crate) fn statement_effects(statement: &Statement) -> StatementEffects {
         | S::ShowOpenTables { .. }
         | S::ShowProcesslist { .. }
         | S::ShowGrants
+        | S::ShowWbAuth(_)
         | S::ShowGrantsFor { .. }
         | S::ShowCreateUser { .. }
         | S::Kill { .. }

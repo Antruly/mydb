@@ -58,6 +58,7 @@ pub(super) fn authorize_view_references_and_collect_security(
     let auth = db.auth_catalog();
     let ctx = session.authorization_context();
     let mut overrides = Vec::new();
+    let recipe = StatementRecipe::new();
     for view in views {
         let required = crate::engine::auth::RequiredPrivilege {
             privilege: Privilege::Select,
@@ -67,7 +68,7 @@ pub(super) fn authorize_view_references_and_collect_security(
             },
         };
         if !auth.account_has_privilege(&ctx, &required, false)
-            && !column_privilege_fallback(db, &auth, &ctx, session, statement, &required)
+            && !column_privilege_fallback(db, &auth, &ctx, session, statement, &required, &recipe)
         {
             return Err(privilege_denied(&required.privilege, &required.scope));
         }
@@ -698,6 +699,11 @@ fn add_account_mdl_targets(
             for (from, to) in renames {
                 add(account_key(from), MdlLockType::Exclusive);
                 add(account_key(to), MdlLockType::Exclusive);
+            }
+        }
+        Statement::SetDefaultRole(stmt) => {
+            for key in default_role_targets(stmt, session) {
+                add(key, MdlLockType::Exclusive);
             }
         }
         Statement::SetPassword { account, .. } => {

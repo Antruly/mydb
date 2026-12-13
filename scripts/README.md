@@ -39,6 +39,7 @@ archive; native execution checks remain enabled by default.
 | Optional profile-guided Linux x86_64 server build | `bash scripts/build_linux_pgo.sh --help` for isolated training, profile checks and the two build passes |
 | Host-native release packaging and licenses | `package_release.py`, `release_licenses.py` |
 | Extracted release package, version, TLS and crash recovery checks | `verify_release_package.py --package ARCHIVE --output /tmp/mydb/package-check` |
+| Account, role and grant reports over TLS and prepared statements | `test_auth_management.py --binary target/debug/wodenbase` |
 | Expression, JSON and authentication protocol release gates | `verify_expression_protocol.py`, `verify_json_protocol.py`, `auth_protocol_gate.py` |
 | MySQL 8.0 function, character set and ROLLUP oracles | `run_mysql80_function_oracle.sh`, `run_mysql80_charset_oracle.sh`, `run_mysql80_rollup_oracle.sh` |
 | Manual XML correctness and performance comparison | `xml_functions_compare.py` |

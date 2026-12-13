@@ -1,3 +1,4 @@
+pub(crate) mod auth_admin;
 use crate::parser::{Expr, RoutineKind, ShowEngineKind, ShowFilter};
 use crate::storage::sequence::{SeqType, SequenceSchema};
 use crate::storage::{
@@ -3477,30 +3478,7 @@ pub(crate) fn show_grants_result(
             principals.contains(&g.grantee) && !matches!(g.scope, PrivilegeScope::Proxy { .. })
         })
     {
-        if let PrivilegeScope::Column {
-            database,
-            table,
-            column,
-        } = &grant.scope
-        {
-            let entry = by_scope
-                .entry(PrivilegeScope::Table {
-                    database: database.clone(),
-                    table: table.clone(),
-                })
-                .or_default();
-            entry.any_grant_option |= grant.grant_option;
-            entry
-                .columns
-                .entry(grant.privilege.sql_name())
-                .or_default()
-                .insert(column.clone());
-        } else {
-            by_scope
-                .entry(grant.scope.clone())
-                .or_default()
-                .add(&grant.privilege, grant.grant_option);
-        }
+        ScopeBucket::insert(&mut by_scope, grant);
     }
 
     // MySQL row order:
@@ -3552,11 +3530,14 @@ pub(crate) fn show_grants_result(
         by_kind.entry(kind).or_default().push(scope);
     }
 
-    for grant in auth.grants.iter().filter(|grant| {
-        principals.contains(&grant.grantee)
-            && matches!(&grant.privilege, Privilege::Dynamic(name) if name == "PROXY")
-            && matches!(grant.scope, PrivilegeScope::Proxy { .. })
-    }) {
+    for grant in principals
+        .iter()
+        .flat_map(|p| auth.grants_for(p))
+        .filter(|grant| {
+            matches!(&grant.privilege, Privilege::Dynamic(name) if name == "PROXY")
+                && matches!(grant.scope, PrivilegeScope::Proxy { .. })
+        })
+    {
         let suffix = if grant.grant_option {
             " WITH GRANT OPTION"
         } else {
@@ -3604,7 +3585,7 @@ pub(crate) fn show_grants_result(
             rows.push(vec![Value::String(format!(
                 "REVOKE {} ON {}.* FROM {}",
                 phrase.join(", "),
-                db,
+                sql_identifier(&db),
                 account.role_sql_name()
             ))]);
         }
@@ -3612,11 +3593,7 @@ pub(crate) fn show_grants_result(
 
     // Roles granted to the account (and to any of its USING-listed roles,
     // so `SHOW GRANTS FOR x USING r` surfaces r's role chain too).
-    for edge in auth
-        .role_edges
-        .iter()
-        .filter(|e| principals.contains(&e.to_account))
-    {
+    for edge in principals.iter().flat_map(|p| auth.role_edges_for(p)) {
         let admin = if edge.admin_option {
             " WITH ADMIN OPTION"
         } else {
@@ -3709,6 +3686,36 @@ struct ScopeBucket {
 }
 
 impl ScopeBucket {
+    fn insert(
+        by_scope: &mut std::collections::BTreeMap<PrivilegeScope, Self>,
+        grant: &crate::engine::auth::GrantEntry,
+    ) {
+        if let PrivilegeScope::Column {
+            database,
+            table,
+            column,
+        } = &grant.scope
+        {
+            let entry = by_scope
+                .entry(PrivilegeScope::Table {
+                    database: database.clone(),
+                    table: table.clone(),
+                })
+                .or_default();
+            entry.any_grant_option |= grant.grant_option;
+            entry
+                .columns
+                .entry(grant.privilege.sql_name())
+                .or_default()
+                .insert(column.clone());
+        } else {
+            by_scope
+                .entry(grant.scope.clone())
+                .or_default()
+                .add(&grant.privilege, grant.grant_option);
+        }
+    }
+
     fn add(&mut self, privilege: &Privilege, grant_option: bool) {
         if grant_option && !matches!(privilege, Privilege::Dynamic(_)) {
             self.any_grant_option = true;
@@ -4050,7 +4057,7 @@ pub(crate) fn show_privileges_result() -> QueryResponse {
             Value::String(comment.to_string()),
         ]
     };
-    let rows = vec![
+    let mut rows = vec![
         row("Alter", "Tables", "To alter the table"),
         row(
             "Alter routine",
@@ -4160,108 +4167,12 @@ pub(crate) fn show_privileges_result() -> QueryResponse {
             "Server Admin",
             "No privileges - allow connect only",
         ),
-        // Dynamic privileges wodenbase recognises.  These mirror the MySQL 8.0
-        // dynamic-privilege catalogue and stay in lock-step with what
-        // Privilege::parse() accepts.
-        row(
-            "APPLICATION_PASSWORD_ADMIN",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row("AUDIT_ABORT_EXEMPT", "Server Admin", "Dynamic privilege"),
-        row("AUDIT_ADMIN", "Server Admin", "Dynamic privilege"),
-        row(
-            "AUTHENTICATION_POLICY_ADMIN",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row("BACKUP_ADMIN", "Server Admin", "Dynamic privilege"),
-        row("BINLOG_ADMIN", "Server Admin", "Dynamic privilege"),
-        row(
-            "BINLOG_ENCRYPTION_ADMIN",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row("CLONE_ADMIN", "Server Admin", "Dynamic privilege"),
-        row("CONNECTION_ADMIN", "Server Admin", "Dynamic privilege"),
-        row("ENCRYPTION_KEY_ADMIN", "Server Admin", "Dynamic privilege"),
-        row("FIREWALL_ADMIN", "Server Admin", "Dynamic privilege"),
-        row("FIREWALL_EXEMPT", "Server Admin", "Dynamic privilege"),
-        row("FIREWALL_USER", "Server Admin", "Dynamic privilege"),
-        row("FLUSH_OPTIMIZER_COSTS", "Server Admin", "Dynamic privilege"),
-        row("FLUSH_STATUS", "Server Admin", "Dynamic privilege"),
-        row("FLUSH_TABLES", "Server Admin", "Dynamic privilege"),
-        row("FLUSH_USER_RESOURCES", "Server Admin", "Dynamic privilege"),
-        row(
-            "GROUP_REPLICATION_ADMIN",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row(
-            "GROUP_REPLICATION_STREAM",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row(
-            "INNODB_REDO_LOG_ARCHIVE",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row(
-            "INNODB_REDO_LOG_ENABLE",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row(
-            "PASSWORDLESS_USER_ADMIN",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row(
-            "PERSIST_RO_VARIABLES_ADMIN",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row("REPLICATION_APPLIER", "Server Admin", "Dynamic privilege"),
-        row(
-            "REPLICATION_SLAVE_ADMIN",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row("RESOURCE_GROUP_ADMIN", "Server Admin", "Dynamic privilege"),
-        row("RESOURCE_GROUP_USER", "Server Admin", "Dynamic privilege"),
-        row("ROLE_ADMIN", "Server Admin", "Dynamic privilege"),
-        row(
-            "SENSITIVE_VARIABLES_OBSERVER",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row(
-            "SERVICE_CONNECTION_ADMIN",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row(
-            "SESSION_VARIABLES_ADMIN",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row("SET_USER_ID", "Server Admin", "Dynamic privilege"),
-        row("SHOW_ROUTINE", "Server Admin", "Dynamic privilege"),
-        row("SYSTEM_USER", "Server Admin", "Dynamic privilege"),
-        row(
-            "SYSTEM_VARIABLES_ADMIN",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row(
-            "TABLE_ENCRYPTION_ADMIN",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row("TELEMETRY_LOG_ADMIN", "Server Admin", "Dynamic privilege"),
-        row("XA_RECOVER_ADMIN", "Server Admin", "Dynamic privilege"),
     ];
+    rows.extend(
+        crate::engine::auth::default_dynamic_privileges()
+            .iter()
+            .map(|p| row(&p.sql_name(), "Server Admin", "Dynamic privilege")),
+    );
     QueryResponse::ResultSet(ResultSet {
         columns: vec![
             col("Privilege", ColumnType::VarString),
