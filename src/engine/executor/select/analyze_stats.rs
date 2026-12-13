@@ -79,6 +79,9 @@ pub(crate) struct FilteredVectorStats {
     /// Largest admitted HNSW frontier across all passes and partitions.
     pub max_ef: u64,
     pub training_fallbacks: u64,
+    /// Secondary ordering forced exact completion before/after candidate search.
+    pub secondary_preflights: u64,
+    pub secondary_incomplete: u64,
     pub ann_candidates: u64,
     pub quality_rounds: u64,
     pub topk_updates: u64,
@@ -101,6 +104,12 @@ impl FilteredVectorStats {
         self.training_fallbacks = self
             .training_fallbacks
             .saturating_add(other.training_fallbacks);
+        self.secondary_preflights = self
+            .secondary_preflights
+            .saturating_add(other.secondary_preflights);
+        self.secondary_incomplete = self
+            .secondary_incomplete
+            .saturating_add(other.secondary_incomplete);
         self.ann_candidates = self.ann_candidates.saturating_add(other.ann_candidates);
         self.quality_rounds = self.quality_rounds.saturating_add(other.quality_rounds);
         self.topk_updates = self.topk_updates.saturating_add(other.topk_updates);
@@ -266,12 +275,7 @@ pub(crate) struct NodeStats {
     pub rowid_rows_fetched: u64,
     pub filtered_vector: FilteredVectorStats,
     pub fulltext: FulltextStats,
-    pub rrf_branches: u8,
-    pub rrf_input_rows: [u64; 8],
-    pub rrf_unique_rows: [u64; 8],
-    pub rrf_union_rows: u64,
-    pub rrf_overlap_rows: u64,
-    pub rrf_fusion_ns: u128,
+    pub rrf: RrfWork,
     pub source: StatsSource,
     /// Sum, over all loops, of the active time needed to produce the first
     /// iterator result.  EOF is the first result for an empty loop.
@@ -1557,31 +1561,84 @@ pub(crate) fn add_peak_memory(plan: &PhysicalPlan, bytes: u64) {
     });
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct RrfWork {
+    pub branches: u8,
+    pub input: [u64; 8],
+    pub unique: [u64; 8],
+    pub elapsed_ns: [u64; 8],
+    pub source_ns: [u64; 8],
+    pub disabled: u8,
+    pub zero_limit: u8,
+    pub zero_window: bool,
+    pub union: u64,
+    pub overlap: u64,
+    pub fusion_ns: u128,
+}
+
+impl RrfWork {
+    fn merge(&mut self, other: &Self) {
+        if other.branches == 0 {
+            return;
+        }
+        self.branches = self.branches.max(other.branches);
+        self.disabled |= other.disabled;
+        self.zero_limit |= other.zero_limit;
+        self.zero_window |= other.zero_window;
+        for i in 0..usize::from(other.branches) {
+            self.input[i] = self.input[i].saturating_add(other.input[i]);
+            self.unique[i] = self.unique[i].saturating_add(other.unique[i]);
+            self.elapsed_ns[i] = self.elapsed_ns[i].saturating_add(other.elapsed_ns[i]);
+            self.source_ns[i] = self.source_ns[i].saturating_add(other.source_ns[i]);
+        }
+        self.union = self.union.saturating_add(other.union);
+        self.overlap = self.overlap.saturating_add(other.overlap);
+        self.fusion_ns = self.fusion_ns.saturating_add(other.fusion_ns);
+    }
+
+    fn status(&self, i: usize) -> &'static str {
+        if self.zero_window {
+            "zero_window"
+        } else if self.disabled & (1 << i) != 0 {
+            "zero_weight"
+        } else if self.zero_limit & (1 << i) != 0 {
+            "zero_limit"
+        } else if self.input[i] == 0 {
+            "empty"
+        } else {
+            "executed"
+        }
+    }
+
+    pub(super) fn json(&self) -> serde_json::Value {
+        let n = usize::from(self.branches);
+        let branches = (0..n)
+            .map(|i| {
+                serde_json::json!({
+                    "branch_id": i+1, "status":self.status(i),
+                    "duplicate_rows":self.input[i].saturating_sub(self.unique[i]),
+                    "source_ms":self.source_ns[i] as f64/1e6,
+                    "elapsed_ms":self.elapsed_ns[i] as f64/1e6,
+                })
+            })
+            .collect::<Vec<_>>();
+        serde_json::json!({
+            "input_rows": &self.input[..n], "unique_rows": &self.unique[..n],
+            "union_rows": self.union, "overlap_rows": self.overlap,
+            "fusion_ms": self.fusion_ns as f64/1e6, "branches": branches,
+        })
+    }
+}
+
 /// Publish completed fusion work only; no partial candidates become results.
-pub(super) fn add_rrf_work(
-    plan: &PhysicalPlan,
-    branches: usize,
-    input: [u64; 8],
-    unique: [u64; 8],
-    union: u64,
-    overlap: u64,
-    fusion_ns: u128,
-) {
+pub(super) fn add_rrf_work(plan: &PhysicalPlan, work: &RrfWork) {
     let Some(key) = plan_key(plan) else {
         return;
     };
     STATS_COLLECTOR.with(|cell| {
         if let Some(collector) = cell.borrow().as_ref().cloned() {
             if let Ok(mut map) = collector.stats.lock() {
-                let entry = map.entry(key).or_default();
-                entry.rrf_branches = branches as u8;
-                for i in 0..branches {
-                    entry.rrf_input_rows[i] = entry.rrf_input_rows[i].saturating_add(input[i]);
-                    entry.rrf_unique_rows[i] = entry.rrf_unique_rows[i].saturating_add(unique[i]);
-                }
-                entry.rrf_union_rows = entry.rrf_union_rows.saturating_add(union);
-                entry.rrf_overlap_rows = entry.rrf_overlap_rows.saturating_add(overlap);
-                entry.rrf_fusion_ns = entry.rrf_fusion_ns.saturating_add(fusion_ns);
+                map.entry(key).or_default().rrf.merge(work);
             }
         }
     });
@@ -1999,19 +2056,7 @@ pub(super) fn mirror_key(from_key: PlanNodeId, to_key: PlanNodeId) {
                         .saturating_add(stats.candidate_batches);
                     entry.candidate_window_peak =
                         entry.candidate_window_peak.max(stats.candidate_window_peak);
-                    entry.rrf_branches = entry.rrf_branches.max(stats.rrf_branches);
-                    for i in 0..8 {
-                        entry.rrf_input_rows[i] =
-                            entry.rrf_input_rows[i].saturating_add(stats.rrf_input_rows[i]);
-                        entry.rrf_unique_rows[i] =
-                            entry.rrf_unique_rows[i].saturating_add(stats.rrf_unique_rows[i]);
-                    }
-                    entry.rrf_union_rows =
-                        entry.rrf_union_rows.saturating_add(stats.rrf_union_rows);
-                    entry.rrf_overlap_rows = entry
-                        .rrf_overlap_rows
-                        .saturating_add(stats.rrf_overlap_rows);
-                    entry.rrf_fusion_ns = entry.rrf_fusion_ns.saturating_add(stats.rrf_fusion_ns);
+                    entry.rrf.merge(&stats.rrf);
                     if stats.peak_memory_bytes > entry.peak_memory_bytes {
                         entry.peak_memory_bytes = stats.peak_memory_bytes;
                     }
@@ -2298,6 +2343,14 @@ pub(super) fn format_tree_suffix(stats: Option<NodeStats>) -> String {
                 ("vector_materialized", s.filtered_vector.materialized),
                 ("vector_batches", s.filtered_vector.batches),
                 ("vector_exact_fallbacks", s.filtered_vector.fallbacks),
+                (
+                    "vector_secondary_preflights",
+                    s.filtered_vector.secondary_preflights,
+                ),
+                (
+                    "vector_secondary_incomplete",
+                    s.filtered_vector.secondary_incomplete,
+                ),
                 ("mrr_windows", s.mrr_windows),
                 ("mrr_rids", s.mrr_rids),
                 ("mrr_unique_pages", s.mrr_unique_pages),
@@ -2319,16 +2372,26 @@ pub(super) fn format_tree_suffix(stats: Option<NodeStats>) -> String {
             if s.peak_memory_bytes > 0 {
                 suffix.push_str(&format!(" peak_mem={}", s.peak_memory_bytes));
             }
-            if s.rrf_branches > 0 {
-                let n = usize::from(s.rrf_branches);
+            if s.rrf.branches > 0 {
+                let work = &s.rrf;
+                let n = usize::from(work.branches);
                 suffix.push_str(&format!(
                     " rrf_inputs={:?} rrf_unique={:?} rrf_union={} rrf_overlap={} fusion_ms={:.3}",
-                    &s.rrf_input_rows[..n],
-                    &s.rrf_unique_rows[..n],
-                    s.rrf_union_rows,
-                    s.rrf_overlap_rows,
-                    s.rrf_fusion_ns as f64 / 1_000_000.0
+                    &work.input[..n],
+                    &work.unique[..n],
+                    work.union,
+                    work.overlap,
+                    work.fusion_ns as f64 / 1e6
                 ));
+                for i in 0..n {
+                    suffix.push_str(&format!(
+                        " branch_{}={} elapsed_ms={:.3} source_ms={:.3}",
+                        i + 1,
+                        work.status(i),
+                        work.elapsed_ns[i] as f64 / 1e6,
+                        work.source_ns[i] as f64 / 1e6
+                    ));
+                }
             }
             if s.spill_bytes > 0 {
                 suffix.push_str(&format!(" spill_bytes={}", s.spill_bytes));

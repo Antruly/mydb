@@ -1055,8 +1055,15 @@ fn prepare_window_execution(
                 ));
             }
         }
-        let output_type =
-            crate::engine::expr_type::infer_expr_type(win_expr, &window_type_context).column_type();
+        let descriptor = crate::engine::expr_type::infer_expr_type(win_expr, &window_type_context);
+        let mut output_source = crate::types::ColumnSource::default();
+        descriptor.apply_to_source(&mut output_source);
+        if matches!(
+            name.to_ascii_uppercase().as_str(),
+            "BIT_AND" | "BIT_OR" | "BIT_XOR"
+        ) {
+            output_source.flags |= crate::mysql::protocol::UNSIGNED_FLAG;
+        }
         let top_k = topk_hint.as_ref().and_then(|(col, k)| {
             (single_window
                 && col.eq_ignore_ascii_case(alias)
@@ -1070,7 +1077,8 @@ fn prepare_window_execution(
             order_by: order_by.clone(),
             frame: frame.clone(),
             output_alias: alias.clone(),
-            output_type,
+            output_type: descriptor.column_type(),
+            output_source: std::sync::Arc::new(output_source),
             top_k,
         });
     }
@@ -1871,16 +1879,8 @@ fn prepare_window_final_projection(
             } => {
                 let idx = win_start + spec_index;
                 final_cols.push(WindowFinalCol::Index(idx));
-                let mut source = crate::types::ColumnSource::default();
+                let mut source = window_specs[*spec_index].output_source.as_ref().clone();
                 source.canonical_metadata_name = metadata_result;
-                if window_specs.get(*spec_index).is_some_and(|s| {
-                    matches!(
-                        s.name.to_ascii_uppercase().as_str(),
-                        "BIT_AND" | "BIT_OR" | "BIT_XOR"
-                    )
-                }) {
-                    source.flags |= crate::mysql::protocol::UNSIGNED_FLAG;
-                }
                 final_columns.push(Column {
                     source,
                     name: name.clone(),

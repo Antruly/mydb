@@ -641,6 +641,17 @@ impl CteSpillBuilder {
         &mut self,
         cursor: &mut dyn crate::engine::api::ResultCursor,
     ) -> Result<(), QueryError> {
+        // Deferred producers own their diagnostics until this consumer
+        // finishes. Drain them on both EOF and error, as QueryResponse does.
+        let result = self.consume_chunks(cursor);
+        crate::engine::api::append_statement_warnings(cursor.take_warnings());
+        result
+    }
+
+    fn consume_chunks(
+        &mut self,
+        cursor: &mut dyn crate::engine::api::ResultCursor,
+    ) -> Result<(), QueryError> {
         use crate::engine::api::ResultChunk;
         while let Some(chunk) = cursor.next_chunk()? {
             crate::engine::cancel::check_cancelled()?;

@@ -4010,6 +4010,9 @@ impl Database {
         })
     }
 
+    /// Return None when an additional SQL sort key requires a coverage
+    /// proof the requested search cannot supply. The caller must run the
+    /// exact ordered scan in that case.
     pub(crate) fn vector_index_query_for_partition(
         &self,
         table: &TableSchema,
@@ -4017,13 +4020,26 @@ impl Database {
         storage_id: u64,
         query: &crate::vector::VectorValue,
         request: vector::VectorSearchRequest,
-    ) -> Result<vector::VectorSearchResult, QueryError> {
+        secondary_order: bool,
+    ) -> Result<Option<vector::VectorSearchResult>, QueryError> {
         self.with_vector_search_graph(table, index, storage_id, query, |graph| {
             if graph.training_pending() {
-                return Ok(vector::VectorSearchResult {
+                return Ok(Some(vector::VectorSearchResult {
                     training_pending: true,
                     ..Default::default()
-                });
+                }));
+            }
+            if secondary_order && request.candidate_limit < graph.len() {
+                // An exhaustive IVF search can still prove a strict lower
+                // bound on its unseen suffix. HNSW cannot. Decide under the
+                // same read lease as search, never from estimated cardinality.
+                let exhaustive_ivf = matches!((graph, request.effort),
+                    (VectorGraph::NativeIvf(ivf), vector::VectorSearchEffort::Ivf { nprobe })
+                    if nprobe.max(1) >= ivf.nlist());
+                if !exhaustive_ivf {
+                    graph.ensure_valid()?;
+                    return Ok(None);
+                }
             }
             let mut result = graph.search(query, request)?;
             graph.record_query_stats(result.candidates.len() as u64, 0, false);
@@ -4038,7 +4054,7 @@ impl Database {
                     .min(graph.node_count()),
             };
             result.complete_pool = result.candidates.len() >= graph.len();
-            Ok(result)
+            Ok(Some(result))
         })
     }
 
