@@ -28,6 +28,8 @@ This is a wodenbase extension.
   boundary. Completed batches stay published. An old snapshot or a concurrent
   write can prevent replacement. In that case the server preserves a safe
   envelope and reports deferred zones.
+- The server omits all forms of this command from the logical binary log.
+  Native replication carries published summaries through WAL.
 - The cursor belongs to the current storage handle. After eviction, restart
   or generation change, recheck the storage and issue a new range. See
   [maintenance and recovery](../../zone-maps.md#independent-range-repair).

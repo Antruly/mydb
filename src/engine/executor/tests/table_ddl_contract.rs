@@ -261,6 +261,9 @@ fn table_ddl_binlog_resolves_temp_like_and_suppresses_local_maintenance() {
         "CHECK TABLE dst LOCAL EXTENDED",
         "CHECK TABLE dst EXTENDED NO_WRITE_TO_BINLOG",
         "REPAIR TABLE dst LOCAL",
+        "INSERT INTO dst VALUES ('row')",
+        "REPAIR ZONE MAP dst LIMIT 1",
+        "REPAIR ZONE MAP dst STATUS",
     ] {
         e.execute_with_session(&mut s, q).unwrap();
     }
@@ -282,8 +285,9 @@ fn table_ddl_binlog_resolves_temp_like_and_suppresses_local_maintenance() {
         "{sql:?}"
     );
     assert!(
-        !sql.iter()
-            .any(|q| q.contains("CHECK TABLE") || q.contains("REPAIR TABLE")),
+        !sql.iter().any(|q| q.contains("CHECK TABLE")
+            || q.contains("REPAIR TABLE")
+            || q.contains("REPAIR ZONE MAP")),
         "{sql:?}"
     );
 }

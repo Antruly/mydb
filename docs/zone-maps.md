@@ -165,8 +165,10 @@ batch boundary. Batches cover at most 64 zones and 64 MiB of nominal heap
 space. CANCEL retains published batches. RESUME requires a paused job on
 the same handle and generation. Progress is local to the handle. After a
 restart, eviction, table replacement or full rebuild, check the current
-storage ID and zone extent and start a fresh range. Published summaries
-use the existing WAL and recovery rules.
+storage ID and zone extent and start a fresh range. The logical binary log
+omits all forms of `REPAIR ZONE MAP` because zone IDs and cursors depend
+on the local heap. Published summaries use the existing WAL, recovery
+and native replication paths.
 
 ## Verify and diagnose
 
