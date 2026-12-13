@@ -267,10 +267,17 @@ fn estimate_bound_filter_rows(table: &TableSchema, expr: &Expr, total_rows: f64)
         _ => false,
     };
     if row_predicate {
-        if let Some(rows) = tuple_access::candidates(table, expr, &HashMap::new())
-            .iter()
-            .map(|access| estimate_index_access_rows(table, access, total_rows))
-            .min_by(f64::total_cmp)
+        if let Some(rows) = tuple_access::candidates(
+            table,
+            expr,
+            &HashMap::new(),
+            table
+                .iter_queryable_indexes()
+                .chain(table.iter_queryable_global_indexes()),
+        )
+        .iter()
+        .map(|access| estimate_index_access_rows(table, access, total_rows))
+        .min_by(f64::total_cmp)
         {
             return rows;
         }

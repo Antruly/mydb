@@ -1598,6 +1598,7 @@ fn prepare_create_table_schema(
                 .enumerate()
                 .map(|(position, expression)| {
                     expression.map(|expr_sql| crate::storage::IndexExpression {
+                        context: crate::storage::schema::IndexExpressionContext::capture(),
                         expr_sql,
                         data_type: crate::storage::DataTypeKind::VarChar { len: None },
                         nullable: true,
@@ -13343,6 +13344,18 @@ impl Database {
             }
         };
         let table = self.table(&table.qualified_name())?;
+        self.check_storage_contents(&table, storage_ids, online, true)
+    }
+
+    // CHECK TABLE EXTENDED is read-only. CHECK PARTITION also refreshes the
+    // checked partition statistics while the publication barrier is held.
+    fn check_storage_contents(
+        &self,
+        table: &TableSchema,
+        storage_ids: &[u64],
+        online: bool,
+        publish_partition_stats: bool,
+    ) -> Result<(), QueryError> {
         for _ in 0..8 {
             crate::engine::cancel::check_cancelled()?;
             let alignment = if online {
@@ -13372,7 +13385,9 @@ impl Database {
                     }
                 }
                 for sid in storage_ids {
-                    for index in table.iter_public_indexes().filter(|index| !index.is_global()) {
+                    for index in table.iter_public_indexes().filter(|index| {
+                        !index.is_global() && (publish_partition_stats || (!index.is_fulltext() && !index.is_vector()))
+                    }) {
                         let handle = self.index_handle(*sid, &index.name)?;
                         let generation = handle.read().stable_generation();
                         if let Some(generation) = generation {
@@ -13391,7 +13406,7 @@ impl Database {
             #[cfg(test)]
             self.pause_ddl_backfill_for_test();
             let checked =
-                self.validate_partition_storage_ids(&table, storage_ids, snapshot.txn, online);
+                self.validate_partition_storage_ids(table, storage_ids, snapshot.txn, online, publish_partition_stats);
             crate::engine::cancel::check_cancelled()?;
             let _publication = if online {
                 let Some(barrier) = AnalyzePopulationBarrier::try_new(self, &table) else {
@@ -13411,12 +13426,19 @@ impl Database {
             let _publication_timer = _publication
                 .as_ref()
                 .map(|_| OnlineIndexTimer(&DDL_CHECK_PARTITION_HOLD_US, Instant::now()));
-            self.publish_partition_check(&table, checked?)?;
+            let checked = checked?;
+            if publish_partition_stats {
+                self.publish_partition_check(table, checked)?;
+            }
             return Ok(());
         }
         Err(error(
             crate::error::catalog::ER_LOCK_WAIT_TIMEOUT,
-            "CHECK PARTITION could not obtain a stable heap/index view; retry when writes subside",
+            if publish_partition_stats {
+                "CHECK PARTITION could not obtain a stable heap/index view; retry when writes subside"
+            } else {
+                "CHECK TABLE EXTENDED could not obtain a stable heap/index view; retry when writes subside"
+            },
         ))
     }
 
@@ -13426,9 +13448,14 @@ impl Database {
         storage_ids: &[u64],
         txn: TxnView,
         online: bool,
+        partition_check: bool,
     ) -> Result<Vec<(u64, u64, u64)>, QueryError> {
         let mut checked = Vec::with_capacity(storage_ids.len());
-        let local_indexes = table.iter_public_indexes().filter(|index| !index.is_global()).collect::<Vec<_>>();
+        // CHECK TABLE has an independent posting and counter verifier.
+        // Preserve the full rebuild checks for partition operations.
+        let local_indexes = table.iter_public_indexes().filter(|index| {
+            !index.is_global() && (partition_check || (!index.is_fulltext() && !index.is_vector()))
+        }).collect::<Vec<_>>();
         for index in table.iter_public_indexes().filter(|index| index.is_global()) {
             self.validate_global_index_contents(table, index, storage_ids, txn)?;
         }
@@ -13462,8 +13489,7 @@ impl Database {
                 {
                     visible_row_count += 1;
                     Self::pad_full_row_to_schema(&mut visible.values, table);
-                    let routed = table.route_row_to_partition(&visible.values)?;
-                    if routed.storage_id != *storage_id {
+                    if table.is_partitioned() && table.route_row_to_partition(&visible.values)?.storage_id != *storage_id {
                         return Err(QueryError::internal_control(
                             crate::error::InternalErrorKind::PartitionIntegrity,
                             crate::error::catalog::ER_GET_ERRNO,
@@ -13471,7 +13497,7 @@ impl Database {
                         ));
                     }
                     for (index, sorter) in local_indexes.iter().zip(&mut expected_indexes) {
-                        for key in table.index_keys(index, &visible.values)? {
+                        for key in table.stored_index_keys(index, &visible.values)? {
                             sorter.push(
                                 self.data_dir(),
                                 IndexEntry {
@@ -13542,6 +13568,8 @@ impl Database {
                 )?;
                 let mut physical = table.clone();
                 physical.id = *storage_id;
+                let mut previous_unique: Option<IndexKey> = None;
+                let discrepancy = |kind: &str| mismatch().map_message(|message| format!("{message}: {kind}"));
                 actual.visit_entries(|entries| {
                     crate::engine::cancel::check_cancelled()?;
                     for (key, row_id) in entries {
@@ -13550,15 +13578,26 @@ impl Database {
                         {
                             continue;
                         }
-                        let entry = expected.next().transpose()?.ok_or_else(&mismatch)?;
-                        if &entry.key != *key || entry.row_id != *row_id {
-                            return Err(mismatch());
+                        if index.enforces_uniqueness() && !key.contains_null() {
+                            if previous_unique.as_ref() == Some(*key) {
+                                return Err(discrepancy("duplicate unique key"));
+                            }
+                            previous_unique = Some((*key).clone());
+                        }
+                        let entry = expected.next().transpose()?.ok_or_else(|| discrepancy("extra index entry"))?;
+                        match (*key, *row_id).cmp(&(&entry.key, entry.row_id)) {
+                            std::cmp::Ordering::Less => return Err(discrepancy("extra index entry")),
+                            std::cmp::Ordering::Greater => return Err(discrepancy("missing index entry")),
+                            std::cmp::Ordering::Equal if !entry.key.same_stored_value(key) => {
+                                return Err(discrepancy("stored value mismatch"));
+                            }
+                            _ => {}
                         }
                     }
                     Ok(())
                 })?;
                 if expected.next().transpose()?.is_some() {
-                    return Err(mismatch());
+                    return Err(discrepancy("missing index entry"));
                 }
             }
             checked.push((*storage_id, visible_row_count, page_count));

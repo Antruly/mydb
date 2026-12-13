@@ -36,7 +36,9 @@ pub(super) fn key_part(
         return None;
     }
     let target = target_for_index_column(table, index, pos);
-    if !write_in_lookup_preserves_comparison(target, std::slice::from_ref(&constraint)) {
+    if !index_bounds::prefix_equality_preserved(index, pos, target, &constraint)
+        || !write_in_lookup_preserves_comparison(target, std::slice::from_ref(&constraint))
+    {
         return None;
     }
     let runtime = match &constraint {
@@ -263,10 +265,11 @@ fn has_row_predicate(expr: &Expr) -> bool {
     }
 }
 
-pub(super) fn candidates(
+pub(super) fn candidates<'a>(
     table: &TableSchema,
     expr: &Expr,
     eq: &HashMap<String, PlanConstraintValue>,
+    indexes: impl Iterator<Item = &'a IndexSchema>,
 ) -> Vec<IndexAccess> {
     if !has_row_predicate(expr) {
         return Vec::new();
@@ -274,7 +277,7 @@ pub(super) fn candidates(
     let mut conjuncts = Vec::new();
     flatten_and(expr, &mut conjuncts);
     let mut out = Vec::new();
-    for index in table.iter_queryable_indexes() {
+    for index in indexes.filter(|i| i.supports_scalar_access()) {
         let mut ranges = Vec::new();
         for conjunct in &conjuncts {
             match conjunct {

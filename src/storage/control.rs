@@ -272,6 +272,12 @@ mod tests {
         assert_rejected_before_recovery(old, "unsupported catalog/view format 78/3");
     }
 
+    #[test]
+    fn functional_index_catalog_v79_directory_is_rejected_before_recovery_writes() {
+        let old = include_bytes!("../../tests/fixtures/storage-format-v1/catalog-v79-control.bin");
+        assert_rejected_before_recovery(old, "unsupported catalog/view format 79/3");
+    }
+
     fn assert_legacy_fingerprint_rejected(old: &[u8; SIZE]) {
         // Check the unmodified sample first. The catalog gate now precedes
         // the fingerprint gate. Isolate the latter in a test-only copy.

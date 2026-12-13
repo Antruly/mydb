@@ -492,6 +492,11 @@ fn index_column_usage_table() -> TableSchema {
             ),
             col("is_expression_multi_valued", DataTypeKind::Bool, false),
             ucol("expression_collation_id", DataTypeKind::Int, true),
+            col(
+                "expression_context_json",
+                DataTypeKind::Text { max_len: 65_535 },
+                true,
+            ),
         ],
     )
 }
@@ -1502,6 +1507,7 @@ fn push_table_rows(
                 expr.map_or(Value::Null, |e| jsonv(&e.referenced_columns)),
                 bv(expr.is_some_and(|e| e.multi_valued)),
                 opt_uv(expr.and_then(|e| e.collation_id).map(u64::from)),
+                expr.map_or(Value::Null, |e| jsonv(&e.context)),
             ]);
             ord += 1;
         }
@@ -1519,6 +1525,7 @@ fn push_table_rows(
                 bv(false),
                 Value::Null,
                 bv(false),
+                Value::Null,
                 Value::Null,
             ]);
             ord += 1;
@@ -2076,7 +2083,7 @@ fn catalog_from_dd_rows_with_auth(
             }
         }
         table.build_column_index();
-        table.compile_index_predicates()?;
+        table.compile_pending_index_expressions()?;
         table.stats = match super::stats_store::load(set, &table) {
             Ok(stats) => stats,
             Err(err) if err.message() == "corrupt optimizer statistics object" => {
@@ -2449,6 +2456,7 @@ fn reconstruct_index(
                 // SQL text; the real key shape lives in `key_expressions`.
                 columns.push(expr_sql.clone());
                 key_expressions.push(Some(IndexExpression {
+                    context: r_json(p, 13)?,
                     expr_sql,
                     data_type: r_data_type(p, 8)?,
                     nullable: r_bool(p, 9),

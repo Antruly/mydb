@@ -8,10 +8,12 @@ package, use the documentation at its matching Git tag.
 
 ## Physical compatibility
 
-The current development catalog is **79**. Catalog 78 and older data directories
-require logical export with their matching binary and a fresh import. This
-change adds segmented FULLTEXT positions and mixed tokenization.
-See [FULLTEXT migration](fulltext-search.md#development-format-change).
+The current development catalog is **80**. It records functional index
+evaluation settings. Catalog 79 and older directories require logical export
+with their matching binary and a fresh import. Check for conflicting functional
+unique keys under the target settings before switching writers. See
+[changing versions](changing-versions.md) and the earlier
+[FULLTEXT migration](fulltext-search.md#development-format-change).
 
 The wodenbase rename introduced catalog/WAL formats 77/45, storage control
 format 3, B-tree index file/page formats 27/18 and owner-proof format 2. Native

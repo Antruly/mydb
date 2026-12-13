@@ -2910,7 +2910,7 @@ impl IndexFile {
         if path
             .with_extension("idx.corrupt")
             .try_exists()
-            .map_err(io_err)?
+            .map_err(index_read_error)?
         {
             return Err(error(
                 crate::error::catalog::ER_INDEX_CORRUPT,
@@ -2922,7 +2922,7 @@ impl IndexFile {
         }
 
         let marker = path.with_extension("idx.failed");
-        if marker.try_exists().map_err(io_err)? {
+        if marker.try_exists().map_err(index_read_error)? {
             // Crash recovery plans a heap rebuild instead of replaying a long
             // logical-redo tail (`precheck_recovery_index`). Report that as
             // planned so operators do not mistake it for a structural failure.
@@ -3377,7 +3377,7 @@ impl IndexFile {
         }
         Self::check_rebuild_marker(&path)?;
         let remote = crate::storage::image_io::remote_file(&path);
-        let mut file = OpenOptions::new().read(true).open(path).map_err(io_err)?;
+        let mut file = OpenOptions::new().read(true).open(path).map_err(index_read_error)?;
         let meta = decode_index_meta(&read_image_index_page(
             &mut file,
             INDEX_META_PAGE,
@@ -3440,10 +3440,10 @@ impl IndexFile {
         }
         Self::check_rebuild_marker(&path)?;
         let remote = crate::storage::image_io::remote_file(&path);
-        let mut file = OpenOptions::new().read(true).open(path).map_err(io_err)?;
+        let mut file = OpenOptions::new().read(true).open(path).map_err(index_read_error)?;
         let len = match &remote {
             Some(file) => file.len(),
-            None => file.metadata().map_err(io_err)?.len(),
+            None => file.metadata().map_err(index_read_error)?.len(),
         };
         if len == 0 || len % PAGE_SIZE as u64 != 0 {
             return Err(error(
@@ -13369,11 +13369,25 @@ fn index_identity_from_path(path: &Path) -> (u64, String) {
     (table.parse().unwrap_or(0), name.to_string())
 }
 
+// An absent or truncated derived file can be rebuilt. A failed read
+// (permissions, device error, resource pressure) proves no corruption.
+fn index_read_error(err: std::io::Error) -> QueryError {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::NotFound | ErrorKind::UnexpectedEof => io_err(err),
+        _ => QueryError::internal_control(
+            crate::error::InternalErrorKind::IndexReadUnavailable,
+            crate::error::catalog::ER_GET_ERRNO,
+            format!("index read failed: {err}"),
+        ),
+    }
+}
+
 fn read_index_page(file: &mut File, page_id: u64) -> Result<Vec<u8>, QueryError> {
     let mut buf = vec![0; PAGE_SIZE];
     file.seek(SeekFrom::Start(page_id * PAGE_SIZE as u64))
-        .map_err(io_err)?;
-    file.read_exact(&mut buf).map_err(io_err)?;
+        .map_err(index_read_error)?;
+    file.read_exact(&mut buf).map_err(index_read_error)?;
     Ok(buf)
 }
 
@@ -13386,7 +13400,7 @@ fn read_image_index_page(
         let mut bytes = vec![0; PAGE_SIZE];
         remote
             .read_at(&mut bytes, page_id * PAGE_SIZE as u64)
-            .map_err(io_err)?;
+            .map_err(index_read_error)?;
         Ok(bytes)
     } else {
         read_index_page(file, page_id)
@@ -13428,9 +13442,10 @@ fn decode_index_meta(buf: &[u8]) -> Result<IndexMeta, QueryError> {
     }
     if read_u32(buf, 0) != INDEX_META_MAGIC {
         if buf.len() == PAGE_SIZE && &buf[..INDEX_MAGIC.len()] == INDEX_MAGIC {
-            return Err(error(
+            return Err(QueryError::internal_control(
+                crate::error::InternalErrorKind::UnsupportedIndexFormat,
                 crate::error::catalog::ER_GET_ERRNO,
-                "unsupported legacy index format; remove .idx files or rebuild the data directory",
+                "unsupported legacy index format; rebuild in a fresh data directory",
             ));
         }
         return Err(error(
@@ -13439,7 +13454,8 @@ fn decode_index_meta(buf: &[u8]) -> Result<IndexMeta, QueryError> {
         ));
     }
     if read_u16(buf, 4) != INDEX_PAGE_VERSION {
-        return Err(error(
+        return Err(QueryError::internal_control(
+            crate::error::InternalErrorKind::UnsupportedIndexFormat,
             crate::error::catalog::ER_GET_ERRNO,
             "unsupported index meta page version",
         ));
@@ -13455,7 +13471,8 @@ fn decode_index_meta(buf: &[u8]) -> Result<IndexMeta, QueryError> {
     let version = read_u32(buf, 20);
     let page_size = read_u32(buf, 24);
     if version != INDEX_VERSION || page_size != PAGE_SIZE as u32 {
-        return Err(error(
+        return Err(QueryError::internal_control(
+            crate::error::InternalErrorKind::UnsupportedIndexFormat,
             crate::error::catalog::ER_GET_ERRNO,
             "unsupported index file version",
         ));
@@ -22521,7 +22538,8 @@ fn validate_index_page_structure(buf: &[u8]) -> Result<(), QueryError> {
         ));
     }
     if read_u16(buf, 4) != INDEX_PAGE_VERSION {
-        return Err(error(
+        return Err(QueryError::internal_control(
+            crate::error::InternalErrorKind::UnsupportedIndexFormat,
             crate::error::catalog::ER_GET_ERRNO,
             "unsupported index page version",
         ));
@@ -22652,7 +22670,8 @@ fn validate_index_tree_page_checksum(buf: &[u8]) -> Result<(), QueryError> {
         ));
     }
     if read_u16(buf, 4) != INDEX_PAGE_VERSION {
-        return Err(error(
+        return Err(QueryError::internal_control(
+            crate::error::InternalErrorKind::UnsupportedIndexFormat,
             crate::error::catalog::ER_GET_ERRNO,
             "unsupported index page version",
         ));
@@ -22985,7 +23004,7 @@ fn validate_index_freelist(
 ) -> Result<(), QueryError> {
     let page_count = match remote {
         Some(file) => file.len(),
-        None => file.metadata().map_err(io_err)?.len(),
+        None => file.metadata().map_err(index_read_error)?.len(),
     } / PAGE_SIZE as u64;
     let mut visited = HashSet::new();
     let mut current = head;
@@ -23016,7 +23035,7 @@ fn validate_index_page_tree(
 ) -> Result<(), QueryError> {
     let page_count = match remote {
         Some(file) => file.len(),
-        None => file.metadata().map_err(io_err)?.len(),
+        None => file.metadata().map_err(index_read_error)?.len(),
     } / PAGE_SIZE as u64;
     validate_index_tree(root_page, page_count, &mut |page_id| {
         decode_index_tree_page(&read_image_index_page(file, page_id, remote)?)
@@ -23033,10 +23052,13 @@ fn validate_index_tree(
         PAGE_SIZE * 4,
     )?;
     let mut visited = HashSet::new();
-    let mut leaves_via_tree = HashMap::new();
-    let mut stack: Vec<(u64, Option<IndexEntry>, Option<IndexEntry>)> =
-        vec![(root_page, None, None)];
-    while let Some((page_id, low, high)) = stack.pop() {
+    // Children are pushed in ascending order. LIFO descent therefore visits
+    // leaves right-to-left, so the exact expected successor is already known.
+    let mut successor = None;
+    let mut leaf_depth = None;
+    let mut stack: Vec<(u64, usize, Option<IndexEntry>, Option<IndexEntry>)> =
+        vec![(root_page, 0, None, None)];
+    while let Some((page_id, depth, low, high)) = stack.pop() {
         crate::engine::cancel::check_cancelled()?;
         charge.try_grow(256)?;
         if page_id == INDEX_META_PAGE || page_id >= page_count {
@@ -23053,7 +23075,7 @@ fn validate_index_tree(
         }
         match read_page(page_id)? {
             IndexPage::Leaf(leaf) => {
-                if leaf.entries.windows(2).any(|pair| pair[0] > pair[1])
+                if leaf.entries.windows(2).any(|pair| pair[0] >= pair[1])
                     || leaf
                         .entries
                         .first()
@@ -23068,13 +23090,19 @@ fn validate_index_tree(
                         "corrupt index: leaf keys violate parent separator bounds",
                     ));
                 }
-                leaves_via_tree.insert(page_id, leaf.next_leaf);
-            }
-            IndexPage::Internal(page) => {
-                if page.children.is_empty() {
+                if leaf.next_leaf != successor || *leaf_depth.get_or_insert(depth) != depth {
                     return Err(error(
                         crate::error::catalog::ER_GET_ERRNO,
-                        "corrupt index: empty internal page",
+                        "corrupt index: leaf chain order or depth disagrees with tree descent",
+                    ));
+                }
+                successor = Some(page_id);
+            }
+            IndexPage::Internal(page) => {
+                if page.children.len() != page.keys.len() + 1 {
+                    return Err(error(
+                        crate::error::catalog::ER_GET_ERRNO,
+                        "corrupt index: invalid internal page fanout",
                     ));
                 }
                 if page.keys.windows(2).any(|pair| pair[0] >= pair[1]) {
@@ -23109,7 +23137,7 @@ fn validate_index_tree(
                         .cloned()
                         .or_else(|| low.clone());
                     let child_high = page.keys.get(ordinal).cloned().or_else(|| high.clone());
-                    stack.push((child, child_low, child_high));
+                    stack.push((child, depth + 1, child_low, child_high));
                 }
             }
             IndexPage::Free(_) => {
@@ -23121,106 +23149,35 @@ fn validate_index_tree(
         }
     }
 
-    // Phase 6: cross-check the leaf chain (next_leaf links) against the set
-    // of leaves reachable via tree descent. After a crash mid-split, the new
-    // sibling leaf may be linked into the chain but not yet inserted into
-    // its parent — or vice versa. Either case yields a divergent set here
-    // and triggers an index rebuild on the next startup pass.
-    let mut leaves_via_chain = HashSet::new();
-    let mut current = leftmost_leaf_via_descent(read_page, root_page, page_count)?;
-    let mut hops: u64 = 0;
-    while let Some(page_id) = current {
-        if !leaves_via_chain.insert(page_id) {
-            return Err(error(
-                crate::error::catalog::ER_GET_ERRNO,
-                "corrupt index: leaf chain contains a cycle",
-            ));
-        }
-        hops = hops.saturating_add(1);
-        if hops > page_count.saturating_mul(2) {
-            return Err(error(
-                crate::error::catalog::ER_GET_ERRNO,
-                "corrupt index: leaf chain length exceeds page count",
-            ));
-        }
-        // Every reachable leaf was fully decoded above. Reuse its validated
-        // link instead of reading/checksumming/allocating all keys twice.
-        current = match leaves_via_tree.get(&page_id) {
-            Some(next) => *next,
-            None => match read_page(page_id)? {
-                IndexPage::Leaf(leaf) => leaf.next_leaf,
-                _ => {
-                    return Err(error(
-                        crate::error::catalog::ER_GET_ERRNO,
-                        "corrupt index: leaf chain reached non-leaf page",
-                    ))
-                }
-            },
-        };
-        if let Some(next) = current {
-            if next >= page_count || next == INDEX_META_PAGE {
-                return Err(error(
-                    crate::error::catalog::ER_GET_ERRNO,
-                    "corrupt index: next_leaf points outside file",
-                ));
-            }
-        }
-    }
-    if leaves_via_tree.len() != leaves_via_chain.len()
-        || leaves_via_chain
-            .iter()
-            .any(|id| !leaves_via_tree.contains_key(id))
-    {
-        return Err(error(
-            crate::error::catalog::ER_GET_ERRNO,
-            "corrupt index: leaf chain and tree descent disagree on leaf set",
-        ));
-    }
     Ok(())
 }
 
-/// Walk down the leftmost spine of the tree to find the first leaf. Used by
-/// `validate_index_page_tree` to seed the leaf-chain check without depending
-/// on a live `IndexFile` instance.
-fn leftmost_leaf_via_descent(
-    read_page: &mut impl FnMut(u64) -> Result<IndexPage, QueryError>,
-    root_page: u64,
-    page_count: u64,
-) -> Result<Option<u64>, QueryError> {
-    let mut page_id = root_page;
-    let mut hops: u64 = 0;
-    loop {
-        if page_id == INDEX_META_PAGE || page_id >= page_count {
-            return Err(error(
-                crate::error::catalog::ER_GET_ERRNO,
-                "corrupt index: descent hit out-of-range page",
-            ));
-        }
-        hops = hops.saturating_add(1);
-        if hops > page_count {
-            return Err(error(
-                crate::error::catalog::ER_GET_ERRNO,
-                "corrupt index: descent depth exceeds page count",
-            ));
-        }
-        match read_page(page_id)? {
-            IndexPage::Leaf(_) => return Ok(Some(page_id)),
-            IndexPage::Internal(page) => {
-                page_id = *page.children.first().ok_or_else(|| {
-                    error(
-                        crate::error::catalog::ER_GET_ERRNO,
-                        "corrupt index: internal page has no child",
-                    )
-                })?;
-            }
-            IndexPage::Free(_) => {
-                return Err(error(
-                    crate::error::catalog::ER_GET_ERRNO,
-                    "corrupt index: descent hit free page",
-                ));
-            }
-        }
-    }
+#[test]
+fn btree_validation_requires_ordered_leaf_links_and_strict_entries() {
+    let entry = |slot_id| IndexEntry {
+        key: IndexKey::from(vec![KeyPart::Int(7)]),
+        row_id: RowId { page_id: 1, slot_id },
+    };
+    let leaf = |n, next| IndexPage::Leaf(IndexLeafPage::new(vec![entry(n)], next));
+    let mut pages = [
+        IndexPage::Internal(IndexInternalPage::new_generic(vec![entry(2), entry(3)], vec![2,3,4])),
+        leaf(1, Some(3)), leaf(2, Some(4)), leaf(3, None),
+    ];
+    let validate = |pages: &[IndexPage]| validate_index_tree(1, 1 + pages.len() as u64, &mut |id| Ok(pages[id as usize - 1].clone()));
+    // Equal logical keys spanning pages with distinct RowIds are legal.
+    validate(&pages).unwrap();
+    pages[1] = leaf(1, Some(4));
+    pages[3] = leaf(3, Some(3));
+    pages[2] = leaf(2, None);
+    assert!(validate(&pages).is_err());
+    assert!(validate(&[IndexPage::Leaf(IndexLeafPage::new(vec![entry(1), entry(1)], None))]).is_err());
+    let uneven = [
+        IndexPage::Internal(IndexInternalPage::new_generic(vec![entry(2)], vec![2,3])),
+        leaf(1, Some(4)),
+        IndexPage::Internal(IndexInternalPage::new_generic(vec![], vec![4])),
+        leaf(2, None),
+    ];
+    assert!(validate(&uneven).is_err());
 }
 
 fn encode_index_entry_into_page(

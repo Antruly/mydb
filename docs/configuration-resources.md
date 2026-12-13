@@ -786,8 +786,10 @@ publication require an exclusive metadata lock. An ALTER TABLE that only adds
 such indexes uses the same path; explicit `LOCK=SHARED` uses the same private
 bulk builder, allowing reads and blocking writes during the scan phase;
 `LOCK=EXCLUSIVE` keeps exclusive access. The index incremental log is charged to
-`StorageScratch` with a per-physical-index ceiling of 64 MiB, and exceeding it
-aborts the DDL. This path does not depend on `WB_DDL_ASYNC`. Partition
+`StorageScratch`. Each physical index spills at 8 MiB of resident entries or
+earlier under memory pressure. The logical size of captured changes, including
+spilled entries, is capped at 64 MiB per segment. Rotation starts a new segment.
+Exceeding the cap aborts the candidate DDL. This path does not depend on `WB_DDL_ASYNC`. Partition
 REORGANIZE, HASH/KEY scaling, repartitioning, REMOVE PARTITIONING, REBUILD, and
 OPTIMIZE allow concurrent reads and writes by default for tables containing only
 BTREE/vector indexes and also accept `LOCK=NONE`; the private heap and bulk index

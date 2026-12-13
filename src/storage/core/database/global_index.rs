@@ -274,7 +274,7 @@ impl Database {
                     continue;
                 }
                 let expect = expected.next().transpose()?.ok_or_else(&mismatch)?;
-                if *key != &expect.key || *row_id != expect.row_id {
+                if !key.same_stored_value(&expect.key) || *row_id != expect.row_id {
                     return Err(mismatch());
                 }
                 if index.enforces_uniqueness() {

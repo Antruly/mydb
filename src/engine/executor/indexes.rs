@@ -527,38 +527,7 @@ pub(super) enum EngineIndexAccess {
     },
 }
 
-/// A literal-or-placeholder operand collected from a WHERE predicate.
-/// Phase 2.5: keep the placeholder reference symbolic through planning
-/// so the resulting `IndexKey` can carry a `KeyPart::Param`. The plan
-/// becomes parameter-independent (cacheable across EXECUTEs); the
-/// storage boundary calls `IndexKey::resolve_params` to produce a
-/// concrete key against the live thread-local parameter context.
-#[inline]
-fn constraint_key_part_for_index(
-    value: &IndexConstraintValue,
-    target: crate::storage::ParamTarget,
-    index: &IndexSchema,
-    pos: usize,
-) -> Option<KeyPart> {
-    // OLTP fast path: indexes without prefix metadata bypass the
-    // per-call `column_prefix_len` chain and the truncation pass.
-    if index.column_prefix_lengths.is_empty() {
-        return value.clone().try_into_key_part(target);
-    }
-    let part = value.clone().try_into_key_part(target)?;
-    // Deferred `KeyPart::Param` parts can't be truncated until the
-    // param is bound. The storage boundary (`resolve_index_key` /
-    // `resolve_index_bound`) re-applies `apply_prefix_to_key_part`
-    // after `KeyPart::resolve_param` materialises the literal value,
-    // so passing the un-truncated `Param` here is safe.
-    if matches!(
-        value,
-        IndexConstraintValue::Param(_) | IndexConstraintValue::Statement(_)
-    ) {
-        return Some(part);
-    }
-    Some(index.apply_prefix_to_key_part(pos, part))
-}
+use crate::planner::index_bounds::constraint_key_part_for_index;
 
 /// Extract a concrete value or a placeholder reference from an
 /// expression operand. Mirrors `expr_literal_value` but, instead of

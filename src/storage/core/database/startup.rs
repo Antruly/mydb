@@ -1,3 +1,68 @@
+// Always join every worker, including after the first panic. The caller
+// must never publish a partial list of indexes requiring a rebuild.
+type IndexValidationResult = Result<Vec<(usize, u64)>, QueryError>;
+
+fn join_index_validation_workers(
+    handles: Vec<std::thread::ScopedJoinHandle<'_, IndexValidationResult>>,
+) -> IndexValidationResult {
+    let mut all = Vec::new();
+    let mut failure = None;
+    for handle in handles {
+        match handle.join() {
+            Ok(Ok(result)) => all.extend(result),
+            Ok(Err(err)) => { failure.get_or_insert(err); }
+            Err(_) => {
+                failure.get_or_insert_with(|| error(
+                    crate::error::catalog::ER_GET_ERRNO, "index validation worker panicked"
+                ));
+            }
+        }
+    }
+    failure.map_or(Ok(all), Err)
+}
+
+#[test]
+fn index_validation_worker_failure_aborts_startup() {
+    std::thread::scope(|scope| {
+        let handles = vec![
+            scope.spawn(|| Ok(vec![(0, 1)])),
+            scope.spawn(|| panic!("injected index validation failure")),
+            scope.spawn(|| Ok(vec![(1, 2)])),
+        ];
+        assert!(join_index_validation_workers(handles).is_err());
+    });
+}
+
+#[test]
+fn startup_validation_distinguishes_unsupported_and_unavailable_from_rebuildable() {
+    use std::io::ErrorKind;
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let path = dir.path().join("fixture.idx");
+    let mut meta = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/storage-format-v1/index-meta.bin"));
+    for level in [IndexValidation::Full, IndexValidation::Quick] {
+        assert!(level.requires_rebuild(&path).unwrap());
+    }
+    meta[4] ^= 1;
+    let crc = page_checksum(&meta, 16);
+    write_u32(&mut meta, 16, crc);
+    fs::write(&path, meta).unwrap();
+    for level in [IndexValidation::Full, IndexValidation::Quick] {
+        let err = level.requires_rebuild(&path).unwrap_err();
+        assert!(err.is_internal(crate::error::InternalErrorKind::UnsupportedIndexFormat));
+        assert_eq!(fs::read(&path).unwrap(), meta);
+    }
+    assert!(!is_rebuildable_index_redo_error(&index_read_error(ErrorKind::PermissionDenied.into())));
+    assert!(is_rebuildable_index_redo_error(&index_read_error(ErrorKind::UnexpectedEof.into())));
+    std::thread::scope(|scope| {
+        let handles = vec![scope.spawn(|| Ok(Vec::new())), scope.spawn(|| {
+            IndexValidation::Full.requires_rebuild(&path)?;
+            Ok(Vec::new())
+        })];
+        let err = join_index_validation_workers(handles).unwrap_err();
+        assert!(err.is_internal(crate::error::InternalErrorKind::UnsupportedIndexFormat));
+    });
+}
+
 impl Database {
     /// Reconstruct old-key visibility for recovered in-flight writers. Physical
     /// indexes contain the current heap keys, while pre-commit readers need
@@ -348,7 +413,7 @@ impl Database {
                         .with_extension("idx.failed")
                         .try_exists()
                         .map_err(io_err)?
-                    || validation.validate(path).is_err()
+                    || validation.requires_rebuild(&path)?
                 {
                     self.ensure_writable()?;
                     let full_table =
@@ -487,20 +552,7 @@ impl Database {
         let mut needs_rebuild = vec![BTreeSet::<u64>::new(); tables.len()];
         if tasks.len() <= 1 || workers == 1 {
             for (table_idx, storage_id, path) in tasks {
-                if needs_rebuild[table_idx].contains(&storage_id) {
-                    continue;
-                }
-                if validation
-                    .validate(path.clone())
-                    .inspect_err(|err| {
-                        crate::util::logging::log_message(format_args!(
-                            "index startup rebuild required at {}: {}",
-                            path.display(),
-                            err.message()
-                        ))
-                    })
-                    .is_err()
-                {
+                if validation.requires_rebuild(&path)? {
                     needs_rebuild[table_idx].insert(storage_id);
                 }
             }
@@ -520,31 +572,15 @@ impl Database {
                                 break;
                             }
                             let (table_idx, storage_id, path) = &tasks_ref[i];
-                            let bad = validation_copy
-                                .validate(path.clone())
-                                .inspect_err(|err| {
-                                    crate::util::logging::log_message(format_args!(
-                                        "index startup rebuild required at {}: {}",
-                                        path.display(),
-                                        err.message()
-                                    ))
-                                })
-                                .is_err();
-                            if bad {
+                            if validation_copy.requires_rebuild(path)? {
                                 local.push((*table_idx, *storage_id));
                             }
                         }
-                        local
+                        Ok(local)
                     }));
                 }
-                let mut all = Vec::new();
-                for handle in handles {
-                    if let Ok(result) = handle.join() {
-                        all.extend(result);
-                    }
-                }
-                all
-            });
+                join_index_validation_workers(handles)
+            })?;
             for (table_idx, storage_id) in results {
                 needs_rebuild[table_idx].insert(storage_id);
             }
@@ -896,6 +932,19 @@ enum IndexValidation {
 }
 
 impl IndexValidation {
+    fn requires_rebuild(self, path: &std::path::Path) -> Result<bool, QueryError> {
+        match self.validate(path.to_owned()) {
+            Ok(()) => Ok(false),
+            Err(err) if is_rebuildable_index_redo_error(&err) => {
+                crate::util::logging::log_message(format_args!(
+                    "index startup rebuild required at {}: {}", path.display(), err.message()
+                ));
+                Ok(true)
+            }
+            Err(err) => Err(err.map_message(|msg| format!("{}: {msg}", path.display()))),
+        }
+    }
+
     fn validate(self, path: PathBuf) -> Result<(), QueryError> {
         match self {
             Self::Full => IndexFile::validate(path),

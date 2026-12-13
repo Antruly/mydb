@@ -1151,7 +1151,9 @@ fn prefix_index_metadata_key_len_and_residual_filtering() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open_test_engine(dir.path());
     engine
-        .execute("CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(20) NOT NULL)")
+        .execute(
+            "CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(20) COLLATE utf8mb4_bin NOT NULL)",
+        )
         .unwrap();
     engine
         .execute("INSERT INTO t VALUES (1, 'abcd'), (2, 'abxy'), (3, 'zzzz')")
@@ -1198,6 +1200,26 @@ fn prefix_index_metadata_key_len_and_residual_filtering() {
         panic!("expected result set");
     };
     assert_eq!(rs.rows, vec![vec![Value::Int(1)]]);
+
+    // Full UCA equality need not imply equality of two-character prefixes.
+    engine.execute("CREATE TABLE weights (id INT PRIMARY KEY, name VARCHAR(20) COLLATE utf8mb4_0900_ai_ci NOT NULL, KEY name_pref(name(2)))").unwrap();
+    engine
+        .execute("INSERT INTO weights VALUES (1,'ass'),(2,'aß'),(3,'assx')")
+        .unwrap();
+    let QueryResponse::ResultSet(explain) = engine
+        .execute("EXPLAIN SELECT id FROM weights WHERE name='ass'")
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(explain.rows[0][6], Value::Null);
+    let QueryResponse::ResultSet(rows) = engine
+        .execute("SELECT id FROM weights WHERE name='ass' ORDER BY id")
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(rows.rows, vec![vec![Value::Int(1)], vec![Value::Int(2)]]);
 }
 
 #[test]
