@@ -25,6 +25,12 @@ before reusing a data volume across image versions.
 - **Built for AI agents:** SQL functions for text generation and embeddings,
   native vectors, BM25/BM25F full-text search, and reciprocal rank fusion (RRF) for
   hybrid retrieval, with model access controls and execution budgets.
+- **Hybrid retrieval:** SQL RRF combines two to eight independently ranked lists,
+  fusing graph retrieval through `GRAPH_TABLE`, full-text search, vector
+  similarity, and scalar rankings in one statement, with configurable weights
+  and optional per-branch score explanations. See the
+  [graph branch guide](https://github.com/yzsind/wodenbase/blob/main/docs/hybrid-search.md#fuse-a-live-graph-branch)
+  and the [complete four-branch SQL example](https://github.com/yzsind/wodenbase/blob/main/examples/graph-rag/fused.sql).
 - **High-performance HTAP:** a cost-based optimizer, parallel hash joins,
   vectorized execution, SIMD, and automatic zone maps support analytical
   queries alongside transactional reads and writes over the same data.

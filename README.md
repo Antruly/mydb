@@ -393,15 +393,19 @@ merges, statistics and logical graph copies.
 
 Combined with JSONB, full-text, and structured queries, this supports semantic search, knowledge retrieval, and agent memory. Start with the [vector data and similarity search guide](docs/vector-search.md), then see [vector datatypes and indexes](docs/vector-indexes.md) for HNSW/IVF storage options, training, limits, and recovery, and the [vector function reference](docs/function/vector/README.md).
 
-### Hybrid retrieval: keyword relevance and semantic similarity
+### Hybrid retrieval: graph, full-text, vector, and scalar search
 
 wodenbase combines [BM25 and BM25F full-text search](docs/fulltext-search.md),
 boolean search, query expansion, and word, `ngram` and mixed tokenization with
 native vector retrieval. Token inspection, score explanations and highlighting
 help tune keyword relevance. The SQL `RRF` expression
 fuses two to eight independently ranked lists using reciprocal rank fusion,
-with configurable weights and optional per-branch score explanations. Its
-results can feed ordinary joins, CTEs, aggregation, and window functions.
+combining graph retrieval through `GRAPH_TABLE`, full-text search, vector
+similarity, and scalar rankings in one SQL statement, with configurable weights
+and optional per-branch score explanations. Its results can feed ordinary joins,
+CTEs, aggregation, and window functions. See the
+[graph branch guide](docs/hybrid-search.md#fuse-a-live-graph-branch) and the
+[complete four-branch SQL example](examples/graph-rag/fused.sql).
 
 Applications can apply tenant, authorization, deletion, and model-version
 filters inside each retrieval branch before its candidate limit, then join the
