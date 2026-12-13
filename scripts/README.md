@@ -38,6 +38,7 @@ archive; native execution checks remain enabled by default.
 | Portable Linux build and ABI contract | `build_linux_glibc217.py`, `check_elf_abi.py`, `verify_linux_compat.py` |
 | Optional profile-guided Linux x86_64 server build | `bash scripts/build_linux_pgo.sh --help` for isolated training, profile checks and the two build passes |
 | Host-native release packaging and licenses | `package_release.py`, `release_licenses.py` |
+| PGO release packaging on macOS, Windows and Linux | `package_release.py --pgo --output /tmp/mydb/release/package`; install the pinned `llvm-tools-preview` component first. `--zig --target aarch64-unknown-linux-gnu.2.17` cross-builds Linux ARM64; training requires registered ARM64 user-mode emulation and a matching runtime sysroot. |
 | Extracted release package, version, TLS and crash recovery checks | `verify_release_package.py --package ARCHIVE --output /tmp/mydb/package-check` |
 | Account, role and grant reports over TLS and prepared statements | `test_auth_management.py --binary target/debug/wodenbase` |
 | Expression, JSON and authentication protocol release gates | `verify_expression_protocol.py`, `verify_json_protocol.py`, `auth_protocol_gate.py` |

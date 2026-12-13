@@ -2,6 +2,19 @@
 
 These notes cover changes after `v1.0.9` through source commit `c76e7f2c`.
 
+## Downloads
+
+| Platform | GitHub | China download acceleration |
+| --- | --- | --- |
+| macOS Apple Silicon | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.0/wodenbase-1.1.0-macos-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.0/wodenbase-1.1.0-macos-arm64.tar.gz) |
+| Linux x86_64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.0/wodenbase-1.1.0-linux-x86_64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.0/wodenbase-1.1.0-linux-x86_64.tar.gz) |
+| Linux ARM64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.0/wodenbase-1.1.0-linux-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.0/wodenbase-1.1.0-linux-arm64.tar.gz) |
+| Windows x64 | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.0/wodenbase-1.1.0-windows-x86_64.zip) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.0/wodenbase-1.1.0-windows-x86_64.zip) |
+| Build information | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.0/wodenbase-1.1.0-build-info.json) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.0/wodenbase-1.1.0-build-info.json) |
+| SHA-256 checksums | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.0/SHA256SUMS) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.0/SHA256SUMS) |
+
+Verify the archive against `SHA256SUMS` before extracting it.
+
 ## Overview
 
 wodenbase 1.1.0 expands graph, full-text and vector retrieval, adds optional
@@ -255,6 +268,19 @@ See [changing versions](changing-versions.md).
 
 ## Distribution
 
-Use [GitHub Releases](https://github.com/yzsind/wodenbase/releases) for published
-packages, build information and checksums. Select the package and documentation
-for the same release, and verify its archive against the matching `SHA256SUMS`.
+Each package contains the server, CLI, backup launcher and license materials in
+one top-level directory. Linux packages also include `install-systemd.sh`.
+All four platform packages use profile-guided optimization (PGO), trained on an
+isolated SQL application workload with reads, writes, joins, aggregation, NULLs,
+commits and rollbacks. No benchmark dataset or profile is used for training.
+The build information records per-platform compiler flags, training checks,
+profile hashes, source identity and package validation. PGO does not establish
+a workload-independent performance improvement.
+
+Linux x86_64 and ARM64 packages are built on the designated Linux build server
+for glibc 2.17 or newer. ARM64 is cross-compiled and its training and package
+checks run under ARM64 user-mode emulation. macOS and Windows packages are
+built and checked natively on their respective architectures.
+
+GitHub and the OSS China download links provide identical files. Verify downloads
+against `SHA256SUMS` and use the documentation for this exact release.
