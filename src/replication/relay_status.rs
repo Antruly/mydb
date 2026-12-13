@@ -51,10 +51,7 @@ pub(super) fn show(sql: &str) -> Result<QueryResponse, QueryError> {
             rows.push(snapshot(&manager.data_dir, &name, &runtime)?);
         }
     }
-    Ok(QueryResponse::ResultSet(ResultSet {
-        columns: columns(),
-        rows,
-    }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns(), rows)))
 }
 
 fn snapshot(dir: &Path, name: &str, runtime: &ChannelRuntime) -> Result<Vec<Value>, QueryError> {

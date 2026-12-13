@@ -1610,12 +1610,14 @@ fn execute_locking_point_read(
     if crate::engine::api::shared_result_metadata_allowed() {
         Ok(QueryResponse::SharedResultSet(
             crate::engine::api::SharedResultSet {
+                memory: Default::default(),
                 columns: Arc::clone(&plan.result_columns),
                 rows,
             },
         ))
     } else {
         Ok(QueryResponse::ResultSet(crate::engine::api::ResultSet {
+            memory: Default::default(),
             columns: plan.result_columns.to_vec(),
             rows,
         }))

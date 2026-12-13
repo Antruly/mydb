@@ -426,9 +426,9 @@ impl BinlogSourceManager {
             ]);
         }
         self.check_history()?;
-        Ok(QueryResponse::ResultSet(ResultSet {
-            columns: AdminCommand::History.columns(),
+        Ok(QueryResponse::ResultSet(ResultSet::new(
+            AdminCommand::History.columns(),
             rows,
-        }))
+        )))
     }
 }

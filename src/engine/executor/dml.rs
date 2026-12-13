@@ -220,6 +220,7 @@ fn lock_select_rows_attempt(
         .as_ref()
         .map(|_| super::select::sampling::selected_refs(db, txn, &stmt.from[0]))
         .transpose()?;
+    let mut candidate_memory = mem_budget::ScopedCharge::new(0);
     let candidates = if let Some((rows, _charge)) = &mut sampled {
         Some(std::mem::take(rows))
     } else {
@@ -232,6 +233,7 @@ fn lock_select_rows_attempt(
             } else {
                 None
             },
+            &mut candidate_memory,
             lock_clause.wait,
         )?
     };
@@ -591,7 +593,9 @@ pub(super) fn execute_locked_single_table_select(
 
     // Candidate selection already applied OFFSET/LIMIT before acquiring locks.
     let rows = rows.into_iter().map(|(values, _)| values).collect();
-    Ok(Some(QueryResponse::ResultSet(ResultSet { columns, rows })))
+    Ok(Some(QueryResponse::ResultSet(ResultSet::new(
+        columns, rows,
+    ))))
 }
 
 pub(super) fn validate_assignment_qualifier(
@@ -951,17 +955,13 @@ pub(super) fn execute_update(
     } else {
         candidate_row_ids_for_write(db, txn, &table, selection_for_scan)?
     };
+    let mut candidate_memory = mem_budget::ScopedCharge::new(0);
     let origin_candidates = if table.is_partitioned() {
-        candidate_row_refs_for_write(db, txn, &table, selection_for_scan)?
+        candidate_row_refs_for_write(db, txn, &table, selection_for_scan, &mut candidate_memory)?
     } else {
-        candidates.map(|rows| {
-            rows.into_iter()
-                .map(|row_id| crate::storage::DmlRowRef {
-                    storage_id: table.id,
-                    row_id,
-                })
-                .collect()
-        })
+        candidates
+            .map(|rows| rows.into_refs(table.id, &mut candidate_memory))
+            .transpose()?
     };
     // A proven empty candidate set needs only the predicate S lock.
     // Do not upgrade to SIX until there is a candidate to write.
@@ -1553,7 +1553,14 @@ pub(super) fn execute_update_borrowed_simple(
         }
     }
 
-    let candidates = candidate_row_refs_for_write(db, txn, &table, stmt.selection.as_ref())?;
+    let mut candidate_memory = mem_budget::ScopedCharge::new(0);
+    let candidates = candidate_row_refs_for_write(
+        db,
+        txn,
+        &table,
+        stmt.selection.as_ref(),
+        &mut candidate_memory,
+    )?;
     // B7 — track matched (WHERE hits) separately from changed (rows that
     // actually differed), with no-op detection on user-set columns, exactly
     // like the text path. `matched` feeds CLIENT_FOUND_ROWS.
@@ -1634,7 +1641,7 @@ pub(super) fn execute_prepared_range_update(
         db.update_rows_with_changed_columns_noop(
             txn,
             &table.qualified_name(),
-            Some(candidates),
+            Some(candidates.rows),
             Some(&update.changed_columns),
             Some(&update.user_changed_columns),
             &predicate,
@@ -1648,7 +1655,7 @@ pub(super) fn execute_prepared_range_update(
     } else {
         db.with_deferred_zone_map_updates(txn.txn_id, table, &update.changed_columns, || {
             let mut changed = 0u64;
-            for row_id in candidates {
+            for row_id in candidates.rows {
                 crate::engine::cancel::check_cancelled()?;
                 let row_matched = std::cell::Cell::new(false);
                 let mut predicate = |values: &[Value]| {
@@ -2019,21 +2026,17 @@ pub(super) fn execute_delete(
     } else {
         None
     };
+    let mut candidate_memory = mem_budget::ScopedCharge::new(0);
     let origin_candidates = if table.is_partitioned() {
-        candidate_row_refs_for_write(db, txn, &table, scan_selection)?
+        candidate_row_refs_for_write(db, txn, &table, scan_selection, &mut candidate_memory)?
     } else {
         let candidates = match exact_candidates {
-            Some(ids) => Some(ids),
+            Some(ids) => Some(super::indexes::WriteIds::adopt(ids)?),
             None => candidate_row_ids_for_write(db, txn, &table, scan_selection)?,
         };
-        candidates.map(|rows| {
-            rows.into_iter()
-                .map(|row_id| crate::storage::DmlRowRef {
-                    storage_id: table.id,
-                    row_id,
-                })
-                .collect()
-        })
+        candidates
+            .map(|rows| rows.into_refs(table.id, &mut candidate_memory))
+            .transpose()?
     };
     if txn.isolation == IsolationLevel::Serializable
         && origin_candidates.as_ref().is_some_and(Vec::is_empty)
@@ -2204,7 +2207,14 @@ pub(super) fn execute_delete_borrowed_simple(
         }
         return Ok(Some(QueryResponse::OkAffected { affected_rows }));
     }
-    let candidates = candidate_row_refs_for_write(db, txn, &table, stmt.selection.as_ref())?;
+    let mut candidate_memory = mem_budget::ScopedCharge::new(0);
+    let candidates = candidate_row_refs_for_write(
+        db,
+        txn,
+        &table,
+        stmt.selection.as_ref(),
+        &mut candidate_memory,
+    )?;
     if stmt.ignore {
         let rows = db.dml_candidate_rows_with_origin_for_write(&table, txn, candidates.clone())?;
         let mut affected_rows = 0u64;
@@ -2543,7 +2553,9 @@ pub(super) fn ordered_limited_dml_candidates(
     }
     // Preserve the physical origin for every index candidate. RowId alone
     // is not globally unique across a partitioned table.
-    let base_candidates = candidate_row_refs_for_write(db, txn, table, selection)?;
+    let mut candidate_memory = mem_budget::ScopedCharge::new(0);
+    let base_candidates =
+        candidate_row_refs_for_write(db, txn, table, selection, &mut candidate_memory)?;
     if order_by.is_empty() && limit_counts_matches && !retain_refill_candidates {
         if let Some(limit) = limit {
             let mut matched_refs = Vec::with_capacity(limit.min(1024));

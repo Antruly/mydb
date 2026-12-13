@@ -273,6 +273,7 @@ pub struct SessionHandle {
     /// First consistent read of a lazy transaction, zero while inactive.
     lazy_trx_started_ms: AtomicU64,
     session_memory_peak: AtomicU64,
+    response_bytes: AtomicU64,
     protocol_prepared_memory_bytes: AtomicU64,
     sql_prepared_memory_bytes: AtomicU64,
     cte_memory_bytes: AtomicU64,
@@ -362,6 +363,23 @@ pub(crate) struct ProcessListEntry {
     pub(crate) current_txn: u64,
     pub(crate) statement: u64,
     pub(crate) diagnostics: Option<Snapshot>,
+}
+
+pub(crate) struct SessionMemoryInfo {
+    pub response_bytes: u64,
+    pub id: u32,
+    pub user: String,
+    pub host: String,
+    pub database: Option<String>,
+    pub command: String,
+    pub state: Option<String>,
+    pub query_id: Option<u64>,
+    pub exec_current_bytes: u64,
+    pub query_peak_bytes: Option<u64>,
+    pub session_peak_bytes: u64,
+    pub query_limit_bytes: Option<u64>,
+    pub spill_bytes: Option<u64>,
+    pub retained_cache_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -760,6 +778,7 @@ impl SessionRegistry {
             current_txn: AtomicU64::new(0),
             lazy_trx_started_ms: AtomicU64::new(0),
             session_memory_peak: AtomicU64::new(0),
+            response_bytes: AtomicU64::new(0),
             protocol_prepared_memory_bytes: AtomicU64::new(0),
             sql_prepared_memory_bytes: AtomicU64::new(0),
             cte_memory_bytes: AtomicU64::new(0),
@@ -1224,6 +1243,69 @@ impl SessionRegistry {
         handle.entry.try_lock().is_some_and(|entry| {
             handle.process_statement() == statement && entry.diagnostics.wait_is_active(wait)
         })
+    }
+
+    pub(crate) fn retained_memory_totals(&self) -> (u64, u64) {
+        self.sessions
+            .read()
+            .values()
+            .fold((0u64, 0u64), |(prepared, cte), handle| {
+                (
+                    prepared
+                        .saturating_add(
+                            handle
+                                .protocol_prepared_memory_bytes
+                                .load(Ordering::Relaxed),
+                        )
+                        .saturating_add(handle.sql_prepared_memory_bytes.load(Ordering::Relaxed)),
+                    cte.saturating_add(handle.cte_memory_bytes.load(Ordering::Relaxed)),
+                )
+            })
+    }
+
+    pub(crate) fn memory_snapshot(&self, connection_id: Option<u32>) -> Vec<SessionMemoryInfo> {
+        let sessions = self.sessions.read();
+        let project = |id, handle: &SessionHandle| {
+            // Drop the entry guard before the last strong budget reference.
+            let budget;
+            let entry = handle.entry.lock();
+            budget = entry
+                .active_query_memory
+                .as_ref()
+                .and_then(|(_, weak)| weak.upgrade());
+            let query_peak_bytes = budget.as_ref().map(|b| b.peak_used() as u64);
+            SessionMemoryInfo {
+                response_bytes: handle.response_bytes.load(Ordering::Relaxed),
+                id,
+                user: entry.user.clone(),
+                host: entry.host.clone(),
+                database: entry.database.clone(),
+                command: entry.command.to_string(),
+                state: entry.effective_state.map(|s| s.as_str().to_owned()),
+                query_id: budget.as_ref().map(|b| b.query_id()),
+                exec_current_bytes: budget.as_ref().map_or(0, |b| b.used() as u64),
+                query_peak_bytes,
+                session_peak_bytes: handle
+                    .session_memory_peak
+                    .load(Ordering::Relaxed)
+                    .max(query_peak_bytes.unwrap_or(0)),
+                query_limit_bytes: budget.as_ref().map(|b| b.limit() as u64),
+                spill_bytes: budget.as_ref().map(|b| b.spill_bytes()),
+                retained_cache_bytes: handle
+                    .protocol_prepared_memory_bytes
+                    .load(Ordering::Relaxed)
+                    .saturating_add(handle.sql_prepared_memory_bytes.load(Ordering::Relaxed))
+                    .saturating_add(handle.cte_memory_bytes.load(Ordering::Relaxed)),
+            }
+        };
+        if let Some(id) = connection_id {
+            return sessions
+                .get(&id)
+                .map(|h| project(id, h))
+                .into_iter()
+                .collect();
+        }
+        sessions.iter().map(|(&id, h)| project(id, h)).collect()
     }
 
     pub fn snapshot(&self) -> Vec<ProcessInfo> {
@@ -1962,6 +2044,24 @@ impl SessionHandle {
 
     pub(crate) fn clear_lazy_transaction(&self) {
         self.lazy_trx_started_ms.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn retain_response(
+        &self,
+        bytes: u64,
+        limit: u64,
+    ) -> Result<(), crate::types::QueryError> {
+        let previous = self.response_bytes.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+            |old| old.checked_add(bytes).filter(|&next| limit == 0 || next <= limit)
+        ).map_err(|old| crate::error::catalog::ER_OUTOFMEMORY.error(format!(
+            "session result memory limit exceeded: tried to retain {bytes} bytes, used {old} / {limit}")))?;
+        self.session_memory_peak
+            .fetch_max(previous + bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub(crate) fn release_response(&self, bytes: u64) {
+        self.response_bytes.fetch_sub(bytes, Ordering::AcqRel);
     }
 
     pub(crate) fn attach_query_memory(

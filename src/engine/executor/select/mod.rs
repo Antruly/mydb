@@ -912,6 +912,7 @@ fn execute_select_with_cte_joins_inner(
     }
     let _ = _snapshot_guard_marker(); // silence unused-import lints if any
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: out_columns,
         rows: out_rows,
     }))
@@ -2893,6 +2894,7 @@ pub(super) fn execute_analyze_table(
         None => {
             db.analyze_table(&table_name)?;
             Ok(QueryResponse::ResultSet(ResultSet {
+                memory: Default::default(),
                 columns,
                 rows: vec![analyze_row("analyze", "status", "OK".to_string())],
             }))
@@ -2913,7 +2915,7 @@ pub(super) fn execute_analyze_table(
                     Err(err) => analyze_row("histogram", "Error", err.message().to_string()),
                 })
                 .collect();
-            Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+            Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
         }
         Some(HistogramAction::Drop { columns: cols }) => {
             let dropped = db.drop_table_histograms(&table_name, cols)?;
@@ -2928,7 +2930,7 @@ pub(super) fn execute_analyze_table(
                     Err(err) => analyze_row("histogram", "Error", err.message().to_string()),
                 })
                 .collect();
-            Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+            Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
         }
     }
 }
@@ -3833,6 +3835,7 @@ fn execute_select_inner(
                 let (_, mut cursor) = super::dispatch::response_into_cursor(response)?;
                 if cursor.next_row()?.is_none() {
                     return Ok(QueryResponse::ResultSet(ResultSet {
+                        memory: Default::default(),
                         columns: describe_select_columns(db, &stmt)?,
                         rows: Vec::new(),
                     }));
@@ -7596,10 +7599,10 @@ pub(crate) fn execute_const_select(
                 ));
             }
         }
-        return Ok(QueryResponse::ResultSet(ResultSet {
-            columns: describe_const_select_columns_with_db(Some(db), stmt)?,
-            rows: Vec::new(),
-        }));
+        return Ok(QueryResponse::ResultSet(ResultSet::new(
+            describe_const_select_columns_with_db(Some(db), stmt)?,
+            Vec::new(),
+        )));
     }
     // Issue #56: a FROM-less / `FROM DUAL` / single-row-constant-derived-table
     // query whose projection or HAVING contains an aggregate is an implicit
@@ -7743,7 +7746,7 @@ pub(crate) fn execute_const_select(
     } else {
         vec![row]
     };
-    Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
 /// Like `expr_has_aggregate`, but does NOT descend into nested query blocks
@@ -7959,7 +7962,7 @@ fn execute_const_aggregate_select(
             }
             vec![out]
         };
-    Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
 fn first_column_ref(expr: &Expr) -> Option<String> {
@@ -8090,6 +8093,7 @@ pub(super) fn execute_system_select(
                 .map(Value::Int)
                 .unwrap_or(Value::UInt(count));
             return Ok(QueryResponse::ResultSet(ResultSet {
+                memory: Default::default(),
                 columns,
                 rows: vec![vec![value]],
             }));
@@ -8160,7 +8164,7 @@ pub(super) fn execute_system_select(
             }
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
 fn system_count_star_fast_path(stmt: &Select) -> bool {

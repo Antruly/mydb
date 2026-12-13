@@ -586,6 +586,7 @@ pub(super) fn execute(
             }
         }
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: columns(&command),
             rows,
         }));
@@ -723,14 +724,17 @@ pub(super) fn execute(
                 let mut store = storage::GraphStore::new(db, descriptor, txn)?;
                 match command {
                     Command::ShowRetirements(_) => Ok(QueryResponse::ResultSet(ResultSet {
+                        memory: Default::default(),
                         columns: columns(&command),
                         rows: store.retirement_rows(),
                     })),
                     Command::ShowRanges(_) => Ok(QueryResponse::ResultSet(ResultSet {
+                        memory: Default::default(),
                         columns: columns(&command),
                         rows: store.published_ranges(),
                     })),
                     Command::Analyze(_) => Ok(QueryResponse::ResultSet(ResultSet {
+                        memory: Default::default(),
                         columns: columns(&command),
                         rows: vec![vec![store.analyze_graph()?]],
                     })),
@@ -745,6 +749,7 @@ pub(super) fn execute(
                             matches!(command, Command::ShowEdgeIndexes(_)),
                         )?;
                         Ok(QueryResponse::ResultSet(ResultSet {
+                            memory: Default::default(),
                             columns: columns(&command),
                             rows,
                         }))

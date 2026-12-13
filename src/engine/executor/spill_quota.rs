@@ -78,8 +78,8 @@ static DISTINCT_SPILLS: AtomicU64 = AtomicU64::new(0);
 static CTE_SPILLS: AtomicU64 = AtomicU64::new(0);
 const CONFIG_UNINITIALIZED: u64 = u64::MAX;
 pub(crate) const DEFAULT_DISK_RESERVE_PCT: u64 = 2;
-static GLOBAL_LIMIT_CONFIG: AtomicU64 = AtomicU64::new(CONFIG_UNINITIALIZED);
-static PER_QUERY_LIMIT_CONFIG: AtomicU64 = AtomicU64::new(CONFIG_UNINITIALIZED);
+static GLOBAL_LIMIT_CONFIG: std::sync::OnceLock<AtomicU64> = std::sync::OnceLock::new();
+static PER_QUERY_LIMIT_CONFIG: std::sync::OnceLock<AtomicU64> = std::sync::OnceLock::new();
 static RESERVE_PCT_CONFIG: AtomicU64 = AtomicU64::new(CONFIG_UNINITIALIZED);
 
 fn parse_bytes_env(name: &str) -> Option<u64> {
@@ -90,18 +90,9 @@ fn parse_bytes_env(name: &str) -> Option<u64> {
 
 /// `WB_TEMP_DISK_LIMIT` in bytes (0 / unset → derive from free space).
 fn env_global_limit_bytes() -> u64 {
-    let cur = GLOBAL_LIMIT_CONFIG.load(Ordering::Acquire);
-    if cur != CONFIG_UNINITIALIZED {
-        return cur;
-    }
-    let value = parse_bytes_env("WB_TEMP_DISK_LIMIT").unwrap_or(0);
-    let _ = GLOBAL_LIMIT_CONFIG.compare_exchange(
-        CONFIG_UNINITIALIZED,
-        value,
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    );
-    GLOBAL_LIMIT_CONFIG.load(Ordering::Acquire)
+    GLOBAL_LIMIT_CONFIG
+        .get_or_init(|| AtomicU64::new(parse_bytes_env("WB_TEMP_DISK_LIMIT").unwrap_or(0)))
+        .load(Ordering::Acquire)
 }
 
 /// `WB_TEMP_DISK_RESERVE_PCT` — fraction of the volume to always keep
@@ -128,18 +119,11 @@ fn env_reserve_pct() -> u64 {
 
 /// `WB_TEMP_FILE_LIMIT_PER_QUERY` in bytes (0 / unset → unlimited).
 fn env_per_query_limit_bytes() -> u64 {
-    let cur = PER_QUERY_LIMIT_CONFIG.load(Ordering::Acquire);
-    if cur != CONFIG_UNINITIALIZED {
-        return cur;
-    }
-    let value = parse_bytes_env("WB_TEMP_FILE_LIMIT_PER_QUERY").unwrap_or(0);
-    let _ = PER_QUERY_LIMIT_CONFIG.compare_exchange(
-        CONFIG_UNINITIALIZED,
-        value,
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    );
-    PER_QUERY_LIMIT_CONFIG.load(Ordering::Acquire)
+    PER_QUERY_LIMIT_CONFIG
+        .get_or_init(|| {
+            AtomicU64::new(parse_bytes_env("WB_TEMP_FILE_LIMIT_PER_QUERY").unwrap_or(0))
+        })
+        .load(Ordering::Acquire)
 }
 
 pub fn global_limit_bytes() -> u64 {
@@ -155,11 +139,15 @@ pub fn reserve_pct() -> u64 {
 }
 
 pub fn set_global_limit_bytes(value: u64) {
-    GLOBAL_LIMIT_CONFIG.store(value, Ordering::Release);
+    GLOBAL_LIMIT_CONFIG
+        .get_or_init(|| AtomicU64::new(value))
+        .store(value, Ordering::Release);
 }
 
 pub fn set_per_query_limit_bytes(value: u64) {
-    PER_QUERY_LIMIT_CONFIG.store(value, Ordering::Release);
+    PER_QUERY_LIMIT_CONFIG
+        .get_or_init(|| AtomicU64::new(value))
+        .store(value, Ordering::Release);
 }
 
 pub fn set_reserve_pct(value: u64) -> Result<(), QueryError> {

@@ -96,7 +96,7 @@ pub fn collect() -> Vec<CacheStatsRow> {
             evictions: stats.lru_evictions,
             invalidations: stats.stale_evictions,
             bytes: Some(stats.approx_bytes),
-            memory_accounting: CacheMemoryAccounting::IndependentEstimate,
+            memory_accounting: CacheMemoryAccounting::GovernedSubset,
             memory_evictions: Some(stats.lru_evictions),
         });
     }
@@ -112,7 +112,7 @@ pub fn collect() -> Vec<CacheStatsRow> {
             evictions: stats.lru_evictions,
             invalidations: stats.stale_evictions + stats.deps_invalidations,
             bytes: Some(stats.approx_bytes),
-            memory_accounting: CacheMemoryAccounting::IndependentEstimate,
+            memory_accounting: CacheMemoryAccounting::GovernedSubset,
             memory_evictions: Some(stats.lru_evictions),
         });
     }
@@ -128,7 +128,7 @@ pub fn collect() -> Vec<CacheStatsRow> {
             evictions: stats.lru_evictions,
             invalidations: stats.stale_evictions + stats.deps_invalidations,
             bytes: Some(stats.approx_bytes),
-            memory_accounting: CacheMemoryAccounting::IndependentEstimate,
+            memory_accounting: CacheMemoryAccounting::GovernedSubset,
             memory_evictions: Some(stats.lru_evictions),
         });
     }
@@ -144,7 +144,7 @@ pub fn collect() -> Vec<CacheStatsRow> {
             evictions: stats.lru_evictions,
             invalidations: stats.stale_evictions + stats.deps_invalidations,
             bytes: Some(stats.approx_bytes),
-            memory_accounting: CacheMemoryAccounting::IndependentEstimate,
+            memory_accounting: CacheMemoryAccounting::GovernedSubset,
             memory_evictions: Some(stats.lru_evictions),
         });
     }

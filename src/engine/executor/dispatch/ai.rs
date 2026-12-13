@@ -32,6 +32,7 @@ fn next_id(c: &mut AiCatalog) -> Result<u64, QueryError> {
 }
 fn result(names: &[&str], rows: Vec<Vec<Value>>) -> QueryResponse {
     QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: names
             .iter()
             .map(|n| Column {
@@ -1696,6 +1697,7 @@ fn external_explain_result(
                 ]);
             }
             Ok(QueryResponse::ResultSet(ResultSet {
+                memory: Default::default(),
                 columns,
                 rows: vec![row],
             }))

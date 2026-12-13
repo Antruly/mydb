@@ -313,7 +313,8 @@ shaping uses 1 slot on hosts with at most 2 cores, otherwise
 
 wodenbase has no fixed maximum-memory setting; memory is governed in layers:
 
-1. **Effective limit** = `min(physical memory, cgroup memory.max)`.
+1. **Effective limit** = the smallest of physical memory and visible finite
+   Linux cgroup v1/v2 memory limits from the leaf through its ancestors.
 2. **Operational limit** = 80% of effective — hard admission ceiling for
    ordinary SQL work.
 3. **Managed limit** = 90% — rollback/compensation may use up to this; the
@@ -330,7 +331,8 @@ Key configurable ranges:
 | --- | --- | --- |
 | Buffer pool pages (`WB_BUFFER_POOL_PAGES`) | adaptive 20–60% of memory target | Automatic sizing floor **1024 pages (16 MiB)**; a positive direct page override bypasses this floor; startup/runtime memory validation still applies |
 | Buffer pool pct (`WB_BUFFER_POOL_PCT`) | adaptive | 1 – 100 |
-| Executor work-area target | 30% of memory target | floor 16 MiB |
+| Executor work-area target | 30% of memory target | Derived floor 16 MiB. Explicit positive targets can be smaller |
+| Per-connection materialized read responses (`WB_SESSION_RESULT_LIMIT`) | 0 = no extra limit | Positive byte values cap live materialized read responses |
 | Per-query spill watermark | 42% of executor target | Derived default floor 8 MiB; explicit positive MiB settings can be smaller |
 | Process-wide query spill watermark | = executor target | Setter rejects 0; this is not the process hard memory ceiling |
 | Work-area oversubscription | 100% | 100 – 100,000% |
@@ -352,8 +354,11 @@ The classic MySQL buffer sysvars — `sort_buffer_size` (256 KiB),
 `range_optimizer_max_mem_size` (8 MiB) — are registered with 0 – 18,446,744,073,709,551,615
 ranges but are **advisory**;
 actual enforcement uses the unified memory and work-area budgets described above.
-Query/process spill watermarks can be crossed by non-spillable work; governed
-allocations still have to pass the operational hard-admission limit.
+Non-spillable work, including required row ID sets for writes, may cross the
+query and process spill watermarks. Governed allocations must still pass
+hard admission. Target and watermark settings expressed in MiB must fit the
+internal byte range. Both spill byte settings accept the full unsigned 64-bit
+range, including its maximum value.
 
 ## Network and Packets
 

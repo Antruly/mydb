@@ -293,3 +293,114 @@ fn show_memory_exposes_scope_peaks_and_rejections() {
     };
     assert_eq!(delta, rss - tracked);
 }
+
+#[test]
+fn memory_review_1213_live_materialized_payload() {
+    use crate::engine::executor::mem_budget::{controlled_memory_snapshot, process_query_mem_used};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let sql = "SELECT REPEAT('x',4194304) AS payload";
+    drop(rows(&engine, sql));
+    let start = controlled_memory_snapshot();
+    let result = rows(&engine, sql);
+    let held = controlled_memory_snapshot();
+    let live_bytes = crate::engine::executor::mem_budget::estimate_value_bytes(&result.rows[0][0]);
+    let used = process_query_mem_used();
+    drop(result);
+    let end = controlled_memory_snapshot();
+    eprintln!(
+        "before={} held={} after={} payload={} process_query_mem_used={} executor={} protocol={}",
+        start.0, held.0, end.0, live_bytes, used, held.2[2], held.2[10]
+    );
+    assert!(live_bytes >= 4 * 1024 * 1024);
+    assert!(held.0.saturating_sub(end.0) >= 4 * 1024 * 1024);
+}
+
+#[test]
+fn memory_governance_effective_settings_and_online_resize() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("SET GLOBAL wb_executor_memory_target_mb=4")
+        .unwrap();
+    engine
+        .execute("SET GLOBAL wb_memory_target_mb=512")
+        .unwrap();
+    assert_eq!(
+        u64_value(&rows(&engine, "SELECT @@GLOBAL.wb_executor_memory_target_mb").rows[0][0]),
+        4
+    );
+    let memory = rows(&engine, "SHOW WB MEMORY");
+    let work = memory
+        .rows
+        .iter()
+        .find(|r| r[1] == Value::String("work_area_reserved".into()))
+        .unwrap();
+    assert_eq!(u64_value(&work[4]), 4 * 1024 * 1024);
+    engine
+        .execute("SET GLOBAL wb_buffer_pool_pages=4096")
+        .unwrap();
+    let pages = rows(&engine,"SELECT metric_value FROM information_schema.WB_MEMORY_ADVISOR WHERE metric_name='buffer_pool_pages'");
+    assert_eq!(u64_value(&pages.rows[0][0]), 4096);
+    for var in [
+        "wb_query_mem_limit_mb",
+        "wb_process_mem_limit_mb",
+        "wb_memory_target_mb",
+        "wb_executor_memory_target_mb",
+    ] {
+        let get = format!("SELECT @@GLOBAL.{var}");
+        let old = rows(&engine, &get).rows;
+        assert!(engine
+            .execute(&format!("SET GLOBAL {var}=17592186044416"))
+            .is_err());
+        assert_eq!(rows(&engine, &get).rows, old);
+    }
+    for var in [
+        "wb_temp_file_limit_per_query_bytes",
+        "wb_temp_disk_limit_bytes",
+    ] {
+        for value in [u64::MAX, u64::MAX - 1, 0] {
+            engine
+                .execute(&format!("SET GLOBAL {var}={value}"))
+                .unwrap();
+            assert_eq!(
+                u64_value(&rows(&engine, &format!("SELECT @@GLOBAL.{var}")).rows[0][0]),
+                value
+            );
+        }
+    }
+}
+
+#[test]
+fn memory_governance_partition_analysis_is_scoped() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE p(id INT PRIMARY KEY, v INT, KEY vi(v)) PARTITION BY HASH(id) PARTITIONS 4").unwrap();
+    engine
+        .execute("INSERT INTO p VALUES (1,1),(2,NULL),(5,1)")
+        .unwrap();
+    let stats = || crate::engine::executor::mem_budget::pfs_memory_category_snapshots()[6];
+    for sql in ["ANALYZE TABLE p", "ALTER TABLE p ANALYZE PARTITION p0"] {
+        let before = stats();
+        engine.execute(sql).unwrap();
+        let after = stats();
+        assert!(after.alloc_count > before.alloc_count);
+        assert!(after.peak_bytes > 0);
+        assert_eq!(after.current_bytes, before.current_bytes);
+    }
+}
+
+#[test]
+fn memory_governance_materialized_cursor_holds_payload_until_close() {
+    use crate::engine::api::VecResultCursor;
+    use crate::engine::executor::mem_budget::controlled_memory_snapshot;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let result = rows(&engine, "SELECT REPEAT('c',1048576)");
+    let held = controlled_memory_snapshot().2[2];
+    let cursor = VecResultCursor::with_memory(result.rows, result.memory);
+    assert!(held >= 1024 * 1024);
+    assert_eq!(controlled_memory_snapshot().2[2], held);
+    drop(cursor);
+    assert!(held.saturating_sub(controlled_memory_snapshot().2[2]) >= 1024 * 1024);
+}

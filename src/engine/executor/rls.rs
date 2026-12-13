@@ -683,6 +683,7 @@ pub(super) fn execute(
                 let mut policy = policy.clone();
                 crate::engine::rls::materialize_policy(&table, &mut policy)?;
                 return Ok(QueryResponse::ResultSet(ResultSet {
+                    memory: Default::default(),
                     columns: vec![
                         Column {
                             name: "Policy".into(),

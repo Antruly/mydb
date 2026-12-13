@@ -203,6 +203,7 @@ See [interface stability](configuration.md#interface-stability).
 | `sequence_wal_batch` | `WB_SEQUENCE_WAL_BATCH` | `Integer 1..i64::MAX as u64` | — | No |
 | `server_id` | `WB_SERVER_ID` | `Integer 0..4294967295` | — | Yes |
 | `server_uuid` | `WB_SERVER_UUID` | `Nonempty string` | — | Yes |
+| `session_result_limit_bytes` | `WB_SESSION_RESULT_LIMIT` | `Byte size` | — | No |
 | `session_temp_storage_limit_bytes` | `WB_SESSION_TEMP_STORAGE_LIMIT` | `Unsigned 64-bit integer` | — | No |
 | `session_temp_table_limit` | `WB_SESSION_TEMP_TABLE_LIMIT` | `Unsigned 64-bit integer` | — | No |
 | `session_temp_undo_limit_bytes` | `WB_SESSION_TEMP_UNDO_LIMIT` | `Unsigned 64-bit integer` | — | No |

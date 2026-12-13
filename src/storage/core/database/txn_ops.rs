@@ -6919,7 +6919,7 @@ impl Database {
         {
             return Ok(());
         }
-        let result = crate::engine::executor::mem_budget::with_critical_memory_reservations(|| {
+        let result = crate::engine::executor::mem_budget::with_compensation_memory(|| {
             self.rollback_txn_inner(txn_id, &head, after_unlock)
         });
         match result {
@@ -7213,7 +7213,7 @@ impl Database {
     /// M1.2 - Rollback to a named savepoint, undoing changes after it.
     pub fn rollback_to_named_savepoint(&self, txn_id: u64, name: &str) -> Result<(), QueryError> {
         let savepoint = self.txns_read()?.lookup_named_savepoint(txn_id, name)?;
-        let result = (|| {
+        let result = crate::engine::executor::mem_budget::with_compensation_memory(|| {
             self.rollback_savepoint_changes(txn_id, &savepoint)?;
             self.restore_pending_live_row_deltas(txn_id, &savepoint.live_row_deltas);
             crate::binlog::truncate_txn(txn_id, savepoint.binlog_len);
@@ -7249,7 +7249,7 @@ impl Database {
                 self.notify_lock_waiters_for_rows(released);
             }
             Ok(())
-        })();
+        });
         result.map_err(|err: QueryError| {
             self.quarantine_mvcc(format!(
                 "savepoint compensation failed for transaction {txn_id}: {}",
@@ -7287,7 +7287,7 @@ impl Database {
         clear_wait: bool,
     ) -> Result<(), QueryError> {
         self.txns_read()?.undo_head(txn_id)?;
-        let result = (|| {
+        let result = crate::engine::executor::mem_budget::with_compensation_memory(|| {
             self.rollback_savepoint_changes(txn_id, &savepoint)?;
             self.restore_pending_live_row_deltas(txn_id, &savepoint.live_row_deltas);
             crate::binlog::truncate_txn(txn_id, savepoint.binlog_len);
@@ -7342,7 +7342,7 @@ impl Database {
                 self.notify_lock_waiters_for_rows(released);
             }
             Ok(())
-        })();
+        });
         result.map_err(|err: QueryError| {
             self.quarantine_mvcc(format!(
                 "statement compensation failed for transaction {txn_id}: {}",
