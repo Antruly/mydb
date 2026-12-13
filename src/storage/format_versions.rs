@@ -109,7 +109,7 @@ pub const BACKUP_LINEAGE_VERSION: u32 = 2;
 pub const NATIVE_IMAGE_VERSION: u32 = 7;
 /// The image mode pointer is the single promotion commit point.
 pub const IMAGE_MODE_VERSION: u32 = 3;
-pub const BINLOG_MANIFEST_VERSION: u32 = 2;
+pub const BINLOG_MANIFEST_VERSION: u32 = 3;
 /// v3 rejects pre-wodenbase storage before recovery or metadata writes.
 pub const STORAGE_CONTROL_VERSION: u32 = 3;
 pub const ROW_CODEC_SPEC_VERSION: u16 = 1;
@@ -120,8 +120,8 @@ pub const PAGE_OWNER_PROOF_VERSION: u32 = 2;
 
 pub const REPLICA_PROGRESS_VERSION: u16 = 2;
 pub const REPLICATION_SLOT_VERSION: u16 = 2;
-pub const MYSQL_CHANNEL_VERSION: u16 = 2;
-pub const MYSQL_RELAY_VERSION: u16 = 3;
+pub const MYSQL_CHANNEL_VERSION: u16 = 4;
+pub const MYSQL_RELAY_VERSION: u16 = 4;
 pub const COMMIT_LEDGER_VERSION: u32 = 3;
 pub const HISTORY_INDEX_VERSION: u32 = 3;
 pub const PERSISTED_SYSVARS_VERSION: u32 = 2;

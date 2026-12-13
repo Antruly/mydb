@@ -28,6 +28,8 @@ Starts the IO/SQL threads of a MySQL→wodenbase channel; START SLAVE is a depre
 - The legacy SLAVE spelling produces a deprecation warning.
 - Starting only IO_THREAD preserves a pending UNTIL condition. Stopping and restarting SQL apply also preserves an unsatisfied target unless a new UNTIL is supplied. Once the target has stopped apply, a subsequent SQL start without UNTIL resumes normal apply.
 
+A retained auto-position channel whose history was cleared by [RESET BINARY LOGS AND GTIDS](reset-binary-logs.md) stays stopped on restart. Explicit START fails with error 1236 until the channel has been reconfigured from a matching baseline.
+
 ## Privileges, Results, and Operational Details
 
 Requires REPLICATION_SLAVE_ADMIN. Omitted FOR CHANNEL means `default`, not every configured channel. IO_THREAD and SQL_THREAD can be selected in either comma-separated order. UNTIL is a SQL-apply condition and is invalid with IO_THREAD alone. SQL_BEFORE/AFTER_GTIDS use valid UUID interval sets; SQL_AFTER_MTS_GAPS stops at the first transaction boundary in the single-applier model, including anonymous transactions.

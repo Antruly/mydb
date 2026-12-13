@@ -13,11 +13,11 @@ Lists replicas connected to this instance's binlog source; SHOW SLAVE HOSTS is a
 ## Behavior, Prerequisites, and Limitations
 
 - Shows only replicas observable through registration/connection; it does not represent all offline replica configurations.
-- The alias keeps the MySQL-compatible column names and produces a deprecation diagnostic.
+- The alias keeps the same column names and currently emits no deprecation warning.
 
 ## Privileges, Results, and Operational Details
 
-Requires REPLICATION SLAVE. Columns are Server_id, Host, Port, Source_id, Replica_UUID. The UUID can be empty when a registered consumer did not advertise it. These rows come from logical registration, not native WAL retention slots; offline configurations and unregistered readers are not a topology inventory. Disabled logging returns an explicit configuration error.
+Requires REPLICATION SLAVE. Columns are Server_id, Host, Port, Source_id and Replica_UUID. The UUID can be empty when a registered consumer did not advertise it. These rows come from logical registration. Native WAL slots, offline configurations and unregistered readers are excluded. With binary logging disabled, the result has the same five columns and zero rows.
 
 ## Examples
 

@@ -127,6 +127,7 @@ See [interface stability](configuration.md#interface-stability).
 | `repl_apply_batch_bytes` | `WB_REPL_APPLY_BATCH_BYTES` | `Bytes 1..1099511627776` | — | No |
 | `repl_apply_batch_txns` | `WB_REPL_APPLY_BATCH_TXNS` | `Integer 1..1000000` | — | No |
 | `repl_apply_queue_bytes` | `WB_REPL_APPLY_QUEUE_BYTES` | `Byte size` | — | No |
+| `repl_apply_workers` | `WB_REPL_APPLY_WORKERS` | `Integer 1..16` | — | No |
 | `repl_auto_position` | `WB_REPL_AUTO_POSITION` | `ON/OFF` | — | No |
 | `repl_auto_start` | `WB_REPL_AUTO_START` | `ON/OFF` | — | No |
 | `repl_base_backup_disk_reserve_pct` | `WB_REPL_BASE_BACKUP_DISK_RESERVE_PCT` | `Unsigned 64-bit integer` | — | No |
@@ -151,6 +152,7 @@ See [interface stability](configuration.md#interface-stability).
 | `repl_progress_sync_interval_ms` | `WB_REPL_PROGRESS_SYNC_INTERVAL_MS` | `Integer 1..60000` | — | No |
 | `repl_progress_sync_txns` | `WB_REPL_PROGRESS_SYNC_TXNS` | `Integer 1..1000000` | — | No |
 | `repl_reconnect_ms` | `WB_REPL_RECONNECT_MS` | `Unsigned 64-bit integer` | — | No |
+| `repl_relay_segment_bytes` | `WB_REPL_RELAY_SEGMENT_BYTES` | `Bytes 4096..1099511627776` | — | No |
 | `repl_relay_sync_interval_ms` | `WB_REPL_RELAY_SYNC_INTERVAL_MS` | `Integer 1..60000` | — | No |
 | `repl_relay_sync_txns` | `WB_REPL_RELAY_SYNC_TXNS` | `Integer 1..1000000` | — | No |
 | `repl_require_secure_transport` | `WB_REPL_REQUIRE_SECURE_TRANSPORT` | `ON/OFF` | — | No |

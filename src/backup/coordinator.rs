@@ -1095,6 +1095,13 @@ impl Coordinator {
                     let request = BackupRequest {
                         repository: operation.join("data"),
                     };
+                    // Protect the active file and all its successors through
+                    // repository publication, including the offline seal.
+                    let source = crate::binlog::baseline::source(&db);
+                    let _binlog_pin = source
+                        .as_ref()
+                        .map(crate::binlog::baseline::protect)
+                        .transpose()?;
                     let manifest = capture_database(
                         &db,
                         &request,

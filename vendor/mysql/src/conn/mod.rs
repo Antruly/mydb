@@ -629,6 +629,13 @@ impl Conn {
 
     fn handle_handshake(&mut self, hp: &HandshakePacket<'_>) {
         self.0.capability_flags = hp.capabilities() & self.get_client_flags();
+        // Offer one algorithm in the response, in the MySQL preference order.
+        #[cfg(feature = "binlog")]
+        if self.has_capability(CapabilityFlags::CLIENT_COMPRESS) {
+            self.0
+                .capability_flags
+                .remove(CapabilityFlags::CLIENT_ZSTD_COMPRESSION_ALGORITHM);
+        }
         self.0.status_flags = hp.status_flags();
         self.0.connection_id = hp.connection_id();
         self.0.character_set = hp.default_collation();
@@ -778,11 +785,28 @@ impl Conn {
         self.write_handshake_response()?;
         self.continue_auth(false)?;
 
+        #[cfg(feature = "binlog")]
+        if self.has_capability(CapabilityFlags::CLIENT_ZSTD_COMPRESSION_ALGORITHM) {
+            let level = self.0.opts.zstd_level().unwrap_or(3);
+            self.stream_mut().codec_mut().compress_zstd(level);
+        }
         if self.has_capability(CapabilityFlags::CLIENT_COMPRESS) {
             self.switch_to_compressed();
         }
 
         Ok(())
+    }
+
+    /// Algorithm actually agreed in the handshake.
+    #[cfg(feature = "binlog")]
+    pub fn negotiated_compression(&self) -> &'static str {
+        if self.has_capability(CapabilityFlags::CLIENT_ZSTD_COMPRESSION_ALGORITHM) {
+            "zstd"
+        } else if self.has_capability(CapabilityFlags::CLIENT_COMPRESS) {
+            "zlib"
+        } else {
+            "uncompressed"
+        }
     }
 
     fn switch_to_compressed(&mut self) {
@@ -802,6 +826,10 @@ impl Conn {
             | CapabilityFlags::CLIENT_PS_MULTI_RESULTS
             | CapabilityFlags::CLIENT_PLUGIN_AUTH
             | (self.0.capability_flags & CapabilityFlags::CLIENT_LONG_FLAG);
+        #[cfg(feature = "binlog")]
+        if self.0.opts.zstd_level().is_some() {
+            client_flags.insert(CapabilityFlags::CLIENT_ZSTD_COMPRESSION_ALGORITHM);
+        }
         if self.0.opts.get_compress().is_some() {
             client_flags.insert(CapabilityFlags::CLIENT_COMPRESS);
         }
@@ -866,7 +894,7 @@ impl Conn {
         };
 
         let ssl_request = SslRequest::new(
-            self.get_client_flags(),
+            self.0.capability_flags,
             DEFAULT_MAX_ALLOWED_PACKET as u32,
             charset as u8,
         );
@@ -897,6 +925,10 @@ impl Conn {
 
         let mut buf = get_buffer();
         handshake_response.serialize(buf.as_mut());
+        #[cfg(feature = "binlog")]
+        if self.has_capability(CapabilityFlags::CLIENT_ZSTD_COMPRESSION_ALGORITHM) {
+            buf.as_mut().push(self.0.opts.zstd_level().unwrap_or(3));
+        }
         self.write_packet(&mut &*buf)
     }
 
@@ -1527,11 +1559,7 @@ impl Conn {
         request: BinlogRequest<'_>,
         checksum_alg: BinlogChecksumAlg,
     ) -> Result<BinlogStream> {
-        if self
-            .0
-            .capability_flags
-            .contains(CapabilityFlags::CLIENT_COMPRESS)
-        {
+        if self.negotiated_compression() != "uncompressed" {
             return Err(DriverError(UnexpectedPacket));
         }
         self.query_drop("SET @rpl_semi_sync_replica=1, @rpl_semi_sync_slave=1")?;

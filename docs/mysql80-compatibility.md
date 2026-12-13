@@ -48,7 +48,7 @@ and differences from InnoDB and the MySQL ecosystem.
 | InnoDB physical/locking semantics | ◑ | Native ACID engine, incompatible with the InnoDB file format; RR is snapshot isolation |
 | Optimizer and executor | ➕/◑ | CBO, parallelism, vectorization, and spilling implemented; coverage depends on operators and expressions, and plans are not guaranteed to match MySQL |
 | System schemas and SHOW | ◑ | Common surfaces with real producers work; some registered tables return empty with documented reasons |
-| MySQL replication | ◑ | ROW/FULL source-replica pipeline works; no SBR/MIXED, MINIMAL, or MTS |
+| MySQL replication | ◑ | ROW/FULL source-replica pipeline works; optional parallel row apply, no SBR/MIXED or MINIMAL |
 | MySQL operations ecosystem | ◑/❌ | Common configuration/logging/privilege surfaces work; no Group Replication, Router, Shell/X, or plugin ABI |
 | wodenbase extensions | ➕ | VECTOR/HNSW/IVF, Zone Map, time travel, sequences, DML RETURNING, physical replication, and more |
 
@@ -1003,7 +1003,7 @@ that cannot be used in persistent expressions such as generated columns.
 - IP: `INET_ATON` `INET_NTOA` `INET6_ATON` `INET6_NTOA` `IS_IPV4` `IS_IPV4_COMPAT` `IS_IPV4_MAPPED` `IS_IPV6`
 - UUID: `UUID` `UUID_SHORT` `UUID_TO_BIN` `BIN_TO_UUID` `IS_UUID`
 - Locks: `GET_LOCK` `RELEASE_LOCK` `RELEASE_ALL_LOCKS` `IS_FREE_LOCK` `IS_USED_LOCK`
-- GTID: `GTID_SUBSET` `GTID_SUBTRACT`. Replication wait helpers `MASTER_POS_WAIT`, `SOURCE_POS_WAIT`, and `WAIT_FOR_EXECUTED_GTID_SET` are recognized but unsupported (1235).
+- GTID functions include `GTID_SUBSET`, `GTID_SUBTRACT` and [WAIT_FOR_EXECUTED_GTID_SET](function/information-system/wait_for_executed_gtid_set.md). [SOURCE_POS_WAIT](function/information-system/source_pos_wait.md) and its deprecated alias `MASTER_POS_WAIT` follow the SQL applier.
 - Sequences: `NEXTVAL` `CURRVAL` `LASTVAL` `SETVAL`
 - Session/info: `DATABASE`/`SCHEMA` `USER` `CURRENT_USER` `SESSION_USER` `SYSTEM_USER` `CURRENT_ROLE` `VERSION` `CONNECTION_ID` `LAST_INSERT_ID` `ROW_COUNT` `FOUND_ROWS` `BENCHMARK` `SLEEP` `ICU_VERSION` `NAME_CONST` `SYS_GET_CONFIG` `MYSQL_QUERY_ATTRIBUTE_STRING`
 - perf_schema helpers: `PS_CURRENT_THREAD_ID` `PS_THREAD_ID` `FORMAT_BYTES` `FORMAT_PICO_TIME` `FORMAT_PATH` etc.
@@ -1206,27 +1206,22 @@ wodenbase ships **two fully independent** replication stacks, distinguished in t
 **◑ Row-based replica receiver.** The receiver is a core capability included in every build.
 
 - **IO / SQL threads physically separated**: the IO thread pulls the source binlog into the relay log, and the SQL thread tails the relay and applies per transaction; `START|STOP REPLICA [IO_THREAD|SQL_THREAD]` start/stop them independently.
-- `CHANGE REPLICATION SOURCE TO` / `RESET REPLICA`; file/position, GTID auto-positioning, filtering, `SOURCE_DELAY`, `SOURCE_CONNECT_RETRY`, TLS/mTLS, and `START REPLICA UNTIL` genuinely work. `SOURCE_RETRY_COUNT`, custom heartbeats, connection compression, and TLS version/ciphersuite are △ accepted with warnings.
+- `CHANGE REPLICATION SOURCE TO` / `RESET REPLICA`; file/position, GTID auto-positioning, filtering, `SOURCE_DELAY`, `SOURCE_CONNECT_RETRY`, TLS/mTLS, and `START REPLICA UNTIL` genuinely work. `SOURCE_RETRY_COUNT` bounds reconnects. The negotiated heartbeat respects relay sync and receive deadlines. TLS version/ciphersuite options are advisory and emit warnings.
 - Receiver semi-sync is opt-in via `rpl_semi_sync_replica_enabled` (legacy alias `rpl_semi_sync_slave_enabled`). It takes effect on new IO connections, and the receiver acknowledges only durable relay transaction boundaries.
 - A wodenbase instance accepts one active channel per upstream source.
 - `SHOW REPLICA STATUS` aligned to 60 columns + separated IO/SQL thread states + real error backfill + `SHOW RELAYLOG EVENTS`.
 - The connection requires the source to use `binlog_format=ROW` / `binlog_row_image=FULL`, otherwise 1235.
   **The receiver supports `PARTIAL_JSON`**: JSON_DIFF is applied to the full before-image before writing;
   a missing full image or mismatched target type fails explicitly. This does not mean MINIMAL/NOBLOB is received.
-- ◑ A single SQL applier executes transactions in order. `replica_parallel_workers`
-  is read-only (1238 on assignment). `replica_parallel_type` records a
-  compatibility value without warning or effect on scheduling.
-  Consecutive row-only source transactions may share a bounded durability
-  barrier while committing independently in order.
-- The receiver can decompress MySQL binary-log transaction payloads. The
-  replication connection compression option is advisory.
+- ◑ The default single applier can share durability barriers. With `WB_REPL_APPLY_WORKERS` above 1, independent GTID row transactions can execute concurrently with source-ordered commits and rollback of failed successors. The coordinator uses primary and unique key dependencies. `replica_parallel_workers` is read-only and `replica_parallel_type` has no scheduling effect. See [resource configuration](configuration-resources.md).
+- The receiver supports compressed transaction payloads and negotiates zlib, zstd or uncompressed connections separately. Semi-sync reception requires `uncompressed` to be allowed.
+- Restoring an exact wodenbase full base with a valid GTID baseline can seed the executed history for `SOURCE_AUTO_POSITION=1`. Later PITR targets have no automatic baseline.
 
 STRICT apply errors remain errors after STOP/START or restart. Recovery skips a row transaction only when an apply receipt committed atomically with its data proves that the same source UUID and boundary were already applied; relay replay does not force IDEMPOTENT mode.
 
-Connection failures retry until STOP REPLICA. SOURCE_RETRY_COUNT is advisory
-and produces a warning; the legacy Source_Retry_Count status value of 86400
-is a compatibility display, not a finite retry limit. Deterministic source
-binlog errors stop the IO thread and preserve the source error number.
+Connection failures use the configured retry interval and retry limit. See [source options](statement/replication/change-replication-source.md#source-options). Deterministic source binlog errors stop the IO thread.
+
+A forwarding replica preserves the upstream GTID across row transactions and supported DDL, including atomic CTAS. The applier samples `log_replica_updates` once per transaction. A pending local binlog publication ends the apply batch. An automatic-position request that requires unavailable history fails with error 1236 and lists missing intervals. A receiver with filtered changes still needs a snapshot consistent with its intended downstream data. GTID equality alone cannot validate a filter or a preexisting data set.
 
 ### wodenbase → MySQL (as a Binlog Source)
 
@@ -1484,8 +1479,7 @@ degenerate into no-ops.
 - MINIMAL/NOBLOB row images and compressed transaction payloads as a binlog
   source. The source also emits full JSON after-images when
   `binlog_row_value_options=PARTIAL_JSON` is set.
-- MTS parallel apply for a MySQL replica; the current single SQL applier executes in order.
-- Replica connection compression and custom heartbeat/retry-count behavior.
+- MySQL's LOGICAL_CLOCK and DATABASE scheduler selection. The optional wodenbase applier uses storage key dependencies.
   The corresponding `CHANGE REPLICATION SOURCE TO` options are accepted
   with warnings. `SOURCE_CONNECT_RETRY` does control reconnect backoff.
 

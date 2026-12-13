@@ -327,6 +327,8 @@ async fn async_main(startup: StartupConfig, startup_started: Instant) -> std::io
     } else {
         None
     };
+    let binlog_recovery =
+        (!snapshot && config.binlog.enabled).then(wodenbase::binlog::startup::begin_server_open);
     let engine = if let Some(runtime) = runtime {
         StorageQueryEngine::open_backup_image(
             data_dir.clone(),
@@ -351,6 +353,7 @@ async fn async_main(startup: StartupConfig, startup_started: Instant) -> std::io
         let binlog_started = Instant::now();
         wodenbase::binlog::init_global(data_dir.clone(), config.binlog.clone())
             .map_err(startup_error)?;
+        drop(binlog_recovery);
         log_startup_debug(format_args!(
             "wodenbase startup: binlog_init={}ms",
             binlog_started.elapsed().as_millis()

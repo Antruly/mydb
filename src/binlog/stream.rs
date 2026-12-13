@@ -8,6 +8,7 @@ pub(super) struct EncodedSpool {
     body_bytes: AtomicU64,
     file_bytes: AtomicU64,
     max_payload: AtomicU64,
+    may_have_statement: AtomicBool,
     checksum: parking_lot::Mutex<Hasher>,
 }
 
@@ -20,6 +21,16 @@ impl std::fmt::Debug for EncodedSpool {
 }
 
 impl EncodedSpool {
+    pub(super) fn create(data_dir: &Path, connection_id: u32) -> Result<Arc<Self>, QueryError> {
+        Ok(Arc::new(Self {
+            file: parking_lot::Mutex::new(ProtocolSpillFile::create(data_dir, connection_id)?),
+            body_bytes: AtomicU64::new(0),
+            file_bytes: AtomicU64::new(0),
+            max_payload: AtomicU64::new(0),
+            may_have_statement: AtomicBool::new(false),
+            checksum: parking_lot::Mutex::new(Hasher::new()),
+        }))
+    }
     pub(super) fn append(&self, config: &BinlogConfig, op: &BinlogTxnOp) -> Result<(), QueryError> {
         let _input = ControlledMemoryCharge::try_new(
             ControlledMemoryCategory::BinlogTransient,
@@ -47,6 +58,9 @@ impl EncodedSpool {
             file.write_all(&header)
                 .and_then(|_| file.write_all(&payload))
                 .map_err(spill_error)?;
+            if kind == QUERY_EVENT {
+                self.may_have_statement.store(true, Ordering::Relaxed);
+            }
             checksum.update(&header);
             checksum.update(&payload);
             self.body_bytes.fetch_add(
@@ -144,13 +158,7 @@ pub(crate) fn begin_bulk_transaction_spool(
         txn_id,
         pending: Some(pending),
     };
-    let spool = Arc::new(EncodedSpool {
-        file: parking_lot::Mutex::new(ProtocolSpillFile::create(data_dir, connection_id)?),
-        body_bytes: AtomicU64::new(0),
-        file_bytes: AtomicU64::new(0),
-        max_payload: AtomicU64::new(0),
-        checksum: parking_lot::Mutex::new(Hasher::new()),
-    });
+    let spool = EncodedSpool::create(data_dir, connection_id)?;
     for op in &lease.pending.as_ref().unwrap().ops {
         spool.append(&manager.config, op)?;
     }
@@ -176,18 +184,25 @@ impl BinlogSourceManager {
         commit_scn: u64,
     ) -> Result<BinlogCommit, QueryError> {
         let mut state = self.state.lock();
-        let total = body.body_bytes.load(Ordering::Relaxed)
-            + encoded_event_size(
-                &self.config,
-                encode_gtid_payload(&self.config, 1, 1, true).len(),
+        let gtid = self.next_gtid_locked(&mut state)?;
+        let mut header = vec![
+            (
+                GTID_EVENT,
+                encode_gtid_payload(
+                    &gtid.uuid,
+                    gtid.gno,
+                    gtid.sequence_number,
+                    body.may_have_statement.load(Ordering::Relaxed),
+                ),
                 false,
-            )?
-            + encoded_event_size(
-                &self.config,
-                encode_query_payload(0, "", "BEGIN").len(),
-                false,
-            )?
-            + encoded_event_size(&self.config, 8, false)?;
+            ),
+            (QUERY_EVENT, encode_query_payload(0, "", "BEGIN"), false),
+        ];
+        let total = set_transaction_length(
+            &self.config,
+            &mut header,
+            body.body_bytes.load(Ordering::Relaxed) + encoded_event_size(&self.config, 8, false)?,
+        )?;
         let limit = self
             .rotate_bytes
             .load(Ordering::Relaxed)
@@ -195,7 +210,7 @@ impl BinlogSourceManager {
             .max(4);
         if state.active_pos >= limit
             || state.active_pos.saturating_add(total) > limit
-            || state.active_pos.saturating_add(total) > BINLOG_FILE_POSITION_LIMIT
+            || state.active_pos.saturating_add(total) > self.transaction_limit()
         {
             drop(state);
             self.rotate()?;
@@ -204,30 +219,16 @@ impl BinlogSourceManager {
         if state
             .active_pos
             .checked_add(total)
-            .is_none_or(|end| end > BINLOG_FILE_POSITION_LIMIT)
+            .is_none_or(|end| end > self.transaction_limit())
         {
             return Err(error(
                 crate::error::catalog::ER_TOO_BIG_ROWSIZE,
                 "binary log transaction exceeds the 4 GiB file-position range",
             ));
         }
-        let gtid = self.next_gtid_locked(&mut state)?;
         let file = state.active_file.clone();
         let start_pos = state.active_pos;
-        let prefix = self.append_events_locked(
-            &mut state,
-            vec![
-                (
-                    GTID_EVENT,
-                    encode_gtid_payload(&self.config, gtid.gno, gtid.sequence_number, true),
-                    false,
-                ),
-                (QUERY_EVENT, encode_query_payload(0, "", "BEGIN"), false),
-            ],
-            false,
-            false,
-            false,
-        )?;
+        let prefix = self.append_events_locked(&mut state, header, false, false, false)?;
         let body_position = state.active_pos;
         state.active_pos += body.body_bytes.load(Ordering::Relaxed);
         let suffix = self.append_events_locked(
@@ -263,6 +264,7 @@ impl BinlogSourceManager {
         );
         self.group_sync.cv.notify_all();
         Ok(BinlogCommit {
+            _staged_memory: None,
             reference,
             chunks: Vec::new(),
             streamed: true,

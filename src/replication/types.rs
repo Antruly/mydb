@@ -15,6 +15,10 @@ pub struct ReplicationChannelConfig {
     pub source_log_pos: u64,
     pub auto_position: bool,
     pub connect_retry_ms: u64,
+    pub retry_count: u32,
+    pub heartbeat_ns: Option<u64>,
+    pub compression_algorithms: String,
+    pub zstd_compression_level: u8,
     #[serde(default)]
     pub do_databases: Vec<String>,
     #[serde(default)]
@@ -71,6 +75,14 @@ pub enum ReplicationSslMode {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReplicationStatus {
+    #[serde(skip)]
+    pub(crate) negotiated_compression: Option<String>,
+    #[serde(skip)]
+    pub(crate) parallel_waves: u64,
+    #[serde(skip)]
+    pub(crate) parallel_transactions: u64,
+    #[serde(skip)]
+    pub(crate) parallel_width: u64,
     pub channel: String,
     pub configured: bool,
     pub running: bool,
@@ -86,8 +98,15 @@ pub struct ReplicationStatus {
     pub source_log_pos: u64,
     pub relay_log_file: String,
     pub relay_log_pos: u64,
+    pub(crate) relay_starts: std::sync::Arc<Vec<u64>>,
+    /// Persist the retired layout until RESET has removed every previous file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) relay_reset: Option<std::sync::Arc<Vec<u64>>>,
     pub retrieved_gtid_set: String,
     pub executed_gtid_set: String,
+    /// RESET removed the only proof that auto-position can skip old rows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) needs_gtid_baseline: bool,
     pub received_events: u64,
     pub applied_events: u64,
     pub applied_transactions: u64,

@@ -156,7 +156,7 @@ The default build can emit MySQL row-based binlog, supporting GTID, checksums, r
 
 ### 7.2 MySQL as source, wodenbase as replica
 
-Every build includes the MySQL replica receiver. The IO thread pulls binlog into the relay log and the SQL thread applies it in order; they can be started and stopped independently and support file/position and GTID sources, filtering, `SOURCE_DELAY`, UNTIL, TLS, and status queries. The source must use ROW/FULL; `binlog_row_value_options` may be empty or `PARTIAL_JSON` (the receiver applies JSON_DIFF to the full before-image). There is currently a single SQL applier; MySQL MTS parallel apply is not implemented.
+Every build includes the MySQL replica receiver. The IO thread pulls binlog into the relay log and the SQL thread applies it in order; they can be started and stopped independently and support file/position and GTID sources, filtering, `SOURCE_DELAY`, UNTIL, TLS, and status queries. The source must use ROW/FULL; `binlog_row_value_options` may be empty or `PARTIAL_JSON` (the receiver applies JSON_DIFF to the full before-image). The default applier is serial. Optional parallel workers execute independent row changes and commit in order. The receiver supports segmented relay storage and zlib or zstd packet compression. A [full backup with a GTID baseline](backup-and-recovery.md#62-restore-to-a-full-base) can bootstrap a replica.
 
 ### 7.3 Native wodenbase physical replication
 

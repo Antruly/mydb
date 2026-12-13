@@ -772,3 +772,63 @@ fn audit1128_fk_final_catalog_commit_stages_logical_ddl() {
         "FK catalog commit bypassed the WAL-linked binlog path"
     );
 }
+
+#[test]
+fn binlog_progress_waits_use_executed_sets_and_validate_inputs() {
+    let fixture = BinlogFixture::open_strict();
+    let engine = &fixture.engine;
+    let uuid = binlog::config_snapshot().server_uuid;
+    engine
+        .execute("CREATE TABLE wait_t(id INT PRIMARY KEY)")
+        .unwrap();
+    let sql = format!("SELECT WAIT_FOR_EXECUTED_GTID_SET('{uuid}:1',0.1), WAIT_FOR_EXECUTED_GTID_SET('{uuid}:2',0.01), SOURCE_POS_WAIT('bin.000001',4,0.01), MASTER_POS_WAIT('bin.000001',4,0.01)");
+    let QueryResponse::ResultSet(rs) = engine.execute(&sql).unwrap().materialize().unwrap() else {
+        panic!("expected values")
+    };
+    assert_eq!(
+        rs.rows,
+        vec![vec![Value::Int(0), Value::Int(1), Value::Null, Value::Null]]
+    );
+    for (sql, code) in [
+        ("SELECT WAIT_FOR_EXECUTED_GTID_SET('bad',0.1)", 1772),
+        ("SELECT WAIT_FOR_EXECUTED_GTID_SET(NULL,0.1)", 1772),
+        ("SELECT WAIT_FOR_EXECUTED_GTID_SET('',-1)", 1210),
+        ("SELECT SOURCE_POS_WAIT('bin.000001',4,-1)", 1210),
+    ] {
+        assert_eq!(engine.execute(sql).unwrap_err().code(), code, "{sql}");
+    }
+}
+
+#[test]
+fn binlog_flush_commits_and_purge_keeps_transaction_open() {
+    let fixture = BinlogFixture::open_strict();
+    let engine = &fixture.engine;
+    let mut session = SessionContext::default();
+    for sql in [
+        "CREATE TABLE boundary_t(id INT PRIMARY KEY)",
+        "BEGIN",
+        "INSERT INTO boundary_t VALUES(1)",
+        "FLUSH BINARY LOGS",
+        "ROLLBACK",
+    ] {
+        engine.execute_with_session(&mut session, sql).unwrap();
+    }
+    let file = binlog::manager().unwrap().current_position().unwrap().file;
+    for sql in [
+        "BEGIN",
+        "INSERT INTO boundary_t VALUES(2)",
+        &format!("PURGE BINARY LOGS TO '{file}'"),
+        "ROLLBACK",
+    ] {
+        engine.execute_with_session(&mut session, sql).unwrap();
+    }
+    let QueryResponse::ResultSet(rs) = engine
+        .execute("SELECT id FROM boundary_t")
+        .unwrap()
+        .materialize()
+        .unwrap()
+    else {
+        panic!("expected values")
+    };
+    assert_eq!(rs.rows, vec![vec![Value::Int(1)]]);
+}

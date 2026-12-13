@@ -259,6 +259,8 @@ pub(crate) struct InnerOpts {
     ///
     /// Note that compression level defined here will affect only outgoing packets.
     compress: Option<crate::Compression>,
+    #[cfg(feature = "binlog")]
+    zstd_level: Option<u8>,
 
     /// Additional client capabilities to set (defaults to empty).
     ///
@@ -332,6 +334,8 @@ impl Default for InnerOpts {
             bind_address: None,
             stmt_cache_size: DEFAULT_STMT_CACHE_SIZE,
             compress: None,
+            #[cfg(feature = "binlog")]
+            zstd_level: None,
             additional_capabilities: CapabilityFlags::empty(),
             connect_attrs: Some(HashMap::new()),
             secure_auth: true,
@@ -357,6 +361,11 @@ impl TryFrom<&'_ str> for Opts {
 pub struct Opts(pub(crate) Box<InnerOpts>);
 
 impl Opts {
+    #[cfg(feature = "binlog")]
+    pub(crate) fn zstd_level(&self) -> Option<u8> {
+        self.0.zstd_level
+    }
+
     #[doc(hidden)]
     pub fn addr_is_loopback(&self) -> bool {
         match self.0.ip_or_hostname {
@@ -644,6 +653,13 @@ pub struct OptsBuilder {
 }
 
 impl OptsBuilder {
+    /// Offer Zstandard protocol compression to the replication source.
+    #[cfg(feature = "binlog")]
+    pub fn zstd_compression(mut self, level: Option<u8>) -> Self {
+        self.opts.0.zstd_level = level;
+        self
+    }
+
     pub fn new() -> Self {
         OptsBuilder::default()
     }
@@ -1630,6 +1646,8 @@ mod test {
                 tcp_user_timeout: Some(6000),
                 socket: Some("/tmp/mysql.sock".into()),
                 compress: Some(Compression::new(8)),
+                #[cfg(feature = "binlog")]
+                zstd_level: None,
                 ..InnerOpts::default()
             })),
             Opts::from_url(&opts).unwrap(),
