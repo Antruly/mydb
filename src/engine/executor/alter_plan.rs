@@ -437,11 +437,12 @@ pub(super) fn explain_alter_table(
                 "INDEX_RETIREMENT"
             } else if plan.online_drop_column {
                 "DROP_COLUMN"
-            } else if stmt
-                .actions
-                .iter()
-                .any(|a| matches!(a, AlterAction::AddIndex(_)))
-            {
+            } else if stmt.actions.iter().any(|action| {
+                matches!(
+                    action,
+                    AlterAction::AddIndex(_) | AlterAction::RebuildVectorIndex { .. }
+                )
+            }) {
                 "INDEX_BUILD"
             } else {
                 "METADATA"

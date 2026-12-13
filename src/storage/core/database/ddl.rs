@@ -4498,6 +4498,12 @@ impl Database {
             self.reject_policy_dependency_column_ddl(self.table(table_name)?.as_ref())?;
         }
         if actions.len() <= 1 && !matches!(actions.first(), Some(A::DropColumn(_))) {
+            // EXPLAIN never reaches the physical rebuild. Check its index and
+            // leaf binding here using the same resolver as execution.
+            if let [A::RebuildVectorIndex { name, partition }] = actions {
+                let table = self.table(table_name)?;
+                Self::vector_rebuild_target(&table, name, partition.as_deref())?;
+            }
             return Ok(());
         }
         let (database, table_only) = split_table_name(DEFAULT_DATABASE, table_name);

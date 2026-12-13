@@ -78,6 +78,10 @@ schema version and action summary. Row and page statistics may be stale or
 unknown. Prepare and publish may require stronger locks than the build.
 EXPLAIN ANALYZE and TREE/JSON output are unsupported for ALTER.
 
+For [vector index rebuilds](../../vector-indexes.md#rebuilding-a-vector-index),
+the preview checks the index and partition target and reports INDEX_BUILD,
+INPLACE and EXCLUSIVE build MDL.
+
 The preview does not scan existing data, reserve storage or guarantee that all
 dependencies and data will validate. Execution checks the current schema again.
 

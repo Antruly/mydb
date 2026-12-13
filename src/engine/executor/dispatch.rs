@@ -326,6 +326,7 @@ fn temporary_alter_algorithm(
                 AlterAlgorithm::Inplace
             }
             AlterAction::Rebuild
+            | AlterAction::RebuildVectorIndex { .. }
             | AlterAction::ConvertToCharset { .. }
             | AlterAction::DropPrimaryKey
             | AlterAction::AddForeignKey(_)

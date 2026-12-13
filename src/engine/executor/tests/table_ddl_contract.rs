@@ -425,3 +425,32 @@ fn table_ddl_temp_metadata_needs_no_file_snapshot() {
         ]
     );
 }
+
+#[test]
+fn table_ddl_preview_checks_vector_rebuild_target_without_rebuilding() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE t(id INT PRIMARY KEY, v VECTOR(2) NOT NULL)")
+        .unwrap();
+    e.execute("INSERT INTO t VALUES (1,'[1,2]')").unwrap();
+    e.execute("CREATE INDEX vi ON t(v) USING HNSW").unwrap();
+    let before = e.database().table("test.t").unwrap();
+    let rows = query_rows(&e, "EXPLAIN ALTER TABLE t ALTER INDEX vi REBUILD");
+    assert_eq!(rows[0][1].to_display_string(), "INDEX_BUILD");
+    assert_eq!(rows[0][2].to_display_string(), "INPLACE");
+    assert_eq!(rows[0][4].to_display_string(), "EXCLUSIVE");
+    for target in [
+        "vi REBUILD PARTITION absent",
+        "missing REBUILD",
+        "`PRIMARY` REBUILD",
+        "vi REBUILD, LOCK=NONE",
+    ] {
+        let sql = format!("ALTER TABLE t ALTER INDEX {target}");
+        let preview = e.execute(&format!("EXPLAIN {sql}")).unwrap_err();
+        assert_eq!(preview.code(), e.execute(&sql).unwrap_err().code(), "{sql}");
+    }
+    assert_eq!(
+        e.database().table("test.t").unwrap().schema_version,
+        before.schema_version
+    );
+}
