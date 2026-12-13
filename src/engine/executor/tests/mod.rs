@@ -543,6 +543,7 @@ mod timestamp_9999;
 mod transaction_audit_1014;
 mod triggers;
 mod tx;
+mod txn_concurrency;
 mod union_derived_pushdown;
 mod update_delta;
 mod vec_routing;

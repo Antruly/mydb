@@ -2066,6 +2066,7 @@ impl Database {
                     self.lock_manager().clear_wait(target.txn_id);
                 }
             }
+            RowAcquireOutcome::Capacity => unreachable!("subscription does not acquire a lock"),
             RowAcquireOutcome::Conflict { owners } => {
                 let result = self.lock_manager().record_row_lock_wait(
                     target.txn_id,
@@ -2217,7 +2218,6 @@ impl Database {
             self.row_lock_batch_sharded(txn_id, table_id, &row_ids, mode)?
         } else {
             let mut lm = self.lock_manager();
-            lm.check_lock_capacity(row_ids.len())?;
             lm.lock_rows_batch_nonblocking(txn_id, table_id, &row_ids, mode)
         };
         for row_id in deferred {
@@ -5253,7 +5253,7 @@ impl Database {
                 locks.lock_wait_time_ms,
                 locks.lock_wait_time_max_ms,
                 locks.deadlock_count,
-                locks.table_lock_acquires,
+                self.table_locks_sharded.grant_count(),
                 locks.table_lock_waits,
             )
         };
@@ -5474,14 +5474,15 @@ impl Database {
             table_lock_waits,
             chunked_release_chunks,
         ) = {
+            let grants = self.row_locks_sharded.grant_stats();
             let lm = self.lock_manager_read();
             (
                 lm.lock_wait_histogram(),
-                lm.row_x_lock_acquires,
-                lm.row_s_lock_acquires,
-                lm.lock_upgrades,
-                lm.lock_upgrade_failures,
-                lm.table_lock_acquires,
+                lm.row_x_lock_acquires.saturating_add(grants.exclusive),
+                lm.row_s_lock_acquires.saturating_add(grants.shared),
+                lm.lock_upgrades.saturating_add(grants.upgrades),
+                lm.lock_upgrade_failures.saturating_add(grants.upgrade_conflicts),
+                self.table_locks_sharded.grant_count(),
                 lm.table_lock_waits,
                 lm.chunked_release_chunks,
             )

@@ -2730,6 +2730,9 @@ pub struct SessionContext {
     pub(crate) spare_txn_runtime: Option<Arc<TxnRuntime>>,
     pub(crate) mdl_fast_cache: std::cell::RefCell<crate::storage::mdl::MdlFastCache>,
     pub(crate) txn_snapshot_scn: Option<u64>,
+    /// Scoped to a composite statement. Its owner keeps the registration
+    /// alive until the last materializer and the body have opened their views.
+    pub(crate) statement_snapshot_scn: Option<u64>,
     /// Lifetime pin for a REPEATABLE READ transaction's consistent-read
     /// snapshot. Statement guards protect an executing SELECT, but RR must
     /// also keep its undo history between statements. `Arc` preserves the
@@ -3722,6 +3725,7 @@ impl SessionContext {
             spare_txn_runtime: None,
             mdl_fast_cache: std::cell::RefCell::new(Default::default()),
             txn_snapshot_scn: None,
+            statement_snapshot_scn: None,
             txn_snapshot_guard: None,
             binlog_snapshot_status: None,
             explicit_txn: false,

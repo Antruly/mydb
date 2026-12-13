@@ -18587,7 +18587,11 @@ fn best_in_subquery_index_access(
             let in_subquery = in_subqueries
                 .iter()
                 .find(|candidate| expr_matches_table_column(candidate.expr, table, in_column))?;
-            if !single_value_subquery_not_referencing_table(db, in_subquery.subquery, table) {
+            // IndexInLookup executes its key source as a physical scan and
+            // removes the IN predicate. Locking sources require SQL dispatch.
+            if crate::statement_effects::select_has_locking_read(in_subquery.subquery)
+                || !single_value_subquery_not_referencing_table(db, in_subquery.subquery, table)
+            {
                 return None;
             }
             // A single encoded probe is exact only within one comparison

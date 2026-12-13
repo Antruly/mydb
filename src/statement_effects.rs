@@ -385,6 +385,10 @@ impl AstVisitor for QueryLocks {
         }
     }
 }
+pub(crate) fn select_has_locking_read(select: &Select) -> bool {
+    select_locks(select).any
+}
+
 fn select_locks(select: &Select) -> QueryLocks {
     let mut locks = QueryLocks::default();
     visit::visit_select(&mut locks, select);
