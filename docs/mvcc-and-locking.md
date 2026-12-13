@@ -5,7 +5,7 @@ concurrency diagnostics. The default isolation level is `READ COMMITTED`.
 For historical reads, see
 [Time Travel Queries](mysql80-compatibility.md#time-travel-queries).
 
-A plain SELECT uses a consistent snapshot and does not wait for another
+At RC and RR a plain SELECT uses a consistent snapshot and does not wait for another
 transaction's row write lock. Older visible values are reconstructed from undo
 when necessary. UPDATE, DELETE, and locking reads check the current row after
 locking. Covering, full-text, spatial, vector, and ordinary index access all
@@ -29,9 +29,14 @@ commit explicitly. See [persistence and recovery](storage-format.md).
 | `REPEATABLE READ` | The first plain consistent read fixes the transaction snapshot, which is reused afterwards | Does not use the fixed old snapshot; reads the latest committed version after locking | Snapshot results are stable, but there are no gap/next-key/predicate locks; range inserts and write skew are not prevented |
 | `SERIALIZABLE` | Multi-statement transactions take transaction-duration table S on the persistent user tables involved, then run the current statement view | DML takes table IX and row X | Table S blocks later DML on the same table; an autocommit single read-only statement needs no cross-statement locks |
 
-Two kinds of reads must be distinguished:
+For a materialized WITH query, the CTE definitions and the statement body
+share the same statement snapshot. RC takes a fresh snapshot even when the
+previous statement used the same CTE. A pinned RR snapshot still lasts until
+transaction end.
 
-- A plain `SELECT` is a consistent read. It takes no row locks; when it meets another transaction's uncommitted version it follows undo back to the older committed version, so it never queues behind a writer.
+### Consistent and Current Reads
+
+- An ordinary RC or RR `SELECT` takes no row locks. It can follow undo past an uncommitted version. A `SERIALIZABLE` read can wait for a conflicting table lock.
 - `SELECT ... FOR UPDATE`, `FOR SHARE`, `UPDATE`, and `DELETE` are current reads. Candidate rows may first be found via snapshot/index, but after acquiring locks the current heap version must be re-read and WHERE re-evaluated, avoiding lost updates or modification of rows that no longer match after changes during the wait.
 
 `START TRANSACTION` by itself does not fix the RR snapshot; the first consistent read does. `START TRANSACTION WITH CONSISTENT SNAPSHOT` is effective only under RR; other isolation levels produce a warning. Both READ ONLY and READ WRITE RR transactions establish the snapshot on the first consistent read; WITH CONSISTENT SNAPSHOT pins it at transaction start. `READ ONLY` is only an access mode: RC read-only transactions still refresh the snapshot per statement, and all DML returns 1792.
@@ -48,6 +53,13 @@ Row-lock and unique-key-lock conflicts can still cause waits and deadlocks.
 RR does not use row locks to prevent phantoms, nor does it automatically serialize the "read A, read B, then write different records" write-skew pattern. Workloads that depend on range invariants should use `SERIALIZABLE`, explicitly lock a summary row, or enforce the constraint as a UNIQUE/FK/CHECK constraint the database can atomically check.
 
 Under `SERIALIZABLE`, table S and the IX needed for writes merge into SIX; requesting S from IX in the reverse direction also merges into SIX. The upgrade must re-check the other holders — S must not be treated as implicitly including IX. When two transactions first read the same table and then write different rows, the upgrades wait or go through deadlock/timeout handling; neither can bypass the other's S. See [Current Explicit Boundaries](#current-explicit-boundaries) for table-lock granularity and the boundaries around system tables and temporary tables.
+
+A multi-statement `SERIALIZABLE` transaction protects persistent tables read
+by a materialized CTE or a scalar subquery in `INSERT ... VALUES`. Locking
+reads and the predicates of UPDATE and DELETE also require table S, including
+when the search finds no rows. Writing a protected table combines S with IX
+to form SIX. Even unrelated keys can therefore contend. A plain append does
+not require S solely because the table is an INSERT destination.
 
 ## Lock Hierarchy and Compatibility
 
@@ -109,6 +121,18 @@ A unique-key resource is identified by `(table id, normalized index name, logica
 - `NOWAIT`: a single attempt; a conflict immediately returns 3572/HY000 and no long-lived wait is created.
 - `SKIP LOCKED`: skips rows currently conflicting with other transactions and returns only the subset that was locked successfully. It suits task queues and does not provide a fully consistent result.
 
+Lock clauses in expression subqueries apply to their own sources. The same
+wait policy applies when an IN subquery could otherwise supply index keys.
+A self-join can refer to a single physical row through several aliases.
+Paging with `SKIP LOCKED` retains a lock needed by any selected lock target.
+
+For single-table aggregates, grouping and DISTINCT, locking precedes result
+paging. For example, `SELECT SUM(amount) FROM invoice LIMIT 1 FOR UPDATE`
+locks the inputs to the sum. `LIMIT 0` returns no rows without locking input
+rows. A conflicting input can cause `NOWAIT` to fail or be excluded by
+`SKIP LOCKED`. Grouped locking queries require repeatable input predicates.
+See also [lock requests in EXPLAIN](statement/query/explain.md#locking-reads).
+
 For a locking window query, wodenbase locks the contributing base rows
 before computing frames. A final `LIMIT` may therefore return fewer rows
 than the statement locks. `SKIP LOCKED` removes conflicting inputs before
@@ -122,6 +146,9 @@ or nested subqueries, and EXPLAIN ANALYZE of a locking window are
 rejected with error 1235.
 
 Deadlock detection covers transactional row, table, and unique-key locks.
+A table wait can depend on several incompatible holders. The detector checks
+the effective request mode, including upgrades, against live holders before
+choosing a victim.
 A detected deadlock returns 1213/40001; retry the transaction. MDL has separate
 wait handling.
 
@@ -222,6 +249,12 @@ FROM performance_schema.data_lock_waits;
 
 `performance_schema.data_locks` reports `ENGINE='WB'`. Row locks appear as heap `RECORD` with `INDEX_NAME` NULL and `LOCK_DATA` as the physical `page:slot`; unique-key reservations report the corresponding index name. `ENGINE_TRANSACTION_ID` is the real storage-transaction identity, and the PFS producer then maps `THREAD_ID` through the session registry.
 
+Treat `ENGINE_LOCK_ID` as an opaque identifier scoped to the running instance.
+Separate unique keys on the same index have separate IDs. An upgrade can
+show a GRANTED row and a WAITING request with different IDs. Join
+`REQUESTING_ENGINE_LOCK_ID` to the waiting request and `BLOCKING_ENGINE_LOCK_ID`
+to the blocking resource. Each incompatible table holder contributes an edge.
+
 ### Inspecting MDL
 
 ```sql
@@ -259,6 +292,18 @@ Exact metric names below are available in `information_schema.WB_ENGINE_STATUS`:
 - `snapshot_too_old_count`, `index_page_max_trx_shortcut_hits`, `index_page_max_trx_shortcut_misses`.
 
 Setting `WB_LOCK_DIAGNOSTICS=1` at startup makes 1205 timeout logs include active transactions, lock counts, wait-for edges, and a row-FIFO summary. `WB_MAX_LOCKS=N` caps the instance-wide number of row + unique-key locks, default 0 (unlimited); exceeding it returns 1206, and table/MDL tickets do not count toward the cap.
+
+The capacity check applies to point writes, batches, unique-key reservations,
+`NOWAIT` and `SKIP LOCKED`. Distinct physical row resources count once even
+when several readers share them. Reentry and upgrades do not consume another
+slot. A compressed range counts each reserved key. A restart with a lower
+limit preserves all recovered prepared locks and refuses new allocations
+until enough capacity is available. The limit counts resources, so it does
+not bound the bytes used by holder lists or waiter queues.
+
+Acquisition counters include sharded grants. Reentry does not count as a
+new grant. A successful row S-to-X conversion increments `lock_upgrades`.
+The live lock tables show current state, while these counters accumulate.
 
 ## Common Concurrency Patterns
 

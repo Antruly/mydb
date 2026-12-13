@@ -1471,6 +1471,14 @@ fn execute_with_cte(
     statement: Statement,
     registry: &SessionRegistry,
 ) -> Result<QueryResponse, QueryError> {
+    // Inspect the original, qualified tree. Rewrites can replace every
+    // reference to a persistent table with a query-local CTE scan.
+    if session.effective_isolation() == IsolationLevel::Serializable
+        && (session.explicit_txn || !session.autocommit || session.current_txn.is_some())
+    {
+        let txn = ensure_statement_txn(db, session)?;
+        acquire_serializable_select_table_locks(db, session, txn, &statement)?;
+    }
     let Statement::WithCte(WithCte { mut ctes, body, .. }) = statement else {
         unreachable!("execute_with_cte called with non-WithCte statement")
     };
@@ -1510,6 +1518,28 @@ fn execute_with_cte(
     // Install a per-query memory budget for the whole WITH execution
     // so `materialize_recursive` and the body share one budget. Mirrors
     // the pattern in `execute_select`.
+    let previous = session.statement_snapshot_scn;
+    let _registration = if previous.is_none() && !ctes.is_empty() {
+        let isolation = session.effective_isolation();
+        let pinned = session
+            .txn_snapshot_guard
+            .as_ref()
+            .and(session.txn_snapshot_scn);
+        let (view, guard) = db.read_only_statement_view_with_guard(isolation, pinned);
+        session.statement_snapshot_scn = Some(view.snapshot_scn);
+        if isolation.uses_repeatable_snapshot()
+            && pinned.is_none()
+            && (session.explicit_txn || !session.autocommit)
+            && statement_is_pure_read(&body_stmt)
+        {
+            session.pin_transaction_snapshot_with_guard(view.snapshot_scn, guard);
+            None
+        } else {
+            Some(guard)
+        }
+    } else {
+        None
+    };
     let body_fn = || -> Result<QueryResponse, QueryError> {
         let cte_map = super::cte::materialize_ctes(db, session, &ctes, &body_stmt, registry)?;
         super::cte::with_cte_registry_extended(cte_map, || match body_query_hint {
@@ -1519,13 +1549,15 @@ fn execute_with_cte(
             None => execute_cte_statement(db, session, body_stmt, registry),
         })
     };
-    if crate::engine::executor::mem_budget::current_budget().is_some() {
+    let result = if crate::engine::executor::mem_budget::current_budget().is_some() {
         body_fn()
     } else {
         let budget =
             std::sync::Arc::new(crate::engine::executor::mem_budget::MemBudget::from_env());
         crate::engine::executor::mem_budget::with_query_budget(budget, body_fn)
-    }
+    };
+    session.statement_snapshot_scn = previous;
+    result
 }
 
 /// Helper used by the CTE materialiser to execute a sub-statement (anchor /

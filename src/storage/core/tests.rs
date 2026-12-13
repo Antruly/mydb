@@ -420,7 +420,7 @@ fn engine_monitor_bounds_wait_edges_and_preserves_multiple_blockers() {
                 waiter,
                 crate::storage::txn::LockWait {
                     owners: owners.into_iter().collect(),
-                    resource: LockWaitResource::Table(999),
+                    resource: LockWaitResource::Table(999, TableLockMode::Exclusive),
                     started_unix_ms: started,
                     mode: None,
                 },
@@ -33163,4 +33163,37 @@ fn report1204_abandoned_published_commit_quarantines_database() {
         crate::error::catalog::ER_SERVER_SHUTDOWN.code()
     );
     assert!(error.message().contains("dropped before"));
+}
+
+#[test]
+fn txn_concurrency_table_wait_includes_every_owner_and_effective_mode() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let db = open_memory_test_db(dir.path());
+    let a = db.begin_txn().unwrap().txn_id;
+    let b = db.begin_txn().unwrap().txn_id;
+    let writer = db.begin_txn().unwrap().txn_id;
+    for reader in [a, b] {
+        db.acquire_table_shared(reader, 87).unwrap();
+    }
+    db.acquire_table_exclusive(writer, 88).unwrap();
+    assert_eq!(
+        db.acquire_table_lock_sharded(writer, 87, TableLockMode::IntentExclusive)
+            .unwrap_err()
+            .code(),
+        1205
+    );
+    let blockers = db
+        .data_lock_wait_snapshot()
+        .into_iter()
+        .map(|v| v.blocking_transaction_id)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(blockers, BTreeSet::from([a, b]));
+    assert!(db
+        .data_lock_snapshot()
+        .iter()
+        .any(|r| r.transaction_id == writer && r.lock_status == "WAITING" && r.lock_mode == "IX"));
+    assert_eq!(db.acquire_table_shared(b, 88).unwrap_err().code(), 1213);
+    for txn in [b, a, writer] {
+        db.rollback_txn(txn).unwrap();
+    }
 }

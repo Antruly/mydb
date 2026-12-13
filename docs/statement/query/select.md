@@ -32,6 +32,7 @@ Top-level `TABLE name` and `VALUES (...)` are executed as query expressions; the
 ## Behavior and Limitations
 
 - `OF` names table aliases in the query block; multiple locking clauses may assign different modes and NOWAIT/SKIP LOCKED policies to different sources. Ambiguous, unknown or duplicate targets fail explicitly. Supported NATURAL and USING joins retain separate locks on their source rows. [Window locking reads](../../mvcc-and-locking.md#locking-reads-wait-strategies-and-deadlocks) lock inputs before computing frames and applying the final LIMIT.
+- For single-table aggregates with locking clauses, LIMIT applies after the contributing rows are locked. In a paged self-join, every alias named as a lock target can require a lock on the same physical row. See [locking reads](../../mvcc-and-locking.md#locking-reads-wait-strategies-and-deadlocks).
 - An ordinary query is a read-only statement; `FOR UPDATE/FOR SHARE` enters the transaction lock path and requires the corresponding privileges.
 - The same SQL, schema, statistics, hints, and session semantics produce a stable physical plan; live memory pressure only adjusts operator batch sizes or spill.
 - `FOR SYSTEM_TIME AS OF expr` binds to each table; see [time travel](../../time-travel.md) for retention, prepared parameters, examples and schema-epoch boundaries. Direct user variables are not accepted as AS OF expressions.

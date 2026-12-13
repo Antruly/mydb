@@ -1332,6 +1332,7 @@ where
 fn fork_cte_worker_session(parent: &SessionContext) -> SessionContext {
     let mut session = SessionContext {
         autocommit: parent.autocommit,
+        statement_snapshot_scn: parent.statement_snapshot_scn,
         isolation: parent.isolation,
         next_txn_isolation: parent.next_txn_isolation,
         next_txn_read_only: parent.next_txn_read_only,
@@ -1394,9 +1395,12 @@ fn cte_statement_view(db: &Arc<Database>, session: &SessionContext) -> TxnView {
     let mut txn = db.session_statement_view(
         session.current_txn.unwrap_or(0),
         isolation,
-        session
-            .txn_snapshot_scn
-            .or_else(|| super::tx::session_read_only_snapshot(session)),
+        session.statement_snapshot_scn.or_else(|| {
+            session
+                .txn_snapshot_guard
+                .as_ref()
+                .and(session.txn_snapshot_scn)
+        }),
     );
     txn.connection_id = session.connection_id;
     txn.dirty_read = isolation == IsolationLevel::ReadUncommitted;

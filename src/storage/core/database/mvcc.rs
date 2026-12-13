@@ -968,9 +968,10 @@ impl Database {
                 }
                 Ok(())
             }
-            TableAcquireOutcome::Conflict { owner, mode } => self
-                .lock_manager()
-                .record_table_lock_wait(txn_id, owner, table_id)
+            TableAcquireOutcome::Conflict { owners, mode } => {
+                let owner = owners[0];
+                self.lock_manager()
+                .record_table_lock_wait(txn_id, owners, table_id, mode)
                 .map_err(|error| {
                     if error.is_internal(crate::error::InternalErrorKind::LockWaitPending) {
                         error.with_data_lock_retry(crate::storage::DataLockRetry::Table {
@@ -981,7 +982,8 @@ impl Database {
                     } else {
                         error
                     }
-                }),
+                })
+            }
         }
     }
 
@@ -1001,6 +1003,16 @@ impl Database {
                 Some(table.schema_version),
             ),
         )
+    }
+
+    pub(crate) fn acquire_table_shared_nowait(&self, txn_id: u64, table_id: u64) -> Result<(), QueryError> {
+        let outcome = self.table_locks_sharded.try_acquire(txn_id, table_id, TableLockMode::Shared);
+        if matches!(outcome, TableAcquireOutcome::Conflict { .. }) {
+            return Err(crate::error::catalog::ER_LOCK_NOWAIT.error(
+                "Statement aborted because table lock could not be acquired immediately and NOWAIT is set",
+            ));
+        }
+        self.handle_table_lock_outcome(txn_id, table_id, outcome)
     }
 
     /// Acquire a table-level shared data lock. SERIALIZABLE plain SELECTs

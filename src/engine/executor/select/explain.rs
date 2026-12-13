@@ -169,12 +169,48 @@ pub(in crate::engine::executor) fn execute_explain(
     // Resolve before planning as well: a cached artifact may not bind again,
     // and concurrent policy publication must not expose an older expression.
     let protected = !details_allowed && explain_references_row_security(db, session, &target);
+    // Collect requested semantics before rewriting, but never display them
+    // outside the existing detailed-plan authorization boundary.
+    let mut locking = ExplainLocks::default();
+    if matches!(
+        target,
+        Statement::Select(_) | Statement::WithCte(_) | Statement::SetOperation(_)
+    ) {
+        crate::parser::visit::visit_statement(&mut locking, &target);
+    }
+    if analyze && !locking.0.is_empty() {
+        match &target {
+            Statement::Select(select)
+                if !is_source_free_select(select)
+                    && select.derived.is_none()
+                    && select.joins.iter().all(|j| j.derived.is_none())
+                    && !super::super::dispatch::select_has_window_functions(select) => {}
+            Statement::WithCte(with)
+                if matches!(
+                    &*with.body,
+                    Statement::Update(_) | Statement::Delete(_) | Statement::Insert(_)
+                ) => {}
+            _ => {
+                return Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
+                    .error("EXPLAIN ANALYZE cannot trace this locking query. Use static EXPLAIN"))
+            }
+        }
+    }
+    if analyze
+        && session.effective_isolation() == IsolationLevel::Serializable
+        && (session.explicit_txn || !session.autocommit || session.current_txn.is_some())
+        && super::super::dispatch::statement_is_pure_read(&target)
+    {
+        let txn = ensure_statement_txn(db, session)?;
+        acquire_serializable_select_table_locks(db, session, txn, &target)?;
+    }
     let workload_target = (format == ExplainFormat::Json).then(|| target.clone());
     let mut response = execute_explain_inner(db, session, target, format, analyze, registry)?;
     if details_allowed || !(protected || crate::engine::rls::policy_access_observed()) {
         if let Some(target) = workload_target {
             annotate_workload(db, session, &target, &mut response)?;
         }
+        locking.annotate(format, &mut response)?;
         return Ok(response);
     }
     // Rewritten SQL is part of the detailed plan and follows its security
@@ -219,6 +255,105 @@ pub(in crate::engine::executor) fn execute_explain(
             .collect()];
     }
     Ok(QueryResponse::ResultSet(result))
+}
+
+/// Static requests, not a claim that a particular row was granted. An
+/// empty predicate, SKIP LOCKED or an error can change the actual count.
+#[derive(Default)]
+struct ExplainLocks(Vec<ExplainLock>);
+
+#[derive(serde::Serialize)]
+struct ExplainLock {
+    target: String,
+    row_mode: &'static str,
+    table_intent: &'static str,
+    wait: &'static str,
+    scope: &'static str,
+}
+
+impl crate::parser::visit::AstVisitor for ExplainLocks {
+    fn enter_select(&mut self, select: &Select) {
+        use crate::parser::{LockClauseMode, LockWaitMode};
+        if !select.for_update {
+            return;
+        }
+        let scope = if super::super::locking_join::grouped_input(select)
+            || super::super::dispatch::select_has_window_functions(select)
+        {
+            "inputs_before_paging"
+        } else {
+            "matching_rows"
+        };
+        for table in select
+            .from
+            .iter()
+            .chain(select.joins.iter().map(|j| &j.table))
+        {
+            let (mode, wait) = if let Some(clause) = &select.lock_clause {
+                let Some(lock) = clause.for_reference(table) else {
+                    continue;
+                };
+                (lock.mode, lock.wait)
+            } else {
+                (LockClauseMode::ForUpdate, LockWaitMode::Default)
+            };
+            let (row, intent) = match mode {
+                LockClauseMode::ForShare => ("S", "IS"),
+                LockClauseMode::ForUpdate => ("X", "IX"),
+            };
+            let policy = match wait {
+                LockWaitMode::Default => "WAIT",
+                LockWaitMode::NoWait => "NOWAIT",
+                LockWaitMode::SkipLocked => "SKIP LOCKED",
+            };
+            self.0.push(ExplainLock {
+                target: table.alias.as_ref().unwrap_or(&table.name).clone(),
+                row_mode: row,
+                table_intent: intent,
+                wait: policy,
+                scope,
+            });
+        }
+    }
+}
+
+impl ExplainLocks {
+    fn annotate(
+        self,
+        format: ExplainFormat,
+        response: &mut QueryResponse,
+    ) -> Result<(), QueryError> {
+        if self.0.is_empty() || format == ExplainFormat::Traditional {
+            return Ok(());
+        }
+        let QueryResponse::ResultSet(result) = response else {
+            return Ok(());
+        };
+        let Some(Value::String(text)) = result.rows.first_mut().and_then(|row| row.first_mut())
+        else {
+            return Ok(());
+        };
+        match format {
+            ExplainFormat::Tree => {
+                for lock in self.0 {
+                    text.push_str(&format!(
+                        "\nLock request {:?} row={} intent={} wait={} scope={}",
+                        lock.target, lock.row_mode, lock.table_intent, lock.wait, lock.scope
+                    ));
+                }
+            }
+            ExplainFormat::Json => {
+                let mut json: serde_json::Value = serde_json::from_str(text)
+                    .map_err(|e| crate::error::catalog::ER_UNKNOWN_ERROR.error(e.to_string()))?;
+                if let Some(block) = json.get_mut("query_block").and_then(|b| b.as_object_mut()) {
+                    block.insert("locking_reads".into(), serde_json::json!(self.0));
+                    *text = json.to_string();
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 fn annotate_workload(
@@ -538,11 +673,6 @@ fn execute_explain_inner(
         ));
     };
     prepare_select_for_planning(db, &mut select)?;
-    if analyze && select.for_update && super::super::dispatch::select_has_window_functions(&select)
-    {
-        return Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
-            .error("EXPLAIN ANALYZE cannot trace a locking window query. Use static EXPLAIN"));
-    }
     if analyze
         && select.joins.iter().any(|j| j.lateral)
         && select.joins.iter().filter(|j| j.lateral).all(|j| {
@@ -1230,6 +1360,24 @@ fn run_select_for_analyze_with_plan(
     select: &Select,
     registry: &SessionRegistry,
 ) -> Result<u64, QueryError> {
+    if super::super::tx::select_has_locking_read(select) {
+        // A compiled read-only plan does not acquire row locks. Keep the
+        // normal statement savepoint, timeout, and current-read recheck.
+        let started = std::time::Instant::now();
+        let io = db.buffer_stats_counts();
+        let response = super::super::tx::execute_select_in_transaction_borrowed(
+            db, session, select, registry,
+        )?;
+        let rows = count_response_rows(response)?;
+        analyze_stats::record_if_absent_with_io_snapshot(
+            db,
+            &compiled.physical,
+            started.elapsed().as_nanos(),
+            rows,
+            io,
+        );
+        return Ok(rows);
+    }
     let (txn, _snapshot_guard) = read_view_for_analyze(db, session)?;
     let started = std::time::Instant::now();
     let io_start = db.buffer_stats_counts();

@@ -204,7 +204,12 @@ fn lock_select_rows_attempt(
     if fulltext.is_empty()
         && explicit.is_none()
         && stmt.from[0].sample.is_none()
-        && (stmt.order_by.is_empty() || stmt.limit.is_none())
+        && (stmt.limit.is_none()
+            || (stmt.offset.is_none()
+                && stmt
+                    .selection
+                    .as_ref()
+                    .is_some_and(crate::planner::expr_is_deterministic)))
     {
         if let Some(row_ids) = ordered_select_for_update_candidates(db, txn, &table, stmt)? {
             return Ok(Some(row_ids));
@@ -958,6 +963,15 @@ pub(super) fn execute_update(
                 .collect()
         })
     };
+    // A proven empty candidate set needs only the predicate S lock.
+    // Do not upgrade to SIX until there is a candidate to write.
+    if txn.isolation == IsolationLevel::Serializable
+        && origin_candidates.as_ref().is_some_and(Vec::is_empty)
+        && stmt.returning.is_none()
+    {
+        crate::engine::api::set_statement_matched_rows(0);
+        return Ok(QueryResponse::OkAffected { affected_rows: 0 });
+    }
     if !assignment_matches.is_empty() || has_update_triggers || stmt.returning.is_some() {
         let rows = db.dml_candidate_rows_with_origin_for_write(&table, txn, origin_candidates)?;
         let candidate_set = DmlCandidateSet {
@@ -2021,6 +2035,12 @@ pub(super) fn execute_delete(
                 .collect()
         })
     };
+    if txn.isolation == IsolationLevel::Serializable
+        && origin_candidates.as_ref().is_some_and(Vec::is_empty)
+        && stmt.returning.is_none()
+    {
+        return Ok(QueryResponse::OkAffected { affected_rows: 0 });
+    }
     if has_delete_triggers || stmt.returning.is_some() || stmt.ignore {
         let rows = db.dml_candidate_rows_with_origin_for_write(&table, txn, origin_candidates)?;
         let candidate_set = DmlCandidateSet {
@@ -2944,12 +2964,51 @@ fn ordered_index_limited_dml_candidates_with_lock(
     };
     let all_asc = order_by.iter().all(|item| item.asc);
     let all_desc = !all_asc;
+    let bounded_lock = clause.is_some() && limit.is_some_and(|n| n != usize::MAX);
+    // A bounded lock scan must not consume a retained, lossy or misordered
+    // index entry as a page position. The sort path handles those cases.
+    let epochs = if bounded_lock {
+        let version = db.index_repair_scope_version(table.id, &index.name);
+        if version & 1 != 0
+            || db.has_active_write_txns()
+            || db.has_pending_index_repairs_for(table.id, &index.name)
+            || index.has_prefix_columns()
+            || index.has_multi_valued_parts()
+            || !index.included_columns.is_empty()
+            || index.predicate.is_some()
+            || index.key_expressions.iter().any(Option::is_some)
+            || index
+                .column_directions
+                .iter()
+                .any(|d| *d != crate::storage::IndexColumnDirection::Asc)
+        {
+            return Ok(None);
+        }
+        Some((version, db.table_write_epoch(table.id)))
+    } else {
+        None
+    };
 
     if limit == Some(0) {
         return Ok(Some(Vec::new()));
     }
     let max_rows = limit.unwrap_or(usize::MAX);
-    let mut rows = Vec::new();
+    let mut rows: Vec<crate::storage::DmlRowRef> = Vec::new();
+    // Every row appended in the bounded path was newly locked. If the
+    // physical order changes, discard only those locks before re-sorting.
+    let fallback = |rows: &[crate::storage::DmlRowRef]| {
+        for origin in rows.iter().rev() {
+            db.release_new_row_lock(txn.txn_id, origin.storage_id, origin.row_id);
+        }
+        Ok(None)
+    };
+    let moved = || {
+        epochs.is_some_and(|(version, epoch)| {
+            db.table_write_epoch(table.id) != epoch
+                || db.index_repair_scope_version(table.id, &index.name) != version
+                || db.has_active_write_txns()
+        })
+    };
     let mut forward = all_asc
         .then(|| db.range_index_entries_cursor(table, index, low.clone(), high.clone()))
         .transpose()?;
@@ -2965,7 +3024,8 @@ fn ordered_index_limited_dml_candidates_with_lock(
         if chunk.is_empty() {
             break;
         }
-        for (_key, row_id) in chunk {
+        crate::engine::cancel::check_cancelled()?;
+        for (key, row_id) in chunk {
             let row_ref = crate::storage::DmlRowRef {
                 storage_id: storage_id_override.unwrap_or(table.id),
                 row_id,
@@ -2981,10 +3041,24 @@ fn ordered_index_limited_dml_candidates_with_lock(
             };
             if let Some(clause) = &clause {
                 let held = db.txn_holds_row_lock(txn.txn_id, row_ref.storage_id, row_ref.row_id);
+                if bounded_lock && (held || moved() || table.index_key(index, &row.values)? != key)
+                {
+                    return fallback(&rows);
+                }
                 if apply_lock_clause(db, txn, table, &[row_ref], clause.clone())?.is_empty() {
                     continue;
                 }
                 let current = db.dml_candidate_row_at_for_write(table, row_ref, txn)?;
+                if bounded_lock
+                    && (moved()
+                        || match &current {
+                            Some(row) => table.index_key(index, &row.values)? != key,
+                            None => true,
+                        })
+                {
+                    db.release_new_row_lock(txn.txn_id, row_ref.storage_id, row_ref.row_id);
+                    return fallback(&rows);
+                }
                 let matches = current
                     .as_ref()
                     .map(|row| {
@@ -3009,6 +3083,9 @@ fn ordered_index_limited_dml_candidates_with_lock(
         }
     }
 
+    if moved() {
+        return fallback(&rows);
+    }
     Ok(Some(rows))
 }
 
@@ -3710,6 +3787,9 @@ pub(super) fn execute_expression_subquery(
                 "locking subquery requires an active transaction",
             ));
         }
+        if let Some(response) = super::locking_join::execute(db, txn, &stmt, registry)? {
+            return Ok(response);
+        }
         let Some(ids) = lock_select_rows_for_update(db, txn, &stmt)? else {
             return Err(error(
                 crate::error::catalog::ER_NOT_SUPPORTED_YET,
@@ -3805,7 +3885,7 @@ fn execute_exists_subquery(
             }
         }
     }
-    let response = execute_select(db, txn, subquery, dml_subquery_registry())?
+    let response = execute_expression_subquery(db, txn, subquery, dml_subquery_registry())?
         .materialize_preserving_precision()?;
     let QueryResponse::ResultSet(result) = response else {
         return Err(error(
