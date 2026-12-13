@@ -114,7 +114,7 @@ def main():
         destination.mkdir()
         for path in stage.iterdir():
             shutil.move(str(path), destination / path.name)
-    print(json.dumps({"candidate": str(destination), "source_sha256": before, "host": host}))
+    print(json.dumps({"candidate": str(destination), "source_sha256": before, "host": target}))
 
 
 if __name__ == "__main__":
