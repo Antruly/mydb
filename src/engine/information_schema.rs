@@ -7698,7 +7698,7 @@ fn wb_memory_advisor_rows(db: &Database) -> Vec<Vec<Value>> {
     let clamp = |v: u64| v.min(i64::MAX as u64) as i64;
     let target = mem_budget::memory_target_bytes().min(i64::MAX as usize) as i64;
     let exec_target = mem_budget::executor_memory_target_bytes().min(i64::MAX as usize) as i64;
-    let bp_pages = crate::storage::resolve_buffer_pool_pages() as i64;
+    let bp_pages = clamp(db.buffer_pool_pages());
     let alloc = snap.allocated_bytes.min(i64::MAX as usize) as i64;
     let hw = snap.high_water_bytes.min(i64::MAX as usize) as i64;
     let used = snap.used_bytes.min(i64::MAX as usize) as i64;
@@ -7709,6 +7709,25 @@ fn wb_memory_advisor_rows(db: &Database) -> Vec<Vec<Value>> {
         0
     };
     let mut rows: Vec<Vec<Value>> = Vec::new();
+    if let Some(failure) = mem_budget::last_admission_failure() {
+        let reason = format!(
+            "{:?} / {} / {}",
+            failure.category,
+            failure.boundary,
+            if failure.critical {
+                "critical"
+            } else {
+                "ordinary"
+            }
+        );
+        for (name, value) in [
+            ("last_rejection_requested_bytes", failure.requested),
+            ("last_rejection_used_bytes", failure.used),
+            ("last_rejection_limit_bytes", failure.limit),
+        ] {
+            rows.push(row(name, clamp(value as u64), "bytes", &reason));
+        }
+    }
     let (controlled_current, controlled_peak, controlled_categories, controlled_rejections) =
         mem_budget::controlled_memory_snapshot();
     rows.push(row(
@@ -7811,7 +7830,25 @@ fn wb_memory_advisor_rows(db: &Database) -> Vec<Vec<Value>> {
         "controlled_memory_rejections",
         controlled_rejections.min(i64::MAX as u64) as i64,
         "count",
-        "allocations rejected at WB_MEMORY_TARGET",
+        "final controlled-memory admission rejections",
+    ));
+    rows.push(row(
+        "session_result_limit_bytes",
+        clamp(crate::engine::api::session_result_limit()),
+        "bytes",
+        "per-connection materialized response limit (zero disables this additional cap)",
+    ));
+    rows.push(row(
+        "memory_target_explicit",
+        i64::from(mem_budget::configured_memory_target_bytes().is_some()),
+        "boolean",
+        "one for an explicit memory target, zero for automatic sizing",
+    ));
+    rows.push(row(
+        "memory_config_version",
+        clamp(mem_budget::budget_version()),
+        "count",
+        "runtime memory configuration and detected capacity changes",
     ));
     rows.push(row(
         "buffer_pool_pages",

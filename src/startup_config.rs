@@ -795,6 +795,11 @@ static OPTION_SPECS: &[OptionSpec] = &[
         sensitive: false,
     },
     spec!(
+        "session_result_limit_bytes",
+        "WB_SESSION_RESULT_LIMIT",
+        OptionKind::Bytes
+    ),
+    spec!(
         "session_temp_table_limit",
         "WB_SESSION_TEMP_TABLE_LIMIT",
         OptionKind::U64

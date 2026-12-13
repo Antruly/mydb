@@ -47,6 +47,37 @@ impl Drop for AnalyzePopulationBarrier<'_> {
     }
 }
 
+/// Account for the per-leaf containers and inline builders retained through
+/// the merge. Sketch payloads and membership scratch have their own owners.
+fn partition_analysis_memory(
+    table: &TableSchema,
+    leaves: usize,
+) -> Result<crate::engine::executor::mem_budget::ControlledMemoryCharge, QueryError> {
+    use crate::engine::executor::mem_budget::{ControlledMemoryCategory, ControlledMemoryCharge};
+    use std::mem::size_of;
+    let mut bytes = size_of::<(u64, PartitionStats)>() + size_of::<(u64, u64)>();
+    for column in &table.columns {
+        bytes = bytes
+            .saturating_add(size_of::<(String, ColumnStatsBuilder)>())
+            .saturating_add(column.name.len());
+    }
+    for index in &table.indexes {
+        bytes = bytes
+            .saturating_add(size_of::<(String, Vec<DistinctStatsBuilder<IndexKey>>)>())
+            .saturating_add(index.name.len())
+            .saturating_add(
+                index
+                    .columns
+                    .len()
+                    .saturating_mul(size_of::<DistinctStatsBuilder<IndexKey>>()),
+            );
+    }
+    ControlledMemoryCharge::try_new(
+        ControlledMemoryCategory::PartitionStats,
+        bytes.saturating_mul(leaves),
+    )
+}
+
 type ColumnStatsBuilders = Vec<(String, ColumnStatsBuilder)>;
 type IndexPrefixStatsBuilders = Vec<(String, Vec<DistinctStatsBuilder<IndexKey>>)>;
 type GroupStatsBuilders = Vec<(String, DistinctStatsBuilder<IndexKey>)>;
@@ -1453,6 +1484,7 @@ impl Database {
         let snapshot = StorageReadSnapshot::new(self);
         drop(population_barrier);
         let analyzed_at = Some(current_unix_ms());
+        let _memory = partition_analysis_memory(table, storage_ids.len())?;
         let mut refreshed = BTreeMap::new();
         for &storage_id in storage_ids {
             let page_count = self.with_heap_read(storage_id, |heap| heap.page_count())?;
@@ -1592,6 +1624,7 @@ impl Database {
             // use the ordinary collection policy; the table-wide scan uses a
             // uniform page sample across the virtual concatenation of leaves.
             let storage_ids = table.storage_ids();
+            let _memory = partition_analysis_memory(table, storage_ids.len())?;
             let mut leaves = Vec::with_capacity(storage_ids.len());
             let mut total_pages = 0u64;
             for storage_id in storage_ids {
@@ -1630,6 +1663,10 @@ impl Database {
                         check_ok: None,
                     },
                 );
+                let _page_memory = crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
+                    crate::engine::executor::mem_budget::ControlledMemoryCategory::PartitionStats,
+                    selected_pages.as_ref().map_or(pages as usize, |selected| selected.len()).saturating_mul(std::mem::size_of::<u64>()),
+                )?;
                 let leaf_pages = match &selected_pages {
                     Some(selected) => selected
                         .iter()

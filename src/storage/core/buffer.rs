@@ -1068,14 +1068,12 @@ impl BufferPool {
         );
     }
 
-    fn try_allocate_raw_page_lease(&self) -> Result<Option<RawPageLease>, QueryError> {
-        use crate::engine::executor::mem_budget::{
-            ControlledMemoryCategory, ControlledMemoryCharge,
-        };
-        let Some(mut charge) = ControlledMemoryCharge::try_new_optional(
-            ControlledMemoryCategory::BufferRaw,
-            PAGE_SIZE,
-        ) else {
+    fn try_allocate_raw_page_lease(
+        &self,
+        required: bool,
+    ) -> Result<Option<RawPageLease>, QueryError> {
+        use crate::engine::executor::mem_budget::ControlledMemoryCharge;
+        let Some(mut charge) = ControlledMemoryCharge::try_buffer_page(PAGE_SIZE, required) else {
             return Ok(None);
         };
         let bytes = RawPageBytes::try_zeroed(PAGE_SIZE).map_err(|_| {
@@ -1085,8 +1083,12 @@ impl BufferPool {
             )
         })?;
         let extra = bytes.capacity().saturating_sub(PAGE_SIZE);
-        if !charge.try_grow_optional(extra) {
-            return Ok(None);
+        if extra != 0 {
+            let Some(mut additional) = ControlledMemoryCharge::try_buffer_page(extra, required)
+            else {
+                return Ok(None);
+            };
+            charge.absorb(&mut additional);
         }
         self.raw_page_allocations.fetch_add(1, Ordering::Relaxed);
         Ok(Some(RawPageLease {
@@ -1100,14 +1102,25 @@ impl BufferPool {
         &self,
         preferred_shard: usize,
         scan_file: Option<&Arc<BufferPageFileKey>>,
+        required: bool,
     ) -> Result<RawPageLease, QueryError> {
         let started = Instant::now();
         loop {
             if let Some(lease) = self.pop_recycled_raw_page(preferred_shard) {
-                return Ok(lease);
+                use crate::engine::executor::mem_budget;
+                // A formerly critical frame stays charged until eviction.
+                // Never recycle excess emergency ownership into a normal load.
+                if (required && mem_budget::compensating_pages())
+                    || mem_budget::controlled_bytes()
+                        <= mem_budget::operational_memory_limit_bytes()
+                {
+                    return Ok(lease);
+                }
+                discard_raw_page_lease(lease);
+                continue;
             }
             self.raw_page_reuse_misses.fetch_add(1, Ordering::Relaxed);
-            if let Some(lease) = self.try_allocate_raw_page_lease()? {
+            if let Some(lease) = self.try_allocate_raw_page_lease(required)? {
                 return Ok(lease);
             }
 
@@ -1117,7 +1130,9 @@ impl BufferPool {
                 continue;
             }
             if started.elapsed() >= self.lock_wait {
-                return Err(self.capacity_exhausted_error());
+                return Err(self.capacity_exhausted_error().map_message(|message| {
+                    format!("{message}; raw page reservation unavailable after waiting for reuse")
+                }));
             }
             let remaining = self.lock_wait.saturating_sub(started.elapsed());
             self.waits.fetch_add(1, Ordering::Relaxed);
@@ -2527,7 +2542,8 @@ impl BufferPool {
             // One map lookup serves both the pre-load generation stamp
             // and the post-load re-check below.
             let generation_cell = self.file_generation_cell(&key.file)?;
-            let raw_page = self.claim_raw_page_lease(shard_idx, scan_file)?;
+            let raw_page =
+                self.claim_raw_page_lease(shard_idx, scan_file, intent != AccessIntent::Prefetch)?;
             let load_generation = generation_cell.load(Ordering::Acquire);
             let frame = Arc::new(Frame::new_loading(
                 key.clone(),
@@ -3352,7 +3368,7 @@ impl BufferPool {
             // Reuse the allocation as well as its memory charge. On Linux,
             // replacing a recycled mapping would unmap, remap, and fault a
             // whole page image again for every write admitted to a full pool.
-            let mut raw_page = self.claim_raw_page_lease(shard_idx, None)?;
+            let mut raw_page = self.claim_raw_page_lease(shard_idx, None, true)?;
             raw_page.bytes.copy_from_slice(&bytes);
             let mut shard = self.shards[shard_idx].frames.write().map_err(|_| {
                 error(
@@ -7937,7 +7953,8 @@ impl BufferPool {
             }
             self.ensure_capacity_for_insert(capacity_wait, scan_file)?;
             let shard_idx = self.shard_index_ref(key);
-            let raw_page = self.claim_raw_page_lease(shard_idx, scan_file)?;
+            let raw_page =
+                self.claim_raw_page_lease(shard_idx, scan_file, intent != AccessIntent::Prefetch)?;
             let frame = Arc::new(Frame::new_loading(
                 key.into_owned(),
                 initial_generation,

@@ -5147,6 +5147,7 @@ pub(super) fn execute_index_merge_row_ids_inner(
         }
         IndexMergeNode::Union { children, .. } => {
             let mut merged = Vec::new();
+            let mut memory = crate::engine::executor::mem_budget::ScopedCharge::new(0);
             let mut candidates = 0u64;
             let mut duplicates = 0u64;
             for child in children {
@@ -5155,6 +5156,17 @@ pub(super) fn execute_index_merge_row_ids_inner(
                     execute_index_merge_row_ids_inner(db, txn, table, child)?;
                 candidates = candidates.saturating_add(child_candidates);
                 duplicates = duplicates.saturating_add(child_duplicates);
+                let _child_memory = crate::engine::executor::mem_budget::force_charge_scoped(
+                    child_ids
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<RowId>()),
+                )?;
+                crate::engine::executor::mem_budget::try_reserve_vec_hard(
+                    &mut merged,
+                    child_ids.len(),
+                    &mut memory,
+                    "index merge union",
+                )?;
                 merged.extend(child_ids);
             }
             let before = merged.len();
@@ -5170,12 +5182,22 @@ pub(super) fn execute_index_merge_row_ids_inner(
             };
             let (mut intersection, mut candidates, mut duplicates) =
                 execute_index_merge_row_ids_inner(db, txn, table, first)?;
+            let _intersection_memory = crate::engine::executor::mem_budget::force_charge_scoped(
+                intersection
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<RowId>()),
+            )?;
             for child in children {
                 crate::engine::cancel::check_cancelled()?;
                 let (other, child_candidates, child_duplicates) =
                     execute_index_merge_row_ids_inner(db, txn, table, child)?;
                 candidates = candidates.saturating_add(child_candidates);
                 duplicates = duplicates.saturating_add(child_duplicates);
+                let _other_memory = crate::engine::executor::mem_budget::force_charge_scoped(
+                    other
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<RowId>()),
+                )?;
                 intersection.retain(|row_id| other.binary_search(row_id).is_ok());
                 if intersection.is_empty() {
                     break;

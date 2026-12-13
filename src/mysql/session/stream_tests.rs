@@ -47,7 +47,7 @@ async fn capture_result_with_vector_format(
         let result = StreamingResultSet {
             columns: result.columns,
             found_rows: Some(77),
-            cursor: Box::new(VecResultCursor::new(result.rows)),
+            cursor: Box::new(VecResultCursor::with_memory(result.rows, result.memory)),
         };
         let next = if offloaded {
             session
@@ -105,6 +105,7 @@ async fn vector_result_format_matches_all_text_writers_and_preserves_binary() {
             .collect::<Vec<_>>(),
     ));
     let result = ResultSet {
+        memory: Default::default(),
         columns: vec![Column {
             name: "v".into(),
             column_type: ColumnType::Vector,
@@ -118,28 +119,49 @@ async fn vector_result_format_matches_all_text_writers_and_preserves_binary() {
     ] {
         let encoding =
             StreamRowEncoding::Text(crate::charset::resolve_result_charset(Some("utf8mb4")));
-        let mut expected_text = result.clone();
+        let mut expected_text = result.try_clone().unwrap();
         expected_text.columns =
             crate::mysql::protocol::vector_text_result_columns(&result.columns, true).into_owned();
         expected_text.rows[0][0] = Value::String("[1,-2.5,3]".into());
         let text_packets = capture_result(expected_text, false, encoding, flags).await;
-        let native_packets = capture_result(result.clone(), false, encoding, flags).await;
+        let native_packets =
+            capture_result(result.try_clone().unwrap(), false, encoding, flags).await;
         assert_ne!(text_packets, native_packets);
         for mode in [None, Some(false), Some(true)] {
             assert_eq!(
-                capture_result_with_vector_format(result.clone(), mode, encoding, flags, true)
-                    .await,
+                capture_result_with_vector_format(
+                    result.try_clone().unwrap(),
+                    mode,
+                    encoding,
+                    flags,
+                    true
+                )
+                .await,
                 text_packets
             );
             assert_eq!(
-                capture_result_with_vector_format(result.clone(), mode, encoding, flags, false)
-                    .await,
+                capture_result_with_vector_format(
+                    result.try_clone().unwrap(),
+                    mode,
+                    encoding,
+                    flags,
+                    false
+                )
+                .await,
                 native_packets
             );
             let binary = StreamRowEncoding::Binary(None);
-            let expected_binary = capture_result(result.clone(), false, binary, flags).await;
+            let expected_binary =
+                capture_result(result.try_clone().unwrap(), false, binary, flags).await;
             assert_eq!(
-                capture_result_with_vector_format(result.clone(), mode, binary, flags, true).await,
+                capture_result_with_vector_format(
+                    result.try_clone().unwrap(),
+                    mode,
+                    binary,
+                    flags,
+                    true
+                )
+                .await,
                 expected_binary
             );
         }
@@ -164,6 +186,7 @@ async fn inline_text_and_binary_streams_match_materialized_packets() {
                 ],
             ] {
                 let result = ResultSet {
+                    memory: Default::default(),
                     columns: vec![
                         Column {
                             name: "n".into(),
@@ -182,7 +205,8 @@ async fn inline_text_and_binary_streams_match_materialized_packets() {
                     ],
                     rows,
                 };
-                let materialized = capture_result(result.clone(), false, encoding, flags).await;
+                let materialized =
+                    capture_result(result.try_clone().unwrap(), false, encoding, flags).await;
                 let streaming = capture_result(result, true, encoding, flags).await;
                 assert_eq!(
                     streaming, materialized,
