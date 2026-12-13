@@ -313,7 +313,7 @@ for syntax and operational limits.
 - **Read-side views**: multi-table UPDATE/DELETE may materialize aggregate or otherwise non-updatable views used only as read sources; writing such a view remains an error. Correlated WHERE subqueries in single-table views remain a supported extension: DML selects candidates from the statement read view, and CHECK OPTION evaluates candidate post-images.
 - **Maintenance**: CHECK TABLE validates view dependencies; ANALYZE/OPTIMIZE/REPAIR report that a view is not a base table. FLUSH TABLES accepts view names.
 - **Non-recursive CTE views**: multiple references share the materialized result; recursive CTE views still fail explicitly with 1235.
-- **Locking reads**: simple updatable views, mergeable INNER/LEFT/RIGHT JOIN views, and their supported joins with base tables support real row locks and NOWAIT/SKIP LOCKED; complex locking-join shapes involving aggregation, window functions, NATURAL/USING, LATERAL, etc. are still explicitly rejected. Lock clauses inside a view definition fail explicitly with 1235 at CREATE/ALTER instead of being silently ignored.
+- **Locking reads**: simple updatable views, mergeable INNER/LEFT/RIGHT JOIN views, and their supported joins with base tables support real row locks and NOWAIT/SKIP LOCKED; supported NATURAL and USING joins preserve separate lock targets. Window queries lock contributing inputs before ranking. Lateral sources and unsupported grouped or derived shapes are rejected. Lock clauses inside a view definition fail explicitly with 1235 at CREATE/ALTER instead of being silently ignored.
 - **Dependency revalidation**: ALTER/REPLACE VIEW propagates invalidation and rebinds dependent views; DROP DATABASE invalidates cross-database dependencies; missing dependencies report 1356.
 - **Normalized definition echo**: `SHOW CREATE VIEW` / `IS.views.VIEW_DEFINITION` echo the normalized definition (identifier backquoting, `db.tbl` qualification, `*` expansion, adding `AS alias`); constructs that cannot round-trip (subqueries/windows/CTE/MATCH/GROUP_CONCAT) conservatively fall back to the original text.
 - **Column types frozen at CREATE**: expression column types and nullability are determined when the view is created.
@@ -512,7 +512,7 @@ Closing the loop on MySQL 8.0 semantics:
 | `generate_series(start, stop [, step])` | ➕ wodenbase extension; integer/exact decimal/temporal families, scalar-subquery arguments, lateral INNER/CROSS/LEFT joins, and `WITH ORDINALITY`; see [boundaries](generate-series.md) |
 | Window functions + ROWS/RANGE frames | ✅/◑; including exact numeric and temporal INTERVAL bounds and prepared frame rebinding |
 | Window frame `GROUPS` / `EXCLUDE` | ➕ wodenbase extensions |
-| `FOR UPDATE` / `FOR SHARE [NOWAIT\|SKIP LOCKED]` | ✅; `OF` alias lists and multiple clauses support per-source lock modes and NOWAIT/SKIP LOCKED; NATURAL/USING, lateral, and grouped locking-join shapes retain explicit restrictions; unsupported aggregate/DISTINCT SKIP LOCKED shapes return 1235 |
+| `FOR UPDATE` / `FOR SHARE [NOWAIT\|SKIP LOCKED]` | ✅; `OF` alias lists and multiple clauses support per-source lock modes and NOWAIT/SKIP LOCKED; supported NATURAL/USING and window queries retain base row identity. See [locking reads](mvcc-and-locking.md#locking-reads-wait-strategies-and-deadlocks) for lock scope and restrictions |
 | `SELECT ... INTO OUTFILE` / `INTO DUMPFILE` | ✅ |
 
 Correlated numeric and temporal values retain their declared types while remaining
@@ -533,7 +533,9 @@ per-row path. Plans and results are not shared across statement invocations.
 Static EXPLAIN (traditional, TREE and JSON) describes LATERAL derived joins as
 structural dependent blocks. Inner access paths are chosen during execution,
 so these blocks do not advertise a fixed index or row estimate.
-Direct EXPLAIN ANALYZE of these joins returns 1235 without executing the query.
+Direct EXPLAIN ANALYZE reports actual bindings and expansion counts for
+[dependent series](generate-series.md). Other lateral derived joins return
+1235 without executing the query.
 LATERAL inside materialized CTE definitions continues to use the CTE ANALYZE path.
 
 Aggregates inside correlated scalar subqueries belong to the enclosing block

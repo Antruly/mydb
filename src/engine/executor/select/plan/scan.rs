@@ -3311,6 +3311,7 @@ pub(super) enum CoveringAggInput {
     Column {
         key_pos: usize,
         data_type: DataTypeKind,
+        distinct_collation: Option<u16>,
     },
     Null,
 }
@@ -3331,6 +3332,7 @@ pub(in crate::engine::executor::select) struct CoveringIndexAggregateSpec {
     pub(super) slot_inputs: Vec<CoveringAggInput>,
     pub(super) slot_fixed_scales: Vec<Option<u8>>,
     pub(super) group_inputs: Vec<CoveringAggInput>,
+    group_collations: Vec<Option<u16>>,
     pub(super) group_table_indices: Vec<usize>,
     float_restorer: IndexFloatValueRestorer,
 }
@@ -3433,6 +3435,13 @@ pub(in crate::engine::executor::select) fn build_covering_index_aggregate_spec(
         Ok(CoveringAggInput::Column {
             key_pos,
             data_type: col.data_type.clone(),
+            distinct_collation: if matches!(expr, Expr::Function {name,..} if name=="__DISTINCT_COLLATION_KEY")
+            {
+                crate::engine::expr::expr_collation(source_expr, &table.schema)
+                    .map(|info| info.collation_id)
+            } else {
+                None
+            },
         })
     };
     let mut group_inputs = Vec::with_capacity(group_by.len());
@@ -3496,6 +3505,13 @@ pub(in crate::engine::executor::select) fn build_covering_index_aggregate_spec(
         slot_inputs,
         slot_fixed_scales,
         group_inputs,
+        group_collations: group_by
+            .iter()
+            .map(|expr| {
+                crate::engine::expr::expr_collation(expr, &table.schema)
+                    .map(|info| info.collation_id)
+            })
+            .collect(),
         group_table_indices,
     })
 }
@@ -3709,7 +3725,11 @@ impl CoveringStreamingState {
                 .iter()
                 .map(|input| covering_input_value(input, key))
                 .collect::<Result<_, _>>()?;
-            let group_key: Vec<ValueKey> = key_values.iter().map(ValueKey::from).collect();
+            let group_key: Vec<ValueKey> = key_values
+                .iter()
+                .zip(&spec.group_collations)
+                .map(|(v, id)| ValueKey::from_with_collation(v, *id))
+                .collect();
 
             if self.streaming {
                 // Streaming path: same key as the active group? Just
@@ -3885,7 +3905,9 @@ pub(in crate::engine::executor::select) fn scan_covering_index_aggregate_page_ra
         )
     {
         let input = spec.slot_inputs.iter().find_map(|input| match input {
-            CoveringAggInput::Column { key_pos, data_type } => Some((*key_pos, data_type)),
+            CoveringAggInput::Column {
+                key_pos, data_type, ..
+            } => Some((*key_pos, data_type)),
             _ => None,
         });
         if let Some((position, data_type)) = input.filter(|(position, data_type)| {
@@ -3983,12 +4005,23 @@ pub(super) fn covering_input_value(
 ) -> Result<Value, QueryError> {
     Ok(match input {
         CoveringAggInput::CountStar | CoveringAggInput::Null => Value::Null,
-        CoveringAggInput::Column { key_pos, data_type } => key
-            .0
-            .get(*key_pos)
-            .map(|part| part.try_to_value(data_type))
-            .transpose()?
-            .unwrap_or(Value::Null),
+        CoveringAggInput::Column {
+            key_pos,
+            data_type,
+            distinct_collation,
+        } => {
+            let value = key
+                .0
+                .get(*key_pos)
+                .map(|part| part.try_to_value(data_type))
+                .transpose()?
+                .unwrap_or(Value::Null);
+            if let (Some(id), Some(text)) = (distinct_collation, crate::types::value_str(&value)) {
+                Value::Bytes(crate::charset::collation_key_by_id(*id, text))
+            } else {
+                value
+            }
+        }
     })
 }
 

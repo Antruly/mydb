@@ -5592,6 +5592,12 @@ pub(super) fn try_build_vec_sort_input<'a>(
         | PhysicalPlan::ParallelSort {
             input, order_by, ..
         } => (input, order_by),
+        PhysicalPlan::Exchange {
+            input,
+            output_order: crate::planner::ExchangeOrder::Sorted,
+            merge_keys,
+            ..
+        } => (input, merge_keys),
         _ => return Ok(None),
     };
     // A resident materialized relation and key-preserving lookup edges have

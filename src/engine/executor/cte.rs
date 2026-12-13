@@ -1936,6 +1936,11 @@ fn is_mergeable_aggregate_item(item: &SelectItem) -> bool {
     !distinct && matches!(name.to_ascii_uppercase().as_str(), "SUM" | "COUNT") && !args.is_empty()
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static LAZY_UNION_MERGES: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+}
+
 fn materialize_aggregate_over_lazy_union(
     db: &Arc<Database>,
     session: &mut SessionContext,
@@ -1988,6 +1993,8 @@ fn materialize_aggregate_over_lazy_union(
         }
     }
     let rows = merge_union_aggregate_partials(partials, group_cols, &columns)?;
+    #[cfg(test)]
+    LAZY_UNION_MERGES.with(|count| count.set(count.get() + 1));
     crate::engine::status_counters::record_internal_temp_table(false);
     let mut result = CteResult::materialized(columns, rows);
     apply_column_aliases(&mut result, &consumer.columns, &consumer.name)?;
@@ -3491,6 +3498,26 @@ fn decimal_lane_fits(values: impl Iterator<Item = i128>, precision: u8) -> bool 
 /// result handle, so a spill file and its quota reservation remain alive until
 /// the last consumer finishes. In-memory rows are cloned one at a time; a
 /// spilled result retains only the decoder buffer for its current row.
+impl std::fmt::Debug for CteResultRowCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CteResultRowCursor")
+            .field("spilled", &self.spill.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl crate::engine::api::ResultCursor for CteResultRowCursor {
+    fn next_row(&mut self) -> Result<Option<Vec<Value>>, QueryError> {
+        CteResultRowCursor::next_row(self)
+    }
+}
+
+pub(super) fn spooled_cursor(
+    result: CteResult,
+) -> Result<Box<dyn crate::engine::api::ResultCursor>, QueryError> {
+    Ok(Box::new(CteResultRowCursor::open(Arc::new(result))?))
+}
+
 struct CteResultRowCursor {
     result: Arc<CteResult>,
     index: usize,

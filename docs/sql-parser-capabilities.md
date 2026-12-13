@@ -25,7 +25,7 @@ returns an error before the statement changes data, never a silent no-op.
 | SQL batches | Each next statement parses using mode left by preceding statement; completed prefix retained on later failure |
 | Derived column aliases | SELECT/VALUES, wildcard and set-operation sources; width and duplicates checked after output expansion; joins/lateral/CTE retain metadata |
 | Targeted row locks | FOR UPDATE/SHARE OF alias list, multiple clauses and per-source NOWAIT/SKIP LOCKED; ambiguous/unbound/duplicate targets rejected |
-| Lock execution limits | Existing locking join restrictions still apply, including unsupported NATURAL/USING/lateral/grouped shapes; error rather than ignored lock |
+| Lock execution limits | Supported NATURAL/USING joins preserve lock targets. Window functions lock input rows. Unsupported lateral, grouped and derived locking shapes fail explicitly |
 | Partition bounds | Common expression parsing, typed literals and exact integer/decimal values; existing partition constant/function/type whitelist still enforced |
 | Stored-program labels | Quoted labels/cursor names; labels only on BEGIN/LOOP/WHILE/REPEAT; malformed names rejected |
 | Nested query tails | Each parenthesized ORDER/LIMIT scope is preserved; original inner qualifiers do not leak |

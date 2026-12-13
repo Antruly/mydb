@@ -109,6 +109,18 @@ A unique-key resource is identified by `(table id, normalized index name, logica
 - `NOWAIT`: a single attempt; a conflict immediately returns 3572/HY000 and no long-lived wait is created.
 - `SKIP LOCKED`: skips rows currently conflicting with other transactions and returns only the subset that was locked successfully. It suits task queues and does not provide a fully consistent result.
 
+For a locking window query, wodenbase locks the contributing base rows
+before computing frames. A final `LIMIT` may therefore return fewer rows
+than the statement locks. `SKIP LOCKED` removes conflicting inputs before
+ranking and aggregation. `NOWAIT` applies even when a conflicting row lies
+outside the final page. Supported joins can use `NATURAL` or `USING`.
+Merged output columns do not merge the underlying lock targets. Sources
+without an identifiable base row, including lateral table functions, are
+rejected on this path. Locking window queries require a repeatable
+WHERE and JOIN predicate. Sampling, predicates with volatile functions
+or nested subqueries, and EXPLAIN ANALYZE of a locking window are
+rejected with error 1235.
+
 Deadlock detection covers transactional row, table, and unique-key locks.
 A detected deadlock returns 1213/40001; retry the transaction. MDL has separate
 wait handling.

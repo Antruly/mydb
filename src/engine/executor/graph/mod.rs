@@ -443,6 +443,21 @@ pub(crate) fn table_descriptor(
     Ok(descriptor)
 }
 
+pub(in crate::engine::executor) enum GraphRows {
+    Resident(std::vec::IntoIter<Vec<Value>>),
+    Spooled(Box<dyn crate::engine::api::ResultCursor>),
+}
+impl GraphRows {
+    pub(in crate::engine::executor) fn next_row(
+        &mut self,
+    ) -> Result<Option<Vec<Value>>, QueryError> {
+        match self {
+            Self::Resident(iter) => Ok(iter.next()),
+            Self::Spooled(cursor) => cursor.next_row(),
+        }
+    }
+}
+
 pub(in crate::engine::executor) fn read_table(
     db: &Arc<Database>,
     descriptor: &Arc<crate::storage::TableSchema>,
@@ -452,7 +467,7 @@ pub(in crate::engine::executor) fn read_table(
     columns: &[Column],
     row_goal: Option<usize>,
     trace_key: Option<crate::planner::PlanNodeId>,
-) -> Result<(Vec<Vec<Value>>, super::mem_budget::ScopedCharge), QueryError> {
+) -> Result<(GraphRows, super::mem_budget::ScopedCharge), QueryError> {
     if program.writes() || program.result.is_none() {
         return Err(crate::mysql::errors::unsupported(
             "GRAPH_TABLE requires a read-only graph projection",
@@ -473,13 +488,28 @@ pub(in crate::engine::executor) fn read_table(
     if trace_key.is_some() {
         store.enable_trace(program, filter.is_some(), seek.is_some())?;
     }
-    let QueryResponse::ResultSet(result) = matching::execute(&mut store, program, row_goal)? else {
+    let mut spool = None;
+    let QueryResponse::ResultSet(result) =
+        matching::execute(&mut store, program, row_goal, Some(&mut spool))?
+    else {
         unreachable!("read-only graph with a projection always returns rows");
     };
     if let Some(key) = trace_key {
-        if let Some(trace) = store.finish_trace(result.rows.len()) {
+        if let Some(trace) = store.finish_trace(
+            spool
+                .as_ref()
+                .map_or(result.rows.len(), |(_, count)| *count),
+        ) {
             super::select::analyze_stats::record_graph(key, *trace);
         }
+    }
+    if let Some((spool, _)) = spool {
+        drop(store);
+        let cursor = super::cte::spooled_cursor(spool.finish()?)?;
+        return Ok((
+            GraphRows::Spooled(cursor),
+            super::mem_budget::ScopedCharge::new(0),
+        ));
     }
     let mut charge = store.into_charge();
     // Traversal workspace is gone. Transfer only the retained graph rows to
@@ -494,7 +524,7 @@ pub(in crate::engine::executor) fn read_table(
     let retained = charge.charged();
     charge.release_bytes(retained.saturating_sub(bytes));
     charge.add(bytes.saturating_sub(retained))?;
-    Ok((result.rows, charge))
+    Ok((GraphRows::Resident(result.rows.into_iter()), charge))
 }
 
 pub(super) fn validate_session(
@@ -721,7 +751,7 @@ pub(super) fn execute(
                     }
                     Command::Program(program) => {
                         let _activity = (!writes).then(GraphReadActivity::enter);
-                        matching::execute(&mut store, &program, None)
+                        matching::execute(&mut store, &program, None, None)
                     }
                     Command::CreateProjection { name, spec, .. } => {
                         let _ = (name, spec);

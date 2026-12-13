@@ -2533,25 +2533,52 @@ pub(super) fn execute_plan_rows_inner(
             all,
             ..
         } => {
-            let left_rows = execute_plan_rows(db, txn, left)?;
-            let right_rows = execute_plan_rows(db, txn, right)?;
+            if let Some(mut stream) = super::vec_bridge::try_setop_row_stream(db, txn, plan)? {
+                let mut out = Vec::new();
+                while let Some(row) = stream.next()? {
+                    crate::engine::cancel::check_cancelled()?;
+                    charge_transient_materialization(estimate_row_bytes(&row) as usize)?;
+                    out.push(row);
+                }
+                return Ok(out);
+            }
             let mut metas = Vec::new();
             collect_plan_fields(left, &mut metas);
-            let left_values = left_rows
-                .into_iter()
-                .map(|row| row.fields.into_iter().map(|field| field.value).collect())
-                .collect::<Vec<Vec<Value>>>();
-            let right_values = right_rows
-                .into_iter()
-                .map(|row| row.fields.into_iter().map(|field| field.value).collect())
-                .collect::<Vec<Vec<Value>>>();
+            let mut rhs = Vec::new();
+            collect_plan_fields(right, &mut rhs);
             let width = metas.len();
-            if right_values.first().is_some_and(|row| row.len() != width) {
+            if rhs.len() != width {
                 return Err(crate::storage::error(
                     crate::error::catalog::ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT,
                     "the used SELECT statements have a different number of columns",
                 ));
             }
+            // For a scalar-only child, retain just its cells under a shared
+            // reservation. Never hold both PlanRow vectors plus their copies.
+            let mut charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+            let mut collect = |child: &PhysicalPlan| -> Result<Vec<Vec<Value>>, QueryError> {
+                let mut source = execute_plan_stream(db, txn, child)?;
+                let mut values = Vec::new();
+                while let Some(row) = source.next()? {
+                    crate::engine::cancel::check_cancelled()?;
+                    if row.fields.len() != width {
+                        return Err(crate::error::catalog::ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+                            .error(
+                                "the used SELECT statements have a different number of columns",
+                            ));
+                    }
+                    let cells: Vec<Value> =
+                        row.fields.into_iter().map(|field| field.value).collect();
+                    charge.add_non_spillable(
+                        crate::engine::executor::mem_budget::estimate_row_bytes(&cells),
+                    )?;
+                    values.push(cells);
+                }
+                Ok(values)
+            };
+            let left_values = collect(left)?;
+            let right_values = collect(right)?;
+            drop(charge);
             let (rows, _rows_charge) =
                 crate::engine::executor::dispatch::combine_set_rows_spillable_charged(
                     &metas
@@ -2630,36 +2657,27 @@ pub(super) fn execute_plan_rows_inner(
             ..
         } => {
             let metas = synthetic_plan_metas(relation, columns);
-            let value = crate::engine::expr::eval_const(&source.expr)?;
-            let roots = if matches!(value, Value::Null) {
-                Vec::new()
-            } else {
-                let doc = super::json_table_doc_arg(&value)?;
-                super::json_table_eval_path(&doc, &source.path)?
-            };
+            let mut cursor = super::JsonTableRows::new(source)?;
             let mut out = Vec::new();
-            for (index, root) in roots.iter().enumerate() {
-                for values in
-                    super::json_table_rows_for_columns(root, &source.columns, (index + 1) as u64)?
-                {
-                    let row = PlanRow {
-                        fields: metas
-                            .iter()
-                            .zip(values)
-                            .map(|(meta, value)| PlanField {
-                                meta: meta.clone(),
-                                value,
-                            })
-                            .collect(),
-                        ..Default::default()
-                    };
-                    let keep = match filter {
-                        Some(predicate) => super::eval::eval_plan_bool(predicate, &row)?,
-                        None => true,
-                    };
-                    if keep {
-                        out.push(row);
-                    }
+            while let Some(values) = cursor.next()? {
+                let row = PlanRow {
+                    fields: metas
+                        .iter()
+                        .zip(values)
+                        .map(|(meta, value)| PlanField {
+                            meta: meta.clone(),
+                            value,
+                        })
+                        .collect(),
+                    ..Default::default()
+                };
+                let keep = match filter {
+                    Some(predicate) => super::eval::eval_plan_bool(predicate, &row)?,
+                    None => true,
+                };
+                if keep {
+                    charge_transient_materialization(estimate_row_bytes(&row) as usize)?;
+                    out.push(row);
                 }
             }
             Ok(out)
@@ -3310,6 +3328,7 @@ pub(super) fn execute_plan_rows_inner(
             grouping_sets,
             having.as_ref(),
             aggregates,
+            1,
         ),
         PhysicalPlan::ParallelHashAggregate {
             input,
@@ -3350,6 +3369,7 @@ pub(super) fn execute_plan_rows_inner(
             grouping_sets,
             having,
             aggregates,
+            degree,
             ..
         } => execute_hash_grouping_sets_aggregate(
             db,
@@ -3359,6 +3379,7 @@ pub(super) fn execute_plan_rows_inner(
             grouping_sets,
             having.as_ref(),
             aggregates,
+            *degree as usize,
         ),
         PhysicalPlan::ParallelSort {
             input,
@@ -3666,36 +3687,15 @@ pub(super) fn execute_plan_rows_inner(
             aggregates,
             ..
         } => execute_streaming_aggregate(db, txn, input, group_by, having.as_ref(), aggregates),
-        PhysicalPlan::StreamingRollupAggregate {
-            input,
-            group_by,
-            having,
-            aggregates,
-            ..
-        } => execute_streaming_rollup_aggregate(
-            db,
-            txn,
-            input,
-            group_by,
-            having.as_ref(),
-            aggregates,
-        ),
-        PhysicalPlan::StreamingGroupingSetsAggregate {
-            input,
-            group_by,
-            grouping_sets,
-            having,
-            aggregates,
-            ..
-        } => execute_hash_grouping_sets_aggregate(
-            db,
-            txn,
-            input,
-            group_by,
-            grouping_sets,
-            having.as_ref(),
-            aggregates,
-        ),
+        PhysicalPlan::StreamingRollupAggregate { .. }
+        | PhysicalPlan::StreamingGroupingSetsAggregate { .. } => {
+            let mut stream = ordered_group_stream(db, txn, plan)?;
+            let mut rows = Vec::new();
+            while let Some(row) = stream.next()? {
+                rows.push(row);
+            }
+            Ok(rows)
+        }
         PhysicalPlan::StreamingDistinct {
             input, projection, ..
         } => execute_streaming_distinct(db, txn, input, projection),
@@ -4778,6 +4778,10 @@ fn execute_plan_stream_inner(
         return Ok(stream);
     }
     match plan {
+        PhysicalPlan::StreamingRollupAggregate { .. }
+        | PhysicalPlan::StreamingGroupingSetsAggregate { .. } => {
+            ordered_group_stream(db, txn, plan)
+        }
         PhysicalPlan::SampleScan { .. } | PhysicalPlan::ParallelSampleScan { .. } => {
             super::sampling::open(db, txn, plan)
         }

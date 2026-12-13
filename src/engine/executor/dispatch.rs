@@ -12214,12 +12214,6 @@ fn run_select_response(
     }
     let _row_lock_timeout = tx::select_lock_wait_timeout_guard(session, &stmt);
     if select_has_window_functions(&stmt) {
-        if stmt.for_update && !stmt.joins.is_empty() {
-            return Err(error(
-                crate::error::catalog::ER_NOT_SUPPORTED_YET,
-                "locking joins with window functions are not yet supported",
-            ));
-        }
         return execute_select_with_window(db, session, stmt, registry);
     }
     if can_use_read_only_select(session, &stmt) {
@@ -12249,10 +12243,11 @@ fn execute_select_calc_found_rows(
     stmt.sql_calc_found_rows = false;
     let _streaming = super::select::force_streaming_response_scope();
     let response = run_select_response(db, session, stmt, registry)?;
-    calc_found_rows_response(response, user_limit, user_offset)
+    calc_found_rows_response(db, response, user_limit, user_offset)
 }
 
 pub(super) fn calc_found_rows_response(
+    db: &Database,
     response: QueryResponse,
     user_limit: Option<crate::parser::LimitValue>,
     user_offset: Option<crate::parser::LimitValue>,
@@ -12272,11 +12267,15 @@ pub(super) fn calc_found_rows_response(
         other => return Ok(other),
     };
     let mut total = 0u64;
-    let mut window = Vec::new();
+    // FOUND_ROWS must be known before returning a cursor. The requested
+    // page can be unbounded, so keep it in the governed relation spool.
+    let mut window = super::cte::CteSpillBuilder::new(columns.clone(), db.data_dir().to_path_buf());
+    let mut kept = 0usize;
     let drained = (|| -> Result<(), QueryError> {
         while let Some(row) = cursor.next_row()? {
-            if total >= offset as u64 && window.len() < limit {
-                window.push(row);
+            if total >= offset as u64 && kept < limit {
+                window.push(row)?;
+                kept += 1;
             }
             total = total.saturating_add(1);
             if total % 1024 == 0 {
@@ -12290,6 +12289,6 @@ pub(super) fn calc_found_rows_response(
     Ok(QueryResponse::StreamingResultSet(StreamingResultSet {
         columns,
         found_rows: Some(total),
-        cursor: Box::new(crate::engine::api::VecResultCursor::new(window)),
+        cursor: super::cte::spooled_cursor(window.finish()?)?,
     }))
 }
