@@ -29,9 +29,11 @@ Explicit `ASC` and `DESC` key directions return error 1221.
 indexes over existing rows. Prepared statements support `AGAINST(?)`.
 
 A [partial FULLTEXT index](partial-indexes.md) can end with `WHERE <predicate>`.
-It is a query access path only when the query implies that membership condition;
-membership filtering does not redefine the BM25 corpus or authorize incomplete
-results. Index hints do not bypass that proof.
+The optimizer can use its postings only if the query implies the predicate.
+Index hints cannot bypass this check. If the optimizer cannot prove the
+predicate and no compatible complete index exists, `MATCH` searches visible
+rows, including those outside the partial index.
+The predicate does not change the [BM25 corpus](#transactional-scoring-statistics).
 
 Persistent online and offline builds use the index-build worker budget for projected
 scanning, tokenization, sorting, spill consolidation, and leaf-page writes.
@@ -40,20 +42,25 @@ a degree, or `NO_PARALLEL` to force serial execution. The default degree is
 `WB_PARALLEL_DEGREE` (2 when unset); `WB_PARALLEL_DISABLE` takes precedence.
 Workers share a governed scratch envelope and spill bounded runs when it is
 exhausted. Repeated posting keys can use compact dictionary records, while
-high-cardinality inputs use the external merge path. Online builds capture
-concurrent changes before publication. Memory-only builds have a separate
-construction path.
+high-cardinality inputs use the external merge path. Memory-only builds have
+a separate construction path.
 
 ## Search modes
 
+`AGAINST` accepts a string literal or a prepared parameter in all search modes.
+Numeric literals, NULL literals and arbitrary SQL expressions return 1064.
+Numeric parameter values use their text representation. A bound NULL
+represents an empty search. Bind text explicitly for consistent results.
+Binary search terms must contain valid UTF-8.
+
 Natural-language mode returns the union of indexed query terms. Repeated query
 terms contribute once. The default parser splits Unicode text at
-non-alphanumeric boundaries while retaining underscores, normalizes terms
-using the indexed column's collation, and applies token
-length and stopword filtering. Stopwords compare by collation weight.
-For example, `the` and `thé` are both filtered under `utf8mb4_0900_ai_ci`.
-This can differ from MySQL. Default minimum and maximum token lengths are
-3/84 characters, and the built-in English stopword list is enabled.
+non-alphanumeric boundaries while retaining underscores. It checks word
+length and filters stopwords before converting the remaining words to index
+keys. Stopwords compare by collation weight. For example, the parser filters
+both `the` and `thé` under `utf8mb4_0900_ai_ci`. This can differ from MySQL.
+By default, the parser accepts words of 3 to 84 characters and uses the
+built-in English stopword list.
 
 Boolean mode supports these operators:
 
@@ -128,12 +135,6 @@ BM25. Ordinary filters apply to the final results. A first pass with no hits
 produces no matches. Partitioned and partial indexes use visible documents
 to keep feedback independent of candidate pruning. Expansion on tables with
 row security enabled returns 1235.
-
-`AGAINST` accepts a string literal or a prepared parameter. Numeric literals,
-NULL literals and arbitrary SQL expressions return 1064. Numeric parameter
-values use their text representation. A bound NULL represents an empty
-search. Bind text explicitly for consistent results. Binary search terms
-must contain valid UTF-8.
 
 ## Ngram search
 
@@ -287,12 +288,14 @@ SHOW CREATE TABLE notes;
 
 BM25 uses posting term frequency and document length, together with document
 count, total token length and term document frequencies from the whole visible
-corpus. These counts use persisted transactional counters and a bounded cache
-keyed by the table definition, column set, tokenizer and read snapshot. A cold
-cache reads counter shards rather than scanning the user heap on the normal
-current-view path. Historical and older-than-publication snapshots can require
-the visible-document oracle described below. `ANALYZE TABLE` remains useful for
-optimizer cost estimates; it does not initialize BM25 counters.
+corpus. A bounded cache holds corpus totals and document frequencies for
+the requested terms. Its key includes the table definition, column set,
+tokenizer, read snapshot, explicit partitions and query terms. Closing the
+database releases its entries. On a cache miss, an ordinary current read
+fetches [transactional counters](#transactional-scoring-statistics).
+Historical reads and snapshots taken before index publication can require
+a [scan of visible rows](#execution-paths-and-limits). `ANALYZE TABLE`
+updates optimizer cost estimates without initializing BM25 counters.
 
 Scores do not promise numeric equality with MySQL. Complete and partial
 indexes share the same snapshot baseline; filtering candidates does not
@@ -438,16 +441,23 @@ Counters are written in the data transaction and participate in savepoints,
 rollback, XA, WAL recovery, physical replication, checkpoints and backups.
 Readers see counters from their own statement or transaction snapshot,
 including their own writes. Changing only a partial-index predicate column
-does not change the corpus. New FULLTEXT indexes initialize counters during
-DDL; queries never initialize them by scanning user rows. For views without
-uncommitted changes, cold-cache and write-first scoring read only the requested
-terms' counter shards. Inside a write transaction, scoring combines the
-snapshot counters with that transaction's modified document versions. This
-extra work scales with its own changes and preserves RR, savepoint and
-read-your-writes semantics without scanning unrelated rows. Statistics space
-and write cost depend on the token vocabulary; reads touch at most 64 counter
-rows per requested term and physical partition, plus the document count and
-length counters. Different tokenizer configurations retain separate corpora.
+does not change the corpus. Index creation initializes new counters, so the
+first query need not scan user rows to populate them.
+
+For a current view without uncommitted changes, a cache miss reads the
+corpus totals and only the requested terms' document frequencies. Inside a
+write transaction, scoring combines the snapshot counters with that
+transaction's modified document versions. This extra work scales with its
+own changes and preserves RR, savepoint and read-your-writes semantics
+without scanning unrelated rows.
+
+Statistics space and write cost depend on the token vocabulary. Each
+physical partition can have up to 65 counter rows per distinct query term.
+Transactions use 64 shards, and an online index build can add one baseline
+shard. The document count and total token count share a separate set of up
+to 65 rows per partition. Different tokenizer configurations retain separate
+corpora.
+
 Index builds, physical rewrites and partition exchanges retain a publication
 fence. A snapshot older than that fence uses the visible-document oracle,
 including rows removed before the index was built. It does not read a newer
@@ -478,7 +488,9 @@ coverage and some partitioned plans (including score-only projections and
 locking reads) use visible documents. This costs a corpus scan. The fallback
 counts all words but retains only query terms and checks phrases in the
 original text. A document excluded by a partial index needs no physical
-posting to participate. An admission failure returns an error.
+posting to participate. Writes still maintain partition-local postings for
+indexed rows even when a search scans visible text. An admission failure
+returns an error.
 
 `MATCH` supports UPDATE assignments, UPDATE and DELETE filtering and ordering,
 ordinary JOIN filtering, score projection and ordering. After a row lock wait,
@@ -494,6 +506,13 @@ A locking join binds each score to one source alias and row address,
 including self-joins. Rechecking after a lock wait rebuilds both the row
 set and scores. A NULL-extended source contributes zero. The existing
 locking-join restrictions on derived sources and explicit partitions apply.
+
+Standalone `CREATE FULLTEXT INDEX` and supported index-only `ALTER TABLE`
+additions allow concurrent DML by default and with `LOCK=NONE`. During
+[online index creation](statement/ddl/create-index.md), the engine captures
+concurrent changes and builds the scoring baseline for each new corpus
+before publishing the index. Preparation and publication briefly block
+writers.
 
 Offline ADD FULLTEXT builds hold an exclusive table barrier for the build.
 Concurrent readers and writers may wait or receive a lock timeout; this path

@@ -489,8 +489,12 @@ has its own bounded request limits, independent of the SQL engine.
   The default ngram width is 2. `WB_FT_{MIN,MAX}_TOKEN_SIZE`, `WB_FT_NGRAM_SIZE`
   and `WB_FT_POSITION_GAP` must be within 1–4,294,967,295. The minimum
   token length must not exceed the maximum.
-- The normalized term limit is 4 KiB for both postings and counters.
-  [Long position streams](fulltext-search.md#ranking-and-configuration) use 3,584-byte fragments in the same B-tree.
+- Postings and scoring counters both limit each normalized term to 4 KiB.
+  Collation weights can expand a word, so a term within the character
+  limit can still exceed the byte limit. Writes and index builds that
+  exceed it return error 1118.
+  [Long position streams](fulltext-search.md#ranking-and-configuration)
+  use 3,584-byte fragments in the same B-tree.
 - Flat Boolean term lists use the query memory budget. Grouping, proximity
   and weights allow up to 256 clauses and 16 nested group levels. A
   proximity operand accepts up to 256 words.
