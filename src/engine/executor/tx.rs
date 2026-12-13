@@ -660,8 +660,12 @@ pub(super) fn current_transaction_read_select_view(
         return Ok((view, None));
     }
 
-    let (mut view, guard) =
-        db.session_statement_view_with_guard(txn.txn_id, isolation, None, session.read_only_txn);
+    let (mut view, guard) = db.session_statement_view_with_guard(
+        txn.txn_id,
+        isolation,
+        session.statement_snapshot_scn,
+        session.read_only_txn,
+    );
     view.connection_id = session.connection_id;
     view.dirty_read = isolation == IsolationLevel::ReadUncommitted;
     session.txn_snapshot_scn = Some(view.snapshot_scn);
@@ -673,7 +677,7 @@ pub(super) fn autocommit_read_only_view_with_guard(
     session: &mut SessionContext,
 ) -> (TxnView, crate::storage::SnapshotGuard) {
     let isolation = session.autocommit_statement_isolation();
-    db.read_only_statement_view_with_guard(isolation, None)
+    db.read_only_statement_view_with_guard(isolation, session.statement_snapshot_scn)
 }
 
 pub(super) fn lazy_read_only_transaction_view_with_guard(
@@ -696,7 +700,8 @@ pub(super) fn lazy_read_only_transaction_view_with_guard(
         session.pin_transaction_snapshot_with_guard(txn.snapshot_scn, guard);
         return (txn, None);
     }
-    let (txn, guard) = db.read_only_statement_view_with_guard(isolation, None);
+    let (txn, guard) =
+        db.read_only_statement_view_with_guard(isolation, session.statement_snapshot_scn);
     session.txn_snapshot_scn = Some(txn.snapshot_scn);
     (txn, Some(guard))
 }
@@ -807,7 +812,7 @@ where
     let (mut txn, _snapshot_guard) = db.session_statement_view_with_guard(
         txn_id,
         isolation,
-        pinned,
+        session.statement_snapshot_scn.or(pinned),
         read_only || pinned.is_some() || session.read_only_txn,
     );
     txn.connection_id = session.connection_id;

@@ -114,6 +114,13 @@ commit. Its power-loss guarantee depends on storage honoring synchronization
 requests. Other durability modes trade guarantees for throughput; see
 [durability configuration](configuration.md).
 
+Choose `WB_DURABILITY` at startup. The global compatibility variable
+`innodb_flush_log_at_trx_commit` is read-only. Its values 1, 2 and 0 report
+`strict`, `relaxed` and `memory`, respectively. These are compatibility
+labels for the configured wodenbase policy. SET GLOBAL returns error 1238.
+The `durability` metric in `information_schema.WB_ENGINE_STATUS` reports
+the policy by name.
+
 Undo remains necessary with `wb_undo_retention_ms=0`: active transactions and
 snapshots still need rollback and older row versions. Large values may remain
 allocated while old versions refer to them. Purge and compaction reclaim space

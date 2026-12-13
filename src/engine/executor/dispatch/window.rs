@@ -1123,7 +1123,7 @@ pub(super) fn execute_select_with_window(
     }
 
     execute_in_transaction_with_session(db, session, |db, session, txn| {
-        if !stmt.for_update && txn.isolation == IsolationLevel::Serializable {
+        if txn.isolation == IsolationLevel::Serializable {
             acquire_serializable_select_table_locks(db, session, txn, &stmt)?;
         }
         let ro_snapshot = tx::session_read_only_snapshot(session);

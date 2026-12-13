@@ -7084,6 +7084,11 @@ fn validate_text_bind_markers(sql: &str, statement: &Statement) -> Result<(), Qu
 }
 
 fn can_use_prepared_dml(session: &SessionContext) -> bool {
+    // Compiled point writes can return on a miss before a table is opened.
+    // The general path protects the predicate even when it matches no rows.
+    if session.effective_isolation() == IsolationLevel::Serializable {
+        return false;
+    }
     // Originally `autocommit && !explicit_txn && current_txn.is_none()`.
     // Relaxed to also cover explicit / non-autocommit transactions
     // (BenchmarkSQL TPC-C, anything using JDBC `con.setAutoCommit(false)`,
@@ -8529,7 +8534,7 @@ fn wait_for_lock_signal_or_cancel(
             let resource = db.process_lock_wait_resource(txn)?;
             let event = match &resource {
                 LockWaitResource::Row(..) => WaitEvent::RowLock,
-                LockWaitResource::Table(_) => WaitEvent::TableLock,
+                LockWaitResource::Table(..) => WaitEvent::TableLock,
                 LockWaitResource::Unique(_) => WaitEvent::UniqueKeyLock,
             };
             Some((

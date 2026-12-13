@@ -65,6 +65,22 @@ TRADITIONAL has id, select_type, table, partitions, type, possible_keys, key, ke
 
 The ALTER preview always uses tabular output and rejects ANALYZE, TREE and JSON. See [EXPLAIN ALTER TABLE](../ddl/alter-table.md#previewing-an-alter).
 
+## Locking Reads
+
+Static TREE and JSON plans describe the locks requested by a SELECT without
+acquiring business-row locks. TREE includes a `Lock request` line for each
+target. The JSON array `query_block.locking_reads` contains `target`,
+`row_mode`, `table_intent`, `wait` and `scope`. The scope distinguishes
+matching rows from inputs locked before grouping or window paging.
+Transaction isolation and earlier statements can require stronger table
+locks. The plan cannot predict the rows that `SKIP LOCKED` will omit.
+
+`EXPLAIN ANALYZE` executes supported locking SELECTs under the caller's
+transaction, including NOWAIT conflicts and row-lock retention. Locking
+windows, derived sources, and locking SELECTs with a top-level WITH or set
+operation cannot be traced by this path and return 1235. Use static EXPLAIN
+for those queries.
+
 ## Examples
 
 ```sql
