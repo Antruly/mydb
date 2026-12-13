@@ -74,6 +74,7 @@ pub(super) fn execute(
     store: &mut GraphStore<'_>,
     program: &Program,
     row_goal: Option<usize>,
+    sql_output: Option<&mut Option<(super::super::cte::CteSpillBuilder, usize)>>,
 ) -> Result<QueryResponse, QueryError> {
     let columns = program_columns(program);
     let bounded = bounded::rows(store, program, row_goal)?;
@@ -465,6 +466,24 @@ pub(super) fn execute(
                 .collect();
             return Ok(QueryResponse::ResultSet(ResultSet { columns, rows }));
         }
+    }
+    // SQL may have a residual filter, so its LIMIT cannot generally be
+    // pushed into graph matching. Spool large, unranked projections as
+    // they are produced instead of allocating the entire wire row set.
+    if let Some(output) = sql_output
+        .filter(|_| projection.order.is_empty() && !projection.distinct && rows.len() > 1024)
+    {
+        let mut spool = super::super::cte::CteSpillBuilder::new(
+            columns.clone(),
+            store.projection_source().0.data_dir().to_path_buf(),
+        );
+        let count = rows.len();
+        input.project_into(store, &rows, Some(&mut spool))?;
+        *output = Some((spool, count));
+        return Ok(QueryResponse::ResultSet(ResultSet {
+            columns,
+            rows: Vec::new(),
+        }));
     }
     let mut result = input.project(store, &rows, GraphProjection::project_slice)?;
     let mut result = if let Some((column, asc)) = wire_order {
@@ -994,6 +1013,15 @@ impl GraphProjection<'_> {
         store: &mut GraphStore<'_>,
         rows: &[Bindings<'_>],
     ) -> Result<GraphResultRows, QueryError> {
+        self.project_into(store, rows, None)
+    }
+
+    fn project_into(
+        &self,
+        store: &mut GraphStore<'_>,
+        rows: &[Bindings<'_>],
+        mut spool: Option<&mut super::super::cte::CteSpillBuilder>,
+    ) -> Result<GraphResultRows, QueryError> {
         let Self {
             atoms,
             projection,
@@ -1001,7 +1029,11 @@ impl GraphProjection<'_> {
             limit,
             wire_order,
         } = *self;
-        let mut result = Vec::with_capacity(rows.len().min(limit as usize).min(1024));
+        let mut result = if spool.is_some() {
+            Vec::new()
+        } else {
+            Vec::with_capacity(rows.len().min(limit as usize).min(1024))
+        };
         let mut seen = HashSet::new();
         let mut output_bytes = 0usize;
         let mut property_variables = SmallVec::<[&str; 4]>::new();
@@ -1095,6 +1127,12 @@ impl GraphProjection<'_> {
 
                     (output, order)
                 };
+                if let Some(sink) = spool.as_deref_mut() {
+                    // Truncation by the graph's own limit already took place.
+                    debug_assert!(order.is_empty());
+                    sink.push(output)?;
+                    continue;
+                }
                 output_bytes += super::super::mem_budget::estimate_row_bytes(&output)
                     + order.iter().map(json_size).sum::<usize>();
                 if output_bytes >= 32 * 1024 {

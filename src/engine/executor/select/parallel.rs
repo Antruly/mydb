@@ -2476,6 +2476,7 @@ pub(super) fn execute_parallel_rollup_aggregate(
         group_by,
         &slots,
         having.is_none(),
+        degree as usize,
     )? {
         return super::plan::rollup_emit_from_vec_finest(finest, group_by, &slots, having);
     }
@@ -3806,28 +3807,32 @@ fn k_way_merge_sorted(
     Ok(out)
 }
 
-/// Drive a `Exchange` node. The `Sorted` output_order does a sort over
-/// the unioned per-worker outputs on `merge_keys`. (When upstream is a
-/// `ParallelSort` we already get sorted per-worker chunks but we still
-/// re-sort defensively because individual workers may have produced
-/// rows in arbitrary order.)
+/// A ParallelSort delivers the global merge, not a concatenation of
+/// individually sorted runs. Its exact order (including direction) is the
+/// only parallel proof accepted here. Other inputs need an explicit merge.
+pub(super) fn exchange_needs_sort(
+    input: &PhysicalPlan,
+    order: ExchangeOrder,
+    keys: &[OrderBy],
+) -> bool {
+    matches!(order, ExchangeOrder::Sorted)
+        && !keys.is_empty()
+        && !matches!(input, PhysicalPlan::ParallelSort { order_by, .. } | PhysicalPlan::Sort {order_by,..} if order_by == keys)
+}
+
 pub(super) fn execute_exchange(
     db: &Arc<Database>,
     txn: TxnView,
     input: &PhysicalPlan,
-    _degree: u32,
+    degree: u32,
     output_order: ExchangeOrder,
     merge_keys: &[OrderBy],
 ) -> Result<Vec<PlanRow>, QueryError> {
     EXCHANGE_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
-    let mut rows = super::plan::execute_plan_rows(db, txn, input)?;
-    if matches!(output_order, ExchangeOrder::Sorted) && !merge_keys.is_empty() {
-        if matches!(input, PhysicalPlan::ParallelSort { order_by, .. } if order_by == merge_keys) {
-            return Ok(rows);
-        }
-        super::eval::sort_plan_rows_by_order(&mut rows, merge_keys)?;
+    if exchange_needs_sort(input, output_order, merge_keys) {
+        return execute_parallel_sort(db, txn, input, merge_keys, degree);
     }
-    Ok(rows)
+    super::plan::execute_plan_rows(db, txn, input)
 }
 
 pub(super) fn execute_exchange_limited(

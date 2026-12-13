@@ -95,19 +95,13 @@ pub(in crate::engine::executor::select) fn execute_hash_rollup_aggregate(
         group_by,
         &slots,
         having.is_none(),
+        1,
     )? {
         return rollup_emit_from_vec_finest(finest, group_by, &slots, having);
     }
-    if let Some((stream, merge_slots)) = super::vec_bridge::try_native_rollup_sorted_stream(
-        db,
-        txn,
-        input,
-        group_by,
-        &slots,
-        // Sorted-run generation parallelizes over input batches; it does
-        // not need a parallel ROLLUP input to use the allowed workers.
-        crate::planner::default_parallel_degree() as usize,
-    )? {
+    if let Some((stream, merge_slots)) =
+        super::vec_bridge::try_native_rollup_sorted_stream(db, txn, input, group_by, &slots, 1)?
+    {
         return aggregate_rollup_plan_stream_sorted(stream, group_by, having, &merge_slots);
     }
     let (input_rows, _input_charge) = match prepare_rollup_input(db, txn, input)? {
@@ -1965,6 +1959,7 @@ pub(in crate::engine::executor::select) fn execute_hash_grouping_sets_aggregate(
     grouping_sets: &[Vec<usize>],
     having: Option<&Expr>,
     aggregates: &[Expr],
+    degree: usize,
 ) -> Result<Vec<PlanRow>, QueryError> {
     use super::aggregate::{collect_aggregate_slots, AggregateSlot};
     let mut slot_exprs: Vec<&Expr> = aggregates.iter().collect();
@@ -1973,9 +1968,9 @@ pub(in crate::engine::executor::select) fn execute_hash_grouping_sets_aggregate(
     }
     let mut slots: Vec<AggregateSlot> = collect_aggregate_slots(&slot_exprs);
     super::aggregate::bind_slot_comparisons(&mut slots, input);
-    if let Some(finest) =
-        super::vec_bridge::vec_rollup_finest_groups(db, txn, input, group_by, &slots, false)?
-    {
+    if let Some(finest) = super::vec_bridge::vec_rollup_finest_groups(
+        db, txn, input, group_by, &slots, false, degree,
+    )? {
         return grouping_sets_emit_from_vec_finest(
             finest,
             group_by.len(),

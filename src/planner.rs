@@ -28592,22 +28592,31 @@ fn try_covering_index_aggregate_pushdown(
         // but finalize through the schema-preserving hash aggregate.
         return None;
     }
-    // The covering path currently feeds raw index keys into DISTINCT state.
-    // Numeric keys are already canonical; character keys require the
-    // expression evaluator's explicit collation-key wrapper, so retain the
-    // semantic oracle for those until that wrapper is compiled into the index
-    // sink.
+    // A standalone text COUNT(DISTINCT) has a separate constant-space
+    // leading-key path. A mixed aggregate instead compiles the argument's
+    // comparison key into its covering sink. SUM/AVG need original values.
     for aggregate in &aggregates {
         let Expr::Function {
+            name,
             args,
             distinct: true,
-            ..
         } = aggregate
         else {
             continue;
         };
         let column = expr_column_name(args.first()?)?;
         let column_index = table.schema.column_index(column).ok()?;
+        if aggregates.len() > 1
+            && name.eq_ignore_ascii_case("COUNT")
+            && matches!(
+                table.schema.columns[column_index].data_type,
+                crate::storage::DataTypeKind::Char { .. }
+                    | crate::storage::DataTypeKind::VarChar { .. }
+            )
+            && crate::engine::expr::expr_collation(&args[0], &table.schema).is_some()
+        {
+            continue;
+        }
         if !matches!(
             table.schema.columns[column_index].data_type,
             crate::storage::schema::DataTypeKind::TinyInt

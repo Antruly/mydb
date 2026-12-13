@@ -102,6 +102,12 @@ pub fn run_window_partition_with_collations(
     order_collations: &[Option<u16>],
 ) -> Result<Vec<Value>, QueryError> {
     let n = column_values.len();
+    if matches!(
+        func,
+        WindowFn::Sum | WindowFn::Count | WindowFn::Avg | WindowFn::Min | WindowFn::Max
+    ) {
+        return sliding_aggregate(func, column_values, |i| frame_bounds(i, n, frame));
+    }
     let mut out: Vec<Value> = Vec::with_capacity(n);
 
     match func {
@@ -139,6 +145,22 @@ pub fn run_window_partition_with_collations(
                 out.push(Value::Int(current_rank));
             }
         }
+        _ => unreachable!("aggregate handled above"),
+    }
+    Ok(out)
+}
+
+/// Both ROWS offsets and precomputed RANGE/GROUPS frames use these states.
+/// Nonempty intervals must have monotone endpoints. Empty intervals do not
+/// advance either cursor, so an empty gap cannot discard the next frame.
+pub(crate) fn sliding_aggregate(
+    func: WindowFn,
+    column_values: &[Value],
+    bounds: impl Fn(usize) -> (usize, usize),
+) -> Result<Vec<Value>, QueryError> {
+    let n = column_values.len();
+    let mut out = Vec::with_capacity(n);
+    match func {
         WindowFn::Sum | WindowFn::Count | WindowFn::Avg => {
             // Sliding aggregate. The frame at row `i` is `[lo..=hi]`.
             //
@@ -166,7 +188,15 @@ pub fn run_window_partition_with_collations(
                 if i % 256 == 0 {
                     crate::engine::cancel::check_cancelled()?;
                 }
-                let (lo, hi) = frame_bounds(i, n, frame);
+                let (lo, hi) = bounds(i);
+                if lo > hi {
+                    out.push(if func == WindowFn::Count {
+                        Value::Int(0)
+                    } else {
+                        Value::Null
+                    });
+                    continue;
+                }
                 let new_lo = lo;
                 let new_hi = hi as i64;
                 // Remove rows that left the bottom of the frame.
@@ -231,17 +261,18 @@ pub fn run_window_partition_with_collations(
             }
         }
         WindowFn::Min => {
-            run_min_max_window(frame, column_values, true, &mut out)?;
+            run_min_max_window(bounds, column_values, true, &mut out)?;
         }
         WindowFn::Max => {
-            run_min_max_window(frame, column_values, false, &mut out)?;
+            run_min_max_window(bounds, column_values, false, &mut out)?;
         }
+        _ => unreachable!("expected a sliding aggregate"),
     }
     Ok(out)
 }
 
 fn run_min_max_window(
-    frame: RowsFrame,
+    bounds: impl Fn(usize) -> (usize, usize),
     column_values: &[Value],
     want_min: bool,
     out: &mut Vec<Value>,
@@ -254,7 +285,12 @@ fn run_min_max_window(
         if i % 256 == 0 {
             crate::engine::cancel::check_cancelled()?;
         }
-        let (lo, hi) = frame_bounds(i, n, frame);
+        let (lo, hi) = bounds(i);
+        if lo > hi {
+            out.push(Value::Null);
+            continue;
+        }
+        added_until = added_until.max(lo);
         while added_until <= hi {
             if added_until % 256 == 0 {
                 crate::engine::cancel::check_cancelled()?;

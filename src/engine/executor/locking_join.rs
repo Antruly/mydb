@@ -9,8 +9,10 @@ struct Source {
 }
 
 fn unsupported() -> QueryError {
-    error(crate::error::catalog::ER_NOT_SUPPORTED_YET,
-        "locking joins require base tables or simple views without aggregation, DISTINCT, NATURAL/USING or lateral sources")
+    error(
+        crate::error::catalog::ER_NOT_SUPPORTED_YET,
+        "locking joins require addressable base rows or simple views without lateral sources",
+    )
 }
 
 fn source_query(reference: &TableRef, derived: Option<&SubQuery>) -> Select {
@@ -277,30 +279,65 @@ pub(super) fn execute(
     let has_subquery = stmt.selection.as_ref().is_some_and(expr_has_subquery)
         || stmt.projection.iter().any(select_item_has_subquery)
         || stmt.order_by.iter().any(|o| expr_has_subquery(&o.expr));
-    if stmt.joins.is_empty() && !has_subquery {
+    let windowed = select_has_window_functions(stmt);
+    if stmt.joins.is_empty() && !has_subquery && !windowed {
         return Ok(None);
     }
+    // Resolve merged columns before adding private provenance fields. The
+    // coalesced projection must never expose a token or change lock targets.
+    let mut normalized;
+    let stmt = if crate::planner::select_has_join_using_natural(stmt) {
+        normalized = stmt.clone();
+        crate::planner::resolve_join_using_natural(db, &mut normalized)?;
+        // The resolver retains USING for metadata. All user references,
+        // wildcard fields and ON predicates are now explicit. Rebinding it
+        // against the private sources would include the provenance fields.
+        for join in &mut normalized.joins {
+            if join.condition.is_some() {
+                join.using_columns.clear();
+            }
+        }
+        &normalized
+    } else {
+        stmt
+    };
     if stmt.from.len() != 1
-        || stmt.distinct
-        || select_has_window_functions(stmt)
+        || (stmt.distinct && !windowed)
         || stmt
             .joins
             .iter()
             .any(|j| j.natural || !j.using_columns.is_empty() || j.lateral)
-        || stmt.projection.iter().any(|item| {
-            matches!(
-                item,
-                SelectItem::Expr {
-                    expr: Expr::WindowFunction { .. },
-                    ..
-                }
-            )
-        })
+        || stmt
+            .from
+            .iter()
+            .chain(stmt.joins.iter().map(|j| &j.table))
+            .any(|t| t.has_table_function() || t.system_time.is_some() || !t.partitions.is_empty())
     {
         return Err(unsupported());
     }
     crate::planner::validate_select_column_references(db, stmt)?;
-    let aggregate = crate::planner::select_has_aggregate(db, stmt)
+    // Rechecking a volatile filter or a fresh sample could add an input
+    // after the lock set was fixed, allowing an unlocked row into a frame.
+    if windowed
+        && (stmt
+            .selection
+            .iter()
+            .chain(stmt.joins.iter().filter_map(|j| j.condition.as_ref()))
+            .any(|expr| !crate::planner::expr_is_deterministic(expr))
+            || stmt
+                .from
+                .iter()
+                .chain(stmt.joins.iter().map(|j| &j.table))
+                .any(|t| t.sample.is_some()))
+    {
+        return Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
+            .error("locking window queries require repeatable base row predicates"));
+    }
+    // A frame depends on every participating input row, even with a final
+    // LIMIT. Lock and recheck the input, then evaluate the window once on
+    // the stable stores, after excluding SKIP LOCKED rows.
+    let aggregate = windowed
+        || crate::planner::select_has_aggregate(db, stmt)
         || !stmt.group_by.is_empty()
         || !stmt.grouping_sets.is_empty()
         || stmt
@@ -466,6 +503,7 @@ pub(super) fn execute(
         });
         let token_offset = if aggregate {
             query.projection.drain(..visible_width);
+            query.distinct = false;
             query.group_by.clear();
             query.grouping_sets.clear();
             query.group_by_modifier = crate::parser::GroupByModifier::None;

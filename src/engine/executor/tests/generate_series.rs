@@ -1381,18 +1381,32 @@ fn series_lateral_explain_reports_its_execution_boundary() {
     engine
         .execute("CREATE TABLE series_explain_left(v INT)")
         .unwrap();
+    engine
+        .execute("INSERT INTO series_explain_left VALUES(0),(2),(3)")
+        .unwrap();
     for prefix in [
         "EXPLAIN",
         "EXPLAIN FORMAT=TREE",
         "EXPLAIN FORMAT=JSON",
         "EXPLAIN ANALYZE",
     ] {
-        let error=engine.execute(&format!("{prefix} SELECT g.n FROM series_explain_left t CROSS JOIN generate_series(1,t.v) g(n)")).unwrap_err();
-        assert_eq!(error.code(), 1235, "{prefix}: {error}");
-        assert!(
-            error.to_string().contains("lateral generate_series"),
-            "{error}"
-        );
+        let QueryResponse::ResultSet(plan)=engine.execute(&format!("{prefix} SELECT g.n FROM series_explain_left t CROSS JOIN generate_series(1,t.v) g(n)")).unwrap() else {panic!("expected plan")};
+        let text = plan
+            .rows
+            .iter()
+            .flatten()
+            .map(Value::to_display_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.contains("LATERAL"), "{prefix}: {text}");
+        if prefix == "EXPLAIN ANALYZE" {
+            assert!(
+                text.contains("loops=3") && text.contains("rows_consumed=5"),
+                "{text}"
+            );
+        } else {
+            assert!(!text.contains("rows_consumed"), "{text}");
+        }
     }
 }
 
