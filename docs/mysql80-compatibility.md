@@ -67,8 +67,9 @@ results or affected-row counts with MySQL:
   BEFORE triggers observe generated values recomputed from the latest NEW row.
   Column-referencing default expressions are evaluated even when BEFORE
   triggers exist.
-- FULLTEXT stopword comparison respects the index collation, including
-  case-sensitive and binary collations.
+- [FULLTEXT stopword comparisons](fulltext-search.md#search-modes) preserve
+  case under case-sensitive and binary collations. Under `utf8mb4_0900_ai_ci`,
+  `thé` matches the built-in stopword `the`.
 - Computed numeric result types and display lengths follow wodenbase's resolved
   expression domains; they need not match MySQL's internal display-width
   estimates byte for byte.
