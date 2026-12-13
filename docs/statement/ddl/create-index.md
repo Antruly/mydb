@@ -38,7 +38,7 @@ Creates the supported forms of regular, unique, full-text, spatial, functional, 
 - `DROP PARTITION` and `TRUNCATE PARTITION` remove retired members from queries and unique checks at publication. Background cleanup scans index pages in batches to remove retired entries. The scan can reach the entire tree even when the retired partition contains few rows. A retired member's keys can be reused before cleanup completes.
 - `SHOW CREATE TABLE` includes `GLOBAL`, and `SHOW INDEX` and `information_schema.STATISTICS` retain the standard `BTREE` method. `information_schema.WB_INDEXES` reports one row per index with its scope, file generation, publication state, member counts, and pending cleanup jobs.
 - `EXPLAIN` identifies global access and the effective partition count. Equality, `IN`, and range predicates use one tree. Covering scans read all-visible leaf entries directly and consult the owning heap when visibility or values require it. Index Merge combines local and global results by full row address and can spill sorted address sets. Index nested-loop joins can probe a global index. Eligible range scans can divide the global tree into parallel leaf ranges and collect them in forward or reverse index order.
-- FULLTEXT, SPATIAL, and HNSW/IVF only accept the column types and options implemented by their respective modules.
+- FULLTEXT requires text columns with a common effective collation. Explicit key directions return 1221. Use `WITH (...)` after the column list or after `WITH PARSER ngram` or `WITH PARSER mixed` to set [per-index tokenizer options](../../fulltext-search.md#per-index-configuration). SHOW CREATE TABLE includes the frozen configuration.
 - BTREE, FULLTEXT, SPATIAL, HNSW and IVF indexes are built online by default; setting `WB_DDL_ASYNC` is not required. Prepare and publish briefly exclude writers while allowing readers; `INSERT`, `UPDATE`, and `DELETE` are allowed during scanning, bulk construction and main catch-up. Vector graphs and their initial durable images are built privately outside writer exclusion, including partitioned, typed, quantized and partial forms.
 - `CREATE INDEX ... ALGORITHM=INPLACE LOCK=NONE` explicitly selects the online build; `LOCK=SHARED/EXCLUSIVE` selects a blocking build. `ALGORITHM=INSTANT/COPY` returns 1846 on CREATE INDEX — use ALTER TABLE for COPY.
 - Index-only `ALTER TABLE ... ADD INDEX` uses the same path, including atomic batches across the supported index families and primary keys. `LOCK=NONE` allows DML during the build; SHARED allows readers and blocks writers, and EXCLUSIVE excludes both. Mixed physical/column actions require a separately supported atomic plan.
@@ -61,6 +61,7 @@ most once each.
 <index-option> ::= 'COMMENT' <string-literal>
                  | 'KEY_BLOCK_SIZE' [ '=' ] <unsigned-integer>
                  | 'WITH PARSER' <identifier>
+                 | 'WITH' '(' <name> '=' <value> { ',' <name> '=' <value> } ')'
                  | 'VISIBLE' | 'INVISIBLE'
 <index-definition> ::= [ 'UNIQUE' | 'FULLTEXT' | 'SPATIAL' ]
                        ( 'INDEX' | 'KEY' ) [ <identifier> ]

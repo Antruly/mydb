@@ -463,3 +463,70 @@ fn grouped_locking_read_skips_before_aggregation_and_honors_zero_limit() {
     run(&db, &mut a, "ROLLBACK");
     run(&db, &mut b, "ROLLBACK");
 }
+
+#[test]
+fn fulltext_locking_point_join_and_serializable_score_assignment() {
+    let (_dir, db) = fixture();
+    let mut a = client(11);
+    let mut b = client(12);
+    run(
+        &db,
+        &mut a,
+        "CREATE TABLE docs(id INT PRIMARY KEY,body TEXT,score DOUBLE DEFAULT 0,FULLTEXT ft(body))",
+    );
+    run(
+        &db,
+        &mut a,
+        "INSERT INTO docs(id,body) VALUES(1,'alpha beta'),(2,'beta'),(3,'alpha')",
+    );
+    let expected = run(
+        &db,
+        &mut a,
+        "SELECT MATCH(body) AGAINST('alpha') FROM docs WHERE id=1",
+    );
+    assert!(matches!(expected[0][0], Value::Double(v) if v > 0.0));
+    run(&db, &mut a, "BEGIN");
+    let locked = run(
+        &db,
+        &mut a,
+        "SELECT MATCH(d.body) AGAINST('alpha') FROM docs d JOIN tb t ON d.id=t.id WHERE d.id=1 FOR UPDATE",
+    );
+    assert_eq!(locked, expected);
+    for table in ["docs", "tb"] {
+        reject(
+            &db,
+            &mut b,
+            &format!("SELECT id FROM {table} WHERE id=1 FOR UPDATE NOWAIT"),
+            3572,
+        );
+        run(
+            &db,
+            &mut b,
+            &format!("SELECT id FROM {table} WHERE id=2 FOR UPDATE NOWAIT"),
+        );
+    }
+    run(&db, &mut a, "ROLLBACK");
+    run(
+        &db,
+        &mut a,
+        "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+    );
+    run(&db, &mut a, "BEGIN");
+    run(
+        &db,
+        &mut a,
+        "UPDATE docs SET score=MATCH(body) AGAINST('alpha') WHERE id=99",
+    );
+    assert!(run(&db, &mut a, "SELECT id FROM docs WHERE score<>0").is_empty());
+    run(
+        &db,
+        &mut a,
+        "UPDATE docs SET score=MATCH(body) AGAINST('alpha') WHERE id=1",
+    );
+    assert_eq!(
+        run(&db, &mut a, "SELECT score FROM docs WHERE id=1"),
+        expected
+    );
+    run(&db, &mut a, "ROLLBACK");
+    assert!(run(&db, &mut b, "SELECT id FROM docs WHERE score<>0").is_empty());
+}

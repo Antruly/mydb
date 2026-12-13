@@ -8,6 +8,7 @@ pub(crate) use eval::aggregate_function_result_type;
 mod explain;
 pub(super) mod external_sort;
 pub(crate) mod fulltext_context;
+pub(crate) mod fulltext_functions;
 pub(crate) mod fulltext_row;
 pub(crate) mod generate_series;
 pub(crate) mod grace;
@@ -3699,6 +3700,7 @@ pub(super) fn execute_select(
         (!txn.dirty_read).then_some(txn.snapshot_scn),
     );
     check_primary_definition_for_select(db, txn, &stmt)?;
+    let _ft_functions = fulltext_functions::bind(db, txn, &stmt)?;
     let _distinct = stmt.distinct.then(|| {
         crate::engine::cancel::enter_process_stage(
             crate::engine::session_registry::ProcessState::RemovingDuplicates,

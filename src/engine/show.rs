@@ -2460,11 +2460,43 @@ pub(crate) fn create_table_sql_with_auto_increment(
                 .as_ref()
                 .map(|m| m.parser.as_str())
                 .unwrap_or("");
-            let suffix = if parser.is_empty() {
+            let mut suffix = if parser.is_empty() {
                 String::new()
             } else {
                 format!(" WITH PARSER {}", quoted_identifier(parser))
             };
+            if let Some(meta) = &index.fulltext {
+                let width = if parser == "mixed" {
+                    format!(
+                        "ngram_size={}, min_token_size={}, max_token_size={}",
+                        meta.ngram_size.unwrap_or_default(),
+                        meta.min_token_size.unwrap_or_default(),
+                        meta.max_token_size.unwrap_or_default()
+                    )
+                } else if parser == "ngram" {
+                    format!("ngram_size={}", meta.ngram_size.unwrap_or_default())
+                } else {
+                    format!(
+                        "min_token_size={}, max_token_size={}",
+                        meta.min_token_size.unwrap_or_default(),
+                        meta.max_token_size.unwrap_or_default()
+                    )
+                };
+                // Dictionary entries contain only word characters and the
+                // output separator is a single ASCII space.
+                let list = meta
+                    .stopword_list
+                    .as_ref()
+                    .map_or_else(String::new, |words| {
+                        format!(", stopword_list='{}'", words.join(" "))
+                    });
+                suffix.push_str(&format!(
+                    " WITH ({width}, positions={}, position_gap={}, stopwords={}{list})",
+                    u8::from(meta.positions.unwrap_or_default()),
+                    meta.position_gap.unwrap_or_default(),
+                    u8::from(meta.use_stopwords.unwrap_or_default())
+                ));
+            }
             ("FULLTEXT ", suffix)
         } else if index.index_type.eq_ignore_ascii_case("SPATIAL") {
             // S6 — a SPATIAL index must round-trip as `SPATIAL KEY`;

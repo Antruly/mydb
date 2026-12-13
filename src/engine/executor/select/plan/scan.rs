@@ -5261,7 +5261,7 @@ pub(in crate::engine::executor::select) fn cached_column_metas(table: &PlanTable
 pub(super) struct FtScoringTerm {
     pub(super) token: String,
     pub(super) df: usize,
-    pub(super) by_row: AhHashMap<RowId, (u64, u64)>,
+    postings: Vec<crate::storage::fulltext::FtPosting>,
 }
 
 /// Fetch (and memoise) a token's postings via the fast payload-decoding
@@ -5275,7 +5275,7 @@ pub(super) struct FtScoringTerm {
 pub(super) fn fulltext_cached_postings<'c>(
     cache: &'c mut AhHashMap<String, crate::storage::fulltext::FtPostingBatch>,
     want_positions_cache: &mut AhHashSet<String>,
-    source: &FtSearchSource<'_>,
+    source: &mut FtSearchSource<'_>,
     token: &str,
     want_positions: bool,
 ) -> Result<&'c crate::storage::fulltext::FtPostingBatch, QueryError> {
@@ -5436,11 +5436,12 @@ pub(super) fn fulltext_row_contains_phrase(
 ///
 /// `need_scoring=false` fast-fastest path: when the caller only needs the
 /// candidate set (no BM25 score reference anywhere in the plan) we skip
-/// per-term `by_row` maps entirely and use one shared `AhHashSet<RowId>`.
+/// scoring state entirely and deduplicate a sorted RowId vector.
 pub(super) fn fulltext_natural_language_candidates(
-    source: &FtSearchSource<'_>,
+    source: &mut FtSearchSource<'_>,
     tokenizer: &dyn crate::storage::fulltext::Tokenizer,
     query: &str,
+    extra: &[String],
     need_scoring: bool,
 ) -> Result<(Vec<RowId>, Vec<FtScoringTerm>), QueryError> {
     // Distinct query tokens preserve first-encounter order for
@@ -5451,7 +5452,11 @@ pub(super) fn fulltext_natural_language_candidates(
     let mut seen_terms = ah_hash_set();
     let mut row_ids: Vec<RowId> = Vec::new();
     let mut terms: Vec<FtScoringTerm> = Vec::new();
-    for token in tokenizer.tokenize(query) {
+    for token in tokenizer
+        .tokenize(query)
+        .into_iter()
+        .chain(extra.iter().cloned())
+    {
         if !seen_terms.insert(token.clone()) {
             continue;
         }
@@ -5460,16 +5465,11 @@ pub(super) fn fulltext_natural_language_candidates(
             if batch.postings.is_empty() {
                 continue;
             }
-            let mut by_row = ah_hash_map_with_capacity(batch.postings.len());
-            row_ids.reserve(batch.postings.len());
-            for p in &batch.postings {
-                row_ids.push(p.row_id);
-                by_row.insert(p.row_id, (p.tf, p.doc_len));
-            }
+            row_ids.extend(batch.postings.iter().map(|p| p.row_id));
             terms.push(FtScoringTerm {
-                token: token.clone(),
+                token,
                 df: batch.postings.len(),
-                by_row,
+                postings: batch.postings,
             });
         } else {
             // Row-id-only fast path: NL union with `need_score=false`
@@ -5501,7 +5501,7 @@ pub(super) fn fulltext_natural_language_candidates(
 /// instead of cloning `Vec<u32>` for every posting.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn fulltext_boolean_candidates(
-    source: &FtSearchSource<'_>,
+    source: &mut FtSearchSource<'_>,
     tokenizer: &dyn crate::storage::fulltext::Tokenizer,
     columns: &[String],
     query: &str,
@@ -5510,9 +5510,8 @@ pub(super) fn fulltext_boolean_candidates(
     use crate::storage::fulltext::boolean::{parse_boolean_query, Matcher, Occur};
     use crate::util::fast_hash::{AhHashMap as HashMap, AhHashSet as HashSet};
 
-    // Unsupported boolean operators (`( )`, `> < ~`, `@`) now surface as
-    // error 1235 instead of being silently dropped.
     let clauses = parse_boolean_query(query, tokenizer)?;
+    let has_required = clauses.iter().any(|clause| clause.occur == Occur::Must);
     if clauses.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -5541,6 +5540,10 @@ pub(super) fn fulltext_boolean_candidates(
     }
 
     for clause in &clauses {
+        crate::engine::cancel::check_cancelled()?;
+        if !need_scoring && has_required && clause.occur == Occur::Should {
+            continue;
+        }
         let positive = need_scoring && clause.occur != Occur::MustNot;
         let rowset = match &clause.matcher {
             Matcher::Term(tokens) => {
@@ -5660,6 +5663,7 @@ pub(super) fn fulltext_boolean_candidates(
     // Membership: all Musts intersected; without any Must, the union of
     // Shoulds. MustNots are then subtracted.
     let mut base: HashSet<RowId> = if !must_sets.is_empty() {
+        must_sets.sort_unstable_by_key(|set| set.len());
         let mut iter = must_sets.into_iter();
         let mut acc = iter.next().unwrap_or_default();
         for s in iter {
@@ -5684,17 +5688,14 @@ pub(super) fn fulltext_boolean_candidates(
     // hashmaps for the "score not referenced" query shape.
     let mut scoring: Vec<FtScoringTerm> = Vec::with_capacity(positive_tokens.len());
     if need_scoring {
-        for tok in &positive_tokens {
-            let batch =
-                fulltext_cached_postings(&mut cache, &mut positions_ready, source, tok, false)?;
-            let mut by_row = ah_hash_map_with_capacity(batch.postings.len());
-            for p in &batch.postings {
-                by_row.insert(p.row_id, (p.tf, p.doc_len));
-            }
+        for token in positive_tokens {
+            let Some(batch) = cache.remove(&token) else {
+                continue;
+            };
             scoring.push(FtScoringTerm {
-                token: tok.clone(),
+                token,
                 df: batch.postings.len(),
-                by_row,
+                postings: batch.postings,
             });
         }
     }
@@ -5712,12 +5713,10 @@ pub(in crate::engine::executor) struct FtMatchRuntime {
     pub(super) restrict: bool,
     pub(super) need_score: bool,
     pub(super) candidates: Vec<RowId>,
-    pub(super) scoring_terms: Vec<FtScoringTerm>,
-    pub(super) idfs: Vec<f64>,
-    pub(super) doc_len_of: AhHashMap<RowId, u64>,
-    pub(super) avgdl: f64,
-    check_membership: bool,
-    _source_charge: crate::engine::executor::mem_budget::ScopedCharge,
+    pub(super) scores: AhHashMap<RowId, f64>,
+    pub(super) source_charge: crate::engine::executor::mem_budget::ScopedCharge,
+    pub(super) scoring_terms: u64,
+    pub(super) scored_postings: u64,
 }
 
 pub(super) fn resolve_fulltext_query(
@@ -5736,7 +5735,10 @@ pub(super) fn resolve_fulltext_query(
     Ok(match value {
         Value::Null => String::new(),
         Value::String(s) | Value::Decimal(s) => s,
-        Value::Bytes(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Value::Bytes(bytes) => String::from_utf8(bytes).map_err(|_| {
+            crate::error::catalog::ER_INVALID_CHARACTER_STRING
+                .error("Invalid UTF-8 in AGAINST parameter")
+        })?,
         other => other.to_display_string(),
     })
 }
@@ -5746,6 +5748,7 @@ pub(in crate::engine::executor) fn build_fulltext_match_runtime(
     db: &Arc<Database>,
     txn: TxnView,
     table: &PlanTable,
+    corpus_table: &PlanTable,
     index: &IndexSchema,
     mode: crate::parser::FtMode,
     query: &str,
@@ -5760,7 +5763,64 @@ pub(in crate::engine::executor) fn build_fulltext_match_runtime(
     let default_meta = crate::storage::schema::FulltextMeta::default();
     let meta = index.fulltext.as_ref().unwrap_or(&default_meta);
     let tokenizer = crate::storage::fulltext::build_tokenizer_from_meta(meta);
-    let source = FtSearchSource::new(
+    if mode == crate::parser::FtMode::Boolean
+        && crate::storage::fulltext::expression::extended(&query)
+    {
+        let clauses = crate::storage::fulltext::expression::parse(&query)?;
+        return super::fulltext_expression::Eval {
+            db,
+            txn,
+            table,
+            corpus_table,
+            index,
+            tokenizer: tokenizer.as_ref(),
+            columns,
+            heap_rows,
+        }
+        .group(&clauses, fingerprint, restrict, need_score);
+    }
+    let mut expansion_charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+    let mut first_work = (0, 0);
+    let extra = if mode == crate::parser::FtMode::QueryExpansion {
+        // A policy-filtered corpus requires a policy-aware first pass. Never
+        // take feedback from documents outside the caller's row policy.
+        if table.schema.row_security.enabled {
+            return Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
+                .error("FULLTEXT query expansion on tables with row security is not supported"));
+        }
+        let mut first = build_fulltext_match_runtime(
+            db,
+            txn,
+            table,
+            corpus_table,
+            index,
+            crate::parser::FtMode::NaturalLanguage,
+            &query,
+            None,
+            columns,
+            fingerprint,
+            false,
+            true,
+            heap_rows,
+        )?;
+        first_work = (first.scoring_terms, first.scored_postings);
+        let extra = super::fulltext_source::feedback_terms(
+            db,
+            txn,
+            table,
+            index,
+            heap_rows,
+            tokenizer.as_ref(),
+            &query,
+            &mut first.candidates,
+            &first.scores,
+            &mut expansion_charge,
+        )?;
+        extra
+    } else {
+        Vec::new()
+    };
+    let mut source = FtSearchSource::new(
         db,
         txn,
         table,
@@ -5769,18 +5829,29 @@ pub(in crate::engine::executor) fn build_fulltext_match_runtime(
         tokenizer.as_ref(),
         &query,
         mode,
+        &extra,
     )?;
     let (candidates, mut scoring_terms) = match mode {
-        crate::parser::FtMode::NaturalLanguage => {
-            fulltext_natural_language_candidates(&source, tokenizer.as_ref(), &query, need_score)?
+        crate::parser::FtMode::NaturalLanguage | crate::parser::FtMode::QueryExpansion => {
+            fulltext_natural_language_candidates(
+                &mut source,
+                tokenizer.as_ref(),
+                &query,
+                &extra,
+                need_score,
+            )?
         }
-        crate::parser::FtMode::Boolean => {
-            fulltext_boolean_candidates(&source, tokenizer.as_ref(), columns, &query, need_score)?
-        }
+        crate::parser::FtMode::Boolean => fulltext_boolean_candidates(
+            &mut source,
+            tokenizer.as_ref(),
+            columns,
+            &query,
+            need_score,
+        )?,
     };
-    let mut idfs = Vec::new();
-    let mut doc_len_of = ah_hash_map();
-    let mut avgdl = 1.0;
+    let mut scores = ah_hash_map();
+    let mut term_count = 0;
+    let mut scored_postings = 0;
     if need_score && !candidates.is_empty() {
         let (documents, average_length) = if let Some((documents, average)) = source.corpus {
             // The heap oracle already counted the complete visible corpus;
@@ -5791,8 +5862,13 @@ pub(in crate::engine::executor) fn build_fulltext_match_runtime(
                 .iter()
                 .map(|term| term.token.clone())
                 .collect::<Vec<_>>();
-            let corpus =
-                super::super::fulltext_context::corpus_statistics(db, txn, table, index, &terms)?;
+            let corpus = super::super::fulltext_context::corpus_statistics(
+                db,
+                txn,
+                corpus_table,
+                index,
+                &terms,
+            )?;
             for term in &mut scoring_terms {
                 term.df = corpus.frequencies.get(&term.token).copied().unwrap_or(0) as usize;
             }
@@ -5801,18 +5877,43 @@ pub(in crate::engine::executor) fn build_fulltext_match_runtime(
                 corpus.total_tokens as f64 / corpus.documents.max(1) as f64,
             )
         };
-        let max_df = scoring_terms.iter().map(|term| term.df).max().unwrap_or(0) as f64;
-        let n_docs = documents.max(candidates.len() as f64).max(max_df).max(1.0);
-        idfs = scoring_terms
-            .iter()
-            .map(|term| crate::storage::fulltext::bm25::idf(n_docs, term.df as f64))
-            .collect();
-        for term in &scoring_terms {
-            for (row_id, (_, doc_len)) in &term.by_row {
-                doc_len_of.entry(*row_id).or_insert(*doc_len);
+        if !txn.dirty_read
+            && (candidates.len() as f64 > documents
+                || scoring_terms.iter().any(|term| term.df as f64 > documents))
+        {
+            return Err(crate::error::catalog::ER_GET_ERRNO
+                .error("FULLTEXT statistics: frequency exceeds visible corpus"));
+        }
+        let avgdl = if average_length > 0.0 {
+            average_length
+        } else {
+            1.0
+        };
+        let params = crate::storage::fulltext::bm25::global_params();
+        // Add only actual term/document pairs, preserving deterministic
+        // per-term order. A broad prefix must not probe C x V empty pairs.
+        term_count = scoring_terms.len() as u64;
+        for term in scoring_terms {
+            scored_postings += term.postings.len() as u64;
+            crate::engine::cancel::check_cancelled()?;
+            let idf = crate::storage::fulltext::bm25::idf(documents, term.df as f64);
+            for (i, posting) in term.postings.into_iter().enumerate() {
+                if i & 4095 == 4095 {
+                    crate::engine::cancel::check_cancelled()?;
+                }
+                *scores.entry(posting.row_id).or_insert(0.0) +=
+                    crate::storage::fulltext::bm25::term_score(
+                        idf,
+                        posting.tf as f64,
+                        posting.doc_len as f64,
+                        avgdl,
+                        params,
+                    );
             }
         }
-        avgdl = average_length.max(1.0);
+        if mode == crate::parser::FtMode::Boolean && scores.len() != candidates.len() {
+            scores.retain(|row, _| candidates.binary_search(row).is_ok());
+        }
     }
 
     Ok(FtMatchRuntime {
@@ -5820,12 +5921,10 @@ pub(in crate::engine::executor) fn build_fulltext_match_runtime(
         restrict,
         need_score,
         candidates,
-        scoring_terms,
-        idfs,
-        doc_len_of,
-        avgdl,
-        check_membership: mode == crate::parser::FtMode::Boolean,
-        _source_charge: source.charge,
+        scores,
+        source_charge: source.charge,
+        scoring_terms: term_count + first_work.0,
+        scored_postings: scored_postings + first_work.1,
     })
 }
 
@@ -5834,31 +5933,11 @@ pub(in crate::engine::executor) fn fulltext_runtime_score(
     row_id: RowId,
 ) -> f64 {
     if !runtime.need_score {
-        return 0.0;
+        // Bare predicates in the row-based locking executor need SQL
+        // truth, even though no downstream operator consumes a score.
+        return u8::from(runtime.candidates.binary_search(&row_id).is_ok()) as f64;
     }
-    // Positive term frequencies alone do not prove Must/MustNot or phrase
-    // membership. Scalar MATCH must agree with the restricting WHERE path.
-    if runtime.check_membership && runtime.candidates.binary_search(&row_id).is_err() {
-        return 0.0;
-    }
-    let params = crate::storage::fulltext::bm25::global_params();
-    let dl = runtime.doc_len_of.get(&row_id).copied().unwrap_or(0) as f64;
-    runtime
-        .scoring_terms
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, term)| {
-            term.by_row.get(&row_id).map(|(tf, _)| {
-                crate::storage::fulltext::bm25::term_score(
-                    runtime.idfs[idx],
-                    *tf as f64,
-                    dl,
-                    runtime.avgdl,
-                    params,
-                )
-            })
-        })
-        .fold(0.0, |score, term| score + term)
+    runtime.scores.get(&row_id).copied().unwrap_or_default()
 }
 
 pub(super) fn execute_fulltext_like_prefilter(
@@ -5939,27 +6018,49 @@ pub(super) fn execute_fulltext_like_prefilter(
             projected_columns.map(|columns| columns.as_slice()),
         );
     }
-    let mut postings = Vec::with_capacity(runtime_tokens.len());
-    for token in &runtime_tokens {
-        let mut ids = db.fulltext_scan_token_ids(&table.schema, index, token, txn)?;
+    let mut tokens = runtime_tokens;
+    if let Some(stats) = table
+        .schema
+        .stats
+        .indexes
+        .get(&crate::storage::normalize_name(&index.name))
+        .and_then(|stats| stats.fulltext.as_ref())
+    {
+        // A substring must contain every selected safe gram. Statistics
+        // affect only the order and work bound, never final membership.
+        tokens.sort_by_cached_key(|term| {
+            stats
+                .token_df_top
+                .iter()
+                .find(|sample| sample.token == *term)
+                .map_or(0, |sample| sample.document_count)
+        });
+    }
+    let mut charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+    let mut posting_rows = 0u64;
+    let mut candidates = Vec::new();
+    for (position, token) in tokens.iter().take(8).enumerate() {
+        crate::engine::cancel::check_cancelled()?;
+        let mut ids = db.fulltext_scan_token_ids(&table.schema, index, token, txn, &mut charge)?;
         ids.sort_unstable();
         ids.dedup();
-        if ids.is_empty() {
-            return Ok(Vec::new());
+        posting_rows += ids.len() as u64;
+        if position == 0 {
+            candidates = ids;
+        } else {
+            let mut next = 0;
+            candidates.retain(|row| {
+                while ids.get(next).is_some_and(|id| id < row) {
+                    next += 1;
+                }
+                ids.get(next) == Some(row)
+            });
         }
-        postings.push((ids.len(), ids));
-    }
-    let posting_rows = postings.iter().map(|(df, _)| *df as u64).sum::<u64>();
-    postings.sort_unstable_by_key(|(df, _)| *df);
-    let mut selected = postings.into_iter().take(8);
-    let Some((_, mut candidates)) = selected.next() else {
-        return Ok(Vec::new());
-    };
-    for (_, ids) in selected {
-        let keep: AhHashSet<RowId> = ids.into_iter().collect();
-        candidates.retain(|row_id| keep.contains(row_id));
         if candidates.is_empty() {
             return Ok(Vec::new());
+        }
+        if candidates.len() <= 8 {
+            break;
         }
     }
     crate::engine::status_counters::record_like_ngram_rows(posting_rows, candidates.len() as u64);
@@ -5995,7 +6096,7 @@ pub(super) fn execute_fulltext_like_prefilter(
 /// Score push-down (2026-07): when the enclosing plan never reads back
 /// `__ft_score_<fingerprint>` (SELECT/ORDER BY don't reference the same
 /// MATCH, and `filter` doesn't either), scoring is skipped entirely —
-/// no per-term `by_row` map, no `doc_len_of` hashmap, no BM25 arithmetic.
+/// no score accumulator or BM25 arithmetic.
 /// The FT scan still produces the score pseudo-column set to 0.0 so any
 /// residual expression that stumbles onto it via `resolve_ft_score`
 /// remains well-defined (returns 0 rather than error 1235).
@@ -6004,6 +6105,7 @@ pub(super) fn open_fulltext_scan(
     db: &Arc<Database>,
     txn: TxnView,
     table: &PlanTable,
+    corpus_table: &PlanTable,
     index: &IndexSchema,
     mode: crate::parser::FtMode,
     query: &str,
@@ -6017,6 +6119,8 @@ pub(super) fn open_fulltext_scan(
     additional_matches: &[crate::planner::FulltextMatchPlan],
     like_prefilter: Option<&crate::planner::FulltextLikePrefilterPlan>,
     base_access: Option<&crate::planner::FulltextBaseAccess>,
+    plan_key: Option<PlanNodeId>,
+    rank: Option<super::fulltext_stream::Rank>,
 ) -> Result<Box<dyn PlanStream>, QueryError> {
     if let Some(like_prefilter) = like_prefilter {
         if txn.historical || table.schema.is_partitioned() {
@@ -6051,14 +6155,14 @@ pub(super) fn open_fulltext_scan(
         filter.as_ref(),
         table.alias.as_deref(),
     );
-    let needs_complete_postings = std::iter::once(index)
-        .chain(additional_matches.iter().map(|m| &m.index))
-        .any(|i| {
+    let needs_complete_postings = std::iter::once((index, mode))
+        .chain(additional_matches.iter().map(|m| (&m.index, m.mode)))
+        .any(|(i, mode)| {
             i.predicate.is_some()
-                && !table
-                    .schema
-                    .iter_queryable_indexes()
-                    .any(|candidate| candidate.index_id == i.index_id && candidate.name == i.name)
+                && (mode == crate::parser::FtMode::QueryExpansion
+                    || !table.schema.iter_queryable_indexes().any(|candidate| {
+                        candidate.index_id == i.index_id && candidate.name == i.name
+                    }))
         });
     let mut snapshot_covered = true;
     for candidate in std::iter::once(index).chain(additional_matches.iter().map(|spec| &spec.index))
@@ -6082,6 +6186,7 @@ pub(super) fn open_fulltext_scan(
         db,
         txn,
         table,
+        corpus_table,
         index,
         mode,
         query,
@@ -6099,6 +6204,7 @@ pub(super) fn open_fulltext_scan(
             db,
             txn,
             table,
+            corpus_table,
             &spec.index,
             spec.mode,
             &spec.query,
@@ -6158,12 +6264,18 @@ pub(super) fn open_fulltext_scan(
         }
         None => None,
     };
-    let mut restricting = runtimes.iter().filter(|runtime| runtime.restrict);
+    let mut restricting = runtimes.iter_mut().filter(|runtime| runtime.restrict);
     let mut candidates = if let Some(first) = restricting.next() {
-        let mut base = first.candidates.clone();
+        let mut base = std::mem::take(&mut first.candidates);
         for runtime in restricting {
-            let keep: AhHashSet<RowId> = runtime.candidates.iter().copied().collect();
-            base.retain(|row_id| keep.contains(row_id));
+            // Both inputs are already ordered and distinct.
+            let mut next = 0;
+            base.retain(|row| {
+                while runtime.candidates.get(next).is_some_and(|id| id < row) {
+                    next += 1;
+                }
+                runtime.candidates.get(next) == Some(row)
+            });
         }
         if let Some(index_candidates) = base_candidates {
             let keep: AhHashSet<RowId> = index_candidates.into_iter().collect();
@@ -6184,11 +6296,56 @@ pub(super) fn open_fulltext_scan(
     };
     candidates.sort_unstable();
     candidates.dedup();
+    if let Some(key) = plan_key {
+        use super::super::analyze_stats::{add_fulltext_stats, FulltextStats};
+        let path = if txn.historical {
+            "historical_text"
+        } else if !snapshot_covered {
+            "prepublication_text"
+        } else if needs_complete_postings {
+            "partial_text"
+        } else if heap_rows.is_some() {
+            "partition_text"
+        } else if corpus_table.schema.is_partitioned() {
+            "partition_postings"
+        } else {
+            "postings"
+        };
+        let statistics = if !runtimes.iter().any(|r| r.scoring_terms > 0) {
+            "none"
+        } else if heap_rows.is_some() {
+            "visible_text"
+        } else {
+            "counters"
+        };
+        add_fulltext_stats(
+            key,
+            FulltextStats {
+                path,
+                statistics,
+                candidates: candidates.len() as u64,
+                rank_goal: 0,
+                rank_rows: 0,
+                spill_bytes: 0,
+                text_rows: heap_rows.map_or(0, |rows| rows.len()) as u64,
+                scoring_terms: runtimes.iter().map(|r| r.scoring_terms).sum(),
+                scored_postings: runtimes.iter().map(|r| r.scored_postings).sum(),
+                reserved_bytes: (runtimes
+                    .iter()
+                    .map(|r| r.source_charge.charged())
+                    .sum::<usize>()
+                    + heap_documents
+                        .as_ref()
+                        .map_or(0, |(_, charge)| charge.charged()))
+                    as u64,
+            },
+        );
+    }
     if candidates.is_empty() {
         return Ok(Box::new(MaterializedStream::new(Vec::new())));
     }
 
-    Ok(Box::new(super::fulltext_stream::FulltextScanStream::new(
+    let mut stream = super::fulltext_stream::FulltextScanStream::new(
         db,
         txn,
         table,
@@ -6197,7 +6354,11 @@ pub(super) fn open_fulltext_scan(
         runtimes,
         candidates,
         heap_documents,
-    )?))
+    )?;
+    if let Some(rank) = rank {
+        stream.apply_rank(rank, plan_key);
+    }
+    Ok(Box::new(stream))
 }
 
 /// Execute a `SpatialScan`: query persistent R-tree pages for every row

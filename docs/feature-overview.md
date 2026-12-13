@@ -94,7 +94,7 @@ a conservative proof that the query implies the predicate; hints cannot bypass i
 | B-tree | Primary key, unique, composite, covering with INCLUDE, prefix, descending declarations, invisible, functional/expression indexes |
 | Zone Map | Table/partition-level typed min/max, NULL, string-prefix, and selective-membership summaries; serial/parallel/vectorized scans all retain the heap residual |
 | JSON MVI | Multi-valued keys via `CAST(json_expr AS ... ARRAY)`; one MVI part can combine with a regular part to form a composite key |
-| FULLTEXT | Natural-language BM25, boolean mode, ngram parser; MATCH and safe LIKE ngram pre-filtering; [immutable backup queries](backup-and-recovery.md#51-fulltext-queries) |
+| [FULLTEXT](fulltext-search.md) | BM25, BM25F, score details, token preview, highlighting, query expansion, boolean groups, weights and proximity, mixed tokenization, ngram LIKE prefiltering, [immutable backup queries](backup-and-recovery.md#51-fulltext-queries) |
 | SPATIAL | Page-backed persistent R-tree, with WAL recovery, physical replication, partition-local searches, and final heap predicate rechecks |
 | HNSW | Graph-based ANN over native numeric/BINARY vectors; explicit none/SQ8/SQ4/PQ/BQ payloads, visible heap re-ranking, memory/paged backends |
 | IVF | Inverted-file ANN over native numeric/BINARY vectors; nlist/nprobe, explicit none/SQ8/SQ4/PQ/BQ payloads, retraining, memory/paged backends |

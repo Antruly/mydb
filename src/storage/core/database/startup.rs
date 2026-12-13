@@ -54,11 +54,7 @@ impl Database {
                             Self::index_write_address(&table, index, record.table_id, key)?;
                         entries.push((
                             IndexRepairKey {
-                                table_id: if index.is_spatial() {
-                                    record.table_id
-                                } else {
-                                    table.id
-                                },
+                                table_id: index.repair_owner_id(table.id, record.table_id),
                                 index_name: normalize_name(&index.name),
                                 key,
                             },

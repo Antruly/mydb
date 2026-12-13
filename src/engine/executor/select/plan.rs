@@ -10,16 +10,16 @@ use crate::planner::{
 };
 use crate::storage::schema::KeyPart;
 use crate::storage::{HeapHandle, IndexHandle};
-use crate::util::fast_hash::{
-    ah_hash_map, ah_hash_map_with_capacity, ah_hash_set, AhHashMap, AhHashSet,
-};
+use crate::util::fast_hash::{ah_hash_map, ah_hash_set, AhHashMap, AhHashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 mod window;
 #[cfg(test)]
 pub(in crate::engine::executor) use window::WINDOW_RANK_PREFILTER_REJECTED;
 pub(super) use window::*;
+mod fulltext_expression;
 mod fulltext_source;
+mod fulltext_spill;
 mod fulltext_stream;
 mod graph_source;
 pub(super) use fulltext_stream::FULLTEXT_BATCH_ROWS;
@@ -1453,6 +1453,7 @@ fn execute_physical_select_inner(
         // in a cursor must not force a PlanRow materialization.  The legacy
         // eager guards below apply only when no end-to-end batch graph exists.
         if !nested_stream_consumer
+            && !super::fulltext_functions::active()
             && !eager_bounded_result
             && (native_batch_result || (!requires_eager && !ordered_limit_window))
         {
@@ -1883,10 +1884,13 @@ fn scalar_aggregate_result_plan(plan: &PhysicalPlan) -> bool {
 }
 
 fn select_requires_eager_response(stmt: &Select, plan: &PhysicalPlan) -> bool {
-    // A FULLTEXT scan injects a hidden relevance pseudo-column that
-    // downstream clauses resolve by fingerprint; that resolution only
-    // runs on the eager path, so it always forces eager.
-    if plan_contains_fulltext_scan(plan) {
+    // Only scored scans carry hidden relevance columns. Membership-only
+    // scans can use the same delivery rules as other streaming scans.
+    if plan.any(|node| {
+        matches!(node, PhysicalPlan::FulltextScan {
+        needs_score, additional_matches, ..
+    } if *needs_score || additional_matches.iter().any(|spec| spec.needs_score))
+    }) {
         return true;
     }
     // TopWindow is itself a blocking, page-sized operator: it must read
@@ -1941,14 +1945,6 @@ fn select_requires_eager_response(stmt: &Select, plan: &PhysicalPlan) -> bool {
 
 fn plan_contains_top_window(plan: &PhysicalPlan) -> bool {
     plan.any(|node| matches!(node, PhysicalPlan::TopWindow { .. }))
-}
-
-/// Whether `plan` contains a `FulltextScan` anywhere. Such plans are
-/// materialised eagerly: the scan injects a hidden relevance pseudo-column
-/// that downstream WHERE / SELECT / ORDER BY resolve by fingerprint, and
-/// eager execution keeps that resolution on the simple, well-tested path.
-fn plan_contains_fulltext_scan(plan: &PhysicalPlan) -> bool {
-    plan.any(|node| matches!(node, PhysicalPlan::FulltextScan { .. }))
 }
 
 pub(super) fn plan_contains_cte_scan(plan: &PhysicalPlan) -> bool {
@@ -3034,7 +3030,7 @@ pub(super) fn execute_plan_rows_inner(
             }
         }
         PhysicalPlan::FulltextScan { .. } => {
-            let mut stream = fulltext_stream::open(db, txn, plan)?;
+            let mut stream = fulltext_stream::open(db, txn, plan, None)?;
             let mut rows = Vec::new();
             while let Some(row) = stream.next()? {
                 rows.push(row);
@@ -4481,6 +4477,15 @@ pub(super) fn execute_plan_stream(
     txn: TxnView,
     plan: &PhysicalPlan,
 ) -> Result<Box<dyn PlanStream>, QueryError> {
+    execute_plan_stream_ranked(db, txn, plan, None)
+}
+
+fn execute_plan_stream_ranked(
+    db: &Arc<Database>,
+    txn: TxnView,
+    plan: &PhysicalPlan,
+    rank: Option<fulltext_stream::Rank>,
+) -> Result<Box<dyn PlanStream>, QueryError> {
     // Register the complete immutable tree before any constructor can open a
     // child worker. This fixes IDs to deterministic preorder independent of
     // which operator happens to publish its first runtime observation.
@@ -4535,7 +4540,7 @@ pub(super) fn execute_plan_stream(
             partition_visits
                 .as_ref()
                 .map(|(_, counter)| counter.clone()),
-            || execute_plan_stream_inner(db, txn, plan),
+            || execute_plan_stream_inner(db, txn, plan, rank),
         )
     };
     let stream = crate::storage::with_shared_operator_buffer_stats_if_present(
@@ -4773,6 +4778,7 @@ fn execute_plan_stream_inner(
     db: &Arc<Database>,
     txn: TxnView,
     plan: &PhysicalPlan,
+    rank: Option<fulltext_stream::Rank>,
 ) -> Result<Box<dyn PlanStream>, QueryError> {
     let _sample_consumer = super::sampling::full_percent_consumer_scope(plan);
     if let Some(stream) = sql_rowid::open(db, txn, plan)? {
@@ -4793,7 +4799,7 @@ fn execute_plan_stream_inner(
             filter,
             ..
         } => open_spatial_scan(db, txn, table, index, query_probe, filter),
-        PhysicalPlan::FulltextScan { .. } => fulltext_stream::open(db, txn, plan),
+        PhysicalPlan::FulltextScan { .. } => fulltext_stream::open(db, txn, plan, rank),
         PhysicalPlan::GraphTableScan { .. } => Ok(Box::new(graph_source::open(db, txn, plan)?)),
         PhysicalPlan::RrfFusion { .. } => super::hybrid::open_plan(db, txn, plan),
         PhysicalPlan::CteScan { .. } => open_cte_scan_stream(plan),

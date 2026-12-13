@@ -8,7 +8,12 @@ package, use the documentation at its matching Git tag.
 
 ## Physical compatibility
 
-The wodenbase rename introduces catalog/WAL formats 77/45, storage control
+The current development catalog is **79**. Catalog 78 and older data directories
+require logical export with their matching binary and a fresh import. This
+change adds segmented FULLTEXT positions and mixed tokenization.
+See [FULLTEXT migration](fulltext-search.md#development-format-change).
+
+The wodenbase rename introduced catalog/WAL formats 77/45, storage control
 format 3, B-tree index file/page formats 27/18 and owner-proof format 2. Native
 backup image 7, local repository `WB_BACKUP_REPOSITORY/4`, object repository
 `WB_OBJECT_BACKUP_REPOSITORY/2`, backup bundle 4 and native replication protocol
@@ -37,6 +42,7 @@ GB18030 Chinese weights. See [Character sets and collations](character-sets.md).
 | Capability | Current behavior and reference |
 | --- | --- |
 | Partial indexes | `WHERE` predicates apply to B-tree, unique, FULLTEXT, SPATIAL, HNSW and IVF indexes. Membership and uniqueness are maintained by DML; query use requires an implication proof. [Guide](partial-indexes.md) |
+| FULLTEXT search | [Full-text search](fulltext-search.md) includes per-index tokenizers, boolean groups, weights and proximity, two-pass query expansion, partition-local posting scans, execution diagnostics and extended consistency checks. |
 | FULLTEXT corpus statistics | Persisted MVCC counters cover the complete visible corpus, including rows outside a partial index. Current-view cold scoring reads bounded counter shards; old snapshots and historical reads retain visible-text fallbacks. [Scoring](fulltext-search.md#transactional-scoring-statistics) |
 | Joined UPDATE/DELETE | INNER/LEFT/RIGHT chains preserve each ON scope and skip NULL-padded write targets. Uncorrelated derived queries, including grouping and set operations, are read-only sources. [UPDATE](statement/dml/update.md), [DELETE](statement/dml/delete.md) |
 | Online view replacement | Readers bind complete immutable definitions. A later statement can see a replacement even inside the same RR transaction. [ALTER VIEW](statement/ddl/alter-view.md) |

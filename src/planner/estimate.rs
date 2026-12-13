@@ -65,7 +65,16 @@ pub(super) fn estimate_fulltext_access_rows(
                 .tokenize(&spec.query)
                 .into_iter()
                 .collect::<std::collections::HashSet<_>>();
-            let token_count = tokens.len();
+            // Short boolean prefixes bypass the default minimum word length.
+            let token_count = if spec.mode == crate::parser::FtMode::Boolean {
+                crate::storage::fulltext::boolean::parse_boolean_query(
+                    &spec.query,
+                    tokenizer.as_ref(),
+                )
+                .map_or(tokens.len(), |clauses| clauses.len())
+            } else {
+                tokens.len()
+            };
             if token_count == 0 {
                 0.0
             } else if let Some(stats) = table
@@ -92,7 +101,8 @@ pub(super) fn estimate_fulltext_access_rows(
                     })
                     .collect::<Vec<_>>();
                 let estimated_docs = match spec.mode {
-                    crate::parser::FtMode::NaturalLanguage => {
+                    crate::parser::FtMode::NaturalLanguage
+                    | crate::parser::FtMode::QueryExpansion => {
                         dfs.iter().copied().fold(0u64, u64::saturating_add)
                     }
                     crate::parser::FtMode::Boolean => {
@@ -123,7 +133,20 @@ pub(super) fn estimate_fulltext_access_rows(
                                     | Matcher::FilteredPhrase { terms: tokens, .. } => {
                                         tokens.iter().map(|t| df(t)).min().unwrap_or(0)
                                     }
-                                    Matcher::Prefix(_) => stats.doc_count,
+                                    Matcher::Prefix(prefix) => {
+                                        let known = stats
+                                            .token_df_top
+                                            .iter()
+                                            .filter(|entry| entry.token.starts_with(prefix))
+                                            .fold(0u64, |sum, entry| {
+                                                sum.saturating_add(entry.document_count)
+                                            });
+                                        if known == 0 {
+                                            fallback_df.max(1)
+                                        } else {
+                                            known.min(stats.doc_count)
+                                        }
+                                    }
                                 })
                                 .collect::<Vec<_>>();
                             if required {
@@ -146,7 +169,8 @@ pub(super) fn estimate_fulltext_access_rows(
             } else {
                 match spec.mode {
                     // Natural-language terms use OR candidate semantics.
-                    crate::parser::FtMode::NaturalLanguage => {
+                    crate::parser::FtMode::NaturalLanguage
+                    | crate::parser::FtMode::QueryExpansion => {
                         (1.0 - 0.90_f64.powi(token_count.min(16) as i32)).clamp(0.10, 0.80)
                     }
                     // Boolean syntax may contain required/excluded terms;

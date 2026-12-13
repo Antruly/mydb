@@ -5929,6 +5929,7 @@ fn can_escape_shape(expr: &Expr) -> bool {
             if *distinct
                 || crate::planner::is_aggregate_function(name)
                 || name == crate::parser::FT_MATCH_FUNCTION
+                || crate::engine::executor::select::fulltext_functions::is_function(name)
                 // CRC32 observes declared source representation (BIT raw
                 // bytes and FLOAT/DOUBLE display scale). The compact program
                 // schema intentionally omits those presentation attributes,
@@ -7124,6 +7125,7 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
             if *distinct
                 || crate::planner::is_aggregate_function(name)
                 || name == crate::parser::FT_MATCH_FUNCTION
+                || crate::engine::executor::select::fulltext_functions::is_function(name)
                 // `__set_user_var` writes a session user variable as a side
                 // effect and must run row-by-row on the legacy path, never as
                 // a compiled/constant-folded kernel (issue #86).

@@ -2764,7 +2764,9 @@ impl Database {
             // Bare slot IDs can repeat in consecutive entries on this tree.
             return IndexRangeCursor::new(handle, true, low, high);
         }
-        let unique = index.unique;
+        // The cursor's unique mode also disables adjacent RowId suppression.
+        // Each term and payload of a FULLTEXT document must reach visibility checks.
+        let unique = index.unique || index.is_fulltext();
         // Partitioned tables keep one physical B-tree per partition; a
         // forward cursor walks a single partition's local index, chosen
         // by the active prune context (the executor fans out per
@@ -2796,6 +2798,7 @@ impl Database {
     ) -> Result<IndexRangeCursor, QueryError> {
         let cursor = self.range_index_entries_cursor(table, index, low, high)?;
         Ok(match self.snapshot_repair_feed(table, index, txn) {
+            Some(feed) if index.is_fulltext() => cursor.with_fulltext_repair_feed(feed),
             Some(feed) => cursor.with_repair_feed(feed),
             None => cursor,
         })
@@ -3952,12 +3955,8 @@ impl Database {
         Ok(())
     }
 
-    /// Even faster than [`Self::fulltext_scan_token`] when the caller
-    /// only needs the *set* of row_ids for a token (NL union with
-    /// `need_score=false`, boolean set membership). Skips payload decode
-    /// entirely, emits a compact `Vec<RowId>`. For a `df ≈ 22k` token
-    /// this halves per-posting work again vs. the "decode only tf/doc_len"
-    /// path.
+    /// Physical inspection for INNODB_FT_INDEX_TABLE. These are stored
+    /// index records, not the visible set of a particular query snapshot.
     pub(crate) fn fulltext_diagnostic_postings(
         &self,
         table: &crate::storage::schema::TableSchema,
@@ -3973,24 +3972,42 @@ impl Database {
         };
         for storage_id in storage_ids {
             self.with_index_read(storage_id, &index.name, |index_file| {
-                for (key, row_id) in index_file.range_entries(None, None, false)? {
-                    let Some(KeyPart::String(word)) = key.0.first() else {
+                use crate::storage::fulltext::payload::{corrupt_payload, PositionSegments};
+                let entries = index_file.range_entries(None, None, false)?;
+                let mut segments = HashMap::new();
+                let stored = crate::storage::fulltext::payload::stored_positions(index);
+                for (key, id) in &entries {
+                    if let [KeyPart::String(word), KeyPart::Bytes(bytes)] = key.0.as_slice() {
+                        if !word.starts_with('\0') && bytes.first() == Some(&0) && stored {
+                            segments.insert((word.as_str(), *id), PositionSegments::new(bytes)?);
+                        }
+                    }
+                }
+                for (key, row_id) in &entries {
+                    let [KeyPart::String(word), KeyPart::Bytes(payload)] = key.0.as_slice() else {
+                        return Err(corrupt_payload());
+                    };
+                    // NUL sorts before every legal token.
+                    if let Some(token) = word.strip_prefix('\0') {
+                        segments
+                            .get_mut(&(token, *row_id))
+                            .ok_or_else(corrupt_payload)?
+                            .append(payload)?;
                         continue;
+                    }
+                    let positions = if let Some(p) = segments.remove(&(word.as_str(), *row_id)) {
+                        let mut positions = Vec::new();
+                        p.finish(|x| positions.push(x))?;
+                        positions
+                    } else {
+                        FtPayload::decode(payload, stored)?.positions
                     };
-                    let payload = match key.0.get(1) {
-                        Some(KeyPart::Bytes(payload)) => payload.as_slice(),
-                        _ => &[][..],
-                    };
-                    let decoded = FtPayload::decode(
-                        payload,
-                        crate::storage::fulltext::payload::stored_positions(index),
-                    )?;
                     let local = (u64::from(row_id.page_id) << 16) | u64::from(row_id.slot_id);
                     let doc_id = ((storage_id & 0xffff) << 48) | (local & 0x0000_ffff_ffff_ffff);
                     rows.push(FulltextDiagnosticPosting {
                         word: word.clone(),
                         doc_id,
-                        positions: decoded.positions,
+                        positions,
                     });
                 }
                 Ok(())
@@ -4019,6 +4036,13 @@ impl Database {
                     Some(KeyPart::Bytes(bytes)) => bytes.as_slice(),
                     _ => &[],
                 };
+                if matches!(key.0.first(), Some(KeyPart::String(word)) if word.starts_with('\0')) {
+                    if !crate::storage::fulltext::payload::stored_positions(index) {
+                        return Err(crate::storage::fulltext::payload::corrupt_payload());
+                    }
+                    crate::storage::fulltext::payload::validate_segment(payload)?;
+                    continue;
+                }
                 crate::storage::fulltext::payload::FtPayload::decode_scoring_only(
                     payload,
                     crate::storage::fulltext::payload::stored_positions(index),
@@ -4028,44 +4052,109 @@ impl Database {
         })
     }
 
-    pub(crate) fn fulltext_scan_token_ids(
+    // A rollback can restore a missing key and remove its registration
+    // while the physical range is being read. Bracket the range probe with
+    // the rollback epoch, even if no registration survives at the end.
+    fn fulltext_retirement_pending(
         &self,
+        table: &TableSchema,
+        index: &IndexSchema,
+        term: &str,
+        exact: bool,
+    ) -> bool {
+        debug_assert!(!table.is_partitioned());
+        self.has_pending_index_repairs_for(table.id, &index.name)
+            && self
+                .index_repair_state
+                .has_fulltext_retirement(table.id, &index.name, term, exact)
+    }
+
+    // Reserve space for the posting and its candidate, hash-set and
+    // score entries before growth. Amortize admission for frequent terms
+    // without reserving a whole block for every rare prefix expansion.
+    fn reserve_postings(
+        charge: &mut crate::engine::executor::mem_budget::ScopedCharge,
+        len: usize,
+        bytes_per_row: usize,
+    ) -> Result<(), QueryError> {
+        if len < 8 {
+            charge.add_non_spillable(bytes_per_row)?;
+        } else if (len - 8) % 32 == 0 {
+            charge.add_non_spillable(32 * bytes_per_row)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fulltext_scan_token_ids(
+        self: &Arc<Self>,
         table: &crate::storage::schema::TableSchema,
         index: &crate::storage::schema::IndexSchema,
         token: &str,
         txn: TxnView,
+        charge: &mut crate::engine::executor::mem_budget::ScopedCharge,
     ) -> Result<Vec<RowId>, QueryError> {
-        if self.has_pending_index_repairs_for(table.id, &index.name) {
-            let batch = self.fulltext_scan_token_generic(table, index, token, false, txn)?;
+        let epoch = self.index_repair_rollback_epoch(table.id, &index.name);
+        if self.fulltext_retirement_pending(table, index, token, true) {
+            let batch =
+                self.fulltext_scan_token_generic(table, index, token, false, txn, charge)?;
             return Ok(batch.postings.into_iter().map(|p| p.row_id).collect());
         }
         let mut out: Vec<RowId> = Vec::new();
-        let mut scan_one = |sid: u64| -> Result<(), QueryError> {
-            self.with_index_read(sid, &index.name, |index_file| {
-                index_file.fulltext_scan_token(token, |row_id, payload| {
+        let before_scan = charge.charged();
+        // Recent writes to a neighboring term can share the boundary
+        // leaf. Recheck only uncertain entries, outside the structure lock.
+        let mut pending = Vec::new();
+        let mut scratch = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+        let certified = self.with_index_read(table.id, &index.name, |file| {
+            file.fulltext_scan_token_visible(
+                token,
+                |bound| self.index_page_all_visible(bound, txn),
+                |row_id, payload, uncertain| {
                     crate::storage::fulltext::payload::FtPayload::decode_scoring_only(
                         payload,
                         crate::storage::fulltext::payload::stored_positions(index),
                     )?;
-                    out.push(row_id);
-                    Ok(())
-                })
-            })
-        };
-        if table.is_partitioned() {
-            for sid in table.storage_ids() {
-                scan_one(sid)?;
-            }
-        } else {
-            scan_one(table.id)?;
-        }
-        if self.has_pending_index_repairs_for(table.id, &index.name) {
-            let batch = self.fulltext_scan_token_generic(table, index, token, false, txn)?;
+                    if let Some(key) = uncertain {
+                        if pending.len() >= 512 {
+                            return Ok(false);
+                        }
+                        scratch.add_non_spillable(192 + token.len() + payload.len())?;
+                        pending.push((key.clone(), row_id));
+                    } else {
+                        Self::reserve_postings(charge, out.len(), 32)?;
+                        out.push(row_id);
+                    }
+                    Ok(true)
+                },
+            )
+        })?;
+        if !certified
+            || self.fulltext_retirement_pending(table, index, token, true)
+            || self.index_repair_rollback_epoch(table.id, &index.name) != epoch
+        {
+            charge.release_bytes(charge.charged() - before_scan);
+            drop(out);
+            drop((pending, scratch));
+            let batch =
+                self.fulltext_scan_token_generic(table, index, token, false, txn, charge)?;
             return Ok(batch
                 .postings
                 .into_iter()
                 .map(|posting| posting.row_id)
                 .collect());
+        }
+        if !pending.is_empty() {
+            let mask = self.retry_if_rollback_overlapped(table, index, || {
+                let _exact = (self.index_repair_rollback_epoch(table.id, &index.name) != epoch)
+                    .then(crate::storage::ExactIndexVisibility::enter);
+                self.filter_visible_index_entries_mask(table, index, &pending, txn)
+            })?;
+            for ((_, id), visible) in pending.into_iter().zip(mask) {
+                if visible {
+                    Self::reserve_postings(charge, out.len(), 32)?;
+                    out.push(id);
+                }
+            }
         }
         Ok(out)
     }
@@ -4085,144 +4174,198 @@ impl Database {
     /// repair entries this defers to the generic materialising path
     /// (repairs are rare and the cost is limited to that window).
     pub(crate) fn fulltext_scan_token(
-        &self,
+        self: &Arc<Self>,
         table: &crate::storage::schema::TableSchema,
         index: &crate::storage::schema::IndexSchema,
         token: &str,
         want_positions: bool,
         txn: TxnView,
+        charge: &mut crate::engine::executor::mem_budget::ScopedCharge,
     ) -> Result<crate::storage::fulltext::FtPostingBatch, QueryError> {
-        use crate::storage::fulltext::payload::FtPayload;
-        use crate::storage::fulltext::{FtPosting, FtPostingBatch};
-
-        // Rare fallback: pending repairs need the generic path so the
-        // repair entries can be merged in with the same visibility model
-        // as the generic scan.
-        if self.has_pending_index_repairs_for(table.id, &index.name) {
-            return self.fulltext_scan_token_generic(table, index, token, want_positions, txn);
+        use crate::storage::fulltext::payload::{stored_positions, PositionReads};
+        let epoch = self.index_repair_rollback_epoch(table.id, &index.name);
+        if self.fulltext_retirement_pending(table, index, token, true) {
+            return self.fulltext_scan_token_generic(
+                table,
+                index,
+                token,
+                want_positions,
+                txn,
+                charge,
+            );
         }
-
-        let mut batch = FtPostingBatch::default();
-        let mut scan_one = |sid: u64| -> Result<(), QueryError> {
-            self.with_index_read(sid, &index.name, |index_file| {
-                index_file.fulltext_scan_token(token, |row_id, payload| {
-                    if want_positions {
-                        let (doc_len, tf, pos_start, pos_len) = FtPayload::copy_position_stream(
-                            payload,
-                            &mut batch.positions_arena,
-                            crate::storage::fulltext::payload::stored_positions(index),
-                        )?;
-                        batch.postings.push(FtPosting {
-                            row_id,
-                            doc_len,
-                            tf,
-                            pos_start,
-                            pos_len,
-                        });
+        let mut batch = crate::storage::fulltext::FtPostingBatch::default();
+        let mut reads = PositionReads::default();
+        let mut pending = Vec::new();
+        let mut scratch = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+        let before_scan = charge.charged();
+        let stored = stored_positions(index);
+        let certified = self.with_index_read(table.id, &index.name, |file| {
+            file.fulltext_scan_token_visible(
+                token,
+                |bound| self.index_page_all_visible(bound, txn),
+                |row_id, payload, uncertain| {
+                    if let Some(key) = uncertain {
+                        if pending.len() >= 512 {
+                            return Ok(false);
+                        }
+                        scratch.add_non_spillable(192 + token.len() + payload.len())?;
+                        pending.push((key.clone(), row_id));
                     } else {
-                        let (doc_len, tf) = FtPayload::decode_scoring_only(
-                            payload,
-                            crate::storage::fulltext::payload::stored_positions(index),
-                        )?;
-                        batch.postings.push(FtPosting {
-                            row_id,
-                            doc_len,
-                            tf,
-                            pos_start: 0,
-                            pos_len: 0,
-                        });
+                        Self::reserve_postings(charge, batch.postings.len(), 192)?;
+                        reads.push(&mut batch, row_id, payload, stored, want_positions, charge)?;
                     }
-                    Ok(())
-                })
-            })
-        };
-        if table.is_partitioned() {
-            for sid in table.storage_ids() {
-                scan_one(sid)?;
+                    Ok(true)
+                },
+            )
+        })?;
+        if !certified
+            || self.fulltext_retirement_pending(table, index, token, true)
+            || self.index_repair_rollback_epoch(table.id, &index.name) != epoch
+        {
+            charge.release_bytes(charge.charged() - before_scan);
+            drop((batch, reads, pending, scratch));
+            return self.fulltext_scan_token_generic(
+                table,
+                index,
+                token,
+                want_positions,
+                txn,
+                charge,
+            );
+        }
+        if !pending.is_empty() {
+            self.validate_fulltext_posting_entries(table, index, &pending)?;
+            let mask = self.retry_if_rollback_overlapped(table, index, || {
+                let _exact = (self.index_repair_rollback_epoch(table.id, &index.name) != epoch)
+                    .then(crate::storage::ExactIndexVisibility::enter);
+                self.filter_visible_index_entries_mask(table, index, &pending, txn)
+            })?;
+            for ((key, row_id), visible) in pending.into_iter().zip(mask) {
+                if visible {
+                    let Some(KeyPart::Bytes(bytes)) = key.0.get(1) else {
+                        return Err(crate::storage::fulltext::payload::corrupt_payload());
+                    };
+                    Self::reserve_postings(charge, batch.postings.len(), 192)?;
+                    reads.push(&mut batch, row_id, bytes, stored, want_positions, charge)?;
+                }
             }
-        } else {
-            scan_one(table.id)?;
         }
-        if self.has_pending_index_repairs_for(table.id, &index.name) {
-            return self.fulltext_scan_token_generic(table, index, token, want_positions, txn);
-        }
+        drop(scratch);
+        self.fulltext_position_segments(table, index, token, txn, reads, &mut batch, charge)?;
         Ok(batch)
     }
 
-    /// Certify complete posting keys, including payloads, against the visible
-    /// row. Prefix queries must retain every matching token of that row;
-    /// deduplicating by RowId alone loses term frequencies and positions.
-    fn filter_fulltext_entries_visible(
-        &self,
+    fn fulltext_position_segments(
+        self: &Arc<Self>,
+        table: &TableSchema,
+        index: &IndexSchema,
+        token: &str,
+        txn: TxnView,
+        mut reads: crate::storage::fulltext::payload::PositionReads,
+        batch: &mut crate::storage::fulltext::FtPostingBatch,
+        charge: &mut crate::engine::executor::mem_budget::ScopedCharge,
+    ) -> Result<(), QueryError> {
+        if reads.is_empty() {
+            return Ok(());
+        }
+        use crate::storage::fulltext::payload::{corrupt_payload, segment_term};
+        let bounds = crate::storage::fulltext::boolean::posting_bounds(&segment_term(token), true);
+        let mut temporary = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+        self.visit_visible_fulltext(table, index, txn, bounds, |key, row| {
+            let Some(KeyPart::Bytes(bytes)) = key.0.get(1) else {
+                return Err(corrupt_payload());
+            };
+            temporary.add_non_spillable(2 * bytes.len())?;
+            charge.add_non_spillable(2 * bytes.len())?;
+            reads.append(row, bytes)
+        })?;
+        self.with_index_read(table.id, &index.name, |_| reads.finish(batch))
+    }
+
+    /// Read repair entries and physical keys in a single ordered walk.
+    /// Always filter complete keys, including the payload. Two visible keys
+    /// with the same RowId can represent different terms of a prefix.
+    pub(crate) fn visit_visible_fulltext(
+        self: &Arc<Self>,
         table: &TableSchema,
         index: &IndexSchema,
         txn: TxnView,
-        entries: &mut Vec<(IndexKey, RowId)>,
+        bounds: (Option<IndexBound>, Option<IndexBound>),
+        mut visit: impl FnMut(IndexKey, RowId) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
-        let mut visible = self
-            .filter_visible_index_entries_mask(table, index, entries, txn)?
-            .into_iter();
-        entries.retain(|_| visible.next().expect("one visibility result per posting"));
-        entries.sort_unstable();
-        entries.dedup();
-        Ok(())
+        let epoch = self.index_repair_rollback_epoch(table.id, &index.name);
+        let mut cursor = self.range_index_snapshot_cursor(table, index, bounds.0, bounds.1, txn)?;
+        loop {
+            crate::engine::cancel::check_cancelled()?;
+            let entries = cursor.next_chunk(128)?;
+            if entries.is_empty() {
+                return Ok(());
+            }
+            let mut temporary = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+            let bytes = entries.iter().fold(0usize, |sum, (key, _)| {
+                sum.saturating_add(192).saturating_add(
+                    key.0
+                        .iter()
+                        .map(|part| match part {
+                            KeyPart::String(value) => value.capacity(),
+                            KeyPart::Bytes(value) => value.capacity(),
+                            _ => 0,
+                        })
+                        .sum::<usize>(),
+                )
+            });
+            temporary.add_non_spillable(bytes)?;
+            self.validate_fulltext_posting_entries(table, index, &entries)?;
+            let visible = self.retry_if_rollback_overlapped(table, index, || {
+                let _exact = (self.index_repair_rollback_epoch(table.id, &index.name) != epoch)
+                    .then(crate::storage::ExactIndexVisibility::enter);
+                self.filter_visible_index_entries_mask(table, index, &entries, txn)
+            })?;
+            for ((key, id), visible) in entries.into_iter().zip(visible) {
+                if visible {
+                    if let Err(err) = visit(key, id) {
+                        // Cross-record checks (e.g. a skipped fragment ordinal)
+                        // run after releasing the cursor's page and index guards.
+                        // Fence an invalid payload just like an inline decode.
+                        if err.is(crate::error::catalog::ER_INDEX_CORRUPT) {
+                            return self.with_index_read(table.id, &index.name, |_| Err(err));
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        }
     }
 
-    /// Generic materialising fallback for [`Self::fulltext_scan_token`]
-    /// used only when in-flight index repairs are staged.
     fn fulltext_scan_token_generic(
-        &self,
+        self: &Arc<Self>,
         table: &crate::storage::schema::TableSchema,
         index: &crate::storage::schema::IndexSchema,
         token: &str,
         want_positions: bool,
         txn: TxnView,
+        charge: &mut crate::engine::executor::mem_budget::ScopedCharge,
     ) -> Result<crate::storage::fulltext::FtPostingBatch, QueryError> {
-        use crate::storage::fulltext::payload::FtPayload;
-        use crate::storage::fulltext::{FtPosting, FtPostingBatch};
-        use crate::storage::schema::{IndexKey, KeyPart};
-
-        let key = IndexKey::from(vec![KeyPart::String(token.to_string())]);
-        let entries = self.retry_if_rollback_overlapped(table, index, || {
-            let (mut entries, _) =
-                self.key_index_entries_with_bound::<true>(table, index, key.clone())?;
-            self.add_index_visibility_repair_entries(
-                table,
-                index,
-                txn,
-                &mut entries,
-                |candidate| index_key_starts_with(candidate, &key),
-            )?;
-            self.filter_fulltext_entries_visible(table, index, txn, &mut entries)?;
-            Ok(entries)
+        use crate::storage::fulltext::payload::{stored_positions, PositionReads};
+        let bounds = crate::storage::fulltext::boolean::posting_bounds(token, true);
+        let mut batch = crate::storage::fulltext::FtPostingBatch::default();
+        let mut reads = PositionReads::default();
+        self.visit_visible_fulltext(table, index, txn, bounds, |key, row| {
+            let Some(KeyPart::Bytes(bytes)) = key.0.get(1) else {
+                return Err(crate::storage::fulltext::payload::corrupt_payload());
+            };
+            Self::reserve_postings(charge, batch.postings.len(), 192)?;
+            reads.push(
+                &mut batch,
+                row,
+                bytes,
+                stored_positions(index),
+                want_positions,
+                charge,
+            )
         })?;
-        let mut batch = FtPostingBatch::default();
-        for (entry_key, row_id) in entries {
-            let payload = match entry_key.0.get(1) {
-                Some(KeyPart::Bytes(bytes)) => bytes.as_slice(),
-                _ => &[][..],
-            };
-            let (doc_len, tf, pos_start, pos_len) = if want_positions {
-                FtPayload::copy_position_stream(
-                    payload,
-                    &mut batch.positions_arena,
-                    crate::storage::fulltext::payload::stored_positions(index),
-                )?
-            } else {
-                let (doc_len, tf) = FtPayload::decode_scoring_only(
-                    payload,
-                    crate::storage::fulltext::payload::stored_positions(index),
-                )?;
-                (doc_len, tf, 0, 0)
-            };
-            batch.postings.push(FtPosting {
-                row_id,
-                doc_len,
-                tf,
-                pos_start,
-                pos_len,
-            });
-        }
+        self.fulltext_position_segments(table, index, token, txn, reads, &mut batch, charge)?;
         Ok(batch)
     }
 
@@ -4235,17 +4378,19 @@ impl Database {
     /// treat each expansion as its own BM25 term (matching MySQL/Lucene:
     /// a wildcard hit contributes tf/df from the actual token it matched).
     pub(crate) fn fulltext_scan_prefix(
-        &self,
+        self: &Arc<Self>,
         table: &crate::storage::schema::TableSchema,
         index: &crate::storage::schema::IndexSchema,
         prefix: &str,
         txn: TxnView,
+        charge: &mut crate::engine::executor::mem_budget::ScopedCharge,
     ) -> Result<Vec<(String, crate::storage::fulltext::FtPostingBatch)>, QueryError> {
         use crate::storage::fulltext::payload::FtPayload;
         use crate::storage::fulltext::{FtPosting, FtPostingBatch};
 
-        if self.has_pending_index_repairs_for(table.id, &index.name) {
-            return self.fulltext_scan_prefix_generic(table, index, prefix, txn);
+        let epoch = self.index_repair_rollback_epoch(table.id, &index.name);
+        if self.fulltext_retirement_pending(table, index, prefix, false) {
+            return self.fulltext_scan_prefix_generic(table, index, prefix, txn, charge);
         }
 
         let prefix_upper = crate::storage::fulltext::boolean::prefix_successor(prefix);
@@ -4254,43 +4399,44 @@ impl Database {
         let mut by_token: std::collections::HashMap<String, FtPostingBatch> =
             std::collections::HashMap::new();
 
-        let mut scan_one = |sid: u64| -> Result<(), QueryError> {
-            self.with_index_read(sid, &index.name, |index_file| {
-                index_file.fulltext_scan_prefix(
-                    prefix,
-                    prefix_upper.as_deref(),
-                    |token, row_id, payload| {
-                        let batch = if by_token.contains_key(token) {
-                            by_token.get_mut(token).unwrap()
-                        } else {
-                            order.push(token.to_string());
-                            by_token.entry(token.to_string()).or_default()
-                        };
-                        let (doc_len, tf) = FtPayload::decode_scoring_only(
-                            payload,
-                            crate::storage::fulltext::payload::stored_positions(index),
-                        )?;
-                        batch.postings.push(FtPosting {
-                            row_id,
-                            doc_len,
-                            tf,
-                            pos_start: 0,
-                            pos_len: 0,
-                        });
-                        Ok(())
-                    },
-                )
-            })
-        };
-        if table.is_partitioned() {
-            for sid in table.storage_ids() {
-                scan_one(sid)?;
-            }
-        } else {
-            scan_one(table.id)?;
-        }
-        if self.has_pending_index_repairs_for(table.id, &index.name) {
-            return self.fulltext_scan_prefix_generic(table, index, prefix, txn);
+        let before_scan = charge.charged();
+        let certified = self.with_index_read(table.id, &index.name, |index_file| {
+            index_file.fulltext_scan_prefix_visible(
+                prefix,
+                prefix_upper.as_deref(),
+                |bound| self.index_page_all_visible(bound, txn),
+                |token, row_id, payload| {
+                    let batch = if by_token.contains_key(token) {
+                        by_token.get_mut(token).unwrap()
+                    } else {
+                        charge.add_non_spillable(768 + token.len().saturating_mul(8))?;
+                        order.push(token.to_string());
+                        by_token.entry(token.to_string()).or_default()
+                    };
+                    let (doc_len, tf) = FtPayload::decode_scoring_only(
+                        payload,
+                        crate::storage::fulltext::payload::stored_positions(index),
+                    )?;
+                    Self::reserve_postings(charge, batch.postings.len(), 192)?;
+                    batch.postings.push(FtPosting {
+                        row_id,
+                        doc_len,
+                        tf,
+                        pos_start: 0,
+                        pos_len: 0,
+                    });
+                    Ok(())
+                },
+            )
+        })?;
+        if !certified
+            || self.fulltext_retirement_pending(table, index, prefix, false)
+            || self.index_repair_rollback_epoch(table.id, &index.name) != epoch
+        {
+            charge.release_bytes(charge.charged() - before_scan);
+            drop(by_token);
+            drop(order);
+            return self.fulltext_scan_prefix_generic(table, index, prefix, txn, charge);
         }
         Ok(order
             .into_iter()
@@ -4302,49 +4448,28 @@ impl Database {
     }
 
     fn fulltext_scan_prefix_generic(
-        &self,
+        self: &Arc<Self>,
         table: &crate::storage::schema::TableSchema,
         index: &crate::storage::schema::IndexSchema,
         prefix: &str,
         txn: TxnView,
+        charge: &mut crate::engine::executor::mem_budget::ScopedCharge,
     ) -> Result<Vec<(String, crate::storage::fulltext::FtPostingBatch)>, QueryError> {
         use crate::storage::fulltext::payload::FtPayload;
         use crate::storage::fulltext::{FtPosting, FtPostingBatch};
-        use crate::storage::schema::{IndexKey, KeyPart};
+        use crate::storage::schema::KeyPart;
 
-        let low = Some(IndexBound {
-            key: IndexKey::from(vec![KeyPart::String(prefix.to_string())]),
-            inclusive: true,
-        });
-        let high =
-            crate::storage::fulltext::boolean::prefix_successor(prefix).map(|succ| IndexBound {
-                key: IndexKey::from(vec![KeyPart::String(succ)]),
-                inclusive: false,
-            });
-        let entries = self.retry_if_rollback_overlapped(table, index, || {
-            let mut entries =
-                self.range_index_bounds_entries(table, index, low.clone(), high.clone())?;
-            self.add_bounded_index_visibility_repair_entries(
-                table,
-                index,
-                txn,
-                low.as_ref(),
-                high.as_ref(),
-                &mut entries,
-            )?;
-            self.filter_fulltext_entries_visible(table, index, txn, &mut entries)?;
-            Ok(entries)
-        })?;
+        let bounds = crate::storage::fulltext::boolean::posting_bounds(prefix, false);
         let mut order: Vec<String> = Vec::new();
         let mut by_token: std::collections::HashMap<String, FtPostingBatch> =
             std::collections::HashMap::new();
-        for (entry_key, row_id) in entries {
+        self.visit_visible_fulltext(table, index, txn, bounds, |entry_key, row_id| {
             let token = match entry_key.0.first() {
                 Some(KeyPart::String(t)) => t.clone(),
-                _ => continue,
+                _ => return Err(fulltext_statistics_error("invalid posting token")),
             };
             if !token.starts_with(prefix) {
-                continue;
+                return Ok(());
             }
             let payload = match entry_key.0.get(1) {
                 Some(KeyPart::Bytes(bytes)) => bytes.as_slice(),
@@ -4353,6 +4478,7 @@ impl Database {
             let batch = if let Some(existing) = by_token.get_mut(&token) {
                 existing
             } else {
+                charge.add_non_spillable(768 + token.len().saturating_mul(8))?;
                 order.push(token.clone());
                 by_token.entry(token).or_default()
             };
@@ -4360,6 +4486,7 @@ impl Database {
                 payload,
                 crate::storage::fulltext::payload::stored_positions(index),
             )?;
+            Self::reserve_postings(charge, batch.postings.len(), 192)?;
             batch.postings.push(FtPosting {
                 row_id,
                 doc_len,
@@ -4367,7 +4494,8 @@ impl Database {
                 pos_start: 0,
                 pos_len: 0,
             });
-        }
+            Ok(())
+        })?;
         Ok(order
             .into_iter()
             .map(|t| {

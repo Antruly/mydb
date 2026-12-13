@@ -1501,16 +1501,16 @@ impl TableSchema {
     pub fn build_column_index(&mut self) {
         for index in &mut self.indexes {
             if let Some(meta) = &mut index.fulltext {
-                if meta.collation_id.is_some() {
-                    if let Some(column) = index.columns.first().and_then(|name| {
-                        self.columns
-                            .iter()
-                            .find(|column| column.name.eq_ignore_ascii_case(name))
-                    }) {
-                        meta.collation_id = Some(crate::charset::collation_id(
-                            column.collation.as_deref().unwrap_or(&self.collation),
-                        ));
-                    }
+                // COPY and compound ALTER can introduce a new definition
+                // before the target column's collation has been resolved.
+                if let Some(column) = index.columns.first().and_then(|name| {
+                    self.columns
+                        .iter()
+                        .find(|column| column.name.eq_ignore_ascii_case(name))
+                }) {
+                    meta.collation_id = Some(crate::charset::collation_id(
+                        column.collation.as_deref().unwrap_or(&self.collation),
+                    ));
                 }
             }
         }
@@ -2529,6 +2529,8 @@ pub struct FulltextMeta {
     /// Whether default stopword filtering is enabled. `None` uses the global default (legacy-index compat).
     #[serde(default)]
     pub use_stopwords: Option<bool>,
+    /// Sorted custom dictionary frozen in the catalog. None uses the built-in list.
+    pub stopword_list: Option<Vec<String>>,
     /// Whether posting keys contain positions. Persisted so key reconstruction
     /// remains byte-identical after process defaults change.
     #[serde(default)]
@@ -2536,6 +2538,26 @@ pub struct FulltextMeta {
     /// Nonzero position gap between indexed columns. Part of the key format.
     #[serde(default)]
     pub position_gap: Option<u32>,
+}
+
+impl FulltextMeta {
+    pub(crate) fn from_parser(parser: &crate::parser::FulltextParser) -> Self {
+        let mut meta = Self {
+            parser: parser.name.clone(),
+            ..Default::default()
+        };
+        if let Some(options) = parser.settings.as_deref() {
+            meta.min_token_size = options.min_token_size;
+            meta.max_token_size = options.max_token_size;
+            meta.ngram_size = options.ngram_size;
+            meta.use_stopwords = options.use_stopwords;
+            meta.stopword_list.clone_from(&options.stopword_list);
+            meta.positions = options.positions;
+            meta.position_gap = options.position_gap;
+        }
+        crate::storage::fulltext::snapshot_tokenizer_config_into(&mut meta);
+        meta
+    }
 }
 
 // Logical tokenizer equality excludes physical corpus/publication identity.
@@ -2548,6 +2570,7 @@ impl PartialEq for FulltextMeta {
             self.min_token_size,
             self.max_token_size,
             self.use_stopwords,
+            &self.stopword_list,
             self.positions,
             self.position_gap,
         ) == (
@@ -2557,6 +2580,7 @@ impl PartialEq for FulltextMeta {
             other.min_token_size,
             other.max_token_size,
             other.use_stopwords,
+            &other.stopword_list,
             other.positions,
             other.position_gap,
         )
@@ -2888,10 +2912,25 @@ impl IndexSchema {
         self.unique && self.state == IndexState::Public
     }
 
+    /// One scalar key per row, ordered by the declared key parts.
+    pub(crate) fn supports_scalar_access(&self) -> bool {
+        self.index_type.eq_ignore_ascii_case("BTREE") && !self.has_multi_valued_parts()
+    }
+
     /// Whether this is a MySQL FULLTEXT index. A fulltext index reuses the B-tree underneath,
     /// but its keys come from text tokenization (multiple tokens per row); DML / backfill / queries take dedicated branches.
     pub fn is_fulltext(&self) -> bool {
         self.index_type.eq_ignore_ascii_case("FULLTEXT")
+    }
+
+    /// A local FULLTEXT or spatial cursor reads only one physical leaf.
+    /// Identical (key, RowId) pairs in other partitions are independent.
+    pub(crate) fn repair_owner_id(&self, logical: u64, physical: u64) -> u64 {
+        if self.is_spatial() || (self.is_fulltext() && !self.is_global()) {
+            physical
+        } else {
+            logical
+        }
     }
 
     /// Whether this index uses the persistent page-backed spatial R-tree.
@@ -5678,7 +5717,8 @@ impl TableSchema {
         // Only queryable indexes are eligible: `Building` entries may be
         // incomplete, and invisible indexes must be ignored by the optimizer.
         self.iter_queryable_indexes().find(|index| {
-            columns.len() <= index.columns.len()
+            index.supports_scalar_access()
+                && columns.len() <= index.columns.len()
                 && columns
                     .iter()
                     .zip(index.columns.iter())
@@ -5689,6 +5729,7 @@ impl TableSchema {
     pub(crate) fn index_on_column_prefix(&self, column: &str) -> Option<&IndexSchema> {
         let column = normalize_name(column);
         self.iter_queryable_indexes()
+            .filter(|index| index.supports_scalar_access())
             .find(|index| index.columns.first().is_some_and(|left| left == &column))
     }
 

@@ -346,7 +346,7 @@ fn fulltext_word_ci(lower: &[u8], i: usize, kw: &[u8]) -> bool {
 /// Options missing from sqlparser's inline FULLTEXT constraint AST.
 #[derive(Default)]
 pub(super) struct FulltextOptions {
-    parser: String,
+    parser: FulltextParser,
     comment: Option<String>,
 }
 
@@ -412,6 +412,17 @@ pub(super) fn strip_fulltext_parsers(
         let mut depth = 1;
         j += 1;
         while j < tokens.len() && depth > 0 {
+            // The AST collapses implicit and explicit ASC. Keep the
+            // distinction while the key-part tokens are still available.
+            if depth == 1
+                && (word(j, "ASC") || word(j, "DESC"))
+                && !matches!(tokens[j - 1].kind, SqlTokenKind::Symbol(b'(' | b','))
+            {
+                return Err(super::entry::parse_error_with_spec_at_zero(
+                    crate::error::catalog::ER_WRONG_USAGE,
+                    "FULLTEXT indexes do not support explicit key directions",
+                ));
+            }
             match tokens[j].kind {
                 SqlTokenKind::Symbol(b'(') => depth += 1,
                 SqlTokenKind::Symbol(b')') => depth -= 1,
@@ -420,8 +431,95 @@ pub(super) fn strip_fulltext_parsers(
             j += 1;
         }
         let mut index_options = FulltextOptions::default();
+        let invalid = || {
+            parse_error_full_span(
+                sql,
+                "Invalid, duplicate or incompatible FULLTEXT index option",
+            )
+        };
         while j < tokens.len() && depth == 0 {
             let start = tokens[j].span.start;
+            if word(j, "WITH")
+                && tokens
+                    .get(j + 1)
+                    .is_some_and(|t| t.kind == SqlTokenKind::Symbol(b'('))
+            {
+                if index_options.parser.settings.is_some() {
+                    return Err(invalid());
+                }
+                j += 2;
+                let mut settings = FulltextSettings::default();
+                let mut seen = std::collections::HashSet::new();
+                loop {
+                    let key = tokens
+                        .get(j)
+                        .filter(|t| t.kind == SqlTokenKind::Word)
+                        .ok_or_else(invalid)?;
+                    let name = sql[key.span.clone()].to_ascii_lowercase();
+                    if !seen.insert(name.clone())
+                        || !tokens
+                            .get(j + 1)
+                            .is_some_and(|t| t.kind == SqlTokenKind::Symbol(b'='))
+                    {
+                        return Err(invalid());
+                    }
+                    let value = tokens.get(j + 2).ok_or_else(invalid)?;
+                    let number = || {
+                        sql[value.span.clone()]
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|n| *n > 0)
+                            .ok_or_else(invalid)
+                    };
+                    let flag = || match sql[value.span.clone()].to_ascii_lowercase().as_str() {
+                        "1" | "true" | "on" => Ok(true),
+                        "0" | "false" | "off" => Ok(false),
+                        _ => Err(invalid()),
+                    };
+                    match name.as_str() {
+                        "min_token_size" => settings.min_token_size = Some(number()?),
+                        "max_token_size" => settings.max_token_size = Some(number()?),
+                        "ngram_size" => settings.ngram_size = Some(number()?),
+                        "positions" => settings.positions = Some(flag()?),
+                        "position_gap" => settings.position_gap = Some(number()?),
+                        "stopwords" => settings.use_stopwords = Some(flag()?),
+                        "stopword_list" if value.kind == SqlTokenKind::String => {
+                            let raw = cursor.decoded_quoted_text(value).ok_or_else(invalid)?;
+                            if raw.len() > 2048 {
+                                return Err(invalid());
+                            }
+                            let mut terms = raw
+                                .split_whitespace()
+                                .map(str::to_owned)
+                                .collect::<Vec<_>>();
+                            terms.sort_unstable();
+                            terms.dedup();
+                            if !crate::storage::fulltext::tokenizer::valid_stopword_list(&terms) {
+                                return Err(invalid());
+                            }
+                            settings.stopword_list = Some(terms);
+                        }
+                        _ => return Err(invalid()),
+                    }
+                    j += 3;
+                    match tokens.get(j).map(|t| &t.kind) {
+                        Some(SqlTokenKind::Symbol(b',')) => j += 1,
+                        Some(SqlTokenKind::Symbol(b')')) => break,
+                        _ => return Err(invalid()),
+                    }
+                }
+                if settings.stopword_list.is_some() {
+                    if settings.use_stopwords == Some(false) {
+                        return Err(invalid());
+                    }
+                    settings.use_stopwords = Some(true);
+                }
+                index_options.parser.settings = Some(Box::new(settings));
+                out.get_or_insert_with(|| sql.as_bytes().to_vec())[start..tokens[j].span.end]
+                    .fill(b' ');
+                j += 1;
+                continue;
+            }
             let literal_index = if word(j, "COMMENT") {
                 j + 1
             } else if word(j, "WITH") && word(j + 1, "PARSER") {
@@ -444,7 +542,10 @@ pub(super) fn strip_fulltext_parsers(
                 }
                 index_options.comment = cursor.decoded_quoted_text(value);
             } else {
-                index_options.parser = match value.kind {
+                if !index_options.parser.name.is_empty() {
+                    return Err(invalid());
+                }
+                index_options.parser.name = match value.kind {
                     SqlTokenKind::Word => sql[value.span.clone()].to_ascii_lowercase(),
                     SqlTokenKind::QuotedIdentifier => cursor
                         .decoded_quoted_text(value)
@@ -458,14 +559,30 @@ pub(super) fn strip_fulltext_parsers(
                     }
                 };
             }
-            if !index_options.parser.is_empty() && index_options.parser != "ngram" {
+            if !matches!(index_options.parser.name.as_str(), "" | "ngram" | "mixed") {
                 return Err(super::entry::parse_error_with_spec_at_zero(
                     crate::error::catalog::ER_FUNCTION_NOT_DEFINED,
-                    format!("Function '{}' is not defined", index_options.parser),
+                    format!("Function '{}' is not defined", index_options.parser.name),
                 ));
             }
             out.get_or_insert_with(|| sql.as_bytes().to_vec())[start..value.span.end].fill(b' ');
             j = literal_index + 1;
+        }
+        if let Some(opts) = index_options.parser.settings.as_deref() {
+            let defaults = crate::storage::fulltext::tokenizer::global_config();
+            let ngram = index_options.parser.name == "ngram";
+            let min = opts
+                .min_token_size
+                .map_or(defaults.min_token_size, |n| n as usize);
+            let max = opts
+                .max_token_size
+                .map_or(defaults.max_token_size, |n| n as usize);
+            if min > max
+                || (ngram && (opts.min_token_size.is_some() || opts.max_token_size.is_some()))
+                || (index_options.parser.name.is_empty() && opts.ngram_size.is_some())
+            {
+                return Err(invalid());
+            }
         }
         options.push(index_options);
         i = j;
@@ -573,7 +690,7 @@ pub(super) fn apply_fulltext_parsers(
     parsers: Vec<FulltextOptions>,
 ) -> Result<(), ParseError> {
     let mut parsers = parsers.into_iter();
-    let mut apply = |parser: &mut String, comment: &mut String| {
+    let mut apply = |parser: &mut FulltextParser, comment: &mut String| {
         if let Some(options) = parsers.next() {
             *parser = options.parser;
             if let Some(value) = options.comment {

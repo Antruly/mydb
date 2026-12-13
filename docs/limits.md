@@ -485,9 +485,18 @@ has its own bounded request limits, independent of the SQL engine.
 
 ### Full-text
 
-- Token length: `min_token_size` 3, `max_token_size` 84, `ngram_size` 2
-  (`WB_FT_{MIN,MAX}_TOKEN_SIZE`, `WB_FT_NGRAM_SIZE`); all ≥ 1, no upper clamp.
-- Boolean-mode term count: unlimited.
+- The default minimum and maximum token lengths are 3 and 84 characters.
+  The default ngram width is 2. `WB_FT_{MIN,MAX}_TOKEN_SIZE`, `WB_FT_NGRAM_SIZE`
+  and `WB_FT_POSITION_GAP` must be within 1–4,294,967,295. The minimum
+  token length must not exceed the maximum.
+- The normalized term limit is 4 KiB for both postings and counters.
+  [Long position streams](fulltext-search.md#ranking-and-configuration) use 3,584-byte fragments in the same B-tree.
+- Flat Boolean term lists use the query memory budget. Grouping, proximity
+  and weights allow up to 256 clauses and 16 nested group levels. A
+  proximity operand accepts up to 256 words.
+- Custom stopword lists accept 128 unique words in 2,048 bytes.
+  [Query expansion](fulltext-search.md#query-expansion) uses up to 20 feedback
+  documents and adds up to 32 terms.
 - BM25 parameters: k1 ≥ 0, b ∈ [0,1].
 
 ## Replication

@@ -14,6 +14,13 @@ these semantics;
 directories, physical backups and native replication peers using the preceding
 semantics are rejected. Transfer logical schema and data into a fresh directory.
 
+The development catalog is now version 79. FULLTEXT uses lossless counter
+keys, segmented position lists and per-index tokenizer settings. Directories
+with catalog 78 or earlier are rejected even if they contain no FULLTEXT
+indexes. Export with the matching source binary and import into a fresh
+directory. Recreate physical backups and native replicas with the new build.
+See [FULLTEXT migration](fulltext-search.md#development-format-change).
+
 The development vector state format is now version 3. Index definitions
 persist the build population, calibration exceptions and initial raw-record
 state. The core format fingerprint changes for every data directory,

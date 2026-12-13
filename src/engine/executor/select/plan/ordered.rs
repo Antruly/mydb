@@ -502,7 +502,8 @@ pub(in crate::engine::executor::select) fn execute_topk(
 
     let fields = crate::engine::executor::sort::fields_from_order_by(order_by);
     let mut topk = crate::engine::executor::sort::BoundedTopK::new(&fields, k)?;
-    let mut stream = execute_plan_stream(db, txn, input)?;
+    let rank = fulltext_stream::Rank::for_order(input, order_by, k);
+    let mut stream = execute_plan_stream_ranked(db, txn, input, rank)?;
     let mut bound_collations = false;
     // Scratch buffer for the candidate's sort keys. We reuse it across
     // rows so a stream of N rows allocates O(K) key buffers instead of
@@ -1181,6 +1182,12 @@ pub(in crate::engine::executor::select) fn execute_topwindow(
         return Ok(rows);
     }
 
+    if let Some(k) = limit.checked_add(offset).filter(|_| limit > 0) {
+        if fulltext_stream::Rank::for_order(input, order_by, k).is_some() {
+            let winners = execute_topk(db, txn, input, order_by, k)?;
+            return Ok(winners.into_iter().skip(offset).take(limit).collect());
+        }
+    }
     // TopWindow is blocking in both traced and untraced execution.  Keep the
     // direct materialising child path identical; tracing is observational.
     let rows = execute_plan_rows_inner(db, txn, input)?;

@@ -16,6 +16,63 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct FulltextStats {
+    pub path: &'static str,
+    pub statistics: &'static str,
+    pub candidates: u64,
+    pub scoring_terms: u64,
+    pub scored_postings: u64,
+    pub reserved_bytes: u64,
+    pub text_rows: u64,
+    pub rank_goal: u64,
+    pub rank_rows: u64,
+    pub spill_bytes: u64,
+}
+
+impl FulltextStats {
+    fn append_to(self, text: &mut String) {
+        if !self.path.is_empty() {
+            text.push_str(&format!(" ft_path={} ft_statistics={} ft_candidates={} ft_scoring_terms={} ft_scored_postings={} ft_reserved_bytes={} ft_text_rows={}",
+                self.path, self.statistics, self.candidates, self.scoring_terms,
+                self.scored_postings, self.reserved_bytes, self.text_rows));
+            if self.spill_bytes > 0 {
+                text.push_str(&format!(" ft_spill_bytes={}", self.spill_bytes));
+            }
+            if self.rank_goal > 0 {
+                text.push_str(&format!(
+                    " ft_rank_goal={} ft_rank_rows={}",
+                    self.rank_goal, self.rank_rows
+                ));
+            }
+        }
+    }
+    fn add(&mut self, other: Self) {
+        if !other.path.is_empty() {
+            self.path = other.path;
+            self.statistics = other.statistics;
+        }
+        self.candidates += other.candidates;
+        self.scoring_terms += other.scoring_terms;
+        self.scored_postings += other.scored_postings;
+        self.text_rows += other.text_rows;
+        self.rank_goal = self.rank_goal.max(other.rank_goal);
+        self.rank_rows += other.rank_rows;
+        self.spill_bytes += other.spill_bytes;
+        self.reserved_bytes = self.reserved_bytes.max(other.reserved_bytes);
+    }
+}
+
+pub(super) fn add_fulltext_stats(key: PlanNodeId, work: FulltextStats) {
+    STATS_COLLECTOR.with(|cell| {
+        if let Some(collector) = cell.borrow().as_ref() {
+            if let Ok(mut map) = collector.stats.lock() {
+                map.entry(key).or_default().fulltext.add(work);
+            }
+        }
+    });
+}
+
+#[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct FilteredVectorStats {
     /// Total IVF list probes across partitions and searches, including repeats.
     pub lists_probed: u64,
@@ -208,6 +265,7 @@ pub(crate) struct NodeStats {
     pub rowid_misses: u64,
     pub rowid_rows_fetched: u64,
     pub filtered_vector: FilteredVectorStats,
+    pub fulltext: FulltextStats,
     pub rrf_branches: u8,
     pub rrf_input_rows: [u64; 8],
     pub rrf_unique_rows: [u64; 8],
@@ -1860,6 +1918,7 @@ pub(super) fn mirror_key(from_key: PlanNodeId, to_key: PlanNodeId) {
             if let Ok(mut map) = collector.stats.lock() {
                 if let Some(stats) = map.get(&from_key).copied() {
                     let entry = map.entry(to_key).or_default();
+                    entry.fulltext.add(stats.fulltext);
                     entry.filtered_vector.merge(stats.filtered_vector);
                     entry.source = StatsSource::Mirrored;
                     entry.first_row_ns = entry.first_row_ns.saturating_add(stats.first_row_ns);
@@ -2110,10 +2169,14 @@ fn format_per_loop(value: f64) -> String {
 pub(super) fn format_tree_suffix(stats: Option<NodeStats>) -> String {
     match stats {
         None => String::from(" (never executed)"),
-        Some(s) if s.source == StatsSource::Included => match s.included_in {
-            Some(owner) => format!(" (included in operator #{})", owner.0),
-            None => String::from(" (included in fused operator)"),
-        },
+        Some(s) if s.source == StatsSource::Included => {
+            let mut suffix = match s.included_in {
+                Some(owner) => format!(" (included in operator #{})", owner.0),
+                None => String::from(" (included in fused operator)"),
+            };
+            s.fulltext.append_to(&mut suffix);
+            suffix
+        }
         Some(s) if s.loops == 0 => String::from(" (never executed)"),
         Some(s) => {
             let loops = s.loops as f64;
@@ -2151,6 +2214,7 @@ pub(super) fn format_tree_suffix(stats: Option<NodeStats>) -> String {
                     " cache_hit_rate={hit_rate:.2}% io_scope={io_scope}"
                 ));
             }
+            s.fulltext.append_to(&mut suffix);
             if s.index_entries_examined > 0 {
                 suffix.push_str(&format!(
                     " index_entries_examined={}",

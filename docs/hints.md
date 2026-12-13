@@ -491,12 +491,13 @@ the number of indexes, file descriptors, and `StorageScratch` reservations
 already acquired; multi-index builds share one worker budget and never
 form an outer × inner thread pool.
 
-Explicit `PARALLEL` supports BTREE and FULLTEXT. Persistent offline FULLTEXT
+Explicit `PARALLEL` supports BTREE and FULLTEXT. Persistent online and offline FULLTEXT
 builds parallelize projected heap scans, tokenization, bounded sort runs,
 spill consolidation, and leaf-page writes. Their dictionary representation
 is selected from the data; high-cardinality inputs retain the external merge
 path. Final root publication and durability barriers follow completed writes.
-Memory-only and online FULLTEXT builds retain their existing backfill path.
+Online builds capture concurrent writes around the shared posting builder.
+Memory-only FULLTEXT builds use a separate backfill path.
 SPATIAL, HNSW, and IVF return `ER_NOT_SUPPORTED_YET` for explicit `PARALLEL`.
 
 ## 7. Query Runtime Hints

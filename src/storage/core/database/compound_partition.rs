@@ -420,12 +420,7 @@ impl Database {
             .index_type
             .eq_ignore_ascii_case("FULLTEXT")
             .then(|| {
-                let mut meta = crate::storage::FulltextMeta {
-                    parser: definition.fulltext_parser.clone(),
-                    ..Default::default()
-                };
-                crate::storage::fulltext::snapshot_tokenizer_config_into(&mut meta);
-                meta
+                crate::storage::FulltextMeta::from_parser(&definition.fulltext_parser)
             });
         Ok(IndexSchema {
             name,

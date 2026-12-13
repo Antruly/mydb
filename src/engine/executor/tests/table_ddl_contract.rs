@@ -258,6 +258,8 @@ fn table_ddl_binlog_resolves_temp_like_and_suppresses_local_maintenance() {
         "CREATE TEMPORARY TABLE src(g VARCHAR(8))",
         "CREATE TABLE dst LIKE src",
         "CHECK TABLE dst NO_WRITE_TO_BINLOG",
+        "CHECK TABLE dst LOCAL EXTENDED",
+        "CHECK TABLE dst EXTENDED NO_WRITE_TO_BINLOG",
         "REPAIR TABLE dst LOCAL",
     ] {
         e.execute_with_session(&mut s, q).unwrap();
