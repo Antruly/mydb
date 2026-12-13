@@ -147,6 +147,7 @@ pub enum Statement {
     /// `--check-tables`, ORM probes). One result row per table.
     CheckTable {
         tables: Vec<String>,
+        extended: bool,
     },
     /// `REPAIR TABLE name [, name ...]` — accepted for parity. wodenbase has
     /// no MyISAM-style repair surface; we emit a Note row pointing
@@ -1907,6 +1908,26 @@ impl DataType {
     }
 }
 
+/// SQL-time FULLTEXT settings. Omitted values are frozen at creation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FulltextParser {
+    pub name: String,
+    pub settings: Option<Box<FulltextSettings>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FulltextSettings {
+    pub min_token_size: Option<u32>,
+    pub max_token_size: Option<u32>,
+    pub ngram_size: Option<u32>,
+    pub use_stopwords: Option<bool>,
+    pub stopword_list: Option<Vec<String>>,
+    pub positions: Option<bool>,
+    pub position_gap: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IndexDef {
@@ -1947,7 +1968,7 @@ pub struct IndexDef {
     /// `WITH PARSER` name for a FULLTEXT index ("" = default tokenizer, "ngram" = ngram).
     /// Always empty for non-FULLTEXT indexes. Extracted from SQL by [`strip_fulltext_parsers`] and
     /// injected by [`apply_fulltext_parsers`] after conversion.
-    pub fulltext_parser: String,
+    pub fulltext_parser: FulltextParser,
     pub vector_options: Option<crate::storage::vector_config::VectorIndexOptions>,
 }
 
@@ -2021,7 +2042,7 @@ pub struct CreateIndex {
     /// Always empty for non-FULLTEXT indexes. The standalone `CREATE FULLTEXT INDEX` path
     /// is extracted by [`strip_fulltext_parsers`] and injected by [`apply_fulltext_parsers`],
     /// aligned with the inline / ALTER [`IndexDef::fulltext_parser`].
-    pub fulltext_parser: String,
+    pub fulltext_parser: FulltextParser,
     pub vector_options: Option<crate::storage::vector_config::VectorIndexOptions>,
 }
 
@@ -3718,10 +3739,11 @@ pub enum SystemVariableScope {
 /// function [`FT_MATCH_FUNCTION`], reusing `Expr::Function`'s existing traversal /
 /// column-reference collection / fingerprint / normalization paths instead of adding a dedicated `Expr` variant (the `__INTERVAL` convention).
 /// The mode rides along as a string argument; planner / executor parse it back into this enum internally.
-/// `WITH QUERY EXPANSION` is not supported yet (a clear error is raised at parse time).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum FtMode {
+    /// Two-pass natural language search with bounded relevance feedback.
+    QueryExpansion,
     /// `IN NATURAL LANGUAGE MODE` (also the default when no modifier is given).
     NaturalLanguage,
     /// `IN BOOLEAN MODE`.
@@ -3732,6 +3754,7 @@ impl FtMode {
     /// Stable string encoding passed as the first argument of `__match_against`.
     pub fn as_str(self) -> &'static str {
         match self {
+            FtMode::QueryExpansion => "expansion",
             FtMode::NaturalLanguage => "natural",
             FtMode::Boolean => "boolean",
         }
@@ -3740,6 +3763,7 @@ impl FtMode {
     /// Recovers the value from the encoding produced by [`Self::as_str`].
     pub fn parse(s: &str) -> Option<Self> {
         match s {
+            "expansion" => Some(FtMode::QueryExpansion),
             "natural" => Some(FtMode::NaturalLanguage),
             "boolean" => Some(FtMode::Boolean),
             _ => None,

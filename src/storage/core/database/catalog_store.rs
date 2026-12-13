@@ -2866,6 +2866,7 @@ impl Database {
                 &table,
                 &replacement.rows,
                 &inserted,
+                &mut FulltextWriteBatch::default(),
             )
         })() {
             log_message(&format!(

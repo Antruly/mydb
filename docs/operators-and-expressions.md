@@ -428,8 +428,10 @@ Keep in mind:
 
 Full-text search with `MATCH (column, ...) AGAINST (query [mode])` is also an expression and
 can appear in projections or predicates. The default/`IN NATURAL LANGUAGE MODE` and
-`IN BOOLEAN MODE` are currently supported; `WITH QUERY EXPANSION` explicitly reports
-unsupported.
+`IN BOOLEAN MODE` support ordinary searches. `WITH QUERY EXPANSION` adds
+[bounded relevance feedback](fulltext-search.md#query-expansion) to natural-language mode.
+See [full-text functions](function/fulltext/README.md) for index-aware term
+inspection, highlighting, field weights and individual score contributions.
 
 ## 11. Subquery Expressions
 

@@ -278,6 +278,7 @@ impl Database {
         context: RecoveryContext,
         runtime_directory: Option<PathBuf>,
     ) -> Result<Self, QueryError> {
+        crate::storage::fulltext::tokenizer::validate_defaults()?;
         // Fixtures bypass main.rs, which configures this before opening storage.
         // Match the server's process limits before bootstrap or replica recovery.
         #[cfg(test)]

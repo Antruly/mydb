@@ -1285,6 +1285,40 @@ impl IndexRepairState {
             .0
     }
 
+    /// FULLTEXT uses (term, payload) keys. A lower-bound seek in each
+    /// shard is enough to exclude unrelated term retirements. Never copy
+    /// the retirement history just to decide whether to use a shortcut.
+    pub(crate) fn has_fulltext_retirement(
+        &self,
+        table_id: u64,
+        index_name: &str,
+        term: &str,
+        exact: bool,
+    ) -> bool {
+        let start = IndexRepairKey {
+            table_id,
+            index_name: normalize_name(index_name),
+            key: IndexKey::from(vec![KeyPart::String(term.to_owned())]),
+        };
+        let first = Self::index_shard_start(table_id, &start.index_name);
+        self.entry_shards[first..first + Self::SHARDS_PER_INDEX]
+            .iter()
+            .any(|shard| {
+                let entries = shard.read();
+                let Some((key, _)) = entries.range(&start..).next() else {
+                    return false;
+                };
+                if key.table_id != table_id || key.index_name != start.index_name {
+                    return false;
+                }
+                match key.key.0.first() {
+                    Some(KeyPart::String(word)) if exact => word == term,
+                    Some(KeyPart::String(word)) => word.starts_with(term),
+                    _ => true,
+                }
+            })
+    }
+
     /// Incremental retirement snapshot. Capture the watermark before visiting
     /// shards: a registration allocates its sequence while holding its shard,
     /// so every earlier sequence is either observed or already compensated.

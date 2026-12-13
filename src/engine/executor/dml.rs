@@ -47,6 +47,17 @@ fn lock_select_rows_with_policy(
     }
 }
 
+fn bind_lock_order_aliases(stmt: &Select) -> std::borrow::Cow<'_, Select> {
+    let mut result = std::borrow::Cow::Borrowed(stmt);
+    for (position, item) in stmt.order_by.iter().enumerate() {
+        let expr = crate::planner::resolve_order_alias(&item.expr, &stmt.projection);
+        if !std::ptr::eq(expr, &item.expr) {
+            result.to_mut().order_by[position].expr = expr.clone();
+        }
+    }
+    result
+}
+
 fn lock_select_rows_attempt(
     db: &Arc<Database>,
     txn: TxnView,
@@ -63,6 +74,16 @@ fn lock_select_rows_attempt(
         return Ok(None);
     }
     validate_lock_targets(stmt)?;
+    let bound = bind_lock_order_aliases(stmt);
+    let stmt = bound.as_ref();
+    let explicit = super::partition_clause::resolve_partition_clause(
+        db,
+        &stmt.from[0].name,
+        &stmt.from[0].partitions,
+    )?;
+    let _scope = explicit
+        .clone()
+        .map(super::partition_router::push_pruned_partitions);
     if let Some(def) = crate::engine::information_schema::find_system_table_name(
         stmt.table.as_deref().unwrap_or_default(),
     ) {
@@ -181,6 +202,7 @@ fn lock_select_rows_attempt(
         }
     }
     if fulltext.is_empty()
+        && explicit.is_none()
         && stmt.from[0].sample.is_none()
         && (stmt.order_by.is_empty() || stmt.limit.is_none())
     {
@@ -211,6 +233,12 @@ fn lock_select_rows_attempt(
     let rows = db.dml_candidate_rows_with_origin_for_write(&table, txn, candidates)?;
     let mut matched = Vec::new();
     for row in rows {
+        if explicit
+            .as_ref()
+            .is_some_and(|ids| !ids.contains(&row.row_ref.storage_id))
+        {
+            continue;
+        }
         let _rowid_scope = crate::storage::rowid::RowScope::enter(&table, row.row_ref)?;
         let _scores = fulltext.enter(row.row_ref);
         crate::engine::cancel::check_cancelled()?;
@@ -265,6 +293,7 @@ fn lock_select_rows_attempt(
     let mut locked = Vec::new();
     let mut new_locks = Vec::new();
     let mut matched_count = 0usize;
+    let mut refreshed: Option<super::select::fulltext_row::Providers> = None;
     for row in matched {
         if locked.len() >= limit {
             break;
@@ -279,10 +308,20 @@ fn lock_select_rows_attempt(
         }
         let current = db.dml_candidate_row_at_for_write(&table, row_ref, txn)?;
         let matches = if let Some(current) = current {
+            if refreshed.as_ref().unwrap_or(&fulltext).stale(db) {
+                refreshed = Some(super::select::fulltext_row::Providers::new(
+                    db, txn, &table, stmt,
+                )?);
+            }
+            let active = refreshed.as_ref().unwrap_or(&fulltext);
             let mut changed = false;
-            if stmt.limit.is_some() && row.values != current.values {
+            if stmt.limit.is_some() && (row.values != current.values || refreshed.is_some()) {
                 for item in &stmt.order_by {
-                    let before = eval_expr(&item.expr, &table, &row.values)?;
+                    let before = {
+                        let _scores = fulltext.enter(row_ref);
+                        eval_expr(&item.expr, &table, &row.values)?
+                    };
+                    let _scores = active.enter(row_ref);
                     let after = eval_expr(&item.expr, &table, &current.values)?;
                     let mut field = crate::engine::executor::sort::SortField::from_order_by(item);
                     field.collation_id = crate::engine::expr::expr_collation(&item.expr, &table)
@@ -314,7 +353,7 @@ fn lock_select_rows_attempt(
                 ));
             }
             let _rowid = crate::storage::rowid::RowScope::enter(&table, row_ref)?;
-            let _scores = fulltext.enter(row_ref);
+            let _scores = active.enter(row_ref);
             stmt.selection
                 .as_ref()
                 .map(|expr| eval_bool(expr, &table, &current.values))
@@ -477,6 +516,8 @@ pub(super) fn execute_locked_single_table_select(
         return Ok(None);
     }
 
+    let bound = bind_lock_order_aliases(stmt);
+    let stmt = bound.as_ref();
     let table = db.table(stmt.table.as_deref().unwrap_or_default())?;
     let fulltext = super::select::fulltext_row::Providers::new(db, txn, &table, stmt)?;
     let columns = single_table_result_columns(stmt, &table, None)?;
@@ -707,7 +748,14 @@ pub(super) fn execute_update(
     let view_check_predicate = stmt.view_check_predicate.clone();
     let mut updates: Vec<(usize, Expr, bool)> = Vec::with_capacity(stmt.assignments.len());
     let mut changed_column_indexes = Vec::new();
+    let mut assignment_matches = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for assignment in std::mem::take(&mut stmt.assignments) {
+        crate::planner::collect_fulltext_matches_in_expr(
+            &assignment.value,
+            &mut seen,
+            &mut assignment_matches,
+        );
         let idx = table.column_index(&assignment.column)?;
         if table.columns[idx].generated_expr.is_some() {
             if !update_expr_is_generated_default(&assignment.value, &table.columns[idx].name) {
@@ -844,6 +892,7 @@ pub(super) fn execute_update(
             &table,
             registry,
             candidate_set,
+            &assignment_matches,
             has_update_triggers,
             &changed_column_indexes,
             &user_changed_columns,
@@ -855,7 +904,7 @@ pub(super) fn execute_update(
             validate_view_check,
         );
     }
-    if !has_update_triggers && stmt.returning.is_none() {
+    if assignment_matches.is_empty() && !has_update_triggers && stmt.returning.is_none() {
         if let Some(row_id) =
             unique_row_id_for_exact_write(db, txn, &table, selection_for_scan, true)?
         {
@@ -909,7 +958,7 @@ pub(super) fn execute_update(
                 .collect()
         })
     };
-    if has_update_triggers || stmt.returning.is_some() {
+    if !assignment_matches.is_empty() || has_update_triggers || stmt.returning.is_some() {
         let rows = db.dml_candidate_rows_with_origin_for_write(&table, txn, origin_candidates)?;
         let candidate_set = DmlCandidateSet {
             rows: rows.into_iter().map(|r| r.row_ref).collect(),
@@ -923,6 +972,7 @@ pub(super) fn execute_update(
             &table,
             registry,
             candidate_set,
+            &assignment_matches,
             has_update_triggers,
             &changed_column_indexes,
             &user_changed_columns,
@@ -993,6 +1043,7 @@ fn execute_update_candidates<E, A, V>(
     table: &TableSchema,
     registry: &SessionRegistry,
     candidates: DmlCandidateSet,
+    assignment_matches: &[Expr],
     has_triggers: bool,
     changed_columns: &[usize],
     compare_columns: &[usize],
@@ -1005,7 +1056,17 @@ where
     A: Fn(&[Value]) -> Result<Vec<Value>, QueryError>,
     V: Fn(&[Value]) -> Result<(), QueryError>,
 {
-    let fulltext = dml_fulltext_providers(db, txn, table, stmt.selection.as_ref(), &stmt.order_by)?;
+    let build_scores = || {
+        dml_fulltext_providers(
+            db,
+            txn,
+            table,
+            stmt.selection.as_ref(),
+            &stmt.order_by,
+            assignment_matches,
+        )
+    };
+    let mut fulltext = build_scores()?;
     let mut returning = super::returning::ReturningCollector::new(
         stmt.returning.as_ref(),
         table,
@@ -1021,11 +1082,21 @@ where
         Vec::new()
     };
     for row_ref in candidates.rows {
-        let _scores = fulltext.enter(row_ref);
         if matched_rows as usize >= candidates.limit.unwrap_or(usize::MAX) {
             break;
         }
         crate::engine::cancel::check_cancelled()?;
+        // Take the row lock before installing any score. A writer that
+        // committed during the wait may have replaced or removed the term.
+        let new_lock = !fulltext.is_empty()
+            && !db.txn_holds_row_lock(txn.txn_id, row_ref.storage_id, row_ref.row_id);
+        if !fulltext.is_empty() {
+            db.lock_rows_for_update(txn, table, &[row_ref])?;
+            if fulltext.stale(db) {
+                fulltext = build_scores()?;
+            }
+        }
+        let _scores = fulltext.enter(row_ref);
         let mut matched = false;
         let mut trigger_failed = false;
         let update = |old: &[Value]| {
@@ -1100,6 +1171,9 @@ where
             Err(err) => return Err(err),
         };
         if !matched {
+            if new_lock {
+                db.release_new_row_lock(txn.txn_id, row_ref.storage_id, row_ref.row_id);
+            }
             continue;
         }
         affected_rows += u64::from(changed);
@@ -1134,7 +1208,9 @@ fn execute_delete_candidates(
     outer_alias: Option<&str>,
     outer_tname: &str,
 ) -> Result<QueryResponse, QueryError> {
-    let fulltext = dml_fulltext_providers(db, txn, table, stmt.selection.as_ref(), &stmt.order_by)?;
+    let build_scores =
+        || dml_fulltext_providers(db, txn, table, stmt.selection.as_ref(), &stmt.order_by, &[]);
+    let mut fulltext = build_scores()?;
     let mut returning = super::returning::ReturningCollector::new(
         stmt.returning.as_ref(),
         table,
@@ -1144,11 +1220,21 @@ fn execute_delete_candidates(
     let needs_old = has_triggers || stmt.returning.is_some();
     let mut affected_rows = 0u64;
     for row_ref in candidates.rows {
-        let _scores = fulltext.enter(row_ref);
         if affected_rows as usize >= candidates.limit.unwrap_or(usize::MAX) {
             break;
         }
         crate::engine::cancel::check_cancelled()?;
+        // Take the row lock before installing any score. A writer that
+        // committed during the wait may have replaced or removed the term.
+        let new_lock = !fulltext.is_empty()
+            && !db.txn_holds_row_lock(txn.txn_id, row_ref.storage_id, row_ref.row_id);
+        if !fulltext.is_empty() {
+            db.lock_rows_for_update(txn, table, &[row_ref])?;
+            if fulltext.stale(db) {
+                fulltext = build_scores()?;
+            }
+        }
+        let _scores = fulltext.enter(row_ref);
         let mut old_image = None;
         let mut trigger_failed = false;
         let result =
@@ -1191,6 +1277,9 @@ fn execute_delete_candidates(
             }
             Err(err) => return Err(err),
         };
+        if !deleted && new_lock {
+            db.release_new_row_lock(txn.txn_id, row_ref.storage_id, row_ref.row_id);
+        }
         if deleted {
             if let Some(old) = old_image {
                 if has_triggers {
@@ -2321,6 +2410,7 @@ fn dml_fulltext_providers(
     table: &TableSchema,
     selection: Option<&Expr>,
     order_by: &[OrderBy],
+    extra: &[Expr],
 ) -> Result<super::select::fulltext_row::Providers, QueryError> {
     let has_match = |expr: &Expr| {
         crate::parser::visit::any_expr(
@@ -2328,10 +2418,18 @@ fn dml_fulltext_providers(
             |node| matches!(node, Expr::Function { name, .. } if name.eq_ignore_ascii_case(crate::parser::FT_MATCH_FUNCTION)),
         )
     };
-    if !selection.is_some_and(has_match) && !order_by.iter().any(|order| has_match(&order.expr)) {
+    if extra.is_empty()
+        && !selection.is_some_and(has_match)
+        && !order_by.iter().any(|order| has_match(&order.expr))
+    {
         return Ok(super::select::fulltext_row::Providers::empty());
     }
     let select = Select {
+        projection: extra
+            .iter()
+            .cloned()
+            .map(|expr| SelectItem::Expr { expr, alias: None })
+            .collect(),
         selection: selection.cloned(),
         order_by: order_by.to_vec(),
         ..Select::default()
@@ -2379,7 +2477,7 @@ pub(super) fn ordered_limited_dml_candidates(
             limit: optional_limit_value(limit)?,
         }));
     }
-    let fulltext = dml_fulltext_providers(db, txn, table, selection, order_by)?;
+    let fulltext = dml_fulltext_providers(db, txn, table, selection, order_by, &[])?;
     if order_by.is_empty() && limit.is_none() && fulltext.is_empty() {
         return Ok(None);
     }
@@ -2785,7 +2883,8 @@ pub(super) fn plan_ordered_dml_index<'a>(
         (index, low, high, residual)
     } else {
         let Some(index) = table.iter_queryable_indexes().find(|index| {
-            index.columns.len() >= order_by.len()
+            index.supports_scalar_access()
+                && index.columns.len() >= order_by.len()
                 && order_by.iter().enumerate().all(|(idx, item)| {
                     index.column_prefix_len(idx).is_none()
                         && expr_column_name(&item.expr)

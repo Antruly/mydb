@@ -47,6 +47,90 @@ pub(super) fn collect_heap_documents(
     Ok((rows, charge))
 }
 
+/// Stable two-pass relevance feedback. Use the 20 best first-pass
+/// documents. Each occurrence votes its document's BM25 score. Resolve
+/// document ties by snapshot identity and term ties by normalized bytes.
+/// Never feed collation keys to the tokenizer a second time.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn feedback_terms(
+    db: &Arc<Database>,
+    txn: TxnView,
+    table: &PlanTable,
+    index: &IndexSchema,
+    rows: Option<&[Vec<Value>]>,
+    tokenizer: &dyn Tokenizer,
+    query: &str,
+    candidates: &mut [RowId],
+    scores: &AhHashMap<RowId, f64>,
+    retained: &mut ScopedCharge,
+) -> Result<Vec<String>, QueryError> {
+    const DOCUMENTS: usize = 20;
+    const TERMS: usize = 32;
+    let order = |a: &RowId, b: &RowId| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(b));
+    let selected = if candidates.len() > DOCUMENTS {
+        candidates.select_nth_unstable_by(DOCUMENTS, order).0
+    } else {
+        candidates
+    };
+    selected.sort_unstable_by(order);
+    let original: AhHashSet<_> = tokenizer.tokenize(query).into_iter().collect();
+    let columns = index
+        .columns
+        .iter()
+        .map(|c| table.schema.column_index(c))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut scratch = ScopedCharge::new(0);
+    let mut weights: AhHashMap<String, f64> = ah_hash_map();
+    for &id in selected.iter() {
+        crate::engine::cancel::check_cancelled()?;
+        let stored;
+        let mut row_charge = ScopedCharge::new(0);
+        let values = if let Some(rows) = rows {
+            &rows[heap_document_offset(id)]
+        } else {
+            stored = db.read_row(&table.schema, id, txn)?.ok_or_else(|| {
+                crate::error::catalog::ER_GET_ERRNO
+                    .error("FULLTEXT feedback document is unavailable")
+            })?;
+            row_charge.add_non_spillable(estimate_row_bytes(&stored.values))?;
+            &stored.values
+        };
+        let score = scores[&id];
+        for &column in &columns {
+            let Some(text) = values
+                .get(column)
+                .and_then(crate::storage::fulltext::posting_text)
+            else {
+                continue;
+            };
+            tokenizer.visit_positioned_tokens(&text, &mut |term, position| {
+                if position & 1023 == 0 {
+                    crate::engine::cancel::check_cancelled()?;
+                }
+                if !original.contains(term.as_ref()) {
+                    if let Some(weight) = weights.get_mut(term.as_ref()) {
+                        *weight += score;
+                    } else {
+                        scratch.add_non_spillable(192 + term.len())?;
+                        weights.insert(term.into_owned(), score);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+    }
+    let mut ranked: Vec<_> = weights.into_iter().collect();
+    let rank =
+        |a: &(String, f64), b: &(String, f64)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+    if ranked.len() > TERMS {
+        ranked.select_nth_unstable_by(TERMS, rank);
+        ranked.truncate(TERMS);
+    }
+    ranked.sort_unstable_by(rank);
+    retained.add_non_spillable(ranked.iter().map(|(term, _)| 128 + 3 * term.len()).sum())?;
+    Ok(ranked.into_iter().map(|(term, _)| term).collect())
+}
+
 pub(super) struct FtSearchSource<'a> {
     db: &'a Arc<Database>,
     txn: TxnView,
@@ -69,9 +153,9 @@ impl<'a> FtSearchSource<'a> {
         tokenizer: &dyn Tokenizer,
         query: &str,
         mode: crate::parser::FtMode,
+        extra: &[String],
     ) -> Result<Self, QueryError> {
         use crate::storage::fulltext::boolean::{parse_boolean_query, Matcher};
-        use crate::storage::fulltext::payload::FtPayload;
         let mut source = Self {
             db,
             txn,
@@ -88,7 +172,10 @@ impl<'a> FtSearchSource<'a> {
         let mut tokens = ah_hash_set();
         let mut prefixes = Vec::new();
         match mode {
-            crate::parser::FtMode::NaturalLanguage => tokens.extend(tokenizer.tokenize(query)),
+            crate::parser::FtMode::NaturalLanguage | crate::parser::FtMode::QueryExpansion => {
+                tokens.extend(tokenizer.tokenize(query));
+                tokens.extend(extra.iter().cloned());
+            }
             crate::parser::FtMode::Boolean => {
                 for clause in parse_boolean_query(query, tokenizer)? {
                     match clause.matcher {
@@ -100,51 +187,74 @@ impl<'a> FtSearchSource<'a> {
                 }
             }
         }
+        // An excluded partial-index document need not fit into a B-tree
+        // separator. Count all its words, retaining only query terms.
+        // Positions are verified on the visible text, one column at a time.
+        let columns = index
+            .columns
+            .iter()
+            .map(|name| table.schema.column_index(name))
+            .collect::<Result<Vec<_>, _>>()?;
+        source
+            .charge
+            .add_non_spillable(rows.len().saturating_mul(8))?;
+        let mut lengths = Vec::with_capacity(rows.len());
         let mut sum_len = 0u64;
         for (ordinal, values) in rows.iter().enumerate() {
             crate::engine::cancel::check_cancelled()?;
-            let keys = table.schema.fulltext_index_keys(index, values)?;
-            let mut counted_length = false;
-            for key in keys {
-                let mut parts = key.0.into_iter();
-                let (Some(KeyPart::String(token)), Some(KeyPart::Bytes(payload))) =
-                    (parts.next(), parts.next())
+            let row_id = heap_document_id(ordinal)?;
+            let mut length = 0u64;
+            for &column in &columns {
+                let Some(text) = values
+                    .get(column)
+                    .and_then(crate::storage::fulltext::posting_text)
                 else {
                     continue;
                 };
-                if !counted_length {
-                    sum_len = sum_len.saturating_add(
-                        FtPayload::decode_scoring_only(
-                            &payload,
-                            crate::storage::fulltext::payload::stored_positions(index),
-                        )?
-                        .0 as u64,
-                    );
-                    counted_length = true;
-                }
-                if !tokens.contains(&token)
-                    && !prefixes.iter().any(|prefix| token.starts_with(prefix))
-                {
-                    continue;
-                }
-                // Reserve for postings, position arenas, membership and score
-                // maps retained by the runtime, including growth headroom.
-                source.charge.add_non_spillable(
-                    256 + token.len().saturating_mul(2) + payload.len().saturating_mul(16),
-                )?;
-                let batch = source.postings.entry(token).or_default();
-                let (doc_len, tf, pos_start, pos_len) = FtPayload::copy_position_stream(
-                    &payload,
-                    &mut batch.positions_arena,
-                    crate::storage::fulltext::payload::stored_positions(index),
-                )?;
-                batch.postings.push(FtPosting {
-                    row_id: heap_document_id(ordinal)?,
-                    doc_len,
-                    tf,
-                    pos_start,
-                    pos_len,
-                });
+                tokenizer.visit_positioned_tokens(&text, &mut |term, _| {
+                    length = length.checked_add(1).ok_or_else(|| {
+                        crate::error::catalog::ER_DATA_OUT_OF_RANGE
+                            .error("FULLTEXT document length overflow")
+                    })?;
+                    if length & 4095 == 0 {
+                        crate::engine::cancel::check_cancelled()?;
+                    }
+                    if !tokens.contains(term.as_ref())
+                        && !prefixes.iter().any(|prefix| term.starts_with(prefix))
+                    {
+                        return Ok(());
+                    }
+                    let batch = if let Some(batch) = source.postings.get_mut(term.as_ref()) {
+                        batch
+                    } else {
+                        source
+                            .charge
+                            .add_non_spillable(256 + term.len().saturating_mul(2))?;
+                        source.postings.entry(term.into_owned()).or_default()
+                    };
+                    if let Some(last) = batch.postings.last_mut().filter(|p| p.row_id == row_id) {
+                        last.tf += 1;
+                    } else {
+                        source.charge.add_non_spillable(192)?;
+                        batch.postings.push(FtPosting {
+                            row_id,
+                            doc_len: 0,
+                            tf: 1,
+                            pos_start: 0,
+                            pos_len: 0,
+                        });
+                    }
+                    Ok(())
+                })?;
+            }
+            lengths.push(length);
+            sum_len = sum_len.checked_add(length).ok_or_else(|| {
+                crate::error::catalog::ER_DATA_OUT_OF_RANGE.error("FULLTEXT corpus length overflow")
+            })?;
+        }
+        for batch in source.postings.values_mut() {
+            for posting in &mut batch.postings {
+                posting.doc_len = lengths[heap_document_offset(posting.row_id)];
             }
         }
         let avg = sum_len as f64 / rows.len().max(1) as f64;
@@ -153,7 +263,7 @@ impl<'a> FtSearchSource<'a> {
     }
 
     pub(super) fn scan_token(
-        &self,
+        &mut self,
         token: &str,
         positions: bool,
     ) -> Result<FtPostingBatch, QueryError> {
@@ -164,11 +274,17 @@ impl<'a> FtSearchSource<'a> {
                 .map(|batch| copy_batch(batch, positions))
                 .unwrap_or_default());
         }
-        self.db
-            .fulltext_scan_token(&self.table.schema, self.index, token, positions, self.txn)
+        self.db.fulltext_scan_token(
+            &self.table.schema,
+            self.index,
+            token,
+            positions,
+            self.txn,
+            &mut self.charge,
+        )
     }
 
-    pub(super) fn scan_ids(&self, token: &str) -> Result<Vec<RowId>, QueryError> {
+    pub(super) fn scan_ids(&mut self, token: &str) -> Result<Vec<RowId>, QueryError> {
         if self.heap_rows.is_some() {
             return Ok(self
                 .postings
@@ -182,12 +298,17 @@ impl<'a> FtSearchSource<'a> {
                 })
                 .unwrap_or_default());
         }
-        self.db
-            .fulltext_scan_token_ids(&self.table.schema, self.index, token, self.txn)
+        self.db.fulltext_scan_token_ids(
+            &self.table.schema,
+            self.index,
+            token,
+            self.txn,
+            &mut self.charge,
+        )
     }
 
     pub(super) fn scan_prefix(
-        &self,
+        &mut self,
         prefix: &str,
     ) -> Result<Vec<(String, FtPostingBatch)>, QueryError> {
         if self.heap_rows.is_some() {
@@ -200,8 +321,13 @@ impl<'a> FtSearchSource<'a> {
             groups.sort_unstable_by(|left, right| left.0.cmp(&right.0));
             return Ok(groups);
         }
-        self.db
-            .fulltext_scan_prefix(&self.table.schema, self.index, prefix, self.txn)
+        self.db.fulltext_scan_prefix(
+            &self.table.schema,
+            self.index,
+            prefix,
+            self.txn,
+            &mut self.charge,
+        )
     }
 
     pub(super) fn contains_phrase(
@@ -279,6 +405,50 @@ mod tests {
         let budget = Arc::new(MemBudget::new(1 << 20));
         with_query_budget(budget.clone(), || {
             let (rows, charge) = collect_heap_documents(db, &table, txn).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert!(budget.used() > 0);
+            drop((rows, charge));
+            assert_eq!(budget.used(), 0);
+        });
+        let index = table
+            .schema
+            .indexes
+            .iter()
+            .find(|i| i.name == "ft")
+            .unwrap();
+        let tokenizer =
+            crate::storage::fulltext::build_tokenizer_from_meta(index.fulltext.as_ref().unwrap());
+        let term = tokenizer.normalize_word("alpha");
+        let prefix = tokenizer.normalize_word("al");
+        with_query_budget(tiny.clone(), || {
+            let mut charge = ScopedCharge::new(0);
+            assert_eq!(
+                db.fulltext_scan_token_ids(&table.schema, index, &term, txn, &mut charge)
+                    .unwrap_err()
+                    .code(),
+                1037
+            );
+            assert_eq!(
+                db.fulltext_scan_token(&table.schema, index, &term, true, txn, &mut charge)
+                    .err()
+                    .unwrap()
+                    .code(),
+                1037
+            );
+            assert_eq!(
+                db.fulltext_scan_prefix(&table.schema, index, &prefix, txn, &mut charge)
+                    .err()
+                    .unwrap()
+                    .code(),
+                1037
+            );
+            assert_eq!(tiny.used(), 0);
+        });
+        with_query_budget(budget.clone(), || {
+            let mut charge = ScopedCharge::new(0);
+            let rows = db
+                .fulltext_scan_prefix(&table.schema, index, &prefix, txn, &mut charge)
+                .unwrap();
             assert_eq!(rows.len(), 1);
             assert!(budget.used() > 0);
             drop((rows, charge));

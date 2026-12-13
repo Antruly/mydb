@@ -8256,9 +8256,27 @@ impl IndexFile {
     /// The visitor is called in B-tree order (i.e. sorted by payload bytes
     /// within one token, which is *not* row-id order — callers that need a
     /// row-id-sorted stream must sort post-scan).
+    #[cfg(test)]
     pub(crate) fn fulltext_scan_token<F>(&self, token: &str, mut visit: F) -> Result<(), QueryError>
     where
         F: FnMut(RowId, &[u8]) -> Result<(), QueryError>,
+    {
+        self.fulltext_scan_token_visible(token, |_| true, |id, payload, _| {
+            visit(id, payload)?;
+            Ok(true)
+        }).map(drop)
+    }
+
+    /// On uncertified leaves the visitor must retain the complete key for
+    /// validation after releasing the tree lock or request a restart (false).
+    pub(crate) fn fulltext_scan_token_visible<F>(
+        &self,
+        token: &str,
+        visible: impl Fn(u64) -> bool,
+        mut visit: F,
+    ) -> Result<bool, QueryError>
+    where
+        F: FnMut(RowId, &[u8], Option<&IndexKey>) -> Result<bool, QueryError>,
     {
         let _structure = self.structure_lock.read_recursive();
         self.ensure_healthy()?;
@@ -8275,6 +8293,8 @@ impl IndexFile {
                     ))
                 }
             };
+            crate::engine::cancel::check_cancelled()?;
+            let certified = visible(leaf.page_max_trx_id);
             if let Some(next) = leaf.next_leaf {
                 if Self::fulltext_prefetch_may_continue(
                     leaf.entries.last().map(|entry| &entry.key),
@@ -8293,13 +8313,15 @@ impl IndexFile {
                             Some(KeyPart::Bytes(b)) => b.as_slice(),
                             _ => &[][..],
                         };
-                        visit(entry.row_id, payload)?;
+                        if !visit(entry.row_id, payload, (!certified).then_some(&entry.key))? {
+                            return Ok(false);
+                        }
                     }
-                    _ => return Ok(()),
+                    _ => return Ok(true),
                 }
             }
             let Some(next_leaf) = leaf.next_leaf else {
-                return Ok(());
+                return Ok(true);
             };
             leaf_id = next_leaf;
         }
@@ -8312,12 +8334,19 @@ impl IndexFile {
     /// prefix expansion can group by concrete token for BM25 scoring.
     /// Same allocation savings vs. `range_entries` as
     /// [`Self::fulltext_scan_token`].
-    pub(crate) fn fulltext_scan_prefix<F>(
+    #[cfg(test)]
+    pub(crate) fn fulltext_scan_prefix<F>(&self, prefix: &str, prefix_upper: Option<&str>, visit: F) -> Result<(), QueryError>
+    where F: FnMut(&str, RowId, &[u8]) -> Result<(), QueryError> {
+        self.fulltext_scan_prefix_visible(prefix, prefix_upper, |_| true, visit).map(drop)
+    }
+
+    pub(crate) fn fulltext_scan_prefix_visible<F>(
         &self,
         prefix: &str,
         prefix_upper: Option<&str>,
+        visible: impl Fn(u64) -> bool,
         mut visit: F,
-    ) -> Result<(), QueryError>
+    ) -> Result<bool, QueryError>
     where
         F: FnMut(&str, RowId, &[u8]) -> Result<(), QueryError>,
     {
@@ -8337,6 +8366,10 @@ impl IndexFile {
                     ))
                 }
             };
+            crate::engine::cancel::check_cancelled()?;
+            if !visible(leaf.page_max_trx_id) {
+                return Ok(false);
+            }
             if let Some(next) = leaf.next_leaf {
                 if Self::fulltext_prefetch_may_continue(
                     leaf.entries.last().map(|entry| &entry.key),
@@ -8363,11 +8396,11 @@ impl IndexFile {
                     continue;
                 }
                 if !token.starts_with(prefix) {
-                    return Ok(());
+                    return Ok(true);
                 }
                 if let Some(upper) = prefix_upper {
                     if token >= upper {
-                        return Ok(());
+                        return Ok(true);
                     }
                 }
                 let payload = match entry.key.0.get(1) {
@@ -8377,7 +8410,7 @@ impl IndexFile {
                 visit(token, entry.row_id, payload)?;
             }
             let Some(next_leaf) = leaf.next_leaf else {
-                return Ok(());
+                return Ok(true);
             };
             leaf_id = next_leaf;
         }
@@ -18997,6 +19030,9 @@ pub(crate) trait IndexRepairFeed: Send {
 struct CursorRepairs {
     feed: Box<dyn IndexRepairFeed>,
     engaged: bool,
+    /// FULLTEXT has multiple keys per row. A retired key must not mask
+    /// neighboring, unchanged terms from the same document.
+    fulltext: bool,
     /// Retired keys not yet returned, in output order.
     pending: std::collections::VecDeque<(IndexKey, RowId)>,
     /// RowIds with a visible retired key. Their physical entries are newer
@@ -19025,6 +19061,7 @@ impl CursorRepairs {
         Self {
             feed,
             engaged: false,
+            fulltext: false,
             pending: std::collections::VecDeque::new(),
             row_ids: std::collections::HashSet::new(),
             seen: std::collections::HashSet::new(),
@@ -19136,7 +19173,11 @@ impl CursorRepairs {
         reverse: bool,
     ) -> Vec<(IndexKey, RowId)> {
         let order = Self::order(reverse);
-        physical.retain(|entry| !self.row_ids.contains(&entry.1));
+        if self.fulltext {
+            physical.retain(|entry| !self.seen.contains(entry));
+        } else {
+            physical.retain(|entry| !self.row_ids.contains(&entry.1));
+        }
         let mut out = Vec::with_capacity(physical.len());
         let mut physical = physical.into_iter().peekable();
         loop {
@@ -19371,6 +19412,14 @@ impl IndexRangeCursor {
 
     /// Merge MVCC repairs for `txn`'s snapshot into everything this cursor
     /// returns (see [`IndexRepairFeed`]).
+    pub(crate) fn with_fulltext_repair_feed(self, feed: Box<dyn IndexRepairFeed>) -> Self {
+        let mut cursor = self.with_repair_feed(feed);
+        if let Some(repairs) = &mut cursor.repairs {
+            repairs.fulltext = true;
+        }
+        cursor
+    }
+
     pub(crate) fn with_repair_feed(mut self, feed: Box<dyn IndexRepairFeed>) -> Self {
         if !self.finished {
             self.repairs = Some(CursorRepairs::new(feed));

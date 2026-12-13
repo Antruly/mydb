@@ -201,7 +201,7 @@ results or affected-row counts with MySQL:
   `DdlOnlineLog`, and budget failure aborts the DDL instead of allowing ungoverned memory growth.
 - **Parallel B-tree and FULLTEXT `ADD/CREATE INDEX`**: ➕ supports `CREATE /*+ PARALLEL(n) */ INDEX`
   and `ALTER /*+ PARALLEL(n) */ TABLE ... ADD INDEX`; this hint is a wodenbase extension,
-  `NO_PARALLEL` can force serial execution. Persistent offline FULLTEXT builds also support
+  `NO_PARALLEL` can force serial execution. Persistent online and offline FULLTEXT builds support
   parallel scanning, tokenization, sorting, spill consolidation, and leaf writes;
   explicit parallel requests for other index types return 1235.
 - **`RENAME TABLE`**: ✅ cross-database renames supported; an existing source renamed to the same normalized name returns 1050, and a missing source returns 1146. Multiple pairs remain atomic.
@@ -227,7 +227,7 @@ results or affected-row counts with MySQL:
 | B-tree (including unique, composite, covering INCLUDE, prefix, functional/expression, and invisible indexes) | ✅/➕ |
 | Descending B-tree key parts | △ `DESC` is retained with a warning. Physical keys use ascending encoding, so mixed-direction order can require a sort. |
 | JSON multi-valued index | ✅ |
-| FULLTEXT (natural-language and Boolean modes) | ◑ BM25 scoring can differ from MySQL. Query expansion is unsupported. |
+| FULLTEXT (natural-language and Boolean modes) | ◑ BM25 scoring, stopwords and phrase boundaries can differ from MySQL. Query expansion uses bounded BM25 feedback. The mixed parser, BM25F, FT_TOKENS, FT_TOKEN_TRACE, FT_EXPLAIN and FT_HIGHLIGHT are [wodenbase extensions](fulltext-search.md). |
 | SPATIAL (persistent R-tree) | ✅ |
 | HNSW vector index (`USING HNSW`) | ➕ see [§9](#9-vector-search) |
 | IVF vector index (`USING IVF`) | ➕ see [§9](#9-vector-search) |
@@ -240,9 +240,9 @@ when `like_ngram_prefilter=on`; ordinary FULLTEXT is not treated as a LIKE
 substring index. `MATCH` AND/OR/NOT, zero-score comparisons, multiple MATCH
 occurrences, and prepared `AGAINST(?)` all retain full boolean semantics.
 
-Partitioned and historical FULLTEXT reads use visible-text heap oracles rather
-than current inverted postings. They preserve document identity and historical
-membership at the cost of a corpus scan. Token equality follows the indexed
+Restricting MATCH predicates can read current partition-local postings
+with logical corpus statistics. Historical reads and uncovered partial
+indexes use visible documents at the cost of a corpus scan. Token equality follows the indexed
 column's collation, including case and accent sensitivity. BM25 scores do not
 promise numeric equality with MySQL; see
 [Full-Text Search](fulltext-search.md) for operators, configuration, and limits.
@@ -1445,10 +1445,7 @@ degenerate into no-ops.
 - Cross-base-table UPDATE (1393) and DELETE (1395) on join views and other unimplemented shapes;
   single-target UPDATE over INNER/CROSS JOIN directly projected views is supported — see §2 for the specific limitations.
 - UPDATE/DELETE `RETURNING` that genuinely modifies multiple target tables; single-target JOIN DML is available.
-- Both `MATCH ... AGAINST (... WITH QUERY EXPANSION)` and
-  `MATCH ... AGAINST (... IN NATURAL LANGUAGE MODE WITH QUERY EXPANSION)` return
-  1064. Query expansion is an unimplemented two-pass search feature; it is never
-  ignored or substituted with ordinary natural-language mode. See [full-text search](fulltext-search.md).
+- [Query expansion](fulltext-search.md#query-expansion) on tables with row security enabled returns 1235.
 - The non-standard spelling `GROUP BY ... WITH CUBE`; use the wodenbase extension
   `GROUP BY CUBE(...)` instead. `ROLLUP(...)`, CUBE, and row constructors themselves are already supported.
 - MERGE, PostgreSQL `ON CONFLICT`, UPDATE FROM, and data-modifying CTEs.

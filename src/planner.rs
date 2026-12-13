@@ -597,9 +597,7 @@ pub enum PhysicalPlan {
     FulltextScan {
         table: PlanTable,
         index: IndexSchema,
-        /// Search mode (natural language vs boolean). Both modes are fully
-        /// executed by `open_fulltext_scan`; `WITH QUERY EXPANSION` is
-        /// rejected at parse time.
+        /// Search mode, including two-pass relevance feedback.
         mode: crate::parser::FtMode,
         /// Raw AGAINST query text, tokenised at execution time.
         query: String,
@@ -2398,12 +2396,13 @@ fn visit_fulltext_matches(expr: &Expr, mut inspect: impl FnMut(&Expr)) {
         fn walk_expr_children(&self, expr: &Expr) -> bool {
             !matches!(
                 expr,
-                Expr::Subquery(_)
-                    | Expr::Exists { .. }
-                    | Expr::InSubquery { .. }
-                    | Expr::QuantifiedComparison { .. }
-                    | Expr::Grouping(_)
+                Expr::Subquery(_) | Expr::Exists { .. } | Expr::Grouping(_)
             )
+        }
+        fn walk_select_children(&self, _: &Select) -> bool {
+            // IN and quantified comparisons have an outer operand, but
+            // their subqueries own a separate set of score providers.
+            false
         }
     }
     visit_expr(&mut Matches(&mut inspect), expr);
@@ -2415,7 +2414,7 @@ fn collect_match_fingerprints_in_expr(expr: &Expr, out: &mut std::collections::H
     });
 }
 
-fn collect_fulltext_matches_in_expr(
+pub(crate) fn collect_fulltext_matches_in_expr(
     expr: &Expr,
     seen: &mut std::collections::HashSet<u64>,
     out: &mut Vec<Expr>,
@@ -3863,6 +3862,24 @@ fn bind_rollup_expr(
             index: idx,
             expr: Box::new(expr),
         });
+    }
+    // Preserve the pre-aggregate MATCH expression and its fingerprint.
+    // Binding individual field arguments to GroupKeyRef would destroy
+    // the index column list. For a group containing every indexed column
+    // the representative relevance is the greatest member score.
+    if let Expr::Function { name, args, .. } = &expr {
+        if name == crate::parser::FT_MATCH_FUNCTION
+            && args.len() >= 3
+            && args[2..]
+                .iter()
+                .all(|arg| group_by.iter().any(|key| expr_semantically_eq(key, arg)))
+        {
+            return Ok(Expr::Function {
+                name: "MAX".into(),
+                args: vec![expr],
+                distinct: false,
+            });
+        }
     }
     // Issue #65: a bare identifier that resolves to a select-list alias which
     // is not itself a GROUP BY key must be replaced by the aliased expression,
@@ -11408,7 +11425,8 @@ pub(crate) fn fulltext_match_parts(
         Expr::BoundValue(Value::Bytes(bytes)) => {
             (String::from_utf8_lossy(bytes).into_owned(), None)
         }
-        Expr::BoundValue(value @ Value::SmallString(_)) => (value.to_display_string(), None),
+        Expr::BoundValue(Value::Null) => (String::new(), None),
+        Expr::BoundValue(value) => (value.to_display_string(), None),
         Expr::Placeholder(idx) => (String::new(), Some(*idx)),
         _ => return None,
     };
@@ -11451,6 +11469,37 @@ fn strip_bare_fulltext_predicate(filter: Option<Expr>, match_fingerprint: u64) -
     combine_conjuncts(kept)
 }
 
+/// Locking and DML expressions consume truth alone only for bare MATCH
+/// conjuncts. A repeated occurrence in SET, ORDER BY or a scalar comparison
+/// must still get the numeric score.
+pub(crate) fn locking_fulltext_needs_score(stmt: &Select, fingerprint: u64) -> bool {
+    let used = |expr: &Expr| {
+        let mut found = false;
+        visit_fulltext_matches(expr, |item| {
+            found |= crate::engine::expr_program::expr_fingerprint(item) == fingerprint;
+        });
+        found
+    };
+    if stmt
+        .projection
+        .iter()
+        .any(|item| matches!(item, SelectItem::Expr { expr, .. } if used(expr)))
+        || stmt.order_by.iter().any(|item| used(&item.expr))
+        || stmt.having.as_ref().is_some_and(used)
+        || stmt.group_by.iter().any(used)
+    {
+        return true;
+    }
+    let Some(filter) = &stmt.selection else {
+        return true;
+    };
+    let mut conjuncts = Vec::new();
+    split_conjuncts(filter, &mut conjuncts);
+    conjuncts
+        .iter()
+        .any(|c| !is_bare_fulltext_match(c) && used(c))
+}
+
 fn is_positive_fulltext_conjunct(filter: &Expr, match_fingerprint: u64) -> bool {
     let mut conjuncts = Vec::new();
     split_conjuncts(filter, &mut conjuncts);
@@ -11466,6 +11515,39 @@ fn is_positive_fulltext_conjunct(filter: &Expr, match_fingerprint: u64) -> bool 
 pub(crate) fn find_matching_fulltext_index<'a>(
     table: &'a TableSchema,
     match_columns: &[String],
+) -> Option<&'a IndexSchema> {
+    matching_fulltext_where(table, match_columns, |_| true)
+}
+
+pub(crate) fn locking_fulltext_index<'a>(
+    table: &'a TableSchema,
+    columns: &[String],
+    mode: crate::parser::FtMode,
+    select: &Select,
+) -> Option<&'a IndexSchema> {
+    if mode != crate::parser::FtMode::Boolean {
+        return find_matching_fulltext_index(table, columns);
+    }
+    let source = select.from.first();
+    let hints = ScanHints {
+        index_hints: source
+            .map(|source| source.index_hints.as_slice())
+            .unwrap_or_default(),
+        query_hints: &select.query_hints,
+        table_name: source
+            .and_then(|source| source.alias.as_deref())
+            .unwrap_or(&table.name),
+        ..ScanHints::none()
+    };
+    matching_fulltext_where(table, columns, |index| {
+        mode != crate::parser::FtMode::Boolean || special_index_allowed(index, table, &hints)
+    })
+}
+
+fn matching_fulltext_where<'a>(
+    table: &'a TableSchema,
+    match_columns: &[String],
+    allowed: impl Fn(&IndexSchema) -> bool,
 ) -> Option<&'a IndexSchema> {
     let mut want: Vec<String> = match_columns
         .iter()
@@ -11490,10 +11572,16 @@ pub(crate) fn find_matching_fulltext_index<'a>(
     let canonical = table
         .iter_public_indexes()
         .find(|index| matches_columns(index) && table.index_hint_name_available(&index.name))?;
-    table
-        .iter_queryable_indexes()
-        .find(|index| matches_columns(index) && index.fulltext == canonical.fulltext)
-        .or(Some(canonical))
+    let compatible = |index: &&IndexSchema| {
+        matches_columns(index) && index.fulltext == canonical.fulltext && allowed(index)
+    };
+    table.iter_queryable_indexes().find(compatible).or_else(|| {
+        // An uncovered partial key can still supply its tokenizer to
+        // the visible-text path, subject to the same explicit exclusions.
+        table
+            .iter_public_indexes()
+            .find(|index| table.index_hint_name_available(&index.name) && compatible(index))
+    })
 }
 
 fn cost_fulltext_base_access(
@@ -11907,7 +11995,7 @@ fn vector_indexes_for_column<'a>(
 /// aliased expression (so `ORDER BY d` resolves to its `DISTANCE(...) AS d`
 /// definition); otherwise return `expr` itself. Only single-name identifiers
 /// are resolved — a qualified `t.d` is left as-is.
-fn resolve_order_alias<'a>(expr: &'a Expr, projection: &'a [SelectItem]) -> &'a Expr {
+pub(crate) fn resolve_order_alias<'a>(expr: &'a Expr, projection: &'a [SelectItem]) -> &'a Expr {
     let Expr::Identifier(name) = expr else {
         return expr;
     };
@@ -13965,12 +14053,15 @@ fn choose_scan(
                     "unsupported MATCH/AGAINST expression shape",
                 ));
             };
-            let Some(ft_index) = find_matching_fulltext_index(&table.schema, &match_columns)
-                .filter(|index| {
-                    mode != crate::parser::FtMode::Boolean
-                        || special_index_allowed(index, &table.schema, hints)
-                })
-            else {
+            if mode == crate::parser::FtMode::Boolean {
+                if let Some(value) = query_param.and_then(crate::engine::params::current_param) {
+                    crate::storage::fulltext::boolean::validate_syntax(&value.to_display_string())?;
+                }
+            }
+            let Some(ft_index) = matching_fulltext_where(&table.schema, &match_columns, |index| {
+                mode != crate::parser::FtMode::Boolean
+                    || special_index_allowed(index, &table.schema, hints)
+            }) else {
                 return Err(error(
                     crate::error::catalog::ER_FT_MATCHING_KEY_NOT_FOUND,
                     "Can't find FULLTEXT index matching the column list",
@@ -14002,13 +14093,24 @@ fn choose_scan(
             }
             let fulltext_access_rows =
                 estimate_fulltext_access_rows(&table.schema, &specs, total_rows);
+            let uncovered = specs.iter().any(|spec| {
+                spec.index.predicate.is_some()
+                    && (spec.mode == crate::parser::FtMode::QueryExpansion
+                        || !table.schema.iter_queryable_indexes().any(|i| {
+                            i.index_id == spec.index.index_id && i.name == spec.index.name
+                        }))
+            });
+            let partition_postings = table.schema.is_partitioned()
+                && specs[0].restrict_to_matches
+                && crate::storage::rowid::query_column_index(&table.schema).is_none()
+                && specs.iter().all(|spec| {
+                    spec.mode != crate::parser::FtMode::QueryExpansion
+                        && spec.index.predicate.is_none()
+                        && !spec.index.is_global()
+                });
             let heap_oracle = table.system_time.is_some()
-                || table.schema.is_partitioned()
-                || table
-                    .schema
-                    .indexes
-                    .iter()
-                    .any(|i| i.is_fulltext() && i.predicate.is_some());
+                || (table.schema.is_partitioned() && !partition_postings)
+                || uncovered;
             // MATCH does not preclude an ordinary conjunct from providing a
             // cheaper base row-id set. Keep the MATCH posting/score maps, but
             // intersect them with a sufficiently selective B-tree access.
@@ -14017,12 +14119,15 @@ fn choose_scan(
                 .clone()
                 .map(|(choice, _)| cost_fulltext_base_access(&table.schema, choice, total_rows))
                 .filter(|(_, rows)| {
-                    !heap_oracle && *rows < total_rows && *rows <= fulltext_access_rows.max(1.0)
+                    !heap_oracle
+                        && !partition_postings
+                        && *rows < total_rows
+                        && *rows <= fulltext_access_rows.max(1.0)
                 })
             {
                 base_candidates.push((access, rows, "FULLTEXT + B-tree candidates".to_string()));
             }
-            if !heap_oracle && selected_zone_map.is_some() {
+            if !heap_oracle && !partition_postings && selected_zone_map.is_some() {
                 if let Some(zone_filter) = filter.as_ref() {
                     if selected_seq_access_rows < total_rows
                         && selected_seq_access_rows <= fulltext_access_rows.max(1.0)
@@ -14059,10 +14164,15 @@ fn choose_scan(
                     None,
                     Some(if table.system_time.is_some() {
                         "historical FULLTEXT heap oracle".to_string()
+                    } else if uncovered {
+                        "uncovered partial FULLTEXT heap oracle".to_string()
                     } else {
                         "partitioned FULLTEXT heap oracle".to_string()
                     }),
                 ),
+                None if partition_postings => {
+                    (None, Some("partition-local FULLTEXT postings".to_string()))
+                }
                 None => (None, None),
             };
             let primary = specs.remove(0);

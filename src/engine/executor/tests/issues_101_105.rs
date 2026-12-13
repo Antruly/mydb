@@ -299,21 +299,79 @@ fn issue105_regexp_validates_patterns_before_null_subjects() {
 }
 
 #[test]
-fn issue106_query_expansion_remains_an_explicit_unsupported_feature() {
+fn issue106_fulltext_query_expansion_runs_two_passes() {
     modes(|e, s| {
-        for suffix in [
-            "WITH QUERY EXPANSION",
-            "IN NATURAL LANGUAGE MODE WITH QUERY EXPANSION",
+        for (name, definition) in [
+            ("flat", "FULLTEXT ft(txt))"),
+            ("partial_fb", "FULLTEXT ft(txt) WHERE v=1)"),
+            (
+                "partition_fb",
+                "FULLTEXT ft(txt)) PARTITION BY HASH(id) PARTITIONS 2",
+            ),
         ] {
-            let err = e
-                .execute_with_session(
-                    s,
-                    &format!("SELECT MATCH(txt) AGAINST('alpha' {suffix}) FROM missing"),
-                )
-                .unwrap_err();
-            assert_eq!(err.code(), 1064);
-            assert!(err.message().contains("QUERY EXPANSION"));
+            exec(
+                e,
+                s,
+                &format!("CREATE TABLE {name}(id INT PRIMARY KEY,txt TEXT,v INT,{definition}"),
+            );
+            exec(e,s,&format!("INSERT INTO {name} VALUES(1,'alpha bridge bridge',0),(2,'bridge related',1),(3,'unrelated',1),(4,NULL,0)"));
+            let base = format!("SELECT id FROM {name} WHERE MATCH(txt) AGAINST('alpha')");
+            assert_eq!(rows(e, s, &base), vec![vec!["1"]]);
+            for suffix in [
+                "WITH QUERY EXPANSION",
+                "IN NATURAL LANGUAGE MODE WITH QUERY EXPANSION",
+            ] {
+                let expr = format!("MATCH(txt) AGAINST('alpha alpha' {suffix})");
+                let expanded = format!("SELECT id FROM {name} WHERE {expr}");
+                assert_eq!(
+                    rows(e, s, &format!("{expanded} ORDER BY id")),
+                    vec![vec!["1"], vec!["2"]]
+                );
+                assert_eq!(
+                    rows(e, s, &format!("{expanded} AND v=1 ORDER BY id")),
+                    vec![vec!["2"]]
+                );
+                assert_eq!(
+                    rows(
+                        e,
+                        s,
+                        &format!(
+                            "SELECT id FROM {name} WHERE MATCH(txt) AGAINST('unknown' {suffix})"
+                        )
+                    ),
+                    Vec::<Vec<String>>::new()
+                );
+                assert_eq!(
+                    rows(
+                        e,
+                        s,
+                        &format!("SELECT id FROM {name} WHERE {expr}>0 ORDER BY id")
+                    ),
+                    vec![vec!["1"], vec!["2"]]
+                );
+                assert_eq!(
+                    rows(e, s, &format!("{expanded} ORDER BY id FOR UPDATE")),
+                    vec![vec!["1"], vec!["2"]]
+                );
+            }
         }
+        exec(e,s,"PREPARE fb FROM 'SELECT id FROM flat WHERE MATCH(txt) AGAINST(? WITH QUERY EXPANSION) ORDER BY id'");
+        exec(e, s, "SET @q='alpha'");
+        assert_eq!(
+            rows(e, s, "EXECUTE fb USING @q"),
+            vec![vec!["1"], vec!["2"]]
+        );
+        exec(e, s, "SET @q=NULL");
+        assert!(rows(e, s, "EXECUTE fb USING @q").is_empty());
+        exec(e, s, "DEALLOCATE PREPARE fb");
+        assert!(rows(e,s,"SELECT id FROM partition_fb PARTITION(p0) WHERE MATCH(txt) AGAINST('alpha' WITH QUERY EXPANSION)").is_empty());
+        let err = e
+            .execute_with_session(
+                s,
+                "SELECT MATCH(txt) AGAINST('alpha' WITH QUERY EXPANSION) FROM missing",
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), 1146);
     });
 }
 

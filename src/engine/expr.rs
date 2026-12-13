@@ -6904,6 +6904,10 @@ fn eval_function_inner(
             let value = eval_one(name, args, &mut eval_arg)?;
             eval_reverse_value(value)
         }
+        "BM25F" | "FT_EXPLAIN" | "FT_TOKENS" | "FT_TOKEN_TRACE" | "FT_HIGHLIGHT" => {
+            let values = eval_args(args, &mut eval_arg)?;
+            crate::engine::executor::select::fulltext_functions::evaluate(upper, args, &values)
+        }
         "__MATCH_AGAINST" => {
             let expr = Expr::Function {
                 name: crate::parser::FT_MATCH_FUNCTION.to_owned(),

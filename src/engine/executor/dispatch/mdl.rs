@@ -936,7 +936,7 @@ fn add_ddl_table_mdl_targets(
                 add(name, MdlLockType::SharedUpgradable);
             }
         }
-        Statement::CheckTable { tables } => {
+        Statement::CheckTable { tables, .. } => {
             for tbl in tables {
                 add(tbl, MdlLockType::SharedRead);
             }
@@ -1846,7 +1846,7 @@ pub(super) fn collect_statement_table_uses_scoped<'q>(
                 });
             }
         }
-        crate::parser::QueryRef::Other(Statement::CheckTable { tables })
+        crate::parser::QueryRef::Other(Statement::CheckTable { tables, .. })
         | crate::parser::QueryRef::Other(Statement::ChecksumTable { tables, .. }) => {
             for table in tables {
                 out.push(StatementTableUse {

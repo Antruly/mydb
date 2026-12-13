@@ -884,7 +884,12 @@ fn execute_statement_inner(
         let _ai_scope = (ai_generic && !crate::engine::http::generic_ai())
             .then(crate::engine::http::enter_generic_ai)
             .transpose()?;
+        let indexed_functions = function_names
+            .iter()
+            .any(|name| select::fulltext_functions::is_function(name));
+        let _ft_scope = indexed_functions.then(select::fulltext_functions::enable);
         let _serial_guard = (function_resolution.needs_serial
+            || indexed_functions
             || sequence_dependent
             || user_var_dependent
             || http_dependent
@@ -3081,7 +3086,7 @@ fn create_index_schema_from_parts(
     index_type: String,
     visible: bool,
     comment: String,
-    fulltext_parser: String,
+    fulltext_parser: crate::parser::FulltextParser,
     vector_options: Option<crate::storage::vector_config::VectorIndexOptions>,
     defer_expressions: bool,
     predicate: Option<String>,
@@ -3177,12 +3182,7 @@ fn create_index_schema_from_parts(
     let fulltext = index_type.eq_ignore_ascii_case("FULLTEXT").then(|| {
         // Snapshot the current tokenizer settings so the build/query sides
         // never diverge across restarts that change WB_FT_* env.
-        let mut meta = crate::storage::FulltextMeta {
-            parser: fulltext_parser,
-            ..Default::default()
-        };
-        crate::storage::fulltext::snapshot_tokenizer_config_into(&mut meta);
-        meta
+        crate::storage::FulltextMeta::from_parser(&fulltext_parser)
     });
     let vector = crate::storage::vector_config::VectorIndexConfig::from_options(
         &index_type,
@@ -3672,6 +3672,12 @@ pub(super) fn execute_statement_with_qualification(
             &statement,
         )
     {
+        // Already-qualified prepared statements bypass execute_statement.
+        // Keep their existing authorization and quota path while installing
+        // the same statement-local tokenizer and scoring context.
+        let indexed_functions = select::fulltext_functions::statement_uses_functions(&statement);
+        let _ft_scope = indexed_functions.then(select::fulltext_functions::enable);
+        let _serial = indexed_functions.then(crate::planner::force_serial_scope);
         execute_mdl_protected_statement(
             db,
             session,
@@ -4028,7 +4034,7 @@ fn auth_statement_privileges(
                 ]
             })
             .collect(),
-        Statement::CheckTable { tables } => {
+        Statement::CheckTable { tables, .. } => {
             tables.iter().map(|t| table(Privilege::Select, t)).collect()
         }
         Statement::ChecksumTable { tables, .. } => {
@@ -6364,6 +6370,7 @@ fn execute_table_maintenance_status(
     session: &SessionContext,
     tables: &[String],
     op: &str,
+    extended: bool,
 ) -> Result<QueryResponse, QueryError> {
     let columns = vec![
         col("Table", crate::types::ColumnType::VarString),
@@ -6411,6 +6418,23 @@ fn execute_table_maintenance_status(
                 .unwrap_or_else(|| qualify_table_name(session, tbl));
             ensure_base_table(db, &resolved)?;
             let schema = db.table(&resolved)?;
+            if op == "repair" && schema.iter_public_indexes().any(IndexSchema::is_fulltext) {
+                if session.has_temp_table(tbl) || schema.indexes.iter().any(IndexSchema::is_global)
+                {
+                    return Err(error(
+                        crate::error::catalog::ER_NOT_SUPPORTED_YET,
+                        "FULLTEXT REPAIR requires a persistent table without global indexes",
+                    ));
+                }
+                // Online COPY reads the heap and constructs fresh trees and
+                // counter shards in private storage. Never patch a live key
+                // or remove a corruption fence in place.
+                let _all = super::partition_router::suspend_pruned_partitions();
+                db.optimize_table_online(&schema.qualified_name(), session.connection_id as u64)?;
+                let repaired = db.table(&resolved)?;
+                db.check_fulltext_contents(&repaired)?;
+                return Ok(repaired);
+            }
             if op == "repair" && schema.iter_public_indexes().any(IndexSchema::is_global) {
                 db.repair_global_indexes_online(
                     &schema.qualified_name(),
@@ -6452,6 +6476,12 @@ fn execute_table_maintenance_status(
                 if op == "check" {
                     let mut problems = db.check_table_lob_integrity(&schema);
                     problems.extend(db.check_table_index_integrity(&schema));
+                    if extended && problems.is_empty() {
+                        let _all = super::partition_router::suspend_pruned_partitions();
+                        if let Err(error) = db.check_fulltext_contents(&schema) {
+                            problems.push(error.message().to_string());
+                        }
+                    }
                     crate::engine::cancel::check_cancelled()?;
                     if problems.is_empty() {
                         rows.push(vec![
@@ -6474,7 +6504,11 @@ fn execute_table_maintenance_status(
                 }
                 let (msg_type, msg_text): (&str, &str) = match op {
                     "optimize" => ("status", "OK"),
-                    "repair" if schema.iter_public_indexes().any(IndexSchema::is_global) => {
+                    "repair"
+                        if schema
+                            .iter_public_indexes()
+                            .any(|i| i.is_global() || i.is_fulltext()) =>
+                    {
                         ("status", "OK")
                     }
                     "repair" => (
@@ -9606,14 +9640,10 @@ pub(super) fn execute_qualified_statement(
                         &index.key_expressions,
                         &index.key_expression_multi_valued,
                     )?;
-                    let fulltext = index.index_type.eq_ignore_ascii_case("FULLTEXT").then(|| {
-                        let mut meta = crate::storage::FulltextMeta {
-                            parser: index.fulltext_parser.clone(),
-                            ..Default::default()
-                        };
-                        crate::storage::fulltext::snapshot_tokenizer_config_into(&mut meta);
-                        meta
-                    });
+                    let fulltext = index
+                        .index_type
+                        .eq_ignore_ascii_case("FULLTEXT")
+                        .then(|| crate::storage::FulltextMeta::from_parser(&index.fulltext_parser));
                     indexes.push(IndexSchema {
                         global: (index.scope == crate::parser::IndexScope::Global).then_some(
                             crate::storage::global_index::GlobalIndexMeta {
@@ -9794,14 +9824,9 @@ pub(super) fn execute_qualified_statement(
                                 )?;
                                 let fulltext =
                                     index.index_type.eq_ignore_ascii_case("FULLTEXT").then(|| {
-                                        let mut meta = crate::storage::FulltextMeta {
-                                            parser: index.fulltext_parser.clone(),
-                                            ..Default::default()
-                                        };
-                                        crate::storage::fulltext::snapshot_tokenizer_config_into(
-                                            &mut meta,
-                                        );
-                                        meta
+                                        crate::storage::FulltextMeta::from_parser(
+                                            &index.fulltext_parser,
+                                        )
                                     });
                                 db.add_index_with_async_options(
                                     &table_name,
@@ -10321,14 +10346,9 @@ pub(super) fn execute_qualified_statement(
             let index_build_options = index_build_options_from_hints(&query_hints);
             // Standalone `CREATE FULLTEXT INDEX ... WITH PARSER ngram` must
             // persist the tokenizer, mirroring the inline / ALTER paths.
-            let fulltext = index_type.eq_ignore_ascii_case("FULLTEXT").then(|| {
-                let mut meta = crate::storage::FulltextMeta {
-                    parser: fulltext_parser.clone(),
-                    ..Default::default()
-                };
-                crate::storage::fulltext::snapshot_tokenizer_config_into(&mut meta);
-                meta
-            });
+            let fulltext = index_type
+                .eq_ignore_ascii_case("FULLTEXT")
+                .then(|| crate::storage::FulltextMeta::from_parser(&fulltext_parser));
             let column_directions = column_descending
                 .iter()
                 .map(|desc| {
@@ -10512,15 +10532,15 @@ pub(super) fn execute_qualified_statement(
                 }
             })))
         }
-        Statement::CheckTable { tables } => {
+        Statement::CheckTable { tables, extended } => {
             // Validate LOB chains and each published physical B-tree. Report
             // structural failures in MySQL's four-column maintenance format.
             implicit_commit_for_ddl(db, session)?;
-            execute_table_maintenance_status(db, session, &tables, "check")
+            execute_table_maintenance_status(db, session, &tables, "check", extended)
         }
         Statement::RepairTable { tables } => {
             implicit_commit_for_ddl(db, session)?;
-            execute_table_maintenance_status(db, session, &tables, "repair")
+            execute_table_maintenance_status(db, session, &tables, "repair", false)
         }
         Statement::OptimizeTable {
             tables,
@@ -10530,7 +10550,7 @@ pub(super) fn execute_qualified_statement(
             let _binlog = crate::binlog::SessionSqlLogBinGuard::new(
                 session.sql_log_bin && !no_write_to_binlog,
             );
-            execute_table_maintenance_status(db, session, &tables, "optimize")
+            execute_table_maintenance_status(db, session, &tables, "optimize", false)
         }
         Statement::ChecksumTable { tables, quick } => {
             // CHECKSUM TABLE — compute a CRC32 rollup over each row's

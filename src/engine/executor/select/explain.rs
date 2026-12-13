@@ -4463,6 +4463,15 @@ fn format_plan_tree_nodes(
                         "match predicates",
                         (additional_matches.len() + 1).to_string(),
                     ),
+                    (
+                        "parser",
+                        index
+                            .fulltext
+                            .as_ref()
+                            .map(|m| m.parser.clone())
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or_else(|| "default".to_owned()),
+                    ),
                 ]
             };
             push_partition_tree_detail(&mut details, table, filter.as_ref());
@@ -5510,6 +5519,16 @@ fn json_close_node(
 
 fn json_close_node_with_actual(out: &mut String, indent: &str, actual: Option<NodeStats>) {
     if let Some(s) = actual {
+        if !s.fulltext.path.is_empty() {
+            let ft = s.fulltext;
+            let work = serde_json::json!({
+                "path": ft.path, "statistics": ft.statistics, "candidates": ft.candidates,
+                "scoring_terms": ft.scoring_terms, "scored_postings": ft.scored_postings,
+                "reserved_bytes": ft.reserved_bytes, "text_rows": ft.text_rows,
+                "rank_goal":ft.rank_goal, "rank_rows":ft.rank_rows,"spill_bytes":ft.spill_bytes
+            });
+            out.push_str(&format!(", \"fulltext_work\": {work}"));
+        }
         if s.source == analyze_stats::StatsSource::Included {
             let owner = s
                 .included_in

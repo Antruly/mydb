@@ -339,7 +339,7 @@ pub(super) fn convert_statement(sql: &str, stmt: SqlStatement) -> Result<Stateme
                 comment,
                 // The FULLTEXT keyword is stripped in [`strip_create_index_fulltext`];
                 // here we convert as a plain index first; the parser name is injected later by [`apply_fulltext_parsers`].
-                fulltext_parser: String::new(),
+                fulltext_parser: Default::default(),
                 vector_options: None,
             }))
         }
@@ -1243,7 +1243,7 @@ fn convert_create_table(
                 index_type: "BTREE".to_string(),
                 visible: true,
                 comment: String::new(),
-                fulltext_parser: String::new(),
+                fulltext_parser: Default::default(),
                 vector_options: None,
             });
         }
@@ -1304,7 +1304,7 @@ fn convert_create_table(
                         index_type,
                         visible: true,
                         comment,
-                        fulltext_parser: String::new(),
+                        fulltext_parser: Default::default(),
                         vector_options: None,
                     });
                 } else {
@@ -1345,7 +1345,7 @@ fn convert_create_table(
                     index_type,
                     visible: true,
                     comment,
-                    fulltext_parser: String::new(),
+                    fulltext_parser: Default::default(),
                     vector_options: None,
                 });
             }
@@ -1377,7 +1377,7 @@ fn convert_create_table(
                     index_type,
                     visible: true,
                     comment,
-                    fulltext_parser: String::new(),
+                    fulltext_parser: Default::default(),
                     vector_options: None,
                 });
             }
@@ -1386,8 +1386,8 @@ fn convert_create_table(
             }
             TableConstraint::FulltextOrSpatial(constraint) if constraint.fulltext => {
                 let mut columns = convert_index_columns(constraint.columns)?;
-                // MySQL accepts and ignores prefix lengths / ASC|DESC on FULLTEXT key parts
-                // (a prefix is meaningless for an inverted index); we align with that behavior. Expression keys are still rejected.
+                // The token pass rejects explicit directions. Prefix lengths
+                // do not limit the text processed by a FULLTEXT index.
                 columns.prefix_lengths.iter_mut().for_each(|p| *p = None);
                 columns.descending.iter_mut().for_each(|d| *d = false);
                 if columns.has_expressions() {
@@ -1410,7 +1410,7 @@ fn convert_create_table(
                     index_type: "FULLTEXT".to_string(),
                     visible: true,
                     comment: String::new(),
-                    fulltext_parser: String::new(),
+                    fulltext_parser: Default::default(),
                     vector_options: None,
                 });
             }
@@ -1434,7 +1434,7 @@ fn convert_create_table(
                     index_type: "SPATIAL".to_string(),
                     visible: true,
                     comment: String::new(),
-                    fulltext_parser: String::new(),
+                    fulltext_parser: Default::default(),
                     vector_options: None,
                 });
             }
@@ -1652,7 +1652,7 @@ fn column_alter_actions(
                     index_type: "BTREE".to_string(),
                     visible: true,
                     comment: String::new(),
-                    fulltext_parser: String::new(),
+                    fulltext_parser: Default::default(),
                     vector_options: None,
                 }));
             }
@@ -1731,7 +1731,7 @@ fn convert_alter_table_action(
                     index_type,
                     visible: true,
                     comment,
-                    fulltext_parser: String::new(),
+                    fulltext_parser: Default::default(),
                     vector_options: None,
                 })
             }
@@ -1769,7 +1769,7 @@ fn convert_alter_table_action(
                     index_type,
                     visible: true,
                     comment,
-                    fulltext_parser: String::new(),
+                    fulltext_parser: Default::default(),
                     vector_options: None,
                 })
             }
@@ -1793,7 +1793,7 @@ fn convert_alter_table_action(
                     index_type,
                     visible: true,
                     comment,
-                    fulltext_parser: String::new(),
+                    fulltext_parser: Default::default(),
                     vector_options: None,
                 })
             }
@@ -1812,8 +1812,7 @@ fn convert_alter_table_action(
             TableConstraint::FulltextOrSpatial(constraint) => {
                 let mut columns = convert_index_columns(constraint.columns)?;
                 let index_type = if constraint.fulltext {
-                    // Prefix length / direction are meaningless for an
-                    // inverted index; MySQL accepts and ignores them.
+                    // Explicit directions were rejected by the token pass.
                     columns.prefix_lengths.iter_mut().for_each(|p| *p = None);
                     columns.descending.iter_mut().for_each(|d| *d = false);
                     if columns.has_expressions() {
@@ -1841,7 +1840,7 @@ fn convert_alter_table_action(
                     index_type: index_type.to_string(),
                     visible: true,
                     comment: String::new(),
-                    fulltext_parser: String::new(),
+                    fulltext_parser: Default::default(),
                     vector_options: None,
                 })
             } // NB: `TableConstraint` is matched exhaustively — a new
@@ -6053,13 +6052,19 @@ fn convert_expr_inner(expr: &SqlExpr) -> Result<Expr, ParseError> {
                 Some(sqlparser::ast::SearchModifier::InBooleanMode) => FtMode::Boolean,
                 Some(sqlparser::ast::SearchModifier::InNaturalLanguageModeWithQueryExpansion)
                 | Some(sqlparser::ast::SearchModifier::WithQueryExpansion) => {
-                    return parse_error_from_sql_span(
-                        expr.span(),
-                        "MATCH ... AGAINST WITH QUERY EXPANSION is not supported",
-                        vec![],
-                    )
+                    FtMode::QueryExpansion
                 }
             };
+            if mode == FtMode::Boolean {
+                if let Expr::Literal(Literal::String(text)) = &query {
+                    crate::storage::fulltext::boolean::validate_syntax(text).map_err(|err| {
+                        parse_error_with_spec_at_zero(
+                            err.spec().unwrap_or(crate::error::catalog::ER_PARSE_ERROR),
+                            err.message(),
+                        )
+                    })?;
+                }
+            }
             // Normalize into the internal scalar function __match_against(mode, query, col1, col2, ...):
             // columns are passed as Identifier args so existing column-reference collection / column pruning handles them automatically.
             let mut args = Vec::with_capacity(columns.len() + 2);

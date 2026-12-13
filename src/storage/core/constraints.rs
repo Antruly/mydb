@@ -4865,6 +4865,7 @@ fn validate_index_key_parts(
         validate_spatial_columns_not_null(columns, table_columns)?;
     }
     if index_type.eq_ignore_ascii_case("FULLTEXT") {
+        let mut collation = None;
         for name in columns {
             let column = table_columns
                 .iter()
@@ -4875,6 +4876,12 @@ fn validate_index_key_parts(
                         format!("Column '{name}' cannot be part of FULLTEXT index"),
                     )
                 })?;
+            let current = column.collation.as_deref().map(crate::charset::collation_id);
+            if collation.replace(current).is_some_and(|first| first != current) {
+                return Err(crate::error::catalog::ER_BAD_FT_COLUMN.error(format!(
+                    "Column '{name}' has a different collation from the other FULLTEXT columns"
+                )));
+            }
             if !matches!(
                 column.data_type,
                 DataTypeKind::Char { .. }

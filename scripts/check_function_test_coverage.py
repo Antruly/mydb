@@ -41,6 +41,7 @@ INTEGRATION_SUITES = {
     "ai.rs": {"AI_GENERATE", "AI_GENERATE_DETAIL", "AI_EMBED", "AI_EMBED_DETAIL"},
     "xml_functions.rs": {"EXTRACTVALUE", "UPDATEXML"},
     "rls.rs": {"RLS_CONTEXT"},
+    "fulltext.rs": {"BM25F", "FT_EXPLAIN", "FT_HIGHLIGHT", "FT_TOKENS", "FT_TOKEN_TRACE"},
     "vector_datatypes.rs": {
         "VECTOR_DATATYPE", "VECTOR_FROM_BINARY", "VECTOR_TO_BINARY", "JACCARD_DISTANCE",
     },

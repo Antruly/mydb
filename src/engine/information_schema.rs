@@ -7193,6 +7193,18 @@ fn innodb_ft_index_table_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryErr
     for index in indexes {
         postings.extend(db.fulltext_diagnostic_postings(&table, &index)?);
     }
+    // A table-wide diagnostic may visit multiple indexes over the same
+    // columns. Merge duplicate document identities and position offsets.
+    postings.sort_unstable_by(|a, b| a.word.cmp(&b.word).then(a.doc_id.cmp(&b.doc_id)));
+    postings.dedup_by(|next, previous| {
+        if next.word != previous.word || next.doc_id != previous.doc_id {
+            return false;
+        }
+        previous.positions.append(&mut next.positions);
+        previous.positions.sort_unstable();
+        previous.positions.dedup();
+        true
+    });
     let mut summaries = std::collections::BTreeMap::<String, (u64, u64, u64)>::new();
     for posting in &postings {
         let summary =

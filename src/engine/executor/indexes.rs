@@ -632,7 +632,7 @@ fn best_index_access_in<'a>(
     collect_index_constraints(table, expr, &mut eq_values, &mut ranges);
     let mut best = None;
     let mut best_score = 0usize;
-    for index in indexes {
+    for index in indexes.filter(|index| index.supports_scalar_access()) {
         let mut parts = Vec::new();
         for (pos, column) in index.columns.iter().enumerate() {
             let Some(value) = eq_values.get(&normalize_expr_column(column)) else {
