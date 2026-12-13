@@ -481,6 +481,7 @@ pub(super) fn explain_alter_table(
         actions.join(", "),
     ];
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: alter_explain_columns(),
         rows: vec![row.into_iter().map(Value::String).collect()],
     }))

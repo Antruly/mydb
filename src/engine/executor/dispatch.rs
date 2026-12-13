@@ -5826,6 +5826,7 @@ fn execute_create_user(
     }
     if !generated_passwords.is_empty() {
         return Ok(QueryResponse::ResultSet(crate::engine::api::ResultSet {
+            memory: Default::default(),
             columns: vec![
                 col("user", crate::types::ColumnType::VarString),
                 col("host", crate::types::ColumnType::VarString),
@@ -6342,6 +6343,7 @@ fn apply_alter_user_with_password(
         return Ok((
             effects,
             Some(crate::engine::api::ResultSet {
+                memory: Default::default(),
                 columns: vec![
                     col("user", crate::types::ColumnType::VarString),
                     col("host", crate::types::ColumnType::VarString),
@@ -6469,6 +6471,7 @@ fn execute_checksum_table(
         }
     }
     Ok(QueryResponse::ResultSet(crate::engine::api::ResultSet {
+        memory: Default::default(),
         columns,
         rows,
     }))
@@ -6715,6 +6718,7 @@ fn execute_table_maintenance_status(
         }
     }
     Ok(QueryResponse::ResultSet(crate::engine::api::ResultSet {
+        memory: Default::default(),
         columns,
         rows,
     }))
@@ -6894,6 +6898,7 @@ fn execute_set_password(
     crate::engine::auth::auth_cache_remember_password(&key, &password, &cache_credential);
     if random_password {
         return Ok(QueryResponse::ResultSet(crate::engine::api::ResultSet {
+            memory: Default::default(),
             columns: vec![
                 col("user", crate::types::ColumnType::VarString),
                 col("host", crate::types::ColumnType::VarString),
@@ -8064,6 +8069,7 @@ fn execute_fetch_sql_cursor(
     let result =
         crate::engine::cursor_registry::named_fetch(session.connection_id, &name, count.max(1))?;
     Ok(QueryResponse::ResultSet(crate::engine::api::ResultSet {
+        memory: Default::default(),
         columns: result.columns,
         rows: result.rows,
     }))
@@ -8856,6 +8862,7 @@ fn execute_qualified_command(
         Statement::ShowHttpStatus => {
             crate::engine::http::authorize(db, &session.authorization_context(), "HTTP_ADMIN")?;
             Ok(QueryResponse::ResultSet(ResultSet {
+                memory: Default::default(),
                 columns: vec![
                     Column {
                         name: "Variable_name".into(),
@@ -9680,6 +9687,7 @@ fn execute_qualified_command(
                     })
                     .collect();
                 return Ok(QueryResponse::ResultSet(crate::engine::api::ResultSet {
+                    memory: Default::default(),
                     columns,
                     rows,
                 }));
@@ -10376,6 +10384,7 @@ fn execute_qualified_command(
                     })
                     .collect();
                 return Ok(QueryResponse::ResultSet(crate::engine::api::ResultSet {
+                    memory: Default::default(),
                     columns,
                     rows: maintenance_rows,
                 }));
@@ -10767,6 +10776,7 @@ fn execute_qualified_command(
                     ]);
                 }
                 return Ok(QueryResponse::ResultSet(crate::engine::api::ResultSet {
+                    memory: Default::default(),
                     columns: vec![
                         col("Table", ColumnType::VarString),
                         col("Op", ColumnType::VarString),
@@ -10803,6 +10813,7 @@ fn execute_qualified_command(
                             Value::String("Operation failed".to_string()),
                         ]);
                         crate::engine::api::ResultSet {
+                            memory: Default::default(),
                             columns: vec![
                                 col("Table", ColumnType::VarString),
                                 col("Op", ColumnType::VarString),
@@ -10821,6 +10832,7 @@ fn execute_qualified_command(
             }
             Ok(QueryResponse::ResultSet(combined.unwrap_or_else(|| {
                 crate::engine::api::ResultSet {
+                    memory: Default::default(),
                     columns: Vec::new(),
                     rows: Vec::new(),
                 }
@@ -12465,11 +12477,15 @@ pub(super) fn calc_found_rows_response(
         QueryResponse::StreamingResultSet(rs) => (rs.columns, rs.cursor),
         QueryResponse::ResultSet(rs) => (
             rs.columns,
-            Box::new(crate::engine::api::VecResultCursor::new(rs.rows)),
+            Box::new(crate::engine::api::VecResultCursor::with_memory(
+                rs.rows, rs.memory,
+            )),
         ),
         QueryResponse::SharedResultSet(rs) => (
             rs.columns.to_vec(),
-            Box::new(crate::engine::api::VecResultCursor::new(rs.rows)),
+            Box::new(crate::engine::api::VecResultCursor::with_memory(
+                rs.rows, rs.memory,
+            )),
         ),
         other => return Ok(other),
     };

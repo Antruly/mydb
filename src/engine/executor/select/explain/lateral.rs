@@ -119,6 +119,7 @@ pub(super) fn result(mut rows: Vec<planner::ExplainRow>, format: ExplainFormat) 
             }
         }
         return QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: planner::explain_result_columns(),
             rows: values,
         });
@@ -154,6 +155,7 @@ pub(super) fn result(mut rows: Vec<planner::ExplainRow>, format: ExplainFormat) 
         ExplainFormat::Traditional => unreachable!(),
     };
     QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: vec![Column {
             source: Default::default(),
             name: "EXPLAIN".into(),
@@ -187,6 +189,7 @@ pub(super) fn analyze_series(
         _=>format!("-> LATERAL join (actual time={ms:.3} rows={returned} loops=1)\n    -> Dependent generate_series (rows_consumed={} loops={} max_rows_per_loop={})",stats.rows,stats.loops,stats.maximum)
     };
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: vec![Column {
             source: Default::default(),
             name: "EXPLAIN".into(),

@@ -90,6 +90,7 @@ fn explain_source_free_select(
         ExplainFormat::Traditional => unreachable!(),
     };
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: vec![Column {
             source: Default::default(),
             name: "EXPLAIN".to_string(),
@@ -101,6 +102,7 @@ fn explain_source_free_select(
 
 fn explain_no_tables_used_result() -> QueryResponse {
     QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: planner::explain_result_columns(),
         rows: vec![vec![
             Value::Int(1),
@@ -645,6 +647,7 @@ fn execute_explain_inner(
                 ExplainFormat::Traditional => unreachable!(),
             };
             return Ok(QueryResponse::ResultSet(ResultSet {
+                memory: Default::default(),
                 columns: vec![Column {
                     source: Default::default(),
                     name: "EXPLAIN".to_string(),
@@ -662,6 +665,7 @@ fn execute_explain_inner(
         let mut rows = explain_statement_body(db, &Statement::SetOperation(set))?;
         renumber_explain_rows(&mut rows);
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: planner::explain_result_columns(),
             rows: planner::explain_rows_to_values(rows),
         }));
@@ -735,6 +739,7 @@ fn execute_explain_inner(
         tag_view_rows(db, &mut rows);
         renumber_explain_rows(&mut rows);
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: planner::explain_result_columns(),
             rows: planner::explain_rows_to_values(rows),
         }));
@@ -772,6 +777,7 @@ fn execute_explain_inner(
 
     if !analyze {
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: planner::explain_result_columns(),
             rows: planner::explain_rows_to_values(rows),
         }));
@@ -819,6 +825,7 @@ fn execute_explain_inner(
     renumber_explain_rows(&mut analyzed_rows);
     attach_hint_warnings(&mut analyzed_rows, &planned.hint_warnings);
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: explain_analyze_result_columns(),
         rows: explain_rows_to_analyze_values(analyzed_rows, exec_rows, elapsed_ms, &stats),
     }))
@@ -989,6 +996,7 @@ fn explain_analyze_with_cte(
         }
     }
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: explain_analyze_result_columns(),
         rows: out,
     }))
@@ -1230,6 +1238,7 @@ fn explain_analyze_with_cte_formatted(
         ExplainFormat::Traditional => unreachable!("traditional routed away"),
     };
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: vec![Column {
             source: Default::default(),
             name: "EXPLAIN".to_string(),
@@ -1452,6 +1461,7 @@ fn explain_analyze_window_formatted(
         ExplainFormat::Traditional => unreachable!("traditional routed away"),
     };
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: vec![Column {
             source: Default::default(),
             name: "EXPLAIN".to_string(),
@@ -1783,6 +1793,7 @@ fn explain_with_cte(
         return Ok(lateral::result(rows, format));
     }
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: planner::explain_result_columns(),
         rows: planner::explain_rows_to_values(rows),
     }))
@@ -1948,6 +1959,7 @@ fn explain_with_cte_formatted(
         ExplainFormat::Traditional => unreachable!(),
     };
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: vec![Column {
             source: Default::default(),
             name: "EXPLAIN".to_string(),
@@ -2592,6 +2604,7 @@ fn explain_select_with_window(
     }
     renumber_explain_rows(&mut rows);
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: planner::explain_result_columns(),
         rows: planner::explain_rows_to_values(rows),
     }))
@@ -2718,6 +2731,7 @@ pub(super) fn execute_derived_explain(
     }
     renumber_explain_rows(&mut rows);
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: planner::explain_result_columns(),
         rows: planner::explain_rows_to_values(rows),
     }))
@@ -3494,6 +3508,7 @@ fn execute_explain_formatted(
             ExplainFormat::Traditional => unreachable!("traditional routed away"),
         };
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: vec![Column {
                 source: Default::default(),
                 name: "EXPLAIN".to_string(),
@@ -3579,6 +3594,7 @@ fn execute_explain_formatted(
         ExplainFormat::Traditional => unreachable!(),
     };
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: vec![Column {
             source: Default::default(),
             name: "EXPLAIN".to_string(),
@@ -3974,6 +3990,7 @@ fn explain_analyze_join_derived_formatted(
         ExplainFormat::Traditional => unreachable!("traditional routed away"),
     };
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: vec![Column {
             source: Default::default(),
             name: "EXPLAIN".to_string(),
@@ -4028,6 +4045,7 @@ fn explain_join_derived_formatted(
         ExplainFormat::Traditional => unreachable!(),
     };
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: vec![Column {
             source: Default::default(),
             name: "EXPLAIN".to_string(),
@@ -7319,6 +7337,7 @@ fn explain_dml(
 
     match format {
         ExplainFormat::Traditional => Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: if analyze {
                 explain_analyze_result_columns()
             } else {
@@ -7327,6 +7346,7 @@ fn explain_dml(
             rows: plan.traditional_rows(stats.as_ref()),
         })),
         ExplainFormat::Tree | ExplainFormat::Json => Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: vec![Column {
                 source: Default::default(),
                 name: "EXPLAIN".to_string(),
@@ -7434,6 +7454,7 @@ fn explain_dml_with_cte(
             }
             rows.extend(values);
             Ok(QueryResponse::ResultSet(ResultSet {
+                memory: Default::default(),
                 columns: if analyze {
                     explain_analyze_result_columns()
                 } else {
@@ -7454,6 +7475,7 @@ fn explain_dml_with_cte(
                 }
             }
             Ok(QueryResponse::ResultSet(ResultSet {
+                memory: Default::default(),
                 columns: vec![Column {
                     source: Default::default(),
                     name: "EXPLAIN".to_string(),

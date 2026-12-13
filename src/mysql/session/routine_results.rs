@@ -83,12 +83,12 @@ impl Encoder {
         let (columns, mut cursor, found_rows): (_, Box<dyn ResultCursor>, _) = match response {
             QueryResponse::ResultSet(result) => (
                 result.columns,
-                Box::new(VecResultCursor::new(result.rows)),
+                Box::new(VecResultCursor::with_memory(result.rows, result.memory)),
                 None,
             ),
             QueryResponse::SharedResultSet(result) => (
                 result.columns.to_vec(),
-                Box::new(VecResultCursor::new(result.rows)),
+                Box::new(VecResultCursor::with_memory(result.rows, result.memory)),
                 None,
             ),
             QueryResponse::StreamingResultSet(result) => {

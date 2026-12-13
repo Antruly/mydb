@@ -3361,8 +3361,7 @@ impl StorageQueryEngine {
         } else {
             result
         };
-        let result =
-            result.and_then(|response| response.localize_timestamps(&session.sysvars.time_zone));
+        let result = result.and_then(|response| response.localize_timestamps(session));
         if metadata.wake_purge && result.is_ok() {
             self.undo_purge_worker.wake();
         }
@@ -5025,8 +5024,7 @@ impl QueryEngine for StorageQueryEngine {
         } else {
             result
         };
-        let result =
-            result.and_then(|response| response.localize_timestamps(&session.sysvars.time_zone));
+        let result = result.and_then(|response| response.localize_timestamps(session));
         drop(_cancel_guard);
         finish_statement_diagnostics(&self.db, session, preserve_warnings, &result);
         self.finish_or_observe_query(session, sql, started, metadata, result, None)
@@ -5306,8 +5304,7 @@ impl QueryEngine for StorageQueryEngine {
                 } else {
                     result
                 };
-                let result = result
-                    .and_then(|response| response.localize_timestamps(&session.sysvars.time_zone));
+                let result = result.and_then(|response| response.localize_timestamps(session));
                 drop(_cancel_guard);
                 finish_statement_diagnostics(&self.db, session, preserve_warnings, &result);
                 Some(result)
@@ -5971,8 +5968,7 @@ impl QueryEngine for StorageQueryEngine {
         } else {
             result
         };
-        let result =
-            result.and_then(|response| response.localize_timestamps(&session.sysvars.time_zone));
+        let result = result.and_then(|response| response.localize_timestamps(session));
         drop(_cancel_guard);
         finish_statement_diagnostics(&self.db, session, preserve_warnings, &result);
         self.finish_or_observe_query(session, sql, started, metadata, result, Some(shape_sql))
@@ -6024,8 +6020,7 @@ impl StorageQueryEngine {
         } else {
             result
         };
-        let result =
-            result.and_then(|response| response.localize_timestamps(&session.sysvars.time_zone));
+        let result = result.and_then(|response| response.localize_timestamps(session));
         if metadata.wake_purge && result.is_ok() {
             self.undo_purge_worker.wake();
         }
@@ -6205,8 +6200,7 @@ impl StorageQueryEngine {
                 })
             })
         });
-        let result =
-            result.and_then(|response| response.localize_timestamps(&session.sysvars.time_zone));
+        let result = result.and_then(|response| response.localize_timestamps(session));
         drop(_cancel_guard);
         if result.as_ref().is_err_and(|err| {
             is_lock_wait_pending(err) || err.is(crate::error::catalog::ER_NEED_REPREPARE)
@@ -7061,8 +7055,7 @@ impl StorageQueryEngine {
             ..QueryLogMetadata::default()
         };
         let (result, wait_stats) = self.execute_prepared_dml_core(session, dp, params, started);
-        let result =
-            result.and_then(|response| response.localize_timestamps(&session.sysvars.time_zone));
+        let result = result.and_then(|response| response.localize_timestamps(session));
         if result.is_ok() {
             self.undo_purge_worker.wake();
         }

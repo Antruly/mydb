@@ -1510,7 +1510,7 @@ pub(super) fn xa_recover_result(db: &Arc<Database>, convert_xid: bool) -> QueryR
             ]
         })
         .collect();
-    QueryResponse::ResultSet(ResultSet { columns, rows })
+    QueryResponse::ResultSet(ResultSet::new(columns, rows))
 }
 
 pub(super) fn select_lock_wait_timeout_guard(

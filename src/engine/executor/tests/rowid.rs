@@ -4,6 +4,7 @@ fn result(engine: &StorageQueryEngine, sql: &str) -> ResultSet {
     match engine.execute(sql).unwrap() {
         QueryResponse::ResultSet(result) => result,
         QueryResponse::SharedResultSet(result) => ResultSet {
+            memory: Default::default(),
             columns: result.columns.to_vec(),
             rows: result.rows,
         },
@@ -13,7 +14,7 @@ fn result(engine: &StorageQueryEngine, sql: &str) -> ResultSet {
             while let Some(row) = result.cursor.next_row().unwrap() {
                 rows.push(row);
             }
-            ResultSet { columns, rows }
+            ResultSet::new(columns, rows)
         }
         response => panic!("unexpected {response:?}"),
     }

@@ -422,6 +422,7 @@ pub(super) fn execute_call(
             row.push(value);
         }
         responses.push(QueryResponse::ResultSet(crate::engine::api::ResultSet {
+            memory: Default::default(),
             columns,
             rows: vec![row],
         }));
@@ -4183,9 +4184,9 @@ fn exec_stmt(
                 _ => 0,
             };
             let result_cursor: Box<dyn crate::engine::api::ResultCursor> = match response {
-                QueryResponse::ResultSet(result) => {
-                    Box::new(crate::engine::api::VecResultCursor::new(result.rows))
-                }
+                QueryResponse::ResultSet(result) => Box::new(
+                    crate::engine::api::VecResultCursor::with_memory(result.rows, result.memory),
+                ),
                 QueryResponse::StreamingResultSet(result) => result.cursor,
                 _ => {
                     return Err(error(
@@ -4565,6 +4566,7 @@ fn exec_stmt(
                             session,
                             frame,
                             QueryResponse::ResultSet(crate::engine::api::ResultSet {
+                                memory: Default::default(),
                                 columns,
                                 rows: Vec::new(),
                             }),
