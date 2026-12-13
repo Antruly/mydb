@@ -5425,6 +5425,20 @@ pub(crate) fn prepare_auth_ddl_transaction(
     })
 }
 
+/// Bind a self-contained definition before the dictionary transaction
+/// stages a LIKE whose source only exists in the issuing session.
+pub(crate) fn bind_temporary_like_target(
+    table: &crate::storage::TableSchema,
+) -> Result<(), QueryError> {
+    DDL_TXN_CONTEXT.with(|slot| {
+        if let Some(context) = slot.borrow_mut().as_mut() {
+            context.sql = crate::engine::show::create_table_sql(table)?;
+            context.database.clone_from(&table.database);
+        }
+        Ok(())
+    })
+}
+
 /// Internal catalog compensation must not replicate the rejected outer DDL.
 pub(crate) fn suspend_ddl_txn_context() -> DdlTxnContextGuard {
     DdlTxnContextGuard {

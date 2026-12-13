@@ -1604,11 +1604,13 @@ const WB_DDL_JOBS_COLUMNS: &[SystemColumn] = &[
     i64c!("CAN_CANCEL").comment("Whether the DDL job can currently be cancelled."),
     i64c!("CAPTURED_ENTRIES")
         .comment("Captured change-log entries, including deferred transaction retries."),
-    i64c!("REPLAYED_ROWS").comment("Source elements replayed by an online graph build."),
+    i64c!("REPLAYED_ROWS")
+        .comment("Source elements replayed by an online graph or table copy job."),
     i64c!("CAPTURE_PEAK_BYTES").comment("Peak logical bytes retained in the change log."),
-    i64c!("CUTOVER_RETRIES").comment("Graph publication attempts that reopened writes."),
-    i64c!("PREPARE_US").comment("Graph preparation writer barrier duration in microseconds."),
-    i64c!("PUBLISH_US").comment("Graph publication writer barrier duration in microseconds."),
+    i64c!("CUTOVER_RETRIES")
+        .comment("Publication attempts that reopened writes for graph, index or table copy jobs."),
+    i64c!("PREPARE_US").comment("Graph or index preparation barrier duration in microseconds."),
+    i64c!("PUBLISH_US").comment("Graph or index publication barrier duration in microseconds."),
 ];
 
 const WB_INDEXES_COLUMNS: &[SystemColumn] = &[
@@ -1625,6 +1627,10 @@ const WB_INDEXES_COLUMNS: &[SystemColumn] = &[
         .comment("Number of retired member identifiers retained in the catalog."),
     SystemColumn::unsigned_bigint("PENDING_CLEANUP_JOBS", false)
         .comment("Number of partition cleanup jobs yet to finish scanning this index."),
+    SystemColumn::longtext("PREDICATE_SQL", true)
+        .comment("Canonical membership predicate of a partial index."),
+    SystemColumn::text("INCLUDED_COLUMNS_JSON", false)
+        .comment("Ordered covering columns as a JSON array, excluding key parts."),
 ];
 
 const WB_PREPARED_XA_TRANSACTIONS_COLUMNS: &[SystemColumn] = &[
@@ -8194,7 +8200,8 @@ fn wb_ddl_jobs_rows(db: &Database) -> Vec<Vec<Value>> {
         .into_iter()
         .filter(|job| visibility.table_visible(&job.database, &job.table))
     {
-        if let Some(live) = copy_jobs.iter().find(|live| live.job_id == job.job_id) {
+        let metrics = copy_jobs.iter().find(|live| live.job_id == job.job_id);
+        if let Some(live) = metrics {
             if !matches!(live.state.as_str(), "COMMITTED" | "FAILED" | "CANCELLED") {
                 job.state = live.state.clone();
                 job.cancel_allowed = live.cancel_allowed;
@@ -8223,6 +8230,19 @@ fn wb_ddl_jobs_rows(db: &Database) -> Vec<Vec<Value>> {
             job.error_message.map(Value::String).unwrap_or(Value::Null),
             Value::Int(i64::from(job.cancel_allowed)),
         ]);
+        if let Some(live) = metrics {
+            rows.last_mut().unwrap().extend(
+                [
+                    live.captured_entries,
+                    live.replayed_rows,
+                    live.capture_peak_bytes,
+                    live.cutover_retries,
+                    live.prepare_us,
+                    live.publish_us,
+                ]
+                .map(|v| Value::Int(v.min(i64::MAX as u64) as i64)),
+            );
+        }
     }
     for table in db.catalog().tables.values() {
         if !visibility.table_visible(&table.database, &table.name) {
@@ -8321,6 +8341,15 @@ fn wb_indexes_rows(db: &Database, request: &SystemScanRequest) -> Vec<Vec<Value>
                 Value::UInt(members.map_or(0, |members| members.active_count() as u64)),
                 Value::UInt(members.map_or(0, |members| members.retired_count() as u64)),
                 Value::UInt(pending_cleanup as u64),
+                index
+                    .predicate
+                    .as_ref()
+                    .map(|p| s(&p.expr_sql))
+                    .unwrap_or(Value::Null),
+                Value::String(
+                    serde_json::to_string(&index.included_columns)
+                        .expect("string array serializes"),
+                ),
             ]);
         }
     });

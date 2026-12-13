@@ -14,6 +14,13 @@ these semantics;
 directories, physical backups and native replication peers using the preceding
 semantics are rejected. Transfer logical schema and data into a fresh directory.
 
+Local DROP, TRUNCATE and partition DDL files use journal version 1.
+Before changing builds, finish outstanding DDL and recovery using the build
+that wrote the files. The server refuses recovery from an unversioned or
+unknown journal. Keep the original directory intact if startup fails and
+use the matching build to complete recovery. Deleting a pending journal
+can lose the only record of an unfinished operation.
+
 Verify physical format compatibility before reusing data. Pin a release archive
 and its checksum or an image digest to identify a recoverable deployment.
 Use the [format registry](storage-format-versions.md) from the matching Git tag

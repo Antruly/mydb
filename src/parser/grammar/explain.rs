@@ -241,11 +241,21 @@ fn parse_extension(sql: &str, allow_target: bool) -> Result<Option<Statement>, P
             }));
         }
     }
-    if !matches!(format, Some(ExplainFormat::Traditional)) {
+    let alter =
+        token.kind == SqlTokenKind::Word && cursor.text(&token).eq_ignore_ascii_case("ALTER");
+    if !alter && !matches!(format, Some(ExplainFormat::Traditional)) {
         return Ok(None);
     }
     let target = parse_statement(&sql[start..])
         .map_err(|err| SourceMap::slice(sql, start..sql.len()).error(sql, err))?;
+    if alter {
+        if !matches!(&target, Statement::AlterTable(_)) {
+            return Ok(None);
+        }
+        if analyze || matches!(format, Some(ExplainFormat::Tree | ExplainFormat::Json)) {
+            return Err(cursor.expected("EXPLAIN [FORMAT=TRADITIONAL] ALTER TABLE"));
+        }
+    }
     Ok(Some(Statement::Explain {
         target: Box::new(target),
         format,

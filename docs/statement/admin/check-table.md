@@ -18,7 +18,7 @@ Checks the implemented LOB and index consistency invariants for the named tables
 - Returns `Table`, `Op`, `Msg_type`, and `Msg_text`. A clean table produces a status/OK row. Each detected problem produces an error row, so one table can produce multiple rows.
 - Index scans allow concurrent writes and retry when their mutation generation changes. After bounded retries, persistent write pressure produces an explicit error row; retry after writes subside. LOB structure uses bounded page-lock batches, and row/chain checks pin an MVCC snapshot.
 - wodenbase is a transactional MVCC engine; tables do not accumulate MyISAM-style repairable corruption. For severe damage, recover with replica rebuilds or PITR.
-- The listed trailing options are currently accepted without selecting different check algorithms or emitting option-specific warnings. QUICK and EXTENDED do not guarantee different verification depths. Trailing LOCAL and NO_WRITE_TO_BINLOG do not suppress the logical binlog event.
+- The listed trailing options are currently accepted without selecting different check algorithms or emitting option-specific warnings. QUICK and EXTENDED do not guarantee different verification depths. Trailing LOCAL and NO_WRITE_TO_BINLOG suppress the logical binlog event.
 
 ## Privileges, Transaction, and Result Details
 

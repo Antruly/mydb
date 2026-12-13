@@ -138,6 +138,8 @@ pub const GRAPH_STORAGE_VERSION: u16 = 2;
 /// Catalog predicate SQL, settings and membership evaluation semantics.
 pub const INDEX_PREDICATE_VERSION: u16 = 1;
 pub const CTAS_INTENT_VERSION: u16 = 2;
+/// DROP, TRUNCATE and partition reorganization or exchange files.
+pub const DDL_JOURNAL_VERSION: u16 = 1;
 pub const BASE_BACKUP_INSTALL_VERSION: u16 = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -191,6 +193,7 @@ const FORMATS: &[(Scope, &str, u32)] = entries! {
     Image "vector_binlog" VECTOR_BINLOG_VERSION;
     Image "sysvars" PERSISTED_SYSVARS_VERSION;
     LocalFile "ctas" CTAS_INTENT_VERSION;
+    LocalFile "ddl_journal" DDL_JOURNAL_VERSION;
     LocalFile "base_backup_install" BASE_BACKUP_INSTALL_VERSION;
     LocalFile "binlog_manifest" BINLOG_MANIFEST_VERSION;
     LocalFile "replmeta" NATIVE_REPLICATION_METADATA_VERSION;
