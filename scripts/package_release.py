@@ -34,7 +34,12 @@ def build_provenance():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--pgo", action="store_true", help="train and apply PGO before packaging")
+    parser.add_argument("--target", help="Rust target, optionally with a cargo-zigbuild glibc suffix")
+    parser.add_argument("--zig", action="store_true", help="use cargo-zigbuild for portable Linux binaries")
     args = parser.parse_args()
+    if args.pgo and any(os.environ.get(name) for name in ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS')):
+        parser.error('PGO requires an environment without external Rust compiler flags')
     destination = args.output.resolve()
     if destination.exists():
         parser.error("--output must not already exist")
@@ -44,38 +49,50 @@ def main():
     # A source-addressed build directory prevents unrelated workspace builds
     # from replacing release executables between cargo and artifact capture.
     build_dir = Path("/tmp/mydb/release-build") / before
+    if args.pgo:
+        build_dir = destination.parent / (destination.name + "-build")
     env = dict(os.environ, TMPDIR="/tmp/mydb", CARGO_TARGET_DIR=str(build_dir))
     client_manifest = ROOT / "clients/wodenbase-cli/Cargo.toml"
     rust = command("rustc", "-vV")
     host = next(line.removeprefix("host: ") for line in rust.splitlines() if line.startswith("host: "))
+    target_arg = args.target or host
+    target = target_arg.split('.2.', 1)[0]
     metadata = json.loads(command("cargo", "metadata", "--locked", "--features", "tools",
-                                  "--filter-platform", host, "--format-version", "1", env=env))
+                                  "--filter-platform", target, "--format-version", "1", env=env))
     client_metadata = json.loads(command("cargo", "metadata", "--manifest-path", str(client_manifest),
-                                         "--locked", "--filter-platform", host, "--format-version", "1", env=env))
+                                         "--locked", "--filter-platform", target, "--format-version", "1", env=env))
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
-    prefix = package_prefix(version, host)
+    prefix = package_prefix(version, target)
     with tempfile.TemporaryDirectory(prefix="candidate-", dir=destination.parent) as temporary:
         stage = Path(temporary)
         payload = stage / prefix
         payload.mkdir()
         collect_third_party(ROOT, payload, metadata, extra_metadata=[client_metadata],
                             extra_lockfiles=[ROOT / "clients/wodenbase-cli/Cargo.lock"])
-        subprocess.run(["cargo", "build", "--locked", "--release", "--features", "tools",
-                        "--bin", "wodenbase", "--bin", "wodenbase-backup"], cwd=ROOT, env=env, check=True)
-        subprocess.run(["cargo", "build", "--manifest-path", str(client_manifest), "--locked", "--release"],
-                       cwd=ROOT, env=env, check=True)
-        target = Path(metadata["target_directory"]) / "release"
+        cargo_build = ["cargo", "zigbuild" if args.zig else "build"]
+        commands = [[*cargo_build, "--locked", "--release", "--target", target_arg, "--features", "tools",
+                     "--bin", "wodenbase", "--bin", "wodenbase-backup"],
+                    [*cargo_build, "--manifest-path", str(client_manifest), "--locked", "--release", "--target", target_arg]]
+        pgo = {"enabled": False}
+        if args.pgo:
+            from release_pgo import build
+            pgo = build(ROOT, build_dir, env, commands, target)
+        else:
+            for build_command in commands:
+                subprocess.run(build_command, cwd=ROOT, env=env, check=True)
+        binary_dir = Path(metadata["target_directory"]) / target / "release"
         for name in ["wodenbase", "wodenbase-backup", "wodenbase-cli"]:
             executable = name + (".exe" if os.name == "nt" else "")
-            shutil.copy2(target / executable, payload / executable)
+            shutil.copy2(binary_dir / executable, payload / executable)
         shutil.copy2(ROOT / "LICENSE", payload / "LICENSE")
-        linux = 'linux' in host
+        linux = 'linux' in target
         write_runtime_readme(payload, version, windows=os.name == "nt", linux=linux)
         contents = runtime_files(payload, windows=os.name == "nt", linux=linux)
         executable_sizes = backup_executable_sizes(payload, windows=os.name == "nt")
         if source_hash(ROOT) != before:
             raise SystemExit("source changed during build; candidate was not published")
-        manifest = {"schema_version": 2, "version": version, "host": host,
+        manifest = {"schema_version": 2, "version": version, "host": target,
+                    "pgo": pgo, "compiler_host": host, "build_target": target_arg,
                     "source_sha256": before, "head": head,
                     "worktree_status": status,
                     "rustc": rust, "profile": "release", "features": ["default", "tools"],
