@@ -30,11 +30,6 @@ the [compatibility guide](mysql80-compatibility.md) for supported forms and
 intentional differences, and the [1.0.9 release notes](release-notes-1.0.9.md)
 for the preceding release.
 
-**Moving from 1.0.9 requires logical migration into a fresh data directory.**
-The catalog and vector state changes affect format admission even for
-databases without FULLTEXT or vector indexes. Physical restore and native
-replication do not convert the old formats.
-
 ## Graph queries and transactional indexes
 
 - Node property indexes support composite keys of up to eight typed
