@@ -39,7 +39,10 @@ struct OnlineIndexBuildLogState {
     charge: crate::engine::executor::mem_budget::ControlledMemoryCharge,
     failed: bool,
     failure: Option<QueryError>,
+    // Resident threshold (also overridable by spill tests). Logical
+    // capture is bounded separately, including already spooled entries.
     limit_bytes: usize,
+    capture_limit_bytes: usize,
     count: usize,
     bytes: usize,
     spool: Option<OnlineIndexLogSpool>,
@@ -278,7 +281,8 @@ impl OnlineIndexBuildLogState {
                 .expect("zero byte charge"),
             failed: false,
             failure: None,
-            limit_bytes: 64 * 1024 * 1024,
+            limit_bytes: ONLINE_INDEX_LOG_MEMORY_BYTES,
+            capture_limit_bytes: 64 * 1024 * 1024,
             count: 0,
             bytes: 0,
             spool: None,
@@ -308,6 +312,10 @@ impl OnlineIndexBuildLogState {
         }
         let payload = online_index_entry_payload_bytes(&entry);
         let logical_bytes = payload.saturating_add(std::mem::size_of::<IndexBatchEntry>());
+        if logical_bytes > self.capture_limit_bytes.saturating_sub(self.bytes) {
+            return Err(error(crate::error::catalog::ER_OUT_OF_RESOURCES,
+                "online index change log exceeded the logical capture limit"));
+        }
         if self.spool.is_none() {
             let growth = if self.entries.len() == self.entries.capacity() {
                 self.entries.capacity().max(64) * std::mem::size_of::<IndexBatchEntry>()
@@ -418,6 +426,7 @@ impl OnlineIndexBuildLog {
         }
         let mut empty = OnlineIndexBuildLogState::new();
         empty.limit_bytes = state.limit_bytes;
+        empty.capture_limit_bytes = state.capture_limit_bytes;
         Ok(std::mem::replace(&mut *state, empty))
     }
 }
@@ -553,6 +562,25 @@ mod online_index_log_spill_tests {
         }
         assert_eq!(next, 7000);
         assert_eq!(log.take().unwrap().count, 0);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn online_index_log_capture_limit_applies_after_spill_and_rotation() {
+        let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        let log = OnlineIndexBuildLog::new(dir.path());
+        let bytes = online_index_entry_payload_bytes(&entry(0)) + std::mem::size_of::<IndexBatchEntry>();
+        log.state.lock().limit_bytes = 1;
+        log.state.lock().capture_limit_bytes = bytes;
+        log.record([entry(0)]);
+        let first = log.take().unwrap();
+        assert!(first.spool.is_some());
+        assert_eq!(first.bytes, bytes);
+        log.record([entry(0), entry(0)]);
+        assert!(log.take().is_err());
+        assert_eq!(log.state.lock().count, 1);
+        drop(first);
+        drop(log);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 

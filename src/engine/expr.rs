@@ -149,13 +149,30 @@ impl PolicyExpressionSettings {
         }
     }
     pub(crate) fn matches_session(&self, session: &crate::engine::api::SessionContext) -> bool {
+        self.matches_borrowed(session, false)
+    }
+
+    fn matches_zone(&self, zone: &str, normalize_system: bool) -> bool {
+        self.time_zone == zone
+            || (normalize_system
+                && (zone.is_empty()
+                    || zone.eq_ignore_ascii_case("SYSTEM")
+                    || zone.eq_ignore_ascii_case("LOCAL"))
+                && persistent_index_system_zone() == Some(self.time_zone.as_str()))
+    }
+
+    fn matches_borrowed(
+        &self,
+        session: &crate::engine::api::SessionContext,
+        normalize_system: bool,
+    ) -> bool {
         self.sql_mode == session.sql_mode
             && self.temporal_sql_mode_bits == session.temporal_sql_mode_bits
             && self.character_set_client == session.character_set_client
             && self.character_set_connection == session.character_set_connection
             && self.collation_connection == session.collation_connection
             && self.div_precision_increment == session.sysvars.div_precision_increment.min(30) as u8
-            && self.time_zone == session.sysvars.time_zone
+            && self.matches_zone(&session.sysvars.time_zone, normalize_system)
             && self.lc_time_names == session.sysvars.lc_time_names
             && self.default_week_format == session.sysvars.default_week_format as u32
             && self.block_encryption_mode == session.sysvars.block_encryption_mode
@@ -163,8 +180,19 @@ impl PolicyExpressionSettings {
                 == session.sysvars.explicit_defaults_for_timestamp
     }
     pub(crate) fn matches_current(&self) -> bool {
+        self.matches_view(false)
+    }
+
+    // Avoid rebuilding a full settings snapshot for each key under SYSTEM.
+    pub(crate) fn matches_index_session(&self) -> bool {
+        self.matches_view(true)
+    }
+
+    fn matches_view(&self, normalize_system: bool) -> bool {
         with_session_view(|view| match view {
-            Some(SessionView::Borrowed(session)) => self.matches_session(session),
+            Some(SessionView::Borrowed(session)) => {
+                self.matches_borrowed(session, normalize_system)
+            }
             Some(SessionView::Owned(info)) => {
                 self.sql_mode == info.sql_mode
                     && self.temporal_sql_mode_bits == info.temporal_sql_mode_bits
@@ -172,13 +200,13 @@ impl PolicyExpressionSettings {
                     && self.character_set_connection == info.character_set_connection
                     && self.collation_connection == info.collation_connection
                     && self.div_precision_increment == info.div_precision_increment
-                    && self.time_zone == info.time_zone
+                    && self.matches_zone(&info.time_zone, normalize_system)
                     && self.lc_time_names == info.lc_time_names
                     && self.default_week_format == info.default_week_format
                     && self.block_encryption_mode == info.block_encryption_mode
                     && self.explicit_defaults_for_timestamp == info.explicit_defaults_for_timestamp
             }
-            None => false,
+            None => normalize_system && *self == capture_index_settings(),
         })
     }
     fn apply(&self, info: &mut SessionExprInfo) {
@@ -303,7 +331,7 @@ pub(crate) fn with_index_settings<R>(
     settings: &PolicyExpressionSettings,
     f: impl FnOnce() -> R,
 ) -> R {
-    if settings.matches_current() || *settings == capture_index_settings() {
+    if settings.matches_index_session() {
         return f();
     }
     let mut info = current_session_expr_info().unwrap_or_else(|| {
@@ -311,6 +339,35 @@ pub(crate) fn with_index_settings<R>(
     });
     settings.apply(&mut info);
     with_session_expr_info_snapshot_arc(std::sync::Arc::new(info), f)
+}
+
+/// Keep the writer's diagnostic policy when evaluating a stored function.
+/// Value-producing settings (week mode, time zone, precision, etc.) still
+/// come from the definition. Compensation supplies a permissive policy for
+/// an already accepted row image.
+pub(crate) fn with_functional_key_settings<R>(
+    settings: &PolicyExpressionSettings,
+    f: impl FnOnce() -> R,
+) -> R {
+    use crate::engine::api::{
+        SQL_MODE_ERROR_FOR_DIVISION_BY_ZERO, SQL_MODE_STRICT_ALL_TABLES, TEMPORAL_MODE_EXPLICIT,
+        TEMPORAL_MODE_STRICT,
+    };
+    const POLICY: u16 =
+        TEMPORAL_MODE_STRICT | SQL_MODE_STRICT_ALL_TABLES | SQL_MODE_ERROR_FOR_DIVISION_BY_ZERO;
+    let caller = session_temporal_sql_mode_bits();
+    let creation = settings.temporal_sql_mode_bits;
+    if (caller ^ creation) & (POLICY | TEMPORAL_MODE_EXPLICIT) == 0 {
+        return with_index_settings(settings, f);
+    }
+    let mut effective = settings.clone();
+    let policy = if caller & TEMPORAL_MODE_EXPLICIT == 0 {
+        TEMPORAL_MODE_STRICT | SQL_MODE_ERROR_FOR_DIVISION_BY_ZERO
+    } else {
+        caller & POLICY
+    };
+    effective.temporal_sql_mode_bits = (creation & !POLICY) | TEMPORAL_MODE_EXPLICIT | policy;
+    with_index_settings(&effective, f)
 }
 
 pub(crate) fn with_policy_query_settings<R>(
@@ -6488,6 +6545,8 @@ pub(crate) fn validate_native_function_arity(name: &str, args: &[Expr]) -> Resul
         "VERSION_MAJOR" | "VERSION_MINOR" | "VERSION_PATCH" => expect_arg_count(name, args, 0),
         "PS_IS_ACCOUNT_ENABLED" | "PS_IS_THREAD_INSTRUMENTED" => expect_min_args(name, args, 1),
         "PS_CURRENT_THREAD_ID" => expect_arg_count(name, args, 0),
+        "SOURCE_POS_WAIT" | "MASTER_POS_WAIT" => expect_arg_range(name, args, 2, 4),
+        "WAIT_FOR_EXECUTED_GTID_SET" => expect_arg_range(name, args, 1, 2),
         "GTID_SUBSET" => expect_arg_count(name, args, 2),
         "GTID_SUBTRACT" => expect_arg_count(name, args, 2),
         "STATEMENT_DIGEST" | "STATEMENT_DIGEST_TEXT" => expect_arg_count(name, args, 1),
@@ -11146,6 +11205,52 @@ where
                 let _ = eval_arg(arg)?;
             }
             Ok(Value::Null)
+        }
+        "WAIT_FOR_EXECUTED_GTID_SET" | "SOURCE_POS_WAIT" | "MASTER_POS_WAIT" => {
+            let gtid = upper == "WAIT_FOR_EXECUTED_GTID_SET";
+            let required = if gtid { 1 } else { 2 };
+            expect_arg_range(name, args, required, if gtid { 2 } else { 4 })?;
+            let values = eval_args(args, eval_arg)?;
+            if upper == "MASTER_POS_WAIT" {
+                crate::engine::api::push_statement_warning(crate::error::ConditionLevel::Warning,
+                    crate::error::catalog::ER_WARN_DEPRECATED_SYNTAX,
+                    "'MASTER_POS_WAIT' is deprecated and will be removed in a future release. Please use SOURCE_POS_WAIT instead");
+            }
+            if !gtid && values.iter().any(|v| matches!(v, Value::Null)) {
+                return Ok(Value::Null);
+            }
+            let invalid = || {
+                crate::error::catalog::ER_WRONG_ARGUMENTS
+                    .error(format!("Incorrect arguments to {upper}."))
+            };
+            let seconds = match values.get(required) {
+                None => 0.0,
+                Some(Value::Null) => return Err(invalid()),
+                Some(value) => numeric(value)?,
+            };
+            let mut timeout = Duration::try_from_secs_f64(seconds).map_err(|_| invalid())?;
+            if seconds > 0. && timeout.is_zero() {
+                timeout = Duration::from_nanos(1);
+            }
+            if gtid {
+                if matches!(values[0], Value::Null) {
+                    return Err(crate::error::catalog::ER_MALFORMED_GTID_SET_SPECIFICATION
+                        .error("Malformed GTID set specification 'NULL'."));
+                }
+                crate::replication::wait::executed(&string_value(&values[0]), timeout)
+            } else {
+                let pos = numeric(&values[1])?;
+                if !pos.is_finite() || pos < 0. || pos > u32::MAX as f64 {
+                    return Ok(Value::Null);
+                }
+                let channel = values.get(3).map(string_value).unwrap_or_default();
+                crate::replication::wait::position(
+                    &string_value(&values[0]),
+                    pos as u64,
+                    &channel,
+                    timeout,
+                )
+            }
         }
         "GTID_SUBSET" => {
             expect_arg_count(name, args, 2)?;
@@ -22899,10 +23004,7 @@ pub(crate) fn unsupported_function(name: &str) -> QueryError {
 pub(crate) fn is_known_unsupported_function(name: &str) -> bool {
     matches!(
         name,
-        "MASTER_POS_WAIT"
-            | "SOURCE_POS_WAIT"
-            | "WAIT_FOR_EXECUTED_GTID_SET"
-            | "CAN_ACCESS_COLUMN"
+        "CAN_ACCESS_COLUMN"
             | "CAN_ACCESS_DATABASE"
             | "CAN_ACCESS_TABLE"
             | "CAN_ACCESS_USER"
@@ -24216,6 +24318,7 @@ fn function_is_runtime_dependent(upper: &str) -> bool {
             | "SCHEMA"
             | "VERSION"
             | "SLEEP"
+            | "WAIT_FOR_EXECUTED_GTID_SET" | "SOURCE_POS_WAIT" | "MASTER_POS_WAIT"
             | "GET_LOCK"
             | "RELEASE_LOCK"
             | "RELEASE_ALL_LOCKS"

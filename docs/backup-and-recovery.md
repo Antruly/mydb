@@ -410,6 +410,14 @@ wodenbase-backup restore --repository /tmp/mydb/repository \
 
 Specifying `--base` without a recovery target restores exactly to that base position without reading subsequent archived WAL.
 
+#### Bootstrap a logical replica
+
+A full base captured from a wodenbase server with binary logging enabled records a versioned `binlog_baseline` in its manifest. It binds the backup ID and final source LSN to the source UUID, published filename and position, and executed GTIDs. Capture protects the required binlogs through backup publication. Keep all later source history until the new replica has caught up. Resolve prepared XA transactions before capture.
+
+Restore the exact base to an independent directory with `--writable`, or promote the verified read-only restore as described in Section 7. Use a distinct server identity. On first writable startup the server verifies the restored image metadata and imports the baseline once. Read-only images and restores advanced beyond the base do not install this baseline. Confirm the imported set with `SELECT @@global.gtid_executed`. Then configure the default channel with the original source's replication credentials and `SOURCE_AUTO_POSITION=1` using [CHANGE REPLICATION SOURCE TO](statement/replication/change-replication-source.md). Run `START REPLICA` and inspect `SHOW REPLICA STATUS`.
+
+The default channel checks the original source UUID and GTID coverage. A source with missing required logs cannot supply the gap. Rebuild from a new consistent base if history has expired. `RESET REPLICA ALL` on a configured default channel explicitly releases the source binding and preserves executed GTIDs. Verify consistency independently before switching sources. Named channels keep their own source settings. A reset of GTID history does not reimport the old snapshot on restart.
+
 ### 6.3 Restore to the Latest Archived Position
 
 ```bash

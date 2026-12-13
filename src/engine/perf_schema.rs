@@ -1992,14 +1992,14 @@ fn replication_connection_configuration_rows() -> Vec<Vec<Value>> {
             s(""),         // SSL_CRL_FILE
             s(""),         // SSL_CRL_PATH
             Value::Int((cfg.connect_retry_ms / 1000).max(1) as i64), // CONNECTION_RETRY_INTERVAL
-            Value::UInt(86400), // CONNECTION_RETRY_COUNT (advisory)
-            Value::Double(1.0), // HEARTBEAT_INTERVAL (seconds)
+            Value::UInt(cfg.retry_count as u64), // CONNECTION_RETRY_COUNT
+            Value::Double(cfg.heartbeat_secs()), // HEARTBEAT_INTERVAL (seconds)
             s(""),         // TLS_VERSION
             s(""),         // PUBLIC_KEY_PATH
             s("NO"),       // GET_PUBLIC_KEY
             s(""),         // NETWORK_NAMESPACE
-            s(""),         // COMPRESSION_ALGORITHM
-            Value::UInt(3), // ZSTD_COMPRESSION_LEVEL
+            s(&cfg.compression_algorithms), // COMPRESSION_ALGORITHM
+            Value::UInt(cfg.zstd_compression_level.into()), // ZSTD_COMPRESSION_LEVEL
             Value::Null,   // TLS_CIPHERSUITES
             s("0"),        // SOURCE_CONNECTION_AUTO_FAILOVER
             s("0"),        // GTID_ONLY

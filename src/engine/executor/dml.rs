@@ -158,6 +158,7 @@ fn lock_select_rows_attempt(
         db.try_acquire_row_locks_nowait(txn, &table, &[], mode)?;
     }
     let fulltext = super::select::fulltext_row::Providers::new(db, txn, &table, stmt)?;
+    let candidates_table = crate::planner::locking_read_indexes(&table, stmt, false);
     // Fast path: unique-key exact match (the common SELECT pk = ? FOR UPDATE
     // shape used by TPC-C's district/customer/warehouse access). Skips the
     // candidate read+filter step entirely — the post-lock re-read in
@@ -173,7 +174,7 @@ fn lock_select_rows_attempt(
         if let Some((index, EngineIndexAccess::Lookup { key, exact: true })) = stmt
             .selection
             .as_ref()
-            .and_then(|selection| best_index_access(&table, selection))
+            .and_then(|selection| best_index_access(&candidates_table, selection))
         {
             if index.unique
                 && !table.is_partitioned()
@@ -227,7 +228,7 @@ fn lock_select_rows_attempt(
         super::indexes::candidate_row_refs_with_wait(
             db,
             txn,
-            &table,
+            &candidates_table,
             if fulltext.is_empty() {
                 stmt.selection.as_ref()
             } else {
@@ -472,7 +473,7 @@ pub(super) fn ordered_select_for_update_candidates(
     let candidates = ordered_index_limited_dml_candidates_with_lock(
         db,
         txn,
-        table,
+        &crate::planner::locking_read_indexes(table, stmt, true),
         Some(selection),
         &stmt.order_by,
         Some(fetch),

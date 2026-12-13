@@ -40,7 +40,8 @@
 /// v78: lossless FULLTEXT counter keys and collation-aware stopword matching.
 /// Older counters may have been silently truncated in non-strict sessions.
 /// v79: segmented FULLTEXT position streams and mixed tokenization.
-pub const CATALOG_VERSION: u32 = 79;
+/// v80 persists the creation environment of every functional index part.
+pub const CATALOG_VERSION: u32 = 80;
 /// v27: adds `AutoIncrementAdvance` and the AUTO_INCREMENT coverage fence in
 /// `CheckpointEnd`.
 /// v29: CRC covers the WAL frame header and payload.
@@ -109,7 +110,7 @@ pub const BACKUP_LINEAGE_VERSION: u32 = 2;
 pub const NATIVE_IMAGE_VERSION: u32 = 7;
 /// The image mode pointer is the single promotion commit point.
 pub const IMAGE_MODE_VERSION: u32 = 3;
-pub const BINLOG_MANIFEST_VERSION: u32 = 2;
+pub const BINLOG_MANIFEST_VERSION: u32 = 3;
 /// v3 rejects pre-wodenbase storage before recovery or metadata writes.
 pub const STORAGE_CONTROL_VERSION: u32 = 3;
 pub const ROW_CODEC_SPEC_VERSION: u16 = 1;
@@ -120,8 +121,8 @@ pub const PAGE_OWNER_PROOF_VERSION: u32 = 2;
 
 pub const REPLICA_PROGRESS_VERSION: u16 = 2;
 pub const REPLICATION_SLOT_VERSION: u16 = 2;
-pub const MYSQL_CHANNEL_VERSION: u16 = 2;
-pub const MYSQL_RELAY_VERSION: u16 = 3;
+pub const MYSQL_CHANNEL_VERSION: u16 = 4;
+pub const MYSQL_RELAY_VERSION: u16 = 4;
 pub const COMMIT_LEDGER_VERSION: u32 = 3;
 pub const HISTORY_INDEX_VERSION: u32 = 3;
 pub const PERSISTED_SYSVARS_VERSION: u32 = 2;

@@ -5,6 +5,7 @@ mod audit_repair_20261209;
 mod audit_reports_20261207;
 mod auth_management;
 mod availability;
+mod btree_contract;
 mod bug_hunt_20261209;
 mod bug_report_1107;
 mod collated_constant_in;

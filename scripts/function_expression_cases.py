@@ -766,6 +766,25 @@ def build_cases():
                 mysql_unavailable="wb_extension",
             )
         )
+    # Standalone benchmark servers have no replication channel. Use a
+    # bounded absent-channel lookup and the already satisfied empty GTID set.
+    for name in ("SOURCE_POS_WAIT", "MASTER_POS_WAIT"):
+        cases.append(
+            make_case(
+                name,
+                "information-system",
+                f"{name}('bench-bin.000001',4+id%100,0.001,'bench_absent')",
+                oracle_class="mysql80_community",
+            )
+        )
+    cases.append(
+        make_case(
+            "WAIT_FOR_EXECUTED_GTID_SET",
+            "information-system",
+            "WAIT_FOR_EXECUTED_GTID_SET('',1+id%2)",
+            oracle_class="mysql80_community",
+        )
+    )
     # XML functions have a dedicated fixture rather than per-function JSON.
     for name in ('EXTRACTVALUE', 'UPDATEXML'):
         if not any(case['name'] == name for case in cases):

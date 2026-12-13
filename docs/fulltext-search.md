@@ -595,8 +595,8 @@ with `EXTENDED` after repair.
 ## Development format change
 
 Catalog 79 adds segmented position streams and the mixed parser. Catalog
-78 widened scoring keys and changed stopword normalization. All catalogs
-before 79 are rejected. To move data, use the old
+78 widened scoring keys and changed stopword normalization. Catalog 80 adds functional index settings. All catalogs
+before 80 are rejected. To move data, use the old
 binary with its matching data directory to export user schemas and rows
 logically. Recreate them in a fresh directory with the new binary and
 rebuild the FULLTEXT indexes. Preserve the old directory until the new

@@ -352,6 +352,7 @@ fn capture_database(
         micros(wal_started.elapsed()),
     );
     let end_lsn = wal_snapshot.last_lsn;
+    let binlog_baseline = crate::binlog::baseline::capture(db, backup_id, end_lsn)?;
     let end_commit_unix_us = wal_snapshot.captured_unix_us;
     if final_barrier_started.elapsed() > freeze_budget {
         return Err(backup_err(
@@ -473,6 +474,7 @@ fn capture_database(
 
     let now = now_ms();
     let manifest = BackupManifest {
+        binlog_baseline,
         backup_format_version: BACKUP_FORMAT_VERSION,
         backup_id: backup_id.to_string(),
         source_id: source_id.clone(),

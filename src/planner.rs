@@ -17199,33 +17199,7 @@ pub(crate) enum IndexAccessKind {
     },
 }
 
-#[inline]
-fn constraint_key_part_for_index(
-    value: &PlanConstraintValue,
-    target: crate::storage::ParamTarget,
-    index: &IndexSchema,
-    pos: usize,
-) -> Option<KeyPart> {
-    // Plan-time fast path: indexes without prefix metadata skip the
-    // per-call `column_prefix_len` chain and the truncation pass.
-    if index.column_prefix_lengths.is_empty() {
-        return Some(value.clone().into_key_part(target));
-    }
-    let part = value.clone().into_key_part(target);
-    // Concrete literal: truncate immediately so the plan-cached
-    // IndexKey is already at the column's prefix width. Deferred
-    // `KeyPart::Param` parts can't be truncated until the param is
-    // bound, so they pass through unchanged — `resolve_index_key` /
-    // `resolve_index_bound` at the storage boundary do the truncation
-    // after `KeyPart::resolve_param` materialises the value.
-    if matches!(
-        value,
-        PlanConstraintValue::Param(_) | PlanConstraintValue::Statement(_)
-    ) {
-        return Some(part);
-    }
-    Some(index.apply_prefix_to_key_part(pos, part))
-}
+use index_bounds::constraint_key_part_for_index;
 
 /// True for a constraint that is a NULL literal. `col = NULL` (and any other
 /// non-null-safe comparison against a NULL literal) is UNKNOWN for every row,
@@ -17265,6 +17239,35 @@ fn expr_to_plan_constraint(expr: &Expr) -> Option<PlanConstraintValue> {
         // on `idx_lineitem_shipdate`.
         _ => expr_literal_value(expr).map(PlanConstraintValue::Concrete),
     }
+}
+
+/// Restrict only the candidate-selection view. The catalog table remains
+/// intact for row decoding, validation, locking and index maintenance.
+pub(crate) fn locking_read_indexes<'a>(
+    table: &'a TableSchema,
+    select: &Select,
+    ordered: bool,
+) -> std::borrow::Cow<'a, TableSchema> {
+    let source = &select.from[0];
+    if source.index_hints.is_empty() && select.query_hints.is_empty() {
+        return std::borrow::Cow::Borrowed(table);
+    }
+    let name = source.alias.as_deref().unwrap_or(&table.name);
+    let hints = ScanHints {
+        index_hints: &source.index_hints,
+        query_hints: &select.query_hints,
+        table_name: name,
+        ..ScanHints::none()
+    };
+    let full = query_hint_full_scan(&select.query_hints, name, &table.name);
+    let allowed = ScanIndexHints::new(&hints, &table.name);
+    let mut view = table.clone();
+    view.indexes.retain(|index| {
+        !full
+            && allowed.allows(&index.name, hints.index_hints, IndexHintScope::Join)
+            && (!ordered || allowed.allows(&index.name, hints.index_hints, IndexHintScope::OrderBy))
+    });
+    std::borrow::Cow::Owned(view)
 }
 
 fn special_index_allowed(index: &IndexSchema, schema: &TableSchema, hints: &ScanHints<'_>) -> bool {
@@ -17409,16 +17412,20 @@ struct GlobalScanChoice {
     member_fraction: f64,
 }
 
+fn forced_scan_index(index: &IndexSchema, hints: &ScanHints<'_>) -> bool {
+    hints.index_hints.iter().any(|hint| {
+        hint.hint_type == IndexHintType::Force
+            && matches!(hint.scope, IndexHintScope::All | IndexHintScope::Join)
+            && hint
+                .index_names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&index.name))
+    })
+}
+
 impl GlobalScanChoice {
     fn is_forced(&self, hints: &ScanHints<'_>) -> bool {
-        hints.index_hints.iter().any(|hint| {
-            hint.hint_type == IndexHintType::Force
-                && matches!(hint.scope, IndexHintScope::All | IndexHintScope::Join)
-                && hint
-                    .index_names
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(&self.access.index.name))
-        })
+        forced_scan_index(&self.access.index, hints)
     }
 
     fn materialize(
@@ -17569,6 +17576,147 @@ fn best_global_index_access(
         .min_by(|left, right| left.1.weighted_total().total_cmp(&right.1.weighted_total()))
 }
 
+/// A cached plan can be built before execution installs its parameter
+/// array. Consult the planning domain and keep the placeholder itself.
+/// Never assume two slots are equal because their first values coincide.
+fn probe_equality_preserved(
+    target: crate::storage::ParamTarget,
+    value: &PlanConstraintValue,
+    write: bool,
+) -> bool {
+    use crate::storage::ParamTarget as T;
+    if !write {
+        if let PlanConstraintValue::Param(slot) = value {
+            if let Some(safe) = PLANNING_PARAMS.with(|params| {
+                let params = params.borrow();
+                Some(match (target, params.as_ref()?.get(*slot)?) {
+                    (T::Int, Value::Int(_)) | (T::UInt, Value::UInt(_)) => true,
+                    (T::UInt, Value::Int(v)) => *v >= 0,
+                    (T::Int, Value::UInt(v)) => *v <= i64::MAX as u64,
+                    _ => false,
+                })
+            }) {
+                return safe;
+            }
+        }
+    }
+    write_in_lookup_preserves_comparison(target, std::slice::from_ref(value))
+}
+
+/// A disjunction of equalities describes correlated probes. Keep the
+/// association between slots even when text literals are parameterized.
+/// Require every branch to prove the same prefix and bound the working set.
+fn paired_or_probes(
+    table: &TableSchema,
+    index: &IndexSchema,
+    branches: &[HashMap<String, PlanConstraintValue>],
+) -> Option<Vec<IndexKey>> {
+    if branches.is_empty() || index.columns.len() < 2 {
+        return None;
+    }
+    let mut keys = vec![IndexKey::from(Vec::<KeyPart>::new()); branches.len()];
+    for pos in 0..index.columns.len().min(4) {
+        let Some(crate::storage::IndexKeyPart::Column(name)) = index.key_part(pos) else {
+            break;
+        };
+        let column = normalize_expr_column(name);
+        let target = target_for_index_column(table, index, pos);
+        if !matches!(
+            target,
+            crate::storage::ParamTarget::Int | crate::storage::ParamTarget::UInt
+        ) || !branches.iter().all(|branch| {
+            branch.get(&column).is_some_and(|value| {
+                !matches!(value, PlanConstraintValue::Concrete(Value::Null))
+                    && probe_equality_preserved(target, value, false)
+            })
+        }) {
+            break;
+        }
+        for (key, branch) in keys.iter_mut().zip(branches) {
+            key.0.push(constraint_key_part_for_index(
+                &branch[&column],
+                target,
+                index,
+                pos,
+            )?);
+        }
+    }
+    if keys[0].0.len() < 2 {
+        return None;
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    Some(keys)
+}
+
+/// Extend a single finite domain only with parts shared by every probe.
+/// A singleton implied by all OR branches is also safe. Appending an
+/// identical suffix preserves the sort order and uniqueness of the batch.
+/// Limit extra plan payload independently of the input list size.
+fn extend_in_lookup_keys(
+    table: &TableSchema,
+    index: &IndexSchema,
+    keys: &mut [IndexKey],
+    equalities: &HashMap<String, PlanConstraintValue>,
+    expression_equalities: &HashMap<u64, PlanConstraintValue>,
+    domains: &HashMap<String, Vec<PlanConstraintValue>>,
+    write: bool,
+) {
+    let Some(first) = keys.first() else { return };
+    let start = first.0.len();
+    if start == index.columns.len() {
+        return;
+    }
+    let mut remaining = (1024 * 1024) / keys.len();
+    for pos in start..index.columns.len() {
+        let value = match index.key_part(pos) {
+            Some(crate::storage::IndexKeyPart::Column(name)) => {
+                let column = normalize_expr_column(name);
+                equalities
+                    .get(&column)
+                    .or_else(|| match domains.get(&column)?.as_slice() {
+                        [only] => Some(only),
+                        _ => None,
+                    })
+            }
+            Some(crate::storage::IndexKeyPart::Expression(part)) => {
+                part.ast.as_ref().and_then(|ast| {
+                    expression_equalities.get(&crate::engine::expr_program::expr_fingerprint(ast))
+                })
+            }
+            None => None,
+        };
+        let Some(value) = value else { break };
+        let target = target_for_index_column(table, index, pos);
+        if !probe_equality_preserved(target, value, write) {
+            break;
+        }
+        let Some(mut part) = constraint_key_part_for_index(value, target, index, pos) else {
+            break;
+        };
+        if write {
+            let Ok(bound) = part.resolve_param() else {
+                break;
+            };
+            part = index.apply_prefix_to_key_part(pos, bound);
+        }
+        if matches!(part, KeyPart::Null) {
+            break;
+        }
+        let part = IndexKey::from(vec![part]);
+        let bytes = part
+            .heap_capacity_bytes()
+            .saturating_add(std::mem::size_of::<KeyPart>());
+        let Some(rest) = remaining.checked_sub(bytes) else {
+            break;
+        };
+        remaining = rest;
+        for key in keys.iter_mut() {
+            key.0.push(part.0[0].clone());
+        }
+    }
+}
+
 fn index_access_candidates(
     table: &TableSchema,
     expr: &Expr,
@@ -17608,7 +17756,7 @@ fn index_access_candidates(
     // an implication by its source predicate and can distort later join
     // ordering. Feed them solely to index enumeration, while the unchanged
     // original expression remains the residual and selectivity source.
-    collect_implied_or_in_constraints(table, expr, &mut in_values);
+    let or_branches = collect_implied_or_in_constraints(table, expr, &mut in_values);
     collect_index_in_constraints(table, expr, &mut in_values);
     collect_index_expression_constraints(table, expr, &mut eq_values_by_expr, &mut ranges_by_expr);
     collect_index_expression_in_constraints(expr, &mut in_values_by_expr);
@@ -17626,11 +17774,7 @@ fn index_access_candidates(
             )
             .filter(|index| !index.is_fulltext() && !index.is_spatial() && !index.is_vector())
     };
-    let mut candidates = if global {
-        Vec::new()
-    } else {
-        tuple_access::candidates(table, expr, &eq_values)
-    };
+    let mut candidates = tuple_access::candidates(table, expr, &eq_values, indexes());
     if boolean_range::has_range_or(expr) {
         candidates
             .extend(indexes().filter_map(|index| boolean_range::candidate(table, index, expr)));
@@ -17644,6 +17788,9 @@ fn index_access_candidates(
             &multi_valued_values_by_expr,
         ) {
             candidates.push(candidate);
+            continue;
+        }
+        if !index.supports_scalar_access() {
             continue;
         }
         let mut parts = Vec::new();
@@ -17679,6 +17826,21 @@ fn index_access_candidates(
                 break;
             }
             let Some(part) = constraint_key_part_for_index(&value, target, index, pos) else {
+                // FORCE can still traverse a complete scalar tree. Do not
+                // narrow the scan to a character prefix when equal strings
+                // may have different prefixes. Fetch and recheck heap rows.
+                if pos == 0
+                    && index.column_prefix_len(0).is_some()
+                    && forced_scan_index(index, hints)
+                {
+                    candidates.push(IndexAccess {
+                        index: index.clone(),
+                        kind: IndexAccessKind::Range {
+                            low: None,
+                            high: None,
+                        },
+                    });
+                }
                 break;
             };
             parts.push(part);
@@ -17759,7 +17921,7 @@ fn index_access_candidates(
                 range_pos,
                 range_target,
                 range,
-                |value, target| Some(value.into_key_part(target)),
+                PlanConstraintValue::try_into_key_part,
             ) else {
                 continue;
             };
@@ -17799,18 +17961,37 @@ fn index_access_candidates(
                 continue;
             }
             publish_collapsed_numeric_in_diagnostics(target, values);
-            let mut keys = values
+            // A failed conversion invalidates the whole IN access. Losing
+            // one alternative would silently exclude its matching rows.
+            let Some(mut keys) = values
                 .iter()
-                .filter_map(|value| {
+                .map(|value| {
                     let mut key_parts = parts.clone();
                     let part = constraint_key_part_for_index(value, target, index, range_pos)?;
                     key_parts.push(part);
                     Some(IndexKey::from(key_parts))
                 })
-                .collect::<Vec<_>>();
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
             keys.sort_unstable();
             keys.dedup();
             if !keys.is_empty() {
+                extend_in_lookup_keys(
+                    table,
+                    index,
+                    &mut keys,
+                    &eq_values,
+                    &eq_values_by_expr,
+                    &in_values,
+                    false,
+                );
+                if range_pos == 0 && keys[0].0.len() == 1 {
+                    if let Some(paired) = paired_or_probes(table, index, &or_branches) {
+                        keys = paired;
+                    }
+                }
                 let key_len = keys[0].0.len();
                 let exact = key_len == index.columns.len() && index.key_parts_are_exact(key_len);
                 candidates.push(IndexAccess {
@@ -18324,11 +18505,26 @@ fn index_in_lookup_preserves_comparison(
         // residual filter. Use a scan unless the operand's domain is exact.
         return values
             .iter()
-            .all(|value| index_bounds::exact_decimal_comparison(value) == Some(true));
+            .all(|value| index_bounds::exact_decimal_comparison(target, value) == Some(true));
+    }
+    if matches!(target, crate::storage::ParamTarget::Year) {
+        // YEAR stores an offset byte. The storage conversion collapses
+        // out-of-domain values onto 0000, which is not an SQL endpoint.
+        // A reusable numeric parameter domain spans both valid and invalid
+        // years, so don't infer validity from its first binding.
+        return values.iter().all(|value| match value {
+            PlanConstraintValue::Concrete(Value::Null | Value::Year(_)) => true,
+            PlanConstraintValue::Concrete(v @ (Value::Int(_) | Value::UInt(_))) => matches!(
+                crate::engine::expr::mysql_year_equality_number(v),
+                Ok(Some(0 | 1901..=2155))
+            ),
+            _ => false,
+        });
     }
     let character_target = matches!(
         target,
-        crate::storage::ParamTarget::CharString
+        crate::storage::ParamTarget::Bytes
+            | crate::storage::ParamTarget::CharString
             | crate::storage::ParamTarget::CollatedCharString { .. }
             | crate::storage::ParamTarget::String
             | crate::storage::ParamTarget::CollatedString { .. }
@@ -18336,12 +18532,10 @@ fn index_in_lookup_preserves_comparison(
     if !character_target {
         if matches!(
             target,
-            crate::storage::ParamTarget::Float32
-                | crate::storage::ParamTarget::Float64
-                | crate::storage::ParamTarget::Year
+            crate::storage::ParamTarget::Float32 | crate::storage::ParamTarget::Float64
         ) {
             // Text comparisons use the evaluator's numeric domain, which can
-            // differ from a rounded FLOAT/YEAR storage bound.
+            // differ from a rounded FLOAT storage bound.
             return values.iter().all(|value| match value {
                 PlanConstraintValue::Concrete(value) => !matches!(
                     value,
@@ -19469,7 +19663,7 @@ fn write_in_lookup_preserves_comparison(
 /// callers must materialize/deduplicate RowIds before changing any indexed key,
 /// and recheck the complete predicate against the locked current row.
 /// Expand one IN slot only: multiple lists never form an unbounded Cartesian
-/// product. Other conjuncts remain residuals, including later index columns.
+/// product. Consecutive equalities can extend the probes. Recheck every conjunct.
 pub(crate) fn write_in_index_access(table: &TableSchema, expr: &Expr) -> Option<IndexAccess> {
     let mut in_values = HashMap::new();
     collect_index_in_constraints(table, expr, &mut in_values);
@@ -19492,11 +19686,8 @@ pub(crate) fn write_in_index_access(table: &TableSchema, expr: &Expr) -> Option<
     let mut best: Option<(usize, usize, IndexAccess)> = None;
     for index in table
         .iter_queryable_indexes()
-        .filter(|i| !i.is_fulltext() && !i.is_spatial() && !i.is_vector())
+        .filter(|i| i.supports_scalar_access())
     {
-        if index.has_multi_valued_parts() {
-            continue;
-        }
         let mut prefix = Vec::new();
         for pos in 0..index.columns.len() {
             let (equality, values) = match index.key_part(pos) {
@@ -19551,10 +19742,22 @@ pub(crate) fn write_in_index_access(table: &TableSchema, expr: &Expr) -> Option<
             let Some(mut keys) = keys else { break };
             keys.sort_unstable();
             keys.dedup();
-            let exact = index.key_parts_are_exact(pos + 1) && pos + 1 == index.columns.len();
+            extend_in_lookup_keys(
+                table,
+                index,
+                &mut keys,
+                &eq_values,
+                &expression_eq_values,
+                &in_values,
+                true,
+            );
+            let Some(key_len) = keys.first().map(|key| key.0.len()) else {
+                break;
+            };
+            let exact = index.key_parts_are_exact(key_len) && key_len == index.columns.len();
             // Prefer full unique probes, then longer constrained prefixes,
             // then fewer probes. No table-size/workload-specific thresholds.
-            let rank = usize::from(exact && index.unique) * (table.columns.len() + 1) + pos + 1;
+            let rank = usize::from(exact && index.unique) * (table.columns.len() + 1) + key_len;
             if best.as_ref().is_none_or(|(old_rank, old_len, _)| {
                 rank > *old_rank || (rank == *old_rank && keys.len() < *old_len)
             }) {
@@ -19626,7 +19829,8 @@ fn collect_implied_or_in_constraints(
     table: &TableSchema,
     expr: &Expr,
     in_values: &mut HashMap<String, Vec<PlanConstraintValue>>,
-) {
+) -> Vec<HashMap<String, PlanConstraintValue>> {
+    let mut correlated = Vec::new();
     let mut conjuncts = Vec::new();
     split_conjuncts(expr, &mut conjuncts);
     for conjunct in conjuncts {
@@ -19642,10 +19846,44 @@ fn collect_implied_or_in_constraints(
                 branch_conjuncts
             })
             .collect();
-        for implied in derive_or_column_domain_unions(&branches) {
-            collect_index_in_constraints(table, &implied, in_values);
+        let implied = derive_or_column_domain_unions(&branches);
+        if correlated.is_empty()
+            && implied.len() >= 2
+            && branches.len() <= 256
+            && branches.iter().all(|b| b.len() <= 16)
+        {
+            for branch in &branches {
+                let mut eq = HashMap::new();
+                for part in branch {
+                    if matches!(
+                        part,
+                        Expr::Binary {
+                            op: BinaryOp::Eq,
+                            ..
+                        }
+                    ) {
+                        collect_index_constraints(table, part, &mut eq, &mut HashMap::new());
+                    }
+                }
+                eq.retain(|_, v| {
+                    matches!(
+                        v,
+                        PlanConstraintValue::Concrete(Value::Int(_) | Value::UInt(_))
+                            | PlanConstraintValue::Param(_)
+                    )
+                });
+                if eq.len() < 2 {
+                    correlated.clear();
+                    break;
+                }
+                correlated.push(eq);
+            }
+        }
+        for predicate in implied {
+            collect_index_in_constraints(table, &predicate, in_values);
         }
     }
+    correlated
 }
 
 /// IN-list predicate collector for functional index targets. Mirrors

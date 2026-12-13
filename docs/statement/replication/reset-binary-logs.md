@@ -13,12 +13,14 @@ Resets binlog files and GTID execution state; RESET MASTER is a deprecated alias
 ## Behavior, Prerequisites, and Limitations
 
 - High-impact operation: deletes/rebuilds the source's binlog history and resets GTID state; existing replicas may have to be reconfigured.
-- Clearing GTID execution history does not rewind this server UUID's GTID allocation watermark. New transactions receive fresh GTIDs, including after restart, so a disconnected GTID replica cannot silently skip them as reused identifiers. This is a deliberate safety difference from restarting the sequence at 1.
-- Executes under the commit gate and requires administrative privileges; the deprecated alias produces a warning.
+- The source retains its UUID and next local GTID number. A durable reset intent preserves the allocation watermark and WAL cutoff across an interrupted reset. Recovery completes the reset before restoring imported and receiver history.
+- Stop receiver threads and disconnect downstream readers first. The command refuses active dump leases or pending binlog transactions. Rebuild affected consumers from a consistent snapshot before resuming replication.
+- A configured auto-position receiver loses the GTID proof that would prevent old transactions from being applied to retained data. It stays stopped across restarts and reports error 1236. A plain `RESET REPLICA` or a retry-option change keeps this protection. Resume from verified matching file coordinates with `SOURCE_AUTO_POSITION=0`. For GTID auto-position, rebuild the baseline from a consistent snapshot and recreate the channel using `RESET REPLICA ALL` and `CHANGE REPLICATION SOURCE TO`. A channel reset alone cannot rebuild missing GTID history.
+- The command runs under the commit gate. The deprecated alias currently emits no warning.
 
 ## Privileges, Results, and Operational Details
 
-Requires global RELOAD. Disabled binlogging returns 1235. This deletes source logical history/GTID state under the commit gate; it is not RESET REPLICA and does not reset native WAL timeline/slot state. Existing dump consumers can no longer assume old coordinates remain valid. Establish a recovery/downstream reinitialization plan before executing; ordinary ROLLBACK does not recover deleted files.
+Requires global RELOAD. Disabled binlogging returns error 1381. This command clears source logical history and GTID state. Replica channel configuration and native WAL timelines and slots have separate reset commands. Plan how to reinitialize consumers before executing this command. ROLLBACK cannot recover deleted files.
 
 ## Examples
 

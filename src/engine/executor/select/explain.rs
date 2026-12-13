@@ -7140,12 +7140,13 @@ fn table_display_name(table: &planner::PlanTable) -> String {
 enum DmlExplainInput {
     Values(usize),
     Plan(Box<planner::PhysicalPlan>),
-    PartitionCandidates(PartitionDmlExplain),
+    Candidates(DmlCandidates),
     /// The multi-table writer currently materializes full sources and enumerates nested loops.
     MultiTable(Select),
 }
 
-struct PartitionDmlExplain {
+struct DmlCandidates {
+    partitioned: bool,
     access: &'static str,
     key: Option<String>,
     partitions: Vec<String>,
@@ -7195,14 +7196,56 @@ fn partition_dml_explain_input(
         }
     });
     let table = db.table(table_name)?;
-    let Some(part) = table.partitioning.as_ref().filter(|_| single_table) else {
-        return Ok(DmlExplainInput::Plan(Box::new(fallback)));
-    };
-    // A correlated/subquery predicate is materialized by execution. Keep
-    // that complex input in the existing planner instead of guessing it here.
-    if selection.is_some_and(super::super::expr_has_subquery) {
+    if !single_table || selection.is_some_and(super::super::expr_has_subquery) {
         return Ok(DmlExplainInput::Plan(Box::new(fallback)));
     }
+    use super::super::indexes::{plan_write_candidates, EngineIndexAccess, WriteCandidateAccess};
+    let ordered_index = (update && !db.has_active_write_txns())
+        .then(|| super::super::dml::plan_ordered_dml_index(&table, selection, order_by))
+        .flatten();
+    let (access, key) = if let Some((index, ..)) = ordered_index {
+        ("index", Some(index.name.clone()))
+    } else {
+        match selection.and_then(|expr| plan_write_candidates(&table, expr)) {
+            Some(WriteCandidateAccess::Single(index, access)) => (
+                match access {
+                    EngineIndexAccess::Lookup { exact: true, .. } if index.unique => "const",
+                    EngineIndexAccess::Lookup { .. } => "ref",
+                    EngineIndexAccess::Range { .. } => "range",
+                },
+                Some(index.name.clone()),
+            ),
+            Some(WriteCandidateAccess::Multi(access)) => ("range", Some(access.index.name)),
+            Some(WriteCandidateAccess::Merge(root)) => {
+                let mut names = Vec::new();
+                root.collect_index_names(&mut names);
+                ("index_merge", Some(names.join(",")))
+            }
+            None => ("ALL", None),
+        }
+    };
+    let Some(part) = table.partitioning.as_ref() else {
+        // Keep the full costed tree when it describes the same candidate
+        // source. A SELECT-only path (for example a functional point key)
+        // must not be advertised as the writer's access method.
+        let rows = planner::explain_rows(&fallback);
+        if rows.len() != 1
+            || rows[0]
+                .key
+                .eq_ignore_ascii_case(key.as_deref().unwrap_or_default())
+        {
+            return Ok(DmlExplainInput::Plan(Box::new(fallback)));
+        }
+        return Ok(DmlExplainInput::Candidates(DmlCandidates {
+            partitioned: false,
+            access,
+            key,
+            partitions: Vec::new(),
+            filter: selection.map(planner::expr_to_explain_string),
+            ordered: !order_by.is_empty(),
+            limit: limit.and_then(LimitValue::as_usize),
+        }));
+    };
     // Unlimited heap DML retains the batch storage path. It does not install
     // a predicate scope across triggers/expressions, so report all leaves
     // unless an explicit PARTITION clause restricts that path.
@@ -7236,32 +7279,8 @@ fn partition_dml_explain_input(
             )
         })
         .collect();
-    use super::super::indexes::{plan_write_candidates, EngineIndexAccess, WriteCandidateAccess};
-    let ordered_index = (update && !db.has_active_write_txns())
-        .then(|| super::super::dml::plan_ordered_dml_index(&table, selection, order_by))
-        .flatten();
-    let (access, key) = if let Some((index, ..)) = ordered_index {
-        ("index", Some(index.name.clone()))
-    } else {
-        match selection.and_then(|expr| plan_write_candidates(&table, expr)) {
-            Some(WriteCandidateAccess::Single(index, access)) => (
-                match access {
-                    EngineIndexAccess::Lookup { exact: true, .. } if index.unique => "const",
-                    EngineIndexAccess::Lookup { .. } => "ref",
-                    EngineIndexAccess::Range { .. } => "range",
-                },
-                Some(index.name.clone()),
-            ),
-            Some(WriteCandidateAccess::Multi(access)) => ("range", Some(access.index.name)),
-            Some(WriteCandidateAccess::Merge(root)) => {
-                let mut names = Vec::new();
-                root.collect_index_names(&mut names);
-                ("index_merge", Some(names.join(",")))
-            }
-            None => ("ALL", None),
-        }
-    };
-    Ok(DmlExplainInput::PartitionCandidates(PartitionDmlExplain {
+    Ok(DmlExplainInput::Candidates(DmlCandidates {
+        partitioned: true,
         access,
         key,
         partitions,
@@ -7523,7 +7542,7 @@ impl DmlExplainPlan {
         match &self.input {
             DmlExplainInput::Values(rows) => *rows as u64,
             DmlExplainInput::Plan(_)
-            | DmlExplainInput::PartitionCandidates(_)
+            | DmlExplainInput::Candidates(_)
             | DmlExplainInput::MultiTable(_) => examined,
         }
     }
@@ -7930,7 +7949,7 @@ impl DmlExplainPlan {
                     row
                 })
                 .collect(),
-            DmlExplainInput::PartitionCandidates(input) => {
+            DmlExplainInput::Candidates(input) => {
                 let mut row = self.target_row();
                 row[3] = if input.partitions.is_empty() {
                     Value::Null
@@ -7940,8 +7959,14 @@ impl DmlExplainPlan {
                 row[4] = Value::String(input.access.into());
                 row[5] = input.key.clone().map(Value::String).unwrap_or(Value::Null);
                 row[6] = row[5].clone();
-                row[11] =
-                    Value::String("Partition DML candidates; current-row predicate recheck".into());
+                row[11] = Value::String(
+                    if input.partitioned {
+                        "Partition DML candidates; current-row predicate recheck"
+                    } else {
+                        "DML candidates; current-row predicate recheck"
+                    }
+                    .into(),
+                );
                 vec![row]
             }
             DmlExplainInput::Values(_) => vec![self.target_row()],
@@ -8074,7 +8099,24 @@ impl DmlExplainPlan {
                     out.push_str(&format!("        Filter: {}\n", explain_expr(filter)));
                 }
             }
-            DmlExplainInput::PartitionCandidates(input) => {
+            DmlExplainInput::Candidates(input) if !input.partitioned => {
+                let scan = if input.key.is_some() {
+                    "Index scan"
+                } else {
+                    "Table scan"
+                };
+                out.push_str(&format!(
+                    "    -> {scan} on {} ({})",
+                    self.target_table, input.access
+                ));
+                if let Some(key) = &input.key {
+                    out.push_str(&format!(" using {key}"))
+                }
+                if let Some(filter) = &input.filter {
+                    out.push_str(&format!(" (filter: {filter}; recheck before write)"))
+                }
+            }
+            DmlExplainInput::Candidates(input) => {
                 let mut indent = "    ".to_string();
                 if let Some(limit) = input.limit {
                     out.push_str(&format!("{indent}-> Limit {limit}\n"));
@@ -8136,7 +8178,14 @@ impl DmlExplainPlan {
                     "attached_condition": select.selection.as_ref().map(explain_expr),
                 }
             }),
-            DmlExplainInput::PartitionCandidates(input) => serde_json::json!({
+            DmlExplainInput::Candidates(input) if !input.partitioned => serde_json::json!({
+                "query_block": { "table": {
+                    "table_name": self.target_table, "access_type": input.access, "key":input.key,
+                    "attached_condition":input.filter, "predicate_recheck":true,
+                    "ordered":input.ordered, "limit":input.limit,
+                }}
+            }),
+            DmlExplainInput::Candidates(input) => serde_json::json!({
                 "partition_dml_candidates": {
                     "access_type": input.access, "key": input.key, "partitions": input.partitions,
                     "attached_condition": input.filter, "global_order": input.ordered, "limit": input.limit,

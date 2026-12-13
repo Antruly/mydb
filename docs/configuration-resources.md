@@ -810,8 +810,10 @@ publication require an exclusive metadata lock. An ALTER TABLE that only adds
 such indexes uses the same path; explicit `LOCK=SHARED` uses the same private
 bulk builder, allowing reads and blocking writes during the scan phase;
 `LOCK=EXCLUSIVE` keeps exclusive access. The index incremental log is charged to
-`StorageScratch` with a per-physical-index ceiling of 64 MiB, and exceeding it
-aborts the DDL. This path does not depend on `WB_DDL_ASYNC`. Partition
+`StorageScratch`. Each physical index spills at 8 MiB of resident entries or
+earlier under memory pressure. The logical size of captured changes, including
+spilled entries, is capped at 64 MiB per segment. Rotation starts a new segment.
+Exceeding the cap aborts the candidate DDL. This path does not depend on `WB_DDL_ASYNC`. Partition
 REORGANIZE, HASH/KEY scaling, repartitioning, REMOVE PARTITIONING, REBUILD, and
 OPTIMIZE allow concurrent reads and writes by default for tables containing only
 BTREE/vector indexes and also accept `LOCK=NONE`; the private heap and bulk index
@@ -1110,7 +1112,11 @@ event; the on-disk metadata publishes only IO positions already covered by a rel
 fsync, and crash recovery replays idempotently from an earlier safe position
 without skipping transactions.
 
-The single SQL applier of a MySQL binlog replica treats up to 16 consecutive
+The local relay persists length-delimited binary frames. The reader validates the version and header CRC before reserving memory and checks the payload CRC before use. Raw row images, format descriptions and table maps are stored as bytes. Consecutive rows within a transaction can reuse matching metadata of up to 64 KiB. The first frame after each commit carries its own metadata. The `.relay.jsonl` name identifies a logical stream spanning one or more files. [Storage format versions](storage-format-versions.md) lists the required channel, relay and manifest versions. Earlier development versions require reinitialization from a consistent snapshot.
+
+Set `repl_relay_segment_bytes` / `WB_REPL_RELAY_SEGMENT_BYTES` to control rotation (default 32 MiB, range 4 KiB to 1 TiB). Rotation waits for a synchronized transaction boundary. A single large transaction can exceed the threshold. The first segment uses `.relay.jsonl` and later segments use `.relay.seg-<hex start>`. The channel records the ordered segment starts and the applied cursor together. Readers pin the retained range. Once SQL passes an entire segment and readers release it, the server durably advances that range before unlinking the consumed files. At 16,384 retained segments the active segment grows until reclamation makes room. Provision disk for the total backlog. A missing or truncated sealed segment stops recovery. Only an incomplete active tail can be repaired automatically.
+
+The default SQL applier of a MySQL binlog replica treats up to 16 consecutive
 row-only source transactions totaling at most 4 MiB as one durability group by
 default. Each source transaction still keeps its own MVCC commit, WAL
 `CommitTxn`, GTID, and relay position; the applier publishes them strictly in
@@ -1127,6 +1133,16 @@ relay records rather than estimating by row count and forms no long-term memory
 reservation; the pending-commit objects' lifetime covers only one SQL apply call
 and is bounded by the durable relay window, the transaction count, and the byte
 cap.
+
+Set `repl_apply_workers` / `WB_REPL_APPLY_WORKERS` at startup (default 1, range 1 to 16). With multiple workers the coordinator can run the row changes of independent GTID transactions concurrently. It checks primary and unique keys in both images with the storage encoding. Conflicting keys, missing primary keys, foreign keys, triggers, generated columns, expression indexes, partitioned tables, DDL, XA, delayed or UNTIL apply and IDEMPOTENT mode use serial execution. Admission is limited by the batch settings, the worker setting, available CPUs, a process-wide limit of 16 workers and the memory budget. Workers are reused within a durable relay window. They publish MVCC commits in source order. Eligible commits share a WAL barrier before the coordinator advances the relay cursor. A transaction with local binlog publication must finish that publication before its successor starts committing. A failure rolls back speculative successors. Dependency checks and thread coordination can exceed the benefit on short transactions. Check `Parallel_transactions` before interpreting throughput.
+
+When a transaction also needs local binlog publication, the SQL applier finishes its durability and publication before preparing the next transaction. This prevents rotation from waiting for an earlier transaction in the same worker. Forwarding preserves the source SID and GNO. The local logical commit sequence and the local GNO allocation watermark are maintained separately. Use [SHOW RELAYLOG STATUS](statement/replication/show-relaylog-events.md#relay-backlog) for a checked snapshot of queued transactions and relay bytes.
+
+Source row encoding takes place before the ordered commit section. For in-memory row events of at least 32 KiB the server also copies the payload and computes its CRC outside the gate. The ordered section assigns positions and combines the header and body checksums. `SHOW GLOBAL STATUS LIKE 'Wb_binlog_%'` exposes `Wb_binlog_preframed_bytes` and cumulative `Wb_binlog_prepare_ns`, `Wb_binlog_commit_gate_wait_ns` and `Wb_binlog_commit_gate_hold_ns` for successful staging. Each corresponding `_buckets` variable contains 24 comma-separated counts in microsecond ranges [0,1), [1,2), [2,4) and successive powers of two, with the last bucket open-ended. Use differences over the same workload interval. Durability waits occur after gate release.
+
+On Unix the server can reuse validated binlog history once between pre-checkpoint recovery and source initialization during a single exclusive open. A changed directory generation or configuration requires a new validation. A changed WAL generation requires a strict reference scan and any surviving binlog references force a full reopen. Enable `WB_STARTUP_LOG_DETAIL=debug` to observe the pre-checkpoint time and reuse decision.
+
+Row-only pending transactions with at least 8 MiB of accounted memory use quota-controlled temporary storage for the encoded body. The original row images remain available until staging succeeds. A single large event still requires memory for encoding and can fail admission.
 
 Row events of the binlog source are split at
 `WB_BINLOG_ROW_EVENT_MAX_BYTES=67108864` (64 MiB) by default; only the last

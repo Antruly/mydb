@@ -141,8 +141,8 @@ pub enum Statement {
         /// require exactly one table.
         histogram: Option<HistogramAction>,
     },
-    /// Check LOB and index integrity. EXTENDED also validates FULLTEXT
-    /// entries and statistics against the visible documents.
+    /// Check LOB and index integrity. EXTENDED also checks stored entries
+    /// against the heap and FULLTEXT statistics against visible documents.
     CheckTable {
         tables: Vec<String>,
         extended: bool,

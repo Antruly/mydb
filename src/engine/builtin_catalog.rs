@@ -613,6 +613,7 @@ scalar_catalog! {
             [("AI_GENERATE", "ai_generate")] => (Volatile, VarString, ( AiGenerate, 2, 3, Volatile, fixed_ai_text_result()), false);
             [("AI_GENERATE_DETAIL", "ai_generate_detail"), ("AI_EMBED_DETAIL", "ai_embed_detail")] => (Volatile, Json, ( AiDetail, 2, 3, Volatile, ExprType::new(ExprTypeKind::Json, true)), false);
             [("AI_EMBED", "ai_embed")] => (Volatile, Vector, ( AiEmbed, 2, 3, Volatile, fixed_ai_vector_result()), false);
+            [("WAIT_FOR_EXECUTED_GTID_SET", "wait_for_executed_gtid_set"), ("SOURCE_POS_WAIT", "source_pos_wait"), ("MASTER_POS_WAIT", "master_pos_wait")] => (Volatile, LongLong, None, true);
             [("SLEEP", "sleep")] => (Volatile, LongLong, None, false);
             [("GET_LOCK", "get_lock"), ("RELEASE_LOCK", "release_lock"), ("IS_FREE_LOCK", "is_free_lock"), ("IS_USED_LOCK", "is_used_lock"), ("RELEASE_ALL_LOCKS", "release_all_locks")] => (Volatile, LongLong, None, true);
             [("LOAD_FILE", "load_file")] => (Volatile, Blob, None, false);

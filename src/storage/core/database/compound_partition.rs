@@ -455,6 +455,7 @@ impl Database {
                 .enumerate()
                 .map(|(position, expr)| {
                     expr.as_ref().map(|expr| crate::storage::IndexExpression {
+                        context: crate::storage::schema::IndexExpressionContext::capture(),
                         expr_sql: expr.clone(),
                         data_type: DataTypeKind::VarChar { len: None },
                         nullable: true,
@@ -1290,7 +1291,7 @@ impl Database {
             ..txn
         };
         if plan.check {
-            self.validate_partition_storage_ids(target, &target.storage_ids(), view, false)?;
+            self.validate_partition_storage_ids(target, &target.storage_ids(), view, false, true)?;
         }
         if plan.analyze {
             let epoch = job.changes.captured_entries.load(Ordering::Acquire);

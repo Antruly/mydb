@@ -358,6 +358,7 @@ impl Staging {
                 seal: None,
                 manifest: BackupManifest {
                     backup_format_version: BACKUP_FORMAT_VERSION,
+                    binlog_baseline: None,
                     backup_id: id.into(),
                     source_id: String::new(),
                     created_unix_ms: now_ms(),
@@ -1541,6 +1542,10 @@ pub(crate) fn restore_image(
         .unwrap_or_default();
     seal.visibility_state = visibility;
     seal.continuation_ready = false;
+    // Source binlog coordinates only describe the exact physical base.
+    if target != source_end {
+        image.manifest.binlog_baseline = None;
+    }
     image.manifest.end_lsn = target;
     image.manifest.end_commit_unix_us = seal.source_end_time;
     image.manifest.start_lsn = image.manifest.start_lsn.min(target);

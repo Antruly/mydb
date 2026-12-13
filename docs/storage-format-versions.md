@@ -12,7 +12,7 @@ The current development format is incompatible with earlier versions. If version
 | semantic view / graph storage / partial-index predicate | 3 / 2 / 1 |
 | row codec specification | 1 |
 | collation key semantics | 7 |
-| catalog / WAL | 79 / 45 |
+| catalog / WAL | 80 / 45 |
 | heap page / MVCC row | 15 / 9 |
 | B-tree index file / page | 27 / 18 |
 | undo binary / tablespace | 15 / 3 |
@@ -24,9 +24,9 @@ The current development format is incompatible with earlier versions. If version
 | vector state envelope | 3 |
 | JSONB / geometry value / native vector value / binlog VECTOR | 1 / 1 / 1 / 3 |
 | commit ledger / history index | 3 / 3 |
-| binlog manifest | 2 |
+| binlog manifest | 3 |
 | replica progress / replication slot | 2 / 2 |
-| MySQL channel / relay record | 2 / 3 |
+| MySQL channel / relay record | 4 / 4 |
 | WAL retention / persisted variables / AI keyring | 2 / 2 / 1 |
 | DROP, TRUNCATE and partition DDL journals | 1 |
 | CTAS intent / native base-backup install journal | 2 / 1 |
