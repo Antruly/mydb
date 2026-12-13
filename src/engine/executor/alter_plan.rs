@@ -63,6 +63,23 @@ pub(super) fn plan_persistent_alter(
     stmt: &AlterTable,
 ) -> Result<AlterExecutionPlan, QueryError> {
     let table = qualify_persistent_table_name(session, &stmt.table);
+    if stmt
+        .actions
+        .iter()
+        .any(|a| matches!(a, AlterAction::RebuildVectorIndex { .. }))
+        && (stmt.actions.len() != 1
+            || !stmt.partition_actions.is_empty()
+            || !matches!(
+                stmt.algorithm,
+                AlterAlgorithm::Default | AlterAlgorithm::Inplace
+            )
+            || !matches!(stmt.lock, AlterLock::Default | AlterLock::Exclusive))
+    {
+        return Err(error(
+            crate::error::catalog::ER_ALTER_OPERATION_NOT_SUPPORTED_REASON,
+            "ALTER INDEX REBUILD requires one vector index, ALGORITHM=INPLACE and LOCK=EXCLUSIVE",
+        ));
+    }
     let mut constraints =
         stmt.partition_actions.is_empty() && Database::constraint_alter_supported(&stmt.actions);
     let indexes = !stmt.actions.is_empty()

@@ -4520,6 +4520,7 @@ fn format_plan_tree_nodes(
                 ("metric", metric.as_str().to_string()),
                 ("k", k.to_string()),
                 (effort_key, ef_search.to_string()),
+                ("max_scan_tuples", vector_row_budget(index).to_string()),
             ];
             details.push((
                 "quantization",
@@ -4544,6 +4545,8 @@ fn format_plan_tree_nodes(
             table,
             strategy,
             scalar_access,
+            index,
+            ef_search,
             metric,
             k,
             filter,
@@ -4560,6 +4563,12 @@ fn format_plan_tree_nodes(
                 if let Some(access) = IndexAccess::from_plan(scalar_access) {
                     details.push(("scalar index", access.index.name.clone()));
                 }
+            } else if let Some(index) = index {
+                let (algo, effort_key) = vector_access_labels(index);
+                details.push(("vector index", index.name.clone()));
+                details.push(("algorithm", algo.to_owned()));
+                details.push((effort_key, ef_search.to_string()));
+                details.push(("max_scan_tuples", vector_row_budget(index).to_string()));
             }
             push_partition_tree_detail(&mut details, table, filter.as_ref());
             push_scan_filter_and_hint(&mut details, filter.as_ref(), None);
@@ -5138,6 +5147,14 @@ fn hash_join_keys_text(
         .join(", ")
 }
 
+fn vector_row_budget(index: &crate::storage::IndexSchema) -> u64 {
+    let cfg = crate::engine::vector::session::current_config();
+    match index.vector_algo() {
+        crate::storage::schema::VectorAlgo::Hnsw => cfg.max_scan_tuples,
+        crate::storage::schema::VectorAlgo::Ivf => cfg.ivf_max_scan_tuples,
+    }
+}
+
 fn append_tree_details(line: &mut String, details: Vec<(&'static str, String)>) {
     if details.is_empty() {
         return;
@@ -5552,12 +5569,13 @@ fn json_close_node_with_actual(out: &mut String, indent: &str, actual: Option<No
             s.cache_reads as f64 * 100.0 / total_reads as f64
         };
         let mut extra = String::new();
-        if s.filtered_vector.reranks > 0
+        if s.filtered_vector.fallbacks > 0
+            || s.filtered_vector.reranks > 0
             || s.filtered_vector.batches > 0
             || s.filtered_vector.predicate_evaluations > 0
         {
             let w = s.filtered_vector;
-            let work = serde_json::json!({"ann_candidates": w.ann_candidates, "quality_rounds": w.quality_rounds, "topk_updates": w.topk_updates, "predicate_evaluations": w.predicate_evaluations, "navigation_visits": w.navigation_visits, "navigation_distances": w.navigation_distances, "navigation_predicate_skips": w.navigation_predicate_skips, "navigation_connectors": w.navigation_connectors, "heap_reranks": w.reranks, "fused_reranks": w.fused_reranks, "materialized": w.materialized, "batches": w.batches, "exact_fallbacks": w.fallbacks});
+            let work = serde_json::json!({"lists_probed": w.lists_probed, "max_ef":w.max_ef, "training_fallbacks":w.training_fallbacks, "ann_candidates": w.ann_candidates, "quality_rounds": w.quality_rounds, "topk_updates": w.topk_updates, "predicate_evaluations": w.predicate_evaluations, "navigation_visits": w.navigation_visits, "navigation_distances": w.navigation_distances, "navigation_predicate_skips": w.navigation_predicate_skips, "navigation_connectors": w.navigation_connectors, "heap_reranks": w.reranks, "fused_reranks": w.fused_reranks, "materialized": w.materialized, "batches": w.batches, "exact_fallbacks": w.fallbacks});
             extra.push_str(&format!(", \"filtered_vector_work\": {work}"));
         }
         if s.rrf_branches > 0 {
@@ -6209,6 +6227,7 @@ fn format_plan_json_node(
             json_scan_estimates(out, &indent, table, filter, *access_rows, *estimated_rows);
             json_attached_condition(out, &indent, filter.as_ref());
             let (algo, effort_key) = vector_access_labels(index);
+            let row_budget = vector_row_budget(index);
             let quant = index
                 .vector
                 .as_ref()
@@ -6216,7 +6235,7 @@ fn format_plan_json_node(
             let rerank =
                 crate::engine::vector::session::explained_rerank_pool(index, *k, *ef_search);
             out.push_str(&format!(
-                "{indent}  \"vector_scan\": {{\"algo\": \"{algo}\", \"metric\": \"{metric}\", \"k\": {k}, \"{effort_key}\": {ef_search}, \"quantization\": \"{quant}\", \"rerank_pool\": {rerank}}},\n"
+                "{indent}  \"vector_scan\": {{\"algo\": \"{algo}\", \"metric\": \"{metric}\", \"k\": {k}, \"{effort_key}\": {ef_search}, \"max_scan_tuples\": {row_budget}, \"quantization\": \"{quant}\", \"rerank_pool\": {rerank}}},\n"
             ));
             json_cost_info(out, &indent, plan, *cost);
             json_close_node(out, &indent, stats, plan);
@@ -6225,6 +6244,8 @@ fn format_plan_json_node(
             table,
             strategy,
             scalar_access,
+            index,
+            ef_search,
             metric,
             k,
             filter,
@@ -6251,6 +6272,13 @@ fn format_plan_json_node(
             json_possible_keys(out, possible_keys, &indent);
             if let Some(access) = scalar_index {
                 json_string_field(out, &indent, "key", &access.index.name);
+            } else if *strategy != planner::FilteredVectorStrategy::Exact {
+                if let Some(index) = index {
+                    let (algorithm, key) = vector_access_labels(index);
+                    json_string_field(out, &indent, "key", &index.name);
+                    let settings = serde_json::json!({"algorithm":algorithm,(key):ef_search,"max_scan_tuples":vector_row_budget(index)});
+                    out.push_str(&format!("{indent}  \"vector_settings\": {settings},\n"));
+                }
             }
             json_scan_estimates(out, &indent, table, filter, *access_rows, *estimated_rows);
             json_attached_condition(out, &indent, filter.as_ref());
