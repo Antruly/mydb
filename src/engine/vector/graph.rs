@@ -2,7 +2,7 @@
 //!
 //! [`VectorGraph`] is the value stored in `Database::vector_indexes`. It hides
 //! which HNSW backend a given index uses behind one enum so the maintenance
-//! hooks (`note_vector_inserts`, `vector_index_search_for_partition`,
+//! hooks (`note_vector_inserts`, `vector_index_query_for_partition`,
 //! compaction, persistence, …) stay backend-agnostic and the call sites need
 //! no per-backend branching:
 //!
@@ -15,7 +15,7 @@
 //!     the snapshot/serialize machinery is a no-op for it.
 //!
 //! Selection is per-process via `WB_VECTOR_STORAGE` (resolved in
-//! `vector_index.rs`); the default is `memory`. Every backend is an important persistent object. The executor re-checks
+//! `vector_index.rs`); the default is `paged`. Every backend is an important persistent object. The executor re-checks
 //! heap MVCC visibility and exact distances for returned candidates; this does
 //! not excuse failed maintenance or permit silent loss of index state.
 
@@ -66,6 +66,12 @@ pub(crate) struct VectorSearchResult {
     /// True only when widening the backend effort cannot visit more index
     /// structure (for IVF: nprobe has reached nlist).
     pub exhausted: bool,
+    /// Model training is incomplete. This is a query decision, not corruption.
+    pub training_pending: bool,
+    /// The concrete backend may clamp the requested width to its population.
+    pub effective_effort: usize,
+    /// All active entries are present before executor filtering.
+    pub complete_pool: bool,
 }
 
 /// Runtime stats for a single vector index, aggregated across whichever
@@ -99,6 +105,7 @@ pub(crate) struct VectorIndexRuntimeStats {
     /// IVF: rows inserted since the last (re)train — a centroid-drift
     /// signal suggesting when to `OPTIMIZE TABLE`. 0 for HNSW.
     pub inserts_since_train: u64,
+    pub(super) list_histogram: std::collections::BTreeMap<u64, u64>,
     pub list_avg_entries: u64,
     pub list_max_entries: u64,
     pub list_p95_entries: u64,
@@ -121,6 +128,10 @@ pub(crate) struct VectorIndexRuntimeStats {
     pub last_build_cache_misses: u64,
     pub last_build_chunks: u64,
     pub quantization_pending: bool,
+    pub retrain_requested: bool,
+    pub incremental_exceptions: u64,
+    pub loaded_lists: u64,
+    pub nonempty_lists: u64,
     pub quantizer_bytes: u64,
     pub compressed_bytes: u64,
     pub quantization_exceptions: u64,
@@ -142,7 +153,9 @@ impl VectorIndexRuntimeStats {
         self.last_persisted_lsn = self.last_persisted_lsn.max(graph.last_persisted_lsn());
         self.backend = graph.backend_name();
         if let VectorGraph::NativeHnsw(hnsw) = graph {
-            let (model, codes, exceptions) = hnsw.quantization_stats();
+            let (model, codes, exceptions, incremental) = hnsw.quantization_stats();
+            self.retrain_requested |= hnsw.retraining_requested();
+            self.incremental_exceptions += incremental as u64;
             self.quantization_pending |= hnsw.quantization_pending();
             self.quantizer_bytes += model as u64;
             self.compressed_bytes += codes as u64;
@@ -156,11 +169,14 @@ impl VectorIndexRuntimeStats {
             if let Some(file) = hnsw.file() {
                 self.paged_file_size_bytes += file.file_size_bytes();
                 self.tombstones_on_disk += hnsw.stale_count() as u64;
-                self.finalized |= file.is_finalized();
+                self.finalized =
+                    (self.partitions_loaded == 1 || self.finalized) && file.is_finalized();
             }
         }
         if let VectorGraph::NativeIvf(ivf) = graph {
-            let (model, codes, exceptions) = ivf.quantization_stats();
+            let (model, codes, exceptions, incremental) = ivf.quantization_stats();
+            self.retrain_requested |= ivf.retraining_requested();
+            self.incremental_exceptions += incremental as u64;
             self.quantization_pending |= ivf.quantization_pending();
             self.quantizer_bytes += model as u64;
             self.compressed_bytes += codes as u64;
@@ -171,10 +187,11 @@ impl VectorIndexRuntimeStats {
             self.heap_reranks += heap;
             self.exact_fallbacks += fallbacks;
 
-            self.nlist = self.nlist.max(ivf.nlist() as u64);
+            ivf.accumulate_lists(self);
             if let Some(file) = ivf.file() {
                 self.paged_file_size_bytes += file.file_size_bytes();
-                self.finalized |= file.is_finalized();
+                self.finalized =
+                    (self.partitions_loaded == 1 || self.finalized) && file.is_finalized();
             }
         }
 
@@ -291,6 +308,16 @@ impl VectorGraph {
                 crate::error::catalog::ER_GET_ERRNO,
                 "vector index handle was invalidated; rebuild required",
             ))
+        }
+    }
+
+    /// A pending model has exact payloads but no guarantee that a bounded
+    /// ANN traversal covers the nearest visible rows.
+    pub(crate) fn training_pending(&self) -> bool {
+        match self {
+            Self::NativeHnsw(graph) => graph.quantization_pending(),
+            Self::NativeIvf(graph) => graph.quantization_pending(),
+            _ => false,
         }
     }
 
@@ -491,7 +518,7 @@ impl VectorGraph {
         let (candidates, exhausted) = match (self, request.effort) {
             (VectorGraph::Memory(g), VectorSearchEffort::Hnsw { ef }) => {
                 let mut candidates =
-                    g.search(query, request.rerank_limit.max(request.candidate_limit), ef);
+                    g.try_search(query, request.rerank_limit.max(request.candidate_limit), ef)?;
                 candidates.truncate(request.candidate_limit);
                 let exhausted = candidates.len() < request.candidate_limit;
                 (candidates, exhausted)
@@ -507,6 +534,7 @@ impl VectorGraph {
                             candidates,
                             exact_order: false,
                             exhausted: false,
+                            ..Default::default()
                         });
                     }
                 }
@@ -527,6 +555,7 @@ impl VectorGraph {
             candidates,
             exact_order: true,
             exhausted,
+            ..Default::default()
         })
     }
 

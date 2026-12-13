@@ -4956,6 +4956,24 @@ impl PagedHnsw {
             entry,
             ef,
         )?;
+        // The executor will score the whole pool on visible heap values.
+        // With no truncation the navigation order is enough and the dense
+        // ordinal already carries the row identity. Keep exact selection
+        // below whenever more than k entries compete for the retained pool.
+        if found.len() <= k {
+            return Ok(Some(
+                found
+                    .into_iter()
+                    .filter(|&id| !arena.deleted[id])
+                    .map(|id| {
+                        (
+                            arena.rows[id],
+                            arena.distance(&scratch.qcodes, scratch.qnorm, id),
+                        )
+                    })
+                    .collect(),
+            ));
+        }
         let mut exact = Vec::with_capacity(found.len());
         let mut vector = Vec::with_capacity(query.len());
         for id in found {
@@ -5423,32 +5441,25 @@ impl PagedHnsw {
         if ef == self.node_count() as usize {
             // Full-width effort must also cover components unreachable from
             // the greedy layer-0 entry, including mapped/cached navigation.
-            let mut vids = Vec::with_capacity(ef);
-            self.file.for_each_node(|vid, _, deleted| {
+            let mut best = super::hnsw_core::ExactCandidates::new(k.min(ef))?;
+            let width = self.file.dim() as usize * 4;
+            let mut previous_page = 0;
+            self.file.visit_node_records(|vid, row, deleted, bytes| {
+                let page = vid >> 32;
+                if page != previous_page {
+                    crate::engine::cancel::check_cancelled()?;
+                    previous_page = page;
+                }
                 if !deleted && !retired.0.contains(&vid) {
-                    vids.push(vid);
+                    let bytes = bytes.get(..width).ok_or_else(super::persistence::corrupt)?;
+                    best.offer(
+                        row,
+                        super::distance::ordering_distance_f32_bytes(query, bytes, self.metric),
+                    );
                 }
+                Ok(())
             })?;
-            self.file.prefetch_nodes(&vids);
-            let mut out = Vec::with_capacity(vids.len());
-            for vid in vids {
-                crate::engine::cancel::check_cancelled()?;
-                if let Some((row_id, false, distance)) =
-                    self.file
-                        .read_vector_meta_distance(vid, query, self.metric)?
-                {
-                    out.push((row_id, distance));
-                }
-            }
-            let cmp = |a: &(RowId, f64), b: &(RowId, f64)| {
-                a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0))
-            };
-            if out.len() > k {
-                out.select_nth_unstable_by(k, cmp);
-                out.truncate(k);
-            }
-            out.sort_unstable_by(cmp);
-            return Ok(out);
+            return Ok(best.finish());
         }
         if retired.0.is_empty() {
             if let Some(result) = self

@@ -14,6 +14,14 @@ these semantics;
 directories, physical backups and native replication peers using the preceding
 semantics are rejected. Transfer logical schema and data into a fresh directory.
 
+The development vector state format is now version 3. Index definitions
+persist the build population, calibration exceptions and initial raw-record
+state. The core format fingerprint changes for every data directory,
+including directories without vector indexes. Use a compatible source
+binary for logical export, load into a fresh directory, and create new
+physical backups and replicas with the destination build. The old directory
+cannot be upgraded by running an index rebuild with the new binary.
+
 Local DROP, TRUNCATE and partition DDL files use journal version 1.
 Before changing builds, finish outstanding DDL and recovery using the build
 that wrote the files. The server refuses recovery from an unversioned or

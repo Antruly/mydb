@@ -324,6 +324,11 @@ pub(super) fn convert_statement(sql: &str, stmt: SqlStatement) -> Result<Stateme
                 return unsupported(&format!("CREATE INDEX USING {index_type}"));
             }
             let included_columns: Vec<String> = include.into_iter().map(ident_value).collect();
+            if index_type != "BTREE" && !included_columns.is_empty() {
+                return Err(parse_error_at_zero(
+                    "INCLUDE columns are only supported on BTREE indexes",
+                ));
+            }
             if unique && !included_columns.is_empty() {
                 return unsupported("UNIQUE INDEX cannot declare INCLUDE columns");
             }

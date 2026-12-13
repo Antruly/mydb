@@ -213,9 +213,10 @@ fn algorithm_for_action(action: &AlterAction) -> AlterAlgorithm {
         AlterAction::AlterCheck {
             enforced: false, ..
         } => AlterAlgorithm::Instant,
-        AlterAction::AddCheck(_) | AlterAction::AddIndex(_) | AlterAction::AlterCheck { .. } => {
-            AlterAlgorithm::Inplace
-        }
+        AlterAction::AddCheck(_)
+        | AlterAction::AddIndex(_)
+        | AlterAction::RebuildVectorIndex { .. }
+        | AlterAction::AlterCheck { .. } => AlterAlgorithm::Inplace,
         AlterAction::Rebuild | AlterAction::ConvertToCharset { .. } => AlterAlgorithm::Copy,
         // ADD FOREIGN KEY may build a backing index and scans the child
         // heap for orphan rows — same-table work, so INPLACE.
@@ -3657,6 +3658,7 @@ fn execute_temp_alter_table(
 fn alter_action_label(action: &AlterAction) -> &'static str {
     match action {
         AlterAction::Rebuild => "REBUILD",
+        AlterAction::RebuildVectorIndex { .. } => "REBUILD VECTOR INDEX",
         AlterAction::Noop { .. } => "NOOP",
         AlterAction::SetColumnVisibility { .. } => "ALTER COLUMN VISIBILITY",
         AlterAction::ConvertToCharset { .. } => "CONVERT TO CHARACTER SET",
@@ -9305,6 +9307,10 @@ pub(super) fn execute_qualified_statement(
                 && !global_column_copy
                 && !global_metadata_only
                 && !index_metadata_only
+                && !matches!(
+                    stmt.actions.as_slice(),
+                    [AlterAction::RebuildVectorIndex { .. }]
+                )
                 && !replaces_scope
                 && has_global_indexes
             {
@@ -9791,6 +9797,9 @@ pub(super) fn execute_qualified_statement(
                             }
                             AlterAction::SetStorageProperties { pctfree, pctused } => {
                                 db.set_table_storage_properties(&table_name, pctfree, pctused)?;
+                            }
+                            AlterAction::RebuildVectorIndex { name, partition } => {
+                                db.rebuild_vector_index(&table_name, &name, partition.as_deref())?;
                             }
                             AlterAction::Rebuild => {
                                 unreachable!("rebuild uses the physical COPY plan")

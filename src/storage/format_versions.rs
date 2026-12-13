@@ -125,7 +125,8 @@ pub const PERSISTED_SYSVARS_VERSION: u32 = 2;
 pub const AI_KEYRING_VERSION: u32 = 1;
 pub const WAL_RETENTION_VERSION: u32 = 2;
 
-pub const VECTOR_STATE_VERSION: u16 = 2;
+/// v3 adds the build and calibration baselines to checked native definitions.
+pub const VECTOR_STATE_VERSION: u16 = 3;
 pub const JSONB_VERSION: u16 = 1;
 pub const GEOMETRY_VALUE_VERSION: u16 = 1;
 pub const NATIVE_VECTOR_VALUE_VERSION: u8 = 1;

@@ -1146,16 +1146,12 @@ pub(super) fn collect(db: &Database) -> Vec<(String, String)> {
         .collect()
 }
 
-/// HNSW vector-index section for `information_schema.WB_ENGINE_STATUS`: a `hnsw_indexes`
-/// count header plus one packed-value row per index. Warm indexes report live
-/// runtime stats (node counts, stale ratio, backend, persisted LSN); cold
-/// (never-queried) indexes report their catalog build parameters with a
-/// `(cold — not yet built)` marker. Shares its data source with
-/// `information_schema.WB_VECTOR_INDEXES`.
+/// Summarize vector indexes by algorithm without loading cold graphs.
 fn hnsw_status_rows(db: &Database) -> Vec<(String, String)> {
     use crate::storage::naming::normalize_name;
     let runtime = db.vector_index_runtime_stats();
     let mut indexes: Vec<(String, String)> = Vec::new();
+    let mut ivf_count = 0usize;
     for header in db.catalog().tables.values() {
         let table = if header.columns.is_empty() {
             match db.table(&header.qualified_name()) {
@@ -1170,7 +1166,10 @@ fn hnsw_status_rows(db: &Database) -> Vec<(String, String)> {
                 continue;
             }
             let meta = index.vector_meta();
-            let label = format!("hnsw.{}.{}.{}", table.database, table.name, index.name);
+            let ivf = index.vector_algo() == crate::storage::schema::VectorAlgo::Ivf;
+            ivf_count += usize::from(ivf);
+            let algo = if ivf { "ivf" } else { "hnsw" };
+            let label = format!("{algo}.{}.{}.{}", table.database, table.name, index.name);
             let quant = index
                 .vector
                 .as_ref()
@@ -1215,6 +1214,11 @@ fn hnsw_status_rows(db: &Database) -> Vec<(String, String)> {
                         build,
                     )
                 }
+                None if ivf => format!(
+                    "metric={} nlist={} (cold)",
+                    meta.metric,
+                    meta.nlist.unwrap_or(0)
+                ),
                 None => format!(
                     "metric={} m={} ef_construction={} (cold — not yet built)",
                     meta.metric, meta.m, meta.ef_construction,
@@ -1225,7 +1229,11 @@ fn hnsw_status_rows(db: &Database) -> Vec<(String, String)> {
         }
     }
     let mut rows = vec![
-        ("hnsw_indexes".to_string(), indexes.len().to_string()),
+        (
+            "hnsw_indexes".to_string(),
+            (indexes.len() - ivf_count).to_string(),
+        ),
+        ("ivf_indexes".to_string(), ivf_count.to_string()),
         (
             "hnsw_tombstones_rolled_back".to_string(),
             db.hnsw_tombstones_rolled_back().to_string(),

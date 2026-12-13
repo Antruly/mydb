@@ -1700,6 +1700,11 @@ pub enum AlterAction {
         charset: String,
         collation: Option<String>,
     },
+    /// Rebuild one physical vector object without rewriting the table.
+    RebuildVectorIndex {
+        name: String,
+        partition: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

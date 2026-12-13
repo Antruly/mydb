@@ -1769,12 +1769,13 @@ const WB_VECTOR_INDEXES_COLUMNS: &[SystemColumn] = &[
     // cold (never-queried) IVF indexes.
     v!("ALGORITHM").comment("Vector index algorithm, HNSW or IVF."),
     i64c!("REQUESTED_NLIST").comment("Requested number of IVF lists."),
-    i64c!("NLIST").comment("Number of trained IVF lists."),
-    i64c!("LIST_AVG_ENTRIES").comment("List avg entries."),
-    i64c!("LIST_MAX_ENTRIES").comment("List max entries."),
-    i64c!("LIST_P95_ENTRIES").comment("List p95 entries."),
+    i64c!("NLIST").comment("Maximum number of lists on a loaded IVF partition."),
+    i64c!("LIST_AVG_ENTRIES").comment("Mean live entries per loaded IVF list, rounded down."),
+    i64c!("LIST_MAX_ENTRIES").comment("Largest live population of a loaded IVF list."),
+    i64c!("LIST_P95_ENTRIES").comment("Nearest-rank 95th percentile across loaded IVF lists."),
     vn!("BUILD_STATE").comment("Build state."),
-    i64c!("INSERTS_SINCE_TRAINING").comment("Number of inserts since the latest IVF training."),
+    i64c!("INSERTS_SINCE_TRAINING")
+        .comment("Postings appended since the last coarse IVF build, including updates."),
     i64c!("PAGED_FILE_SIZE_BYTES").comment("Paged file size size in bytes."),
     i64c!("NAVIGATION_PAGES").comment("Number of vector navigation pages."),
     i64c!("SQ8_EXACT_FALLBACK_NODES").comment("Sq8 exact fallback nodes."),
@@ -1792,6 +1793,12 @@ const WB_VECTOR_INDEXES_COLUMNS: &[SystemColumn] = &[
     i64c!("CANDIDATES_RETURNED").comment("Candidates returned."),
     i64c!("HEAP_RERANKS").comment("Heap reranks."),
     i64c!("EXACT_FALLBACKS").comment("Exact fallbacks."),
+    i64c!("PARTITIONS_TOTAL").comment("Logical index leaf count, including cold leaves."),
+    i64c!("LISTS_LOADED").comment("Total lists across loaded IVF partitions."),
+    i64c!("NONEMPTY_LISTS").comment("Loaded IVF lists with live postings."),
+    i64c!("INCREMENTAL_EXCEPTIONS")
+        .comment("Out-of-range postings appended since calibration, including retired rows."),
+    i64c!("RETRAIN_REQUESTED").comment("Any loaded partition requests retraining or recoding."),
 ];
 
 /// Per-table statistics freshness. Lets a DBA see, at a glance, which
@@ -7379,7 +7386,7 @@ fn wb_plan_cache_entries_rows(db: &Database) -> Vec<Vec<Value>> {
     rows
 }
 
-/// One row per HNSW vector index in the catalog, joining static catalog
+/// One row per vector index in the catalog, joining static catalog
 /// metadata against any warm runtime graph. See `WB_VECTOR_INDEXES_COLUMNS`.
 fn wb_vector_indexes_rows(db: &Database, request: &SystemScanRequest) -> Vec<Vec<Value>> {
     use crate::storage::naming::normalize_name;
@@ -7442,9 +7449,21 @@ fn wb_vector_indexes_rows(db: &Database, request: &SystemScanRequest) -> Vec<Vec
                     .unwrap_or(Value::Null),
                 // NLIST / INSERTS_SINCE_TRAINING: IVF-only, NULL for HNSW and cold.
                 opt_i64(stats.filter(|st| st.nlist > 0).map(|st| st.nlist as i64)),
-                opt_i64(stats.map(|st| st.list_avg_entries as i64)),
-                opt_i64(stats.map(|st| st.list_max_entries as i64)),
-                opt_i64(stats.map(|st| st.list_p95_entries as i64)),
+                opt_i64(
+                    stats
+                        .filter(|st| st.nlist > 0)
+                        .map(|st| st.list_avg_entries as i64),
+                ),
+                opt_i64(
+                    stats
+                        .filter(|st| st.nlist > 0)
+                        .map(|st| st.list_max_entries as i64),
+                ),
+                opt_i64(
+                    stats
+                        .filter(|st| st.nlist > 0)
+                        .map(|st| st.list_p95_entries as i64),
+                ),
                 match index.vector_algo() {
                     crate::storage::schema::VectorAlgo::Ivf => stats
                         .map(|st| {
@@ -7497,6 +7516,19 @@ fn wb_vector_indexes_rows(db: &Database, request: &SystemScanRequest) -> Vec<Vec
                 opt_i64(stats.map(|st| st.candidates_returned as i64)),
                 opt_i64(stats.map(|st| st.heap_reranks as i64)),
                 opt_i64(stats.map(|st| st.exact_fallbacks as i64)),
+                Value::Int(table.storage_ids().len() as i64),
+                opt_i64(
+                    stats
+                        .filter(|st| st.nlist > 0)
+                        .map(|st| st.loaded_lists as i64),
+                ),
+                opt_i64(
+                    stats
+                        .filter(|st| st.nlist > 0)
+                        .map(|st| st.nonempty_lists as i64),
+                ),
+                opt_i64(stats.map(|st| st.incremental_exceptions as i64)),
+                opt_i64(stats.map(|st| i64::from(st.retrain_requested))),
             ]);
         }
     });

@@ -465,6 +465,16 @@ fn validate_vector_index_column(
     index: &IndexSchema,
 ) -> Result<(), QueryError> {
     if index.is_vector() {
+        if !index.included_columns.is_empty()
+            || index
+                .column_directions
+                .contains(&crate::storage::IndexColumnDirection::Desc)
+        {
+            return Err(error(
+                crate::error::catalog::ER_NOT_SUPPORTED_YET,
+                "vector indexes do not support INCLUDE columns or descending key parts",
+            ));
+        }
         if index.columns.len() != 1 || index.unique {
             return Err(error(
                 crate::error::catalog::ER_NOT_SUPPORTED_YET,
@@ -4799,6 +4809,9 @@ impl Database {
                 A::DropForeignKey { .. } | A::DropCheck { .. } => {
                     self.apply_compound_catalog_action(&mut candidate, action)?;
                 }
+                A::RebuildVectorIndex { name, partition } => {
+                    Self::vector_rebuild_target(&candidate, name, partition.as_deref())?;
+                }
                 A::Rebuild
                 | A::SetAutoIncrement(_)
                 | A::AddCheck(_)
@@ -7209,6 +7222,7 @@ impl Database {
             | A::RenameColumn { .. }
             | A::RenameIndex { .. }
             | A::RenameTable { .. }
+            | A::RebuildVectorIndex { .. }
             | A::Noop { .. } => Ok(false),
             A::Rebuild | A::ConvertToCharset { .. } => Ok(true),
         }
