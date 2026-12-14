@@ -5265,7 +5265,6 @@ impl Database {
         path: PathBuf,
     ) -> Result<(), QueryError> {
         self.remove_index_cache_entry(table_id, index_name)?;
-        let _ = fs::remove_file(&path);
         let empty = IndexFile::create_rebuilt_from_sorted_with_durability(
             path,
             Vec::new(),

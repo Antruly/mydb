@@ -3636,7 +3636,6 @@ impl IndexFile {
                 .build_sorted(entries.into_iter().map(Ok))?;
             return index.finish_rebuilt_index();
         }
-        let _ = fs::remove_file(&path);
         let index = Self::open_rebuilt_with_durability(path, log, durability, buffer_pool)?;
         if entries.is_empty() {
             // Direct (non-WAL) meta write: rebuilds are whole-file
@@ -3677,7 +3676,6 @@ impl IndexFile {
             return index.finish_rebuilt_index();
         }
 
-        let _ = fs::remove_file(&path);
         let index = Self::open_rebuilt_with_durability(path, log, durability, buffer_pool)?;
         let started = Instant::now();
         if durability == DurabilityMode::Memory {
@@ -3699,7 +3697,6 @@ impl IndexFile {
     where
         I: Iterator<Item = Result<(i64, RowId), QueryError>>,
     {
-        let _ = fs::remove_file(&path);
         let index = Self::open_rebuilt_with_durability(path, log, durability, buffer_pool)?;
         let started = Instant::now();
         if durability == DurabilityMode::Memory {
@@ -3725,7 +3722,6 @@ impl IndexFile {
     where
         I: Iterator<Item = Result<(i32, RowId), QueryError>>,
     {
-        let _ = fs::remove_file(&path);
         let index = Self::open_rebuilt_with_durability(path, log, durability, buffer_pool)?;
         let started = Instant::now();
         if durability == DurabilityMode::Memory {
@@ -3751,7 +3747,6 @@ impl IndexFile {
     where
         I: Iterator<Item = Result<((i64, i64), RowId), QueryError>>,
     {
-        let _ = fs::remove_file(&path);
         let index = Self::open_rebuilt_with_durability(path, log, durability, buffer_pool)?;
         let started = Instant::now();
         if durability == DurabilityMode::Memory {
@@ -3783,7 +3778,6 @@ impl IndexFile {
         buffer_pool: Arc<BufferPool>,
         degree: usize,
     ) -> Result<Self, QueryError> {
-        let _ = fs::remove_file(&path);
         let index = Self::open_rebuilt_with_durability(path, log, durability, buffer_pool)?;
         let started = Instant::now();
         if durability == DurabilityMode::Memory {
@@ -3825,7 +3819,6 @@ impl IndexFile {
     where
         F: FnOnce(&mut dyn FnMut(&[u8], RowId) -> Result<(), QueryError>) -> Result<(), QueryError>,
     {
-        let _ = fs::remove_file(&path);
         let index = Self::open_rebuilt_with_durability(path, log, durability, buffer_pool)?;
         let started = Instant::now();
         index.bulk_load_encoded_keys(txn_id_for_ddl(), degree, produce)?;
@@ -3971,6 +3964,12 @@ impl IndexFile {
         durability: DurabilityMode,
         buffer_pool: Arc<BufferPool>,
     ) -> Result<Self, QueryError> {
+        // Rebuild callers exclude physical writers. Online capture handles
+        // only append to their change log, but may still own this file.
+        // Unlinking first makes the path delete-pending on older Windows,
+        // where reopening it fails until every capture handle is closed.
+        // Invalidate old pages and truncate the same private file instead.
+        buffer_pool.discard_pages_for_path(&path)?;
         if let Some(parent) = path.parent() {
             if !crate::storage::image_io::immutable_path(&path) {
                 fs::create_dir_all(parent).map_err(io_err)?;

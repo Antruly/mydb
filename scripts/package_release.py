@@ -35,6 +35,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--pgo", action="store_true", help="train and apply PGO before packaging")
+    parser.add_argument("--build-dir", type=Path,
+                        help="new isolated build directory (use a short path for MSVC)")
     parser.add_argument("--target", help="Rust target, optionally with a cargo-zigbuild glibc suffix")
     parser.add_argument("--zig", action="store_true", help="use cargo-zigbuild for portable Linux binaries")
     args = parser.parse_args()
@@ -51,6 +53,10 @@ def main():
     build_dir = Path("/tmp/mydb/release-build") / before
     if args.pgo:
         build_dir = destination.parent / (destination.name + "-build")
+    if args.build_dir:
+        build_dir = args.build_dir.resolve()
+        if build_dir.exists():
+            parser.error("--build-dir must not already exist")
     env = dict(os.environ, TMPDIR="/tmp/mydb", CARGO_TARGET_DIR=str(build_dir))
     client_manifest = ROOT / "clients/wodenbase-cli/Cargo.toml"
     rust = command("rustc", "-vV")

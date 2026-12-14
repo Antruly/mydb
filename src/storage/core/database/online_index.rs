@@ -606,6 +606,21 @@ mod online_index_log_spill_tests {
 /// of new DML before it fences new writers to let in-flight statements drain.
 const ONLINE_INDEX_BARRIER_UNFENCED_GRACE: Duration = Duration::from_millis(50);
 
+fn candidate_unlink_needs_retry(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    // Rust does not classify ERROR_SHARING_VIOLATION as PermissionDenied.
+    // A reader that omits FILE_SHARE_DELETE must not quarantine the database.
+    #[cfg(windows)]
+    if err.raw_os_error()
+        == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32)
+    {
+        return true;
+    }
+    false
+}
+
 struct OnlineIndexTarget {
     table: TableSchema,
     index: IndexSchema,
@@ -1629,6 +1644,12 @@ impl Database {
             }
         }
         if result.is_err() && !publication_started {
+            if let Err(err) = &result {
+                crate::util::logging::log_message(format_args!(
+                    "online index build failed before cleanup: {}",
+                    err.message()
+                ));
+            }
             if let Ok(current) = self.table_descriptor(table_name) {
                 for index in &current.indexes {
                     if index.state == IndexState::Building
@@ -1649,9 +1670,9 @@ impl Database {
             self.table_locks_sharded.release_txn(ddl_txn.txn_id);
             self.release_mdl_duration(owner, MdlDuration::Transaction);
             self.notify_non_row_lock_waiters();
-            for target in &mut targets {
-                target.file.take();
-            }
+            // Capture handles own file descriptions too, independently of
+            // the runtime cache. Close all candidates before physical cleanup.
+            targets.clear();
             vector_builds.clear();
             let _cancel =
                 crate::engine::cancel::enter(crate::engine::cancel::QueryCancelToken::noop());
@@ -1705,8 +1726,14 @@ impl Database {
         result
     }
 
-    /// The intent remains durable until private files have been unlinked.
-    /// Thus a crash anywhere in cleanup repeats the operation safely.
+    #[cfg(test)]
+    pub(crate) fn fail_next_candidate_discard_for_test(&self, path: PathBuf) {
+        *self.buffer_pool.discard_path_failure_for_test.lock().unwrap() = Some(path);
+    }
+
+    /// Retire inaccessible private files in the same DD commit that removes
+    /// their Building entries. The existing retirement worker retries them;
+    /// startup recovery uses the same persisted identities after a crash.
     fn discard_online_index_candidates(
         &self,
         table_name: &str,
@@ -1717,6 +1744,7 @@ impl Database {
         storage_ids.push(schema.id);
         storage_ids.sort_unstable();
         storage_ids.dedup();
+        let mut deferred = Vec::new();
         for index in schema
             .indexes
             .iter()
@@ -1728,71 +1756,75 @@ impl Database {
                     "refusing to discard a published index",
                 ));
             }
+            let owners = if index.is_global() { vec![schema.id] } else { storage_ids.clone() };
+            let mut retirement = self.index_retirement_intent(&schema, index, &owners)?;
+            if index.is_global() {
+                let path = self.index_path_for_table_schema(&schema, schema.id, &index.name);
+                retirement.files.push(self.relative_path(&path.with_extension("idx.incoming")));
+            }
             if index.is_vector() {
                 self.evict_vector_graphs(schema.storage_ids().into_iter().map(|id| (
                     schema.id, id, schema.active_generation.max(1), normalize_name(&index.name)
                 )).collect());
-                for id in schema.storage_ids() {
-                    for path in self.owned_vector_files(&schema, index, id)? {
-                        self.buffer_pool.discard_pages_for_path(&path)?;
-                        self.delete_logged_file(txn_id_for_ddl(), path)?;
-                    }
-                }
             }
-            for id in &storage_ids {
-                if index.is_global() && *id != schema.id {
-                    continue;
-                }
-                let path = if index.is_global() {
-                    self.index_path_for_table_schema(&schema, *id, &index.name)
-                } else {
-                    self.index_path(*id, &index.name)
-                };
+            for id in &owners {
                 self.remove_index_cache_entry(*id, &index.name)?;
-                if index.is_global() {
-                    self.remove_private_global_files(&[self.relative_path(&path)])?;
-                } else {
-                    self.delete_logged_file(txn_id_for_ddl(), path.clone())?;
-                }
-                match fs::remove_file(path) {
+            }
+            let mut retry = false;
+            for relative in retirement.files.iter().chain(&retirement.vector_files) {
+                let path = self.data_dir.join(relative);
+                // An eviction failure is a storage invariant failure, not a
+                // transient OS sharing violation. Never hide it as an orphan.
+                self.buffer_pool.discard_pages_for_path(&path)?;
+                self.delete_logged_file(txn_id_for_ddl(), path.clone())?;
+                match fs::remove_file(&path) {
                     Ok(()) => {}
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) if candidate_unlink_needs_retry(&err) => {
+                        retry = true;
+                        crate::util::logging::log_message(format_args!(
+                            "online index cleanup: deferring {} to catalog retirement: {}",
+                            path.display(), err,
+                        ));
+                    }
                     Err(err) => return Err(io_err(err)),
                 }
+            }
+            if retry {
+                deferred.push(retirement);
             }
         }
         {
             let mut catalog = self.catalog_write()?;
             let table = Arc::make_mut(
-                catalog
-                    .tables
-                    .get_mut(&table_key(&schema.database, &schema.name))
-                    .ok_or_else(|| {
-                        error(
-                            crate::error::catalog::ER_NO_SUCH_TABLE,
-                            "online index source disappeared",
-                        )
-                    })?,
+                catalog.tables.get_mut(&table_key(&schema.database, &schema.name))
+                    .ok_or_else(|| error(
+                        crate::error::catalog::ER_NO_SUCH_TABLE,
+                        "online index source disappeared",
+                    ))?,
             );
-            table
-                .indexes
-                .retain(|i| !names.iter().any(|n| n.eq_ignore_ascii_case(&i.name)));
-            if table
-                .pending_primary_key
-                .as_ref()
-                .is_some_and(|p| names.contains(&p.capture_name))
-            {
+            table.indexes.retain(|i| !names.iter().any(|n| n.eq_ignore_ascii_case(&i.name)));
+            if table.pending_primary_key.as_ref().is_some_and(|p| names.contains(&p.capture_name)) {
                 table.pending_primary_key = None;
             }
             table.bump_schema_version();
             for id in &storage_ids {
-                self.table_locks_sharded
-                    .set_schema_floor(*id, table.schema_version);
+                self.table_locks_sharded.set_schema_floor(*id, table.schema_version);
             }
         }
         self.sync_online_index_descriptor(schema.id)?;
         self.note_catalog_table(schema.id);
-        self.commit_catalog_txn()
+        if let Some(first) = deferred.first() {
+            let mut txn = self.prepare_index_retirement(first)?;
+            for retirement in deferred.iter().skip(1) {
+                self.add_index_retirement(&mut txn, retirement)?;
+            }
+            txn.commit()?;
+            self.request_catalog_retirement_cleanup();
+            Ok(())
+        } else {
+            self.commit_catalog_txn()
+        }
     }
 
     fn recover_pending_primary_keys(&self) -> Result<(), QueryError> {
