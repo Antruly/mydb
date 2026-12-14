@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - test/all-prs-main
+      - test/all-prs-myisam-config
   workflow_dispatch:
     inputs:
       pgo:
