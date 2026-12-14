@@ -52,7 +52,7 @@ jobs:
           python -c "from pathlib import Path; Path('C:/tmp/mydb').mkdir(parents=True, exist_ok=True)"
           $pgoArgs = @()
           if ('${{ inputs.pgo }}' -eq 'true') { $pgoArgs += '--pgo' }
-          python scripts/package_release.py --output C:/tmp/mydb/release-windows @pgoArgs
+          python scripts/package_release.py --output C:/tmp/mydb/release-windows --build-dir C:/tmp/mydb/release-windows-build @pgoArgs
       - uses: actions/cache/save@v4
         if: always()
         with:
