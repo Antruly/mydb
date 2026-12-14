@@ -513,3 +513,5 @@ WAL 归档需要在全量备份之外单独启用。原生角色切换需要从�
 按照[问题反馈指南](docs/reporting-issues.md)，提供准确的 wodenbase 版本、操作系统、相关日志，以及可复现的步骤和脚本。
 
 wodenbase 采用 [Apache License 2.0](LICENSE) 许可证。
+
+友情链接 [LINUX DO 社区](https://linux.do/)，感谢社区提供交流与反馈的空间。

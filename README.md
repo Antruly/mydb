@@ -586,3 +586,5 @@ Follow the [issue reporting guide](docs/reporting-issues.md) and include the exa
 wodenbase version, operating system, relevant logs, and reproducible steps and scripts.
 
 wodenbase is licensed under the [Apache License 2.0](LICENSE).
+
+Friend link: [LINUX DO Community](https://linux.do/). Thank you to the community for providing a space for discussion and feedback.
