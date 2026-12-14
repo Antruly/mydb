@@ -27,6 +27,7 @@ See [interface stability](configuration.md#interface-stability).
 | `ai_max_inflight` | `WB_AI_MAX_INFLIGHT` | `Integer 1..256` | — | No |
 | `ai_max_queue` | `WB_AI_MAX_QUEUE` | `Integer 1..4096` | — | No |
 | `ai_memory_limit_mb` | `WB_AI_MEMORY_LIMIT_MB` | `Integer 1..65536` | — | No |
+| `allow_myisam_import` | `WB_ALLOW_MYISAM_IMPORT` | `ON/OFF` | — | Yes |
 | `backup_bandwidth_bytes_per_sec` | `WB_BACKUP_BANDWIDTH_BYTES_PER_SEC` | `Unsigned 64-bit integer` | — | No |
 | `backup_chunk_memory_bytes` | `WB_BACKUP_CHUNK_MEMORY_BYTES` | `Integer 8 << 20..1 << 30` | — | No |
 | `backup_copy_threads` | `WB_BACKUP_COPY_THREADS` | `Integer 1..64` | — | No |
