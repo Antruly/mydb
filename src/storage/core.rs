@@ -3985,6 +3985,8 @@ struct BufferPool {
     /// Only first-touch misses take the write lock (with a
     /// double-check to avoid duplicate inserts on the race).
     file_cache: RwLock<BufferFileCacheMap>,
+    #[cfg(test)]
+    discard_path_failure_for_test: Mutex<Option<PathBuf>>,
     /// Serializes pressure syncs without holding the file-cache latch over I/O.
     file_cache_reclaim_lock: parking_lot::Mutex<()>,
     log: Arc<crate::wal::LogMutex>,

@@ -83,6 +83,8 @@ Requires INDEX on the target; CREATE INDEX is a DDL implicit-commit boundary. Pr
 
 Cancellation or unique validation failure discards the candidate index, not concurrent business transactions already committed during the build. Build files and existing generations coexist temporarily; budget disk space and inspect the job's error before retrying.
 
+If an operating-system sharing or permission restriction temporarily prevents deletion of a failed candidate, the catalog removes the unpublished index and durably records its files for background and startup cleanup. Retrying the same index name uses a distinct index identity. Buffer-cache invalidation, WAL, or catalog failures still surface as storage errors and can require database recovery.
+
 ## Examples
 
 ```sql

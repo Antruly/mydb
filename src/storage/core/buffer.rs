@@ -657,6 +657,8 @@ impl BufferPool {
             file_generations: RwLock::new(BufferFileGenerationMap::default()),
             next_file_generation: AtomicU64::new(1),
             file_cache: RwLock::new(BufferFileCacheMap::default()),
+            #[cfg(test)]
+            discard_path_failure_for_test: Mutex::new(None),
             file_cache_reclaim_lock: parking_lot::Mutex::new(()),
             log,
             durability,
@@ -3854,6 +3856,17 @@ impl BufferPool {
     }
 
     pub(crate) fn discard_pages_for_path(&self, target: &Path) -> Result<(), QueryError> {
+        #[cfg(test)]
+        {
+            let mut failure = self.discard_path_failure_for_test.lock().unwrap();
+            if failure.as_deref() == Some(target) {
+                failure.take();
+                return Err(error(
+                    crate::error::catalog::ER_GET_ERRNO,
+                    "injected buffer page discard failure",
+                ));
+            }
+        }
         // Remove tombstones after publishing a globally unique replacement
         // generation. A later re-open gets another unique value, so stale
         // in-flight frames can never ABA-match a recreated map entry.

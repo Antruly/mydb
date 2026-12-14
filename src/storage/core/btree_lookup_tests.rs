@@ -1070,3 +1070,48 @@ fn prefetched_inclusive_ranges_match_sorted_prefix_oracle() {
     numeric.sort();
     assert_eq!(numeric, expected);
 }
+
+#[test]
+fn rebuilt_btree_reuses_private_file_with_capture_handle_open() {
+    use std::io::{Read, Seek, SeekFrom};
+    for durability in [DurabilityMode::Relaxed, DurabilityMode::Strict] {
+        let (_dir, mut capture) = index_fixture_with_durability(
+            vec![IndexKey::from(vec![KeyPart::Int(999)])],
+            durability,
+        );
+        capture.flush().unwrap();
+        // Capture handles stop physical writes before the builder takes over.
+        // Keep both the index and an OS descriptor alive across reconstruction.
+        capture.retain_buffered_pages_on_drop();
+        let mut held = File::open(&capture.path).unwrap();
+        let entry = IndexEntry {
+            key: IndexKey::from(vec![KeyPart::Int(42)]),
+            row_id: RowId {
+                page_id: 7,
+                slot_id: 3,
+            },
+        };
+        let rebuilt = IndexFile::create_rebuilt_from_sorted_with_durability(
+            capture.path.clone(),
+            vec![entry.clone()],
+            capture.log.clone(),
+            durability,
+            capture.buffer_pool.clone(),
+        )
+        .unwrap();
+        rebuilt.flush().unwrap();
+        assert_eq!(rebuilt.get(&entry.key, true).unwrap(), vec![entry.row_id]);
+        assert!(rebuilt
+            .get(&IndexKey::from(vec![KeyPart::Int(999)]), true)
+            .unwrap()
+            .is_empty());
+        held.seek(SeekFrom::Start(0)).unwrap();
+        let mut bytes = Vec::new();
+        held.read_to_end(&mut bytes).unwrap();
+        assert_eq!(
+            bytes,
+            fs::read(&capture.path).unwrap(),
+            "capture descriptor must still identify the rebuilt private file"
+        );
+    }
+}
