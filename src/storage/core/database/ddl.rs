@@ -1158,7 +1158,10 @@ fn prepare_create_table_schema(
         temporary,
     } = spec;
     if let Some(engine) = requested_engine.as_deref() {
-        if !engine.eq_ignore_ascii_case("wodenbase") && !engine.eq_ignore_ascii_case("innodb") {
+        if !engine.eq_ignore_ascii_case("wodenbase")
+            && !engine.eq_ignore_ascii_case("innodb")
+            && !engine.eq_ignore_ascii_case("myisam")
+        {
             return Err(error(
                 crate::error::catalog::ER_UNKNOWN_STORAGE_ENGINE,
                 format!("Unknown storage engine '{engine}'"),
@@ -15701,7 +15704,10 @@ fn validate_partition_options(
         ));
     }
     if let Some(engine) = def.engine.as_deref() {
-        if !engine.eq_ignore_ascii_case("wodenbase") && !engine.eq_ignore_ascii_case("innodb") {
+        if !engine.eq_ignore_ascii_case("wodenbase")
+            && !engine.eq_ignore_ascii_case("innodb")
+            && !engine.eq_ignore_ascii_case("myisam")
+        {
             return Err(error(
                 crate::error::catalog::ER_UNKNOWN_STORAGE_ENGINE,
                 format!("Unknown storage engine '{engine}'"),
