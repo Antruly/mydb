@@ -10,6 +10,7 @@ pub(crate) use core::BTREE_MAX_PAGE_KEY_BYTES;
 pub(crate) mod data_dictionary;
 pub(crate) mod dir_lock;
 pub(crate) mod disk_pressure;
+pub(crate) mod engine_compat;
 pub(crate) mod file_generation;
 #[cfg(test)]
 pub(crate) mod format_golden;
@@ -152,6 +153,10 @@ pub(crate) use core::{
     ProjectedReadPlan, RowDecodePlan, PAGE_SIZE,
 };
 pub(crate) use core::{NodeId, VecId, VectorIndexFile};
+#[cfg(test)]
+pub(crate) use engine_compat::with_allow_myisam_import_for_test;
+pub use engine_compat::{allow_myisam_import, set_allow_myisam_import};
+pub(crate) use engine_compat::{engine_support, EngineSupport, MYISAM_IMPORT_WARNING};
 pub use mdl::{MdlDuration, MdlLockType, MdlObjectKey, MdlObjectType, MdlRequest, MetadataLockRow};
 pub use naming::{
     event_key, is_system_database, normalize_name, routine_key, split_table_name, table_key,
