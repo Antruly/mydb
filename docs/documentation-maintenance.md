@@ -16,14 +16,13 @@ string alone does not establish physical compatibility.
 
 Current guides, examples, configuration templates and machine-readable
 references use `wodenbase` and its `WB_*`, `wb_*` and `Wb_*` interfaces.
-The [namespace and migration guide](wodenbase-renaming.md) lists the names,
-configuration paths and migration steps. Keep the English and Chinese project
-READMEs, client manual, deployment guides and Docker Hub publication copy
-consistent when these interfaces change.
+Keep the English and Chinese project READMEs, client manual, deployment guides
+and Docker Hub publication copy consistent when these interfaces change.
 
-Historical release notes, benchmark reports, captured results and published
-asset URLs retain the names of the actual builds and files. Do not relabel old
-measurements as new wodenbase results or invent renamed download/image URLs.
+Historical release notes and benchmark reports use the wodenbase product name.
+Preserve measurement dates, source revisions, raw build identifiers, format
+signatures and published asset URLs so that results and downloads remain
+verifiable. A naming update does not establish a new measurement.
 Local development paths under `/tmp/mydb` follow repository policy and are not
 product interfaces. The Docker Hub publication copy uses absolute public links
 so that it can be pasted outside this repository.

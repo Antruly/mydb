@@ -1,9 +1,4 @@
-# MyDB 1.0.2
-
-> Historical release: this page describes MyDB before the wodenbase rename.
-> Its commands, configuration names and physical formats apply to that release.
-> For this checkout, use [current source changes](current-source.md) and the
-> [namespace and storage boundary](wodenbase-renaming.md).
+# wodenbase 1.0.2
 
 ## Downloads
 
@@ -15,16 +10,16 @@
 
 [Download SHA256SUMS](https://github.com/yzsind/wodenbase/releases/download/v1.0.2/SHA256SUMS) to verify the archives.
 
-Each archive includes `mydb`, `mydb-cli`, `mydb-backup`, the Apache-2.0
+Each archive includes `wodenbase`, `wodenbase-cli`, `wodenbase-backup`, the Apache-2.0
 license, third-party notices, and required corresponding MPL source archives.
 Windows executables require compatible Visual C++ and Universal CRT runtimes.
 
 ## Overview
 
-MyDB 1.0.2 delivers substantial improvements in **Zone Map pruning, HNSW vector
+wodenbase 1.0.2 delivers substantial improvements in **Zone Map pruning, HNSW vector
 search, and transaction throughput, including TPC-C workloads**. It also improves
 MySQL compatibility, SQL correctness, and recovery. These notes cover changes
-since [MyDB 1.0.1](https://github.com/yzsind/wodenbase/releases/tag/v1.0.1).
+since [wodenbase 1.0.1](https://github.com/yzsind/wodenbase/releases/tag/v1.0.1).
 
 - **Zone Maps:** more selective filters and lower maintenance overhead accelerate
   filtered scans and reduce foreground write work.
@@ -187,13 +182,13 @@ See [changing versions](changing-versions.md) and the
   `KILL`, `KILL QUERY`, or a statement timeout during post-commit HNSW graph/index
   maintenance could stop the entire database from serving requests.
   **The process remained running, but a database restart was required to restore
-  service.** MyDB 1.0.2 isolates required post-commit maintenance from statement
+  service.** wodenbase 1.0.2 isolates required post-commit maintenance from statement
   cancellation and timeouts. Thanks to [**eSun-ws**](https://github.com/eSun-ws)
   for reporting this issue.
 - **Slow-disk bulk writes blocking logins and queries.** On very slow disks, a
   session writing large amounts of data could also block new connection logins
   and queries from other sessions. **Service recovered only after the blocking
-  disk writes completed.** MyDB 1.0.2 improves catalog locking and network
+  disk writes completed.** wodenbase 1.0.2 improves catalog locking and network
   scheduling to prevent these I/O waits from stalling unrelated connections.
   Writes themselves remain subject to disk performance. Thanks to
   [**hottotti999-cloud**](https://github.com/hottotti999-cloud) for reporting this

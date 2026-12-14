@@ -1,10 +1,9 @@
 # Changing wodenbase Versions
 
-Moving from pre-rename MyDB to wodenbase requires a fresh data directory and
-backup repository. Recreate any native replicas with the destination build.
-See [the namespace boundary](wodenbase-renaming.md) and
-[current formats](storage-format-versions.md). The comparisons between MyDB
-versions below describe historical releases before the rename.
+Check the [physical format versions](storage-format-versions.md) before
+changing binaries. Incompatible formats require logical transfer into a fresh
+data directory and backup repository, with native replicas recreated using
+the destination build.
 
 The current catalog is version 80. It stores the creation settings
 for [functional indexes](statement/ddl/create-index.md). For catalog 79 or earlier, use the

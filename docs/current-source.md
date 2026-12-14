@@ -3,10 +3,8 @@
 This checkout builds wodenbase **1.1.0**. See the
 [1.1.0 release notes](release-notes-1.1.0.md) for changes since `v1.0.9`,
 including features and migration requirements.
-For upgrades from MyDB, use logical migration into a fresh data directory and
-backup repository; see the [migration guide](wodenbase-renaming.md). Physical
-compatibility is determined by the format versions below. For a downloaded
-package, use the documentation at its matching Git tag.
+Physical compatibility is determined by the format versions below. For a
+downloaded package, use the documentation at its matching Git tag.
 
 ## Physical compatibility
 
@@ -17,20 +15,17 @@ unique keys under the target settings before switching writers. See
 [changing versions](changing-versions.md) and the earlier
 [FULLTEXT migration](fulltext-search.md#storage-format-migration).
 
-The wodenbase rename introduced catalog/WAL formats 77/45, storage control
-format 3, B-tree index file/page formats 27/18 and owner-proof format 2. Native
-backup image 7, local repository `WB_BACKUP_REPOSITORY/4`, object repository
-`WB_OBJECT_BACKUP_REPOSITORY/2`, backup bundle 4 and native replication protocol
-5 reject pre-rename data and peers. See the [generated registry](storage-format-versions.md)
-for all component versions. Semantic views remain at format 3, and graph storage
+See the [generated registry](storage-format-versions.md) for all required
+component versions. Unsupported data directories, physical backups and native
+replication peers are rejected. Semantic views use format 3, and graph storage
 uses format 2. Collation-key semantics 7 include `JSON_UNQUOTE` and `->>`
 result derivation, native comparison weights, and virtual PAD SPACE ordering.
 The directory fingerprint rejects earlier ordering semantics.
 
-Create a fresh data directory and backup repository. Review logical SQL exports
-and replace the old product namespace before importing. Recreate native
-replicas using the destination build on both peers. For the pre-rename behavior
-of CJK keys and PAD SPACE KEY partition routing, see the historical
+When formats are incompatible, create a fresh data directory and backup
+repository and transfer logical schema and data. Recreate native replicas using
+the destination build on both peers. For the earlier behavior of CJK keys and
+PAD SPACE KEY partition routing, see the
 [1.0.8 release notes](release-notes-1.0.8.md).
 
 Keep the original binary, data and keys for recovery, and validate the transfer

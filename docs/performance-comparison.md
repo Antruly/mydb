@@ -33,7 +33,7 @@ In the historical run, MySQL reported seven TPC-DS errors at each scale and
 reached the time limit on five SF=10 files.
 
 - TPC-DS SF=10 omitted Q30 and Q81 from the ratio. Both wodenbase results
-  match the archived MyDB outputs. The archived MySQL outputs are empty.
+  match the archived wodenbase outputs. The archived MySQL outputs are empty.
 
 ## Transactions and loading
 
@@ -83,7 +83,7 @@ generated table files. TPC-DS compares normalized row multisets against
 archived MySQL 8.0.46 result hashes from
 November 17. The November MySQL run timed out on SF=10 Q8, so the check uses
 the archived October PostgreSQL result, which agrees with the archived
-November MyDB result. Timing ratios use unrounded wodenbase measurements and
+November wodenbase result. Timing ratios use unrounded wodenbase measurements and
 the December MySQL figures at their published precision. Aggregate MySQL times
 reuse the published totals when the verified subset covers the whole historical
 set. Smaller subsets sum the published per-query times.

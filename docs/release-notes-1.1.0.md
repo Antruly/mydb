@@ -254,8 +254,7 @@ across the catalog and vector state changes. See the complete
    for the planned rollback window. Returning after new writes requires an
    independently validated reconciliation procedure.
 
-Pre-rename MyDB upgrades also require the
-[namespace migration](wodenbase-renaming.md). The default isolation level
+The default isolation level
 remains READ COMMITTED. REPEATABLE READ uses snapshot isolation without
 InnoDB gap or next-key locks. Native promotion requires external fencing.
 See [changing versions](changing-versions.md).

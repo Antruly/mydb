@@ -62,7 +62,7 @@ the Jepsen fault matrix; it is not distributed with a clean checkout.
 ## Published CI snapshot
 
 The project READMEs cite the November 17, 2026 main and Safety CI runs at
-commit `1316cbf40cad563a3c3da0c86cfa3233e820cebf`, before the wodenbase rename:
+commit `1316cbf40cad563a3c3da0c86cfa3233e820cebf`:
 
 - [Main CI](https://github.com/yzsind/wodenbase/actions/runs/44028187611):
   12,077 regression tests passed across three partitions. Function cases are

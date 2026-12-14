@@ -1,9 +1,4 @@
-# MyDB 1.0.4
-
-> Historical release: this page describes MyDB before the wodenbase rename.
-> Its commands, configuration names and physical formats apply to that release.
-> For this checkout, use [current source changes](current-source.md) and the
-> [namespace and storage boundary](wodenbase-renaming.md).
+# wodenbase 1.0.4
 
 ## Downloads
 
@@ -17,17 +12,17 @@ Verify the archives with SHA256SUMS.
 [GitHub](https://github.com/yzsind/wodenbase/releases/download/v1.0.4/SHA256SUMS) ·
 [Fast Download (China)](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.4/SHA256SUMS)
 
-Each archive includes `mydb`, `mydb-cli`, `mydb-backup`, the Apache-2.0
+Each archive includes `wodenbase`, `wodenbase-cli`, `wodenbase-backup`, the Apache-2.0
 license, third-party notices, and corresponding MPL source archives.
 Windows executables require compatible Visual C++ and Universal CRT runtimes.
 
 ## Overview
 
-MyDB 1.0.4 adds **property graphs for GraphRAG and image embeddings**, extends
+wodenbase 1.0.4 adds **property graphs for GraphRAG and image embeddings**, extends
 online index creation and schema maintenance, and improves recursive queries,
 pagination, MySQL compatibility, and replication correctness. These notes cover
 source changes since
-[MyDB 1.0.3](https://github.com/yzsind/wodenbase/releases/tag/v1.0.3).
+[wodenbase 1.0.3](https://github.com/yzsind/wodenbase/releases/tag/v1.0.3).
 
 - **GraphRAG:** use GQL and SQL over one MySQL connection and transaction to
   combine graph traversal, vector retrieval, and document lookups.
@@ -230,7 +225,7 @@ See [MySQL compatibility](mysql80-compatibility.md),
 - Native seeding excludes initializing slots from semi-sync quorum and retries
   transient backup-capacity rejection. Authentication, identity, and format
   rejection stop immediately. Ready ACKs are processed under sustained writes.
-- `START MYDB REPLICATION FORCE_RESYNC` checks authenticated source eligibility
+- `START WB REPLICATION FORCE_RESYNC` checks authenticated source eligibility
   before scheduling restart. Failed preflight preserves SQL sessions and does
   not mark the replica for resync. Native promotion still requires external
   fencing.
@@ -250,7 +245,7 @@ replication is not a cross-format migration path.
 1. Preserve the 1.0.3 binary, external keys, startup configuration, and a verified
    backup that can be restored with the original compatible binary.
 2. Export supported logical schema and typed data, then load them into an
-   independent 1.0.4 instance with a new `MYDB_DATA_DIR`. Recreate instance
+   independent 1.0.4 instance with a new `WB_DATA_DIR`. Recreate instance
    objects such as users, grants, routines, events, and policies as needed.
 3. Validate row counts, data, representative queries, transactions, indexes,
    privileges, and application behavior before switching writes.

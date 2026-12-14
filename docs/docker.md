@@ -6,8 +6,6 @@
 
 Run a published image using the [Docker Hub quick start](dockerhub.md#quick-start),
 or build this checkout locally as `wodenbase:local` using the commands below.
-For upgrades from pre-rename images at `ninedata/mydb`, follow the
-[MyDB namespace and storage migration guide](wodenbase-renaming.md).
 The image enables TLS, `fast-alloc`, and `zstd-compression` by default, and the
 database process runs as the non-root user with UID/GID `10001:10001`. It contains
 the server, `wodenbase-backup`, the native Rust `wodenbase-cli`, a MySQL-compatible SQL

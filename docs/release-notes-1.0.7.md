@@ -1,9 +1,4 @@
-# MyDB 1.0.7
-
-> Historical release: this page describes MyDB before the wodenbase rename.
-> Its commands, configuration names and physical formats apply to that release.
-> For this checkout, use [current source changes](current-source.md) and the
-> [namespace and storage boundary](wodenbase-renaming.md).
+# wodenbase 1.0.7
 
 ## Downloads
 
@@ -19,7 +14,7 @@ Verify the archive against `SHA256SUMS` before extracting it.
 
 ## Overview
 
-MyDB 1.0.7 adds global B-tree indexes for partitioned tables, physical backups
+wodenbase 1.0.7 adds global B-tree indexes for partitioned tables, physical backups
 and direct backup queries on S3 and OSS, and arbitrary-precision prime
 functions. It expands AI expressions and lateral `generate_series`, adds live
 slow-statement diagnostics, improves large-document FULLTEXT handling, and
@@ -56,7 +51,7 @@ replication do not convert older formats. See
   parallel scans divide the tree into ordered leaf ranges. `EXPLAIN` identifies
   global access and the effective partition count.
 - `SHOW CREATE TABLE` preserves `GLOBAL`.
-  `information_schema.MYDB_INDEXES` reports index scope, generation,
+  `information_schema.WB_INDEXES` reports index scope, generation,
   publication state, members, and pending cleanup. Retired partition entries
   stop participating in queries and uniqueness checks at publication;
   background cleanup can still scan the entire tree.
@@ -76,22 +71,22 @@ CREATE UNIQUE INDEX uq_external ON orders (external_id) GLOBAL
   ALGORITHM=INPLACE LOCK=NONE;
 ```
 
-`GLOBAL` is a MyDB extension for B-tree indexes. See
+`GLOBAL` is a wodenbase extension for B-tree indexes. See
 [CREATE INDEX](statement/ddl/create-index.md),
 [CREATE TABLE](statement/ddl/create-table.md), and
 [ALTER TABLE](statement/ddl/alter-table.md) for supported combinations.
 
 ## Object storage backups and direct queries
 
-- SQL backup repositories and supported `mydb-backup` commands accept
+- SQL backup repositories and supported `wodenbase-backup` commands accept
   `s3://bucket/prefix` and `oss://bucket/prefix`, including S3-compatible
   endpoints such as MinIO. Full backups, manual or continuous WAL archiving,
   listing, verification, and point-in-time restore use immutable objects and
   numbered catalog commits.
-- `MYDB_OBJECT_STORE_CONFIG` supplies allowed buckets and prefixes, regional
+- `WB_OBJECT_STORE_CONFIG` supplies allowed buckets and prefixes, regional
   endpoints, optional private CAs, and per-bucket credentials or credential
   environment variables. Provider credential chains remain available. Online
-  full backups also require a local `MYDB_BACKUP_REMOTE_SPOOL_DIR` outside the
+  full backups also require a local `WB_BACKUP_REMOTE_SPOOL_DIR` outside the
   data directory; the source seals an image there before upload.
 - Restore supports recovery rehearsals, dry runs, and resumable downloads
   with an explicit base and fixed target. A remote archive receipt is confirmed
@@ -99,7 +94,7 @@ CREATE UNIQUE INDEX uq_external ON orders (external_id) GLOBAL
 - A read-only backup instance can open a remote base at its fixed source LSN.
   It stages startup metadata and specialized files locally, then fetches
   ordinary heap, B-tree, and large-object data in verified chunks as needed.
-  `SHOW MYDB BACKUP STATUS` exposes staged/deferred sizes and on-demand read
+  `SHOW WB BACKUP STATUS` exposes staged/deferred sizes and on-demand read
   counters. Local runtime space is still required, and a full scan can read
   the entire remote base.
 - Remote repositories require retained, unmodified committed objects. OSS
@@ -110,9 +105,9 @@ CREATE UNIQUE INDEX uq_external ON orders (external_id) GLOBAL
 After configuring the object store and local spool directory:
 
 ```sql
-ALTER MYDB BACKUP TO 's3://mydb-backups/prod' SET WAL_ARCHIVE=CONTINUOUS;
-BACKUP DATABASE TO 's3://mydb-backups/prod';
-SHOW MYDB BACKUPS FROM 's3://mydb-backups/prod';
+ALTER WB BACKUP TO 's3://wodenbase-backups/prod' SET WAL_ARCHIVE=CONTINUOUS;
+BACKUP DATABASE TO 's3://wodenbase-backups/prod';
+SHOW WB BACKUPS FROM 's3://wodenbase-backups/prod';
 ```
 
 See [backup and recovery](backup-and-recovery.md#24-amazon-s3-and-alibaba-cloud-oss)
@@ -130,7 +125,7 @@ for setup, credentials, local space requirements, and command boundaries.
   decimal string. `PRIME_FACTORS` returns numerically sorted factors, repeated
   by multiplicity, as a comma-separated string. Every split and the final
   factor product are checked; incomplete factorization raises an error.
-- The Rust `mydb-prime` crate implements trial division, Pollard–Brent rho,
+- The Rust `wodenbase-prime` crate implements trial division, Pollard–Brent rho,
   Fermat, p−1, p+1, ECM, SIQS, and native GNFS. SIQS and GNFS are explicit
   modes; automatic selection proceeds through ECM. No external factorization
   executable is invoked. The p+1 second stage reuses cached Lucas steps under
@@ -147,7 +142,7 @@ SELECT PRIME(100, 'nth');         -- '541'
 SELECT PRIME_FACTORS(2571276);    -- '2,2,3,47,47,97'
 ```
 
-These functions are MyDB extensions. See [prime functions](prime-functions.md)
+These functions are wodenbase extensions. See [prime functions](prime-functions.md)
 for algorithms, result metadata, options, and execution limits.
 
 ## AI expressions and series arguments
@@ -161,7 +156,7 @@ for algorithms, result metadata, options, and execution limits.
   table metadata locks are released before HTTP waits. Other expressions can
   call providers for rows excluded by a later filter or limit.
 - Provider effects and charges are not rolled back with database changes.
-  MyDB refuses lock-wait replay after an AI request attempt with
+  wodenbase refuses lock-wait replay after an AI request attempt with
   `ER_AI_REPLAY_FORBIDDEN`. Generated columns, defaults, checks, indexes,
   row-security policies, stored functions, and events still reject AI calls.
 - `generate_series` arguments accept scalar expressions and scalar subqueries
@@ -188,7 +183,7 @@ See [AI execution boundaries](ai.md#execution-boundaries) and
   64-bit values. Normalized terms up to 4 KiB are accepted when the complete
   posting fits the B-tree separator budget. Oversized terms or postings fail
   explicitly with error 1118 instead of producing invalid index entries.
-- `mydb-cli --upload-sql ... --upload-file ...` binds a file to a prepared
+- `wodenbase-cli --upload-sql ... --upload-file ...` binds a file to a prepared
   write's single placeholder and sends chunks of up to 256 KiB. Server-side
   prepared parameter limits still apply.
 - Audit status exposes enabled state, dropped events, and log-open errors.
@@ -196,7 +191,7 @@ See [AI execution boundaries](ai.md#execution-boundaries) and
   observable.
 
 See [SHOW PROCESSLIST](statement/metadata/show-processlist.md),
-[FULLTEXT](fulltext-search.md), [mydb-cli](wodenbase-cli.md), and
+[FULLTEXT](fulltext-search.md), [wodenbase-cli](wodenbase-cli.md), and
 [status counters](show-status.md).
 
 ## Correctness, security, and recovery fixes
@@ -254,8 +249,8 @@ See [MySQL compatibility](mysql80-compatibility.md),
 | B-tree index file / page | 26 / 18 | 26 / 18 |
 | Native replication protocol | 4 | 4 |
 | Native backup image | 6 | 6 |
-| Local backup repository | MYDB_BACKUP_REPOSITORY/3 | MYDB_BACKUP_REPOSITORY/3 |
-| Object backup repository | Not available | MYDB_OBJECT_BACKUP_REPOSITORY/1 |
+| Local backup repository | 3 | 3 |
+| Object backup repository | Not available | 1 |
 
 **Use a fresh data directory.** Catalog and WAL changes make the directory
 fingerprint incompatible even when no global index has been created.
@@ -266,7 +261,7 @@ physical compatibility. Do not edit version markers to bypass admission.
    keys, and a verified backup readable with that binary.
 2. Transfer reviewed logical schema and typed data to a fresh 1.0.7 destination.
    Recreate users, grants, routines, events, policies, and graphs as needed.
-   Review MyDB extensions and intentional MySQL differences before cutover.
+   Review wodenbase extensions and intentional MySQL differences before cutover.
 3. Validate row counts, representative SQL/GQL queries, indexes, transactions,
    and privileges. Initialize a destination backup repository and rehearse
    recovery with the new binary; older physical backups require their matching
@@ -285,8 +280,8 @@ See [changing versions](changing-versions.md) and the
 ## Packages and feedback
 
 Use [GitHub Releases](https://github.com/yzsind/wodenbase/releases) for published
-packages, build information, and checksums. Release archives include `mydb`,
-`mydb-cli`, `mydb-backup`, the Apache-2.0 license, third-party notices, and
+packages, build information, and checksums. Release archives include `wodenbase`,
+`wodenbase-cli`, `wodenbase-backup`, the Apache-2.0 license, third-party notices, and
 corresponding MPL source archives. Verify each archive against its matching
 `SHA256SUMS` before use.
 

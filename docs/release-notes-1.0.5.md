@@ -1,12 +1,7 @@
-# MyDB 1.0.5
+# wodenbase 1.0.5
 
-> Historical release: this page describes MyDB before the wodenbase rename.
-> Its commands, configuration names and physical formats apply to that release.
-> For this checkout, use [current source changes](current-source.md) and the
-> [namespace and storage boundary](wodenbase-renaming.md).
-
-MyDB 1.0.5 adds offline bulk import for property graphs, improves graph and SQL
-execution, and brings offline recovery commands into the `mydb` executable.
+wodenbase 1.0.5 adds offline bulk import for property graphs, improves graph and SQL
+execution, and brings offline recovery commands into the `wodenbase` executable.
 The MySQL compatibility baseline remains **8.0.46**. See the [1.0.4 release notes](release-notes-1.0.4.md) for
 features introduced in the previous release.
 
@@ -15,7 +10,7 @@ WAL and B-tree formats have changed. See [Moving from 1.0.4 to 1.0.5](#moving-fr
 
 ## Property graphs and GraphRAG
 
-- `mydb graph-import` initializes a fresh data directory from a JSON manifest
+- `wodenbase graph-import` initializes a fresh data directory from a JSON manifest
   and delimited node and edge files. It builds the graph and its indexes before
   publication. The JSON report includes node and edge counts, build and
   publication times, and per-index size and estimated sort memory.
@@ -34,8 +29,8 @@ WAL and B-tree formats have changed. See [Moving from 1.0.4 to 1.0.5](#moving-fr
   avoiding an intermediate result row for every matching edge.
 
 ```sh
-mydb graph-import graph.json --data-dir /srv/mydb/graph-data --workers 8
-mydb --data-dir /srv/mydb/graph-data
+wodenbase graph-import graph.json --data-dir /srv/wodenbase/graph-data --workers 8
+wodenbase --data-dir /srv/wodenbase/graph-data
 ```
 
 The destination must be a new directory under an existing parent. See
@@ -74,15 +69,15 @@ The destination must be a new directory under an existing parent. See
 
 ## Offline backup and recovery
 
-Run `mydb backup` to inspect, verify, and restore backup repositories without
-starting a server. Existing `mydb-backup` commands still work through a launcher
-that runs the `mydb` executable next to it. Deploy the two executables together
-if scripts use the launcher. On Windows, use `mydb.exe backup` directly when a
+Run `wodenbase backup` to inspect, verify, and restore backup repositories without
+starting a server. Existing `wodenbase-backup` commands still work through a launcher
+that runs the `wodenbase` executable next to it. Deploy the two executables together
+if scripts use the launcher. On Windows, use `wodenbase.exe backup` directly when a
 supervisor needs the recovery process PID. The Docker entrypoint also accepts
 `backup` as its first argument. See [backup tools and privileges](backup-and-recovery.md#21-tools-and-privileges).
 
 ```sh
-mydb backup verify --repository /srv/mydb/backup-repository
+wodenbase backup verify --repository /srv/wodenbase/backup-repository
 ```
 
 ## Moving from 1.0.4 to 1.0.5
@@ -103,7 +98,7 @@ Native physical replication requires matching formats on both peers.
 2. Transfer logical schema and typed data to a fresh 1.0.5 data directory.
    Recreate instance objects such as users, grants, routines, events, and
    policies as needed. Recreate graphs with supported GQL. If using
-   `mydb graph-import`, initialize the destination from the graph input files
+   `wodenbase graph-import`, initialize the destination from the graph input files
    before loading other logical data into that directory.
 3. Check row counts, representative SQL and GQL queries, index behavior,
    transactions, and privileges before switching writes.
@@ -116,7 +111,7 @@ See [changing versions](changing-versions.md) and the
 
 ## Packages and feedback
 
-Release archives include `mydb`, `mydb-cli`, `mydb-backup`, the Apache-2.0
+Release archives include `wodenbase`, `wodenbase-cli`, `wodenbase-backup`, the Apache-2.0
 license, third-party notices, and corresponding MPL source archives. Verify
 published archives against their `SHA256SUMS`. See [GitHub Releases](https://github.com/yzsind/wodenbase/releases).
 

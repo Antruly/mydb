@@ -4,11 +4,10 @@ This guide covers creating, inspecting, querying, restoring, archiving, and reta
 
 Rehearse recovery in the target deployment environment before using these procedures. Check the [storage format versions](storage-format-versions.md) before restoring across releases.
 
-Pre-rename MyDB physical backups and repositories are incompatible, including
-those labeled `1.0.8`. Keep the original compatible binary to read them; transfer
-reviewed logical schema and data into a fresh wodenbase directory and create a
-new backup repository. Renaming a repository or editing its format markers does
-not migrate it. See the [migration checklist](wodenbase-renaming.md#migration-checklist).
+Physical backups require a binary compatible with their recorded formats.
+For incompatible formats, export logical schema and data with the original
+compatible binary, import into a fresh directory, and create a new repository.
+See [changing versions](changing-versions.md).
 
 ## 1. Capabilities and Recovery Scope
 

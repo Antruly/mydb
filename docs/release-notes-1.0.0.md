@@ -1,13 +1,8 @@
-# MyDB 1.0.0
+# wodenbase 1.0.0
 
-> Historical release: this page describes MyDB before the wodenbase rename.
-> Its commands, configuration names and physical formats apply to that release.
-> For this checkout, use [current source changes](current-source.md) and the
-> [namespace and storage boundary](wodenbase-renaming.md).
-
-MyDB is a general-purpose database written in Rust for mixed transactional and
+wodenbase is a general-purpose database written in Rust for mixed transactional and
 analytical workloads, with MySQL-compatible access and native AI retrieval.
-This is the first product release from the new MyDB repository.
+This is the first product release from the new wodenbase repository.
 
 Use MySQL clients and SQL alongside native retrieval, online schema changes
 and database recovery tools. Review the version-specific storage formats and
@@ -25,7 +20,7 @@ migration requirements before changing binaries.
 - **Native retrieval and AI access.** Store vectors and query HNSW/IVF indexes,
   combine full-text and vector retrieval with SQL RRF, and call configured
   external models for generation and embeddings from SQL. Model inference runs
-  outside MyDB. Optional REST SQL and MCP interfaces share database accounts
+  outside wodenbase. Optional REST SQL and MCP interfaces share database accounts
   and permissions.
 - **Online schema evolution.** Supported index, primary-key, constraint, and
   column changes allow concurrent access during their online build phases.
@@ -35,7 +30,7 @@ migration requirements before changing binaries.
   direct read-only backup queries, a recycle bin, and retention-based time
   travel provide recovery and inspection workflows.
 - **Two replication paths.** MySQL ROW/FULL binlog integration includes the
-  receiver in every server build. Native MyDB WAL replication supports
+  receiver in every server build. Native wodenbase WAL replication supports
   asynchronous and semi-synchronous operation with controlled role changes.
 
 Read the [feature overview](feature-overview.md)
@@ -48,7 +43,7 @@ for the supported scope of each capability.
 - The default isolation level is `READ COMMITTED`. `REPEATABLE READ` uses
   snapshot isolation without InnoDB gap/next-key locks; application transaction
   semantics must be evaluated explicitly.
-- MyDB uses native storage and physical formats. Transfer InnoDB data logically
+- wodenbase uses native storage and physical formats. Transfer InnoDB data logically
   into a fresh native directory. MySQL plugin binaries are outside the supported
   interfaces. Check format compatibility before reopening data or restoring
   physical backups.
@@ -88,8 +83,8 @@ Assets contain these three archives and `SHA256SUMS`.
 | Linux x86_64 | `mydb-1.0.0-linux-x86_64.tar.gz` | Ubuntu 24.04 x86_64; built against glibc 2.17 |
 | Windows x64 | `mydb-1.0.0-windows-x86_64.zip` | GitHub `windows-2022` x64 hosted runner |
 
-Every runtime archive includes the database server (`mydb`), SQL client
-(`mydb-cli`), backup tool (`mydb-backup`), the Apache-2.0 license, third-party
+Every runtime archive includes the database server (`wodenbase`), SQL client
+(`wodenbase-cli`), backup tool (`wodenbase-backup`), the Apache-2.0 license, third-party
 license texts, and required corresponding MPL source archives. Windows
 executables use the `.exe` suffix and require compatible Visual C++ and
 Universal CRT runtimes. Other source-build targets do not imply prebuilt

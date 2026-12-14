@@ -5,8 +5,7 @@ Public product, SQL, deployment, and operations documentation. Start with the
 
 These guides describe the current source checkout. For a release package, use
 the matching Git tag's documentation. For upgrades, follow
-[changing versions](changing-versions.md) and the
-[MyDB migration checklist](wodenbase-renaming.md#migration-checklist).
+[changing versions](changing-versions.md).
 
 ## Getting Started and Deployment
 
@@ -19,7 +18,6 @@ the matching Git tag's documentation. For upgrades, follow
 | [Feature Overview](feature-overview.md) | Product capabilities, architecture, and deployment planning |
 | [Character sets and collations](character-sets.md) | Repertoires, conversion, comparisons, and storage compatibility |
 | [Current Source Changes](current-source.md) | Current SQL behavior, credentials, and physical compatibility |
-| [Product Namespace and Migration](wodenbase-renaming.md) | Old-to-new names, server/client configuration, logical transfer, and verification after the rename |
 | [MySQL 8.0 Compatibility](mysql80-compatibility.md) | Supported behavior, intentional differences, and migration boundaries |
 | [wodenbase CLI](wodenbase-cli.md) | Interactive SQL, scripts, output, TLS, and client settings |
 | [Startup Configuration](configuration.md) | Configuration files, CLI, environment variables, system variables, and precedence |
@@ -93,7 +91,7 @@ the matching Git tag's documentation. For upgrades, follow
 | [SHOW STATUS](show-status.md) | Counters, scope, reset behavior, and compatibility |
 | [Error Codes](error-codes.md) | Error catalog and diagnostic details |
 | [Performance Comparison](performance-comparison.md) | Published measurements, test conditions, and interpretation |
-| [Zone Map No-Index Lookup Benchmark](zone-map-no-index-benchmark.md) | Historical MyDB 1.0.3 vs. MySQL lookup measurements, layout, and selectivity boundaries |
+| [Zone Map No-Index Lookup Benchmark](zone-map-no-index-benchmark.md) | Historical wodenbase 1.0.3 vs. MySQL lookup measurements, layout, and selectivity boundaries |
 | [Sysbench: 100M Rows, 300 Clients](sysbench-100m-300clients-2026-11-16.md) | Four five-minute OLTP measurements over a private network, November 16, 2026 |
 | [Cohere 1M HNSW vs. pgvector, November 24](vector-cohere-1m-hnsw-benchmark-2026-11-24.md) | Query-candidate memoization disabled; 32 GiB and 2 GiB throughput, build time, recall, and latency |
 
@@ -109,21 +107,21 @@ redirects to the November 24 report; it does not establish a separate measuremen
 
 ## Historical Releases
 
-These notes describe the MyDB releases preceding the wodenbase rename. Each
-records its version-specific capabilities, interfaces and migration requirements.
+These notes record the capabilities, interfaces and migration requirements
+of each earlier version.
 For the current version, start with the [1.1.0 release notes](release-notes-1.1.0.md).
 
 | Release | Highlights |
 | --- | --- |
-| [MyDB 1.0.8](release-notes-1.0.8.md) | Workload priority, online DDL concurrency, hybrid TLS, and systemd installation |
-| [MyDB 1.0.7](release-notes-1.0.7.md) | Global partition indexes, object storage backups, prime functions, and AI SQL |
-| [MyDB 1.0.6](release-notes-1.0.6.md) | Graph tables in SQL, vector search, and transactional read improvements |
-| [MyDB 1.0.5](release-notes-1.0.5.md) | Offline graph import, query execution, storage, and backup commands |
-| [MyDB 1.0.4](release-notes-1.0.4.md) | Property graphs, image embeddings, and online DDL |
-| [MyDB 1.0.3](release-notes-1.0.3.md) | Partial indexes and transactional full-text statistics |
-| [MyDB 1.0.2](release-notes-1.0.2.md) | Vector retrieval, statement caching, and transaction performance |
-| [MyDB 1.0.1](release-notes-1.0.1.md) | Query, storage, and MySQL compatibility updates |
-| [MyDB 1.0.0](release-notes-1.0.0.md) | Initial public release, features, and packages |
+| [wodenbase 1.0.8](release-notes-1.0.8.md) | Workload priority, online DDL concurrency, hybrid TLS, and systemd installation |
+| [wodenbase 1.0.7](release-notes-1.0.7.md) | Global partition indexes, object storage backups, prime functions, and AI SQL |
+| [wodenbase 1.0.6](release-notes-1.0.6.md) | Graph tables in SQL, vector search, and transactional read improvements |
+| [wodenbase 1.0.5](release-notes-1.0.5.md) | Offline graph import, query execution, storage, and backup commands |
+| [wodenbase 1.0.4](release-notes-1.0.4.md) | Property graphs, image embeddings, and online DDL |
+| [wodenbase 1.0.3](release-notes-1.0.3.md) | Partial indexes and transactional full-text statistics |
+| [wodenbase 1.0.2](release-notes-1.0.2.md) | Vector retrieval, statement caching, and transaction performance |
+| [wodenbase 1.0.1](release-notes-1.0.1.md) | Query, storage, and MySQL compatibility updates |
+| [wodenbase 1.0.0](release-notes-1.0.0.md) | Initial public release, features, and packages |
 
 ## Upgrades, Distribution, and Maintenance
 

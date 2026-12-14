@@ -32,7 +32,7 @@ Zone Map 无索引查询最高加速
 TPC-H 衍生分析加速
 
 Small legible metrics note:
-历史 MyDB 测试快照 · 百万 QPS：16 核 / 1 亿行 / 300 客户端
+历史 wodenbase 测试快照 · 百万 QPS：16 核 / 1 亿行 / 300 客户端
 加速比对比 MySQL 8.0，依查询与环境而异
 
 Chapter 01  面向 AI 设计

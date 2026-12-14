@@ -24,8 +24,7 @@ The release workflows also prefix downloadable GitHub Actions artifact names
 with `wodenbase-`.
 Runtime archives contain the three executables, a short `README.md`, `LICENSE`,
 and `third-party/`; Linux archives also include `install-systemd.sh`. These are
-locally generated wodenbase packages; historical MyDB release assets retain their
-original names and formats. Platform `*.build-manifest.json`, Linux `*.abi.json`, and
+locally generated wodenbase packages. Platform `*.build-manifest.json`, Linux `*.abi.json`, and
 `wodenbase-VERSION.Cargo.lock` and `wodenbase-VERSION-cli.Cargo.lock` are separate attachments;
 `SHA256SUMS` covers the archives and build evidence. The verifier reads the matching
 manifest and lockfiles beside the archive. Use `--files-only` for another platform's

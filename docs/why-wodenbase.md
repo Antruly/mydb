@@ -120,8 +120,8 @@ PITR described under [HTAP mixed workloads](#htap-mixed-workloads).
 
 ### Published vector-search evidence
 
-The November 24, 2026 Cohere HNSW benchmark measured a MyDB build before the
-wodenbase rename, using one million 768-dimensional FLOAT32 vectors with
+The November 24, 2026 Cohere HNSW benchmark used one million
+768-dimensional FLOAT32 vectors with
 cosine Top-100 retrieval and query-candidate memoization disabled.
 At 16 clients, that build delivered
 **5,121 vs 2,142 queries/s (2.39x)** under a 32 GiB database memory
@@ -131,7 +131,7 @@ compared with PostgreSQL 18.6 and pgvector 0.8.7.
 Recall@100 was 94.741% vs 94.395% at 32 GiB and
 95.331% vs 94.341% at 2 GiB. Both engines used the same
 16-vCPU host, `m=16`, `ef_construction=64`, effective `ef_search=200`, and
-durable commits. The tested MyDB build used auxiliary 8-bit navigation codes
+durable commits. The tested wodenbase build used auxiliary 8-bit navigation codes
 with exact candidate rescoring. See the [Cohere 1M benchmark](vector-cohere-1m-hnsw-benchmark-2026-11-24.md) for build times,
 latency, measurement details, and per-round results.
 

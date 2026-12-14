@@ -1,9 +1,4 @@
-# MyDB 1.0.1
-
-> Historical release: this page describes MyDB before the wodenbase rename.
-> Its commands, configuration names and physical formats apply to that release.
-> For this checkout, use [current source changes](current-source.md) and the
-> [namespace and storage boundary](wodenbase-renaming.md).
+# wodenbase 1.0.1
 
 ## Downloads
 
@@ -15,19 +10,19 @@
 
 [Download SHA256SUMS](https://github.com/yzsind/wodenbase/releases/download/v1.0.1/SHA256SUMS) to verify the archives.
 
-Each runtime archive includes `mydb`, `mydb-cli`, `mydb-backup`,
+Each runtime archive includes `wodenbase`, `wodenbase-cli`, `wodenbase-backup`,
 the Apache-2.0 license, third-party license texts, and required corresponding
 MPL source archives. Windows executables use the `.exe` suffix and require
 compatible Visual C++ and Universal CRT runtimes.
 
 ## Overview
 
-MyDB 1.0.1 improves MySQL compatibility, SQL correctness, and replication
+wodenbase 1.0.1 improves MySQL compatibility, SQL correctness, and replication
 recovery. It adds an optional loopback HTTP listener alongside REST and MCP
 HTTPS, and low disk space protection for persistent instances on Linux and
 macOS. It also improves query planning, scans, vector processing, and prepared
 writes. These notes cover changes since
-[MyDB 1.0.0](https://github.com/yzsind/wodenbase/releases/tag/v1.0.0).
+[wodenbase 1.0.0](https://github.com/yzsind/wodenbase/releases/tag/v1.0.0).
 
 ## MySQL compatibility
 
@@ -111,7 +106,7 @@ See [MySQL 8.0 compatibility](mysql80-compatibility.md) and
 
 ## REST and MCP
 
-- Set `rest_loopback_http_addr` (or `MYDB_REST_LOOPBACK_HTTP_ADDR`) to a local
+- Set `rest_loopback_http_addr` (or `WB_REST_LOOPBACK_HTTP_ADDR`) to a local
   IP and port such as `127.0.0.1:8739` or `[::1]:8739`. This adds a plaintext
   listener while the primary listener remains in `rest_tls_mode=required`.
   It works with REST SQL, MCP, or both. The listeners share resource limits.
@@ -169,8 +164,8 @@ and [MCP](mcp.md).
   an interrupted binlog rotation.
 - Startup can release the reserve before WAL recovery and keep writes paused
   until the reserve is rebuilt. `SHOW GLOBAL STATUS` exposes
-  `Mydb_disk_write_limited`, `Mydb_disk_available_bytes`, and
-  `Mydb_disk_recovery_reserve_armed`.
+  `Wb_disk_write_limited`, `Wb_disk_available_bytes`, and
+  `Wb_disk_recovery_reserve_armed`.
 - A fail-stopped server accepts authorized `KILL`, `SHUTDOWN`, and `RESTART`
   commands and preserves the existing recovery point by skipping the final
   checkpoint. Make space available before restarting after a disk-full failure.
@@ -266,10 +261,10 @@ source commit and validation results.
 native replication visibility fix. A 1.0.1 binary cannot open a 1.0.0 data
 directory or restore its physical backups or archived WAL.
 
-- **Native MyDB replication** moves from protocol v3 to v4. Both endpoints
+- **Native wodenbase replication** moves from protocol v3 to v4. Both endpoints
   require matching protocol and physical formats. Rebuild replicas from the
   migrated 1.0.1 primary.
-- **MySQL-to-MyDB replication** moves from relay record format v1 to v2. Set up
+- **MySQL-to-wodenbase replication** moves from relay record format v1 to v2. Set up
   fresh channels and relay logs on 1.0.1. Initialize each channel from a
   consistent copy with the corresponding source file and position or GTID
   state. Keep old relay files with the 1.0.0 instance.

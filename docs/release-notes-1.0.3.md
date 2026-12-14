@@ -1,16 +1,11 @@
-# MyDB 1.0.3
-
-> Historical release: this page describes MyDB before the wodenbase rename.
-> Its commands, configuration names and physical formats apply to that release.
-> For this checkout, use [current source changes](current-source.md) and the
-> [namespace and storage boundary](wodenbase-renaming.md).
+# wodenbase 1.0.3
 
 ## Overview
 
-MyDB 1.0.3 adds **partial indexes and transactional full-text scoring statistics**,
+wodenbase 1.0.3 adds **partial indexes and transactional full-text scoring statistics**,
 reduces DELETE and HNSW overhead, and improves MySQL compatibility, recovery,
 and replication security. These notes cover source changes since
-[MyDB 1.0.2](https://github.com/yzsind/wodenbase/releases/tag/v1.0.2).
+[wodenbase 1.0.2](https://github.com/yzsind/wodenbase/releases/tag/v1.0.2).
 
 - **Partial indexes:** index only qualifying rows, including unique, full-text,
   spatial, HNSW, and IVF indexes.
@@ -153,7 +148,7 @@ See [error codes](error-codes.md) and
   RESET keeps a physical replica read-only. Promotion reserves the replication
   listener before changing the durable role, so a bind failure leaves the
   previous role intact.
-- Configuring a MySQL replication channel enables `mydb_replica_read_only` by
+- Configuring a MySQL replication channel enables `wb_replica_read_only` by
   default, including before START REPLICA. Staging a channel on a writable
   server requires explicitly disabling this protection.
 - Replication credential metadata uses private Unix directories and files,
@@ -186,7 +181,7 @@ native physical replication is not a cross-format migration path.
 1. Preserve the 1.0.2 binary, external keys, startup configuration, and a verified
    backup that can be restored with the original compatible binary.
 2. Export supported logical schema and data, then load them into an independent
-   1.0.3 instance with a new `MYDB_DATA_DIR`.
+   1.0.3 instance with a new `WB_DATA_DIR`.
 3. Validate row counts, data, representative queries, transactions, indexes,
    privileges, and application behavior before switching writes.
 4. Recreate native replicas from the migrated primary. Plan rollback before

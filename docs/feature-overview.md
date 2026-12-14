@@ -14,7 +14,7 @@ supported SQL and protocols and their differences from MySQL.
 ## 1. Capability Map
 
 This page describes the current source checkout. See [current source changes](current-source.md)
-for current behavior and the required fresh-directory migration from pre-rename MyDB builds.
+for current behavior and physical compatibility requirements.
 
 | Area | Current implementation |
 | --- | --- |

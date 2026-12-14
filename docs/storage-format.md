@@ -17,10 +17,9 @@ Check physical compatibility before reusing a data directory, restoring a
 backup, or connecting native replication nodes. The product version alone does
 not establish format compatibility.
 
-Pre-rename MyDB directories and physical backups are incompatible with this
-checkout. Use a fresh directory and repository, and transfer logical schema
-and data with the original compatible build. See the
-[migration checklist](wodenbase-renaming.md#migration-checklist).
+For incompatible formats, export logical schema and data with the original
+compatible build, then import into a fresh directory and create a new backup
+repository. See [changing versions](changing-versions.md).
 
 The directory control file describes the core format required to open an
 instance. This includes the semantic view format and the index baselines
