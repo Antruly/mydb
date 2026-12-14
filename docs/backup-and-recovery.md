@@ -722,6 +722,8 @@ First restore repository availability, resolve archive errors, or submit and awa
 
 The implementation sets explicit resource limits, such as 64 MiB per metadata object, 4 MiB per WAL blob, and controlled metadata and temporary-space budgets. The live catalog admits at most 100,000 objects, also subject to the configured metadata-memory budget; plan repository rotation before reaching this admission limit. File generation leases and bounded streaming have replaced the old limits of 1024 files and 512 WAL segments. Exceeding a budget fails explicitly; see Section 14 for scale verification and verifiable resumption.
 
+If a live source file disappears during enumeration or generation pinning, capture discards the partial file inventory and retries enumeration, for at most three attempts. Each discarded inventory releases its pins, descriptors, and memory charges. File identity mismatches and other validation failures remain errors; immutable image verification does not retry this way.
+
 WAL protection also fixes the temporal history retention window at capture time. Before changing that window, switching source lineage, or selecting a nonpersistent mode, stop protection as required to avoid breaking the recovery chain. Recovery uses strict validation; do not rely on forced tolerance or salvage settings to bypass corruption.
 
 ## 13. Recovery Planning, Diagnostics, and Interruption Handling

@@ -8663,7 +8663,7 @@ mod group_commit_tests {
 
     #[test]
     fn durability_worker_batches_private_completions_and_persists_high_water() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
         let mut log = crate::wal::LogManager::open(dir.path()).unwrap();
         let mut lsns = Vec::new();
         for txn_id in 1..=8 {
@@ -8681,19 +8681,28 @@ mod group_commit_tests {
         }
         let log = Arc::new(parking_lot::Mutex::new(log));
         let worker = Arc::new(DurabilityWorker::start(Arc::clone(&log)));
-        let barrier = Arc::new(std::sync::Barrier::new(lsns.len()));
+        // Keep the first sync from completing until every caller has queued.
+        // A start barrier alone permits a descheduled caller to arrive after
+        // the WAL high-water mark already covers it and skip the queue.
+        let wal_guard = log.lock();
         let handles = lsns
             .iter()
             .copied()
             .map(|lsn| {
                 let worker = Arc::clone(&worker);
-                let barrier = Arc::clone(&barrier);
-                thread::spawn(move || {
-                    barrier.wait();
-                    worker.sync_lsn(lsn, Duration::from_millis(10), 8)
-                })
+                thread::spawn(move || worker.sync_lsn(lsn, Duration::from_millis(10), 8))
             })
             .collect::<Vec<_>>();
+        let deadline =
+            Instant::now() + crate::util::file::test_wait_timeout(Duration::from_secs(5));
+        while worker.stats().requests < lsns.len() as u64 {
+            assert!(
+                Instant::now() < deadline,
+                "callers did not enter the durability queue"
+            );
+            thread::yield_now();
+        }
+        drop(wal_guard);
         for handle in handles {
             handle.join().unwrap().unwrap();
         }
@@ -8702,6 +8711,10 @@ mod group_commit_tests {
         assert!(stats.batches < 8, "{stats:?}");
         assert!(stats.batch_max > 1, "{stats:?}");
         assert!(log.lock().durable_lsn() >= *lsns.last().unwrap());
+        worker
+            .sync_lsn(*lsns.last().unwrap(), Duration::from_millis(10), 8)
+            .unwrap();
+        assert_eq!(worker.stats().requests, stats.requests);
     }
 
     #[test]
