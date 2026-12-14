@@ -1,0 +1,15 @@
+services:
+  pmm:
+    image: ${PMM_IMAGE:-percona/pmm-server:3.11.0}
+    restart: unless-stopped
+    ports:
+      - "${PMM_BIND:-127.0.0.1}:${PMM_PORT:-8443}:8443"
+    env_file:
+      - ${PMM_SERVER_ENV_FILE:?Set PMM_SERVER_ENV_FILE to the private server.env file}
+    volumes:
+      - pmm_data:/srv
+    cpus: 4
+    mem_limit: 8g
+    shm_size: 512m
+volumes:
+  pmm_data:
