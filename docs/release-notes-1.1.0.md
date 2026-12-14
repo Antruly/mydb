@@ -213,8 +213,7 @@ and [resource configuration](configuration-resources.md).
 - Automatic failed-SQL diagnostics remain off by default. When enabled,
   diagnostic frequency and text length are bounded.
 - Deployment documentation clarifies Windows Server 2022 and POPCNT
-  requirements. Linux build tooling adds an isolated two-pass
-  profile-guided build with symbol checks.
+  requirements.
 
 See [authorization reports](statement/account/show-wb-auth.md),
 [password recovery](password-recovery.md) and
@@ -265,16 +264,11 @@ See [changing versions](changing-versions.md).
 
 Each package contains the server, CLI, backup launcher and license materials in
 one top-level directory. Linux packages also include `install-systemd.sh`.
-All four platform packages use profile-guided optimization (PGO), trained on an
-isolated SQL application workload with reads, writes, joins, aggregation, NULLs,
-commits and rollbacks. No benchmark dataset or profile is used for training.
-The build information records per-platform compiler flags, training checks,
-profile hashes, source identity and package validation. PGO does not establish
-a workload-independent performance improvement.
+Build information records compiler flags, source identity and package validation.
 
 Linux x86_64 and ARM64 packages are built on the designated Linux build server
-for glibc 2.17 or newer. ARM64 is cross-compiled and its training and package
-checks run under ARM64 user-mode emulation. macOS and Windows packages are
+for glibc 2.17 or newer. ARM64 is cross-compiled and its package checks run under
+ARM64 user-mode emulation. macOS and Windows packages are
 built and checked natively on their respective architectures.
 
 GitHub and the OSS China download links provide identical files. Verify downloads

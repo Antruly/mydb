@@ -10,68 +10,57 @@ Mixed transactional and analytical workloads, with native AI retrieval.
 [Docker deployment guide](https://github.com/yzsind/wodenbase/blob/main/docs/docker.md) ·
 [Releases](https://github.com/yzsind/wodenbase/releases)
 
-wodenbase is a general-purpose database built in Rust for HTAP (hybrid
-transactional/analytical processing) mixed workloads, AI agents, and MySQL
-compatibility. Transactional reads and writes and analytical queries share
-the same engine and business data. Applications can evolve schemas, combine
-keyword and vector retrieval, and call external generation and embedding
-services through a familiar SQL interface.
-
-Check [physical format compatibility](https://github.com/yzsind/wodenbase/blob/main/docs/changing-versions.md)
-before reusing a data volume across image versions.
+wodenbase is a general-purpose database built in Rust for **HTAP (hybrid
+transactional/analytical processing) and AI agents**. It combines **MySQL syntax
+and protocol compatibility** with advanced PostgreSQL-style features such as
+sequences, `RETURNING`, and partial indexes, aiming to be **the best replacement
+and upgrade for MySQL databases**.
 
 ## Highlights
 
-- **Built for AI agents:** SQL functions for text generation and embeddings,
-  native vectors, BM25/BM25F full-text search, and reciprocal rank fusion (RRF) for
-  hybrid retrieval, with model access controls and execution budgets.
+- **Built for AI agents:** native vector and property graph storage and
+  retrieval, SQL text generation and embeddings, with model access controls
+  and execution budgets.
 - **Hybrid retrieval:** SQL RRF combines two to eight independently ranked lists,
-  fusing graph retrieval through `GRAPH_TABLE`, full-text search, vector
-  similarity, and scalar rankings in one statement, with configurable weights
-  and optional per-branch score explanations. See the
+  fusing graph results through `GRAPH_TABLE`, BM25/BM25F full-text search,
+  vector similarity, and scalar rankings with weights and optional score
+  explanations. See the
   [graph branch guide](https://github.com/yzsind/wodenbase/blob/main/docs/hybrid-search.md#fuse-a-live-graph-branch)
   and the [complete four-branch SQL example](https://github.com/yzsind/wodenbase/blob/main/examples/graph-rag/fused.sql).
 - **High-performance HTAP:** a cost-based optimizer, parallel hash joins,
   vectorized execution, SIMD, and automatic zone maps support analytical
   queries alongside transactional reads and writes over the same data.
-- **MySQL compatibility:** reuse MySQL clients and drivers, prepared statements,
-  core SQL, transactions, and supported ROW/FULL binlog integrations.
 - **Native vector search:** FLOAT32, FLOAT16, BFLOAT16, INT8, and BINARY vectors;
   HNSW and IVF indexes with memory or paged storage; optional quantization; and
   exact nearest-neighbor scans. Numeric indexes support SQ8, SQ4, PQ, and BQ
   quantization.
-- **Property graphs and GraphRAG:** GQL pattern matching, bounded weighted paths,
-  unique-key node and edge merges, composite property indexes and graph updates
-  over the same MySQL connection and SQL transaction.
-  `GRAPH_TABLE` joins read-only graph results with SQL for vector retrieval,
-  graph expansion, and document lookups. Graph writes require session binary
-  logging to be off. See the
-  [GraphRAG guide](https://github.com/yzsind/wodenbase/blob/main/docs/graph-rag.md)
-  for the supported GQL subset.
+- **Property graphs and GraphRAG:** native nodes, edges, labels, and properties;
+  GQL pattern matching, bounded weighted paths, unique-key merges, and composite
+  property indexes. Graph queries and updates use the same MySQL connection and
+  SQL transaction. See the
+  [GraphRAG guide](https://github.com/yzsind/wodenbase/blob/main/docs/graph-rag.md).
 - **Online schema evolution:** build regular and unique B-tree indexes and add
   primary keys with concurrent DML. Supported column and constraint changes
   reduce query blocking; some operations still require locks.
 - **Transactional storage:** heap tables, B-trees, MVCC, row locks, WAL, undo,
   crash recovery, SAVEPOINT, and XA two-phase commit.
-- **SQL extensions:** DML `RETURNING`, sequences, `generate_series()`, window
-  functions, recursive CTEs, and `EXPLAIN ANALYZE`.
+- **SQL extensions:** DML `RETURNING`, sequences, `generate_series()`, partial
+  indexes, B-tree INCLUDE, CUBE, and GROUPING SETS.
 - **Operations:** online physical backup, WAL archiving, point-in-time recovery,
   direct read-only backup queries, native primary/replica replication, a recycle
   bin, and memory diagnostics.
 - **Optional agent interfaces:** REST SQL and an MCP server share an optional
   HTTP listener. The quick start below exposes only the MySQL protocol port.
 
-AI inference runs in configured external services, including Ollama, OpenAI
-Responses, Chat Completions-compatible and Embeddings-compatible providers.
-AI functions work in queries, write expressions and explicit transactions.
-Privileges and execution budgets govern each call. Database rollback and local
-cancellation cannot undo work already received by a provider. See
-[AI execution rules](https://github.com/yzsind/wodenbase/blob/main/docs/ai.md#execution-boundaries)
-for supported contexts and provider effects.
+Models run in external services, including Ollama, OpenAI Responses, and
+compatible chat and embedding providers. AI functions support queries, DML, and
+explicit transactions; see the
+[AI guide](https://github.com/yzsind/wodenbase/blob/main/docs/ai.md) for setup,
+permissions, and execution rules.
 
 ## Architecture
 
-![wodenbase architecture: MySQL, optional REST SQL and MCP access; shared SQL and GQL engine for HTAP, hybrid retrieval and GraphRAG; native relational, graph and vector storage; MVCC, WAL, backups and replication](https://raw.githubusercontent.com/yzsind/wodenbase/main/assets/wodenbase-architecture.svg)
+![wodenbase architecture: MySQL, REST SQL and MCP access; SQL/GQL with HTAP, AI, vector and graph retrieval; native storage, transactions, memory management, backups and replication](https://raw.githubusercontent.com/yzsind/wodenbase/main/assets/wodenbase-architecture.svg)
 
 ## Quick start
 
@@ -81,17 +70,17 @@ and start a database with persistent storage.
 
 ### Download the image and start the database
 
-The commands below use the `latest` tag for the Linux x86-64 image.
-On ARM hosts, these commands require x86-64 emulation. Replace `change-me`
-with your own password before starting the container. For local access only,
-replace `-p 8738:8738` with `-p 127.0.0.1:8738:8738`.
+The commands below use the `latest` tag and select `linux/amd64`; ARM hosts
+require x86-64 emulation. Replace `change-me` with your own password.
+The published MySQL port is bound to the host's loopback address; use
+`-p 8738:8738` to publish it on all host interfaces.
 
 ```bash
 docker pull --platform linux/amd64 ninedata/wodenbase:latest
 docker volume create wodenbase-data
 
 docker run -d --platform linux/amd64 --name wodenbase \
-  -p 8738:8738 \
+  -p 127.0.0.1:8738:8738 \
   -v wodenbase-data:/var/lib/wodenbase \
   -e WB_ROOT_PASSWORD='change-me' \
   ninedata/wodenbase:latest
@@ -178,6 +167,38 @@ image and reuse its data volume. Before changing images, check physical-format
 compatibility and preserve a verified backup; see
 [changing versions](https://github.com/yzsind/wodenbase/blob/main/docs/changing-versions.md).
 
+## Try graph retrieval
+
+In a `test` database session with binlogging disabled, create three linked
+documents and retrieve up to two hops from `intro`:
+
+```sql
+USE test;
+
+CREATE GRAPH agent_knowledge ANY PROPERTY GRAPH;
+SESSION SET GRAPH agent_knowledge;
+CREATE UNIQUE GRAPH INDEX document_key
+ON agent_knowledge NODE LABEL Document (key STRING);
+
+INSERT (intro:Document {key: 'intro'}),
+       (search:Document {key: 'search'}),
+       (rag:Document {key: 'graphrag'}),
+       (intro)-[:LINKS_TO]->(search),
+       (search)-[:LINKS_TO]->(rag);
+
+MATCH p = TRAIL (:Document {key: 'intro'})-[:LINKS_TO]->{1,2}(related:Document)
+RETURN CAST(related.key AS STRING) AS document_key,
+       PATH_LENGTH(p) AS hops
+ORDER BY hops, document_key;
+
+SESSION RESET GRAPH;
+```
+
+The query returns `search` (1 hop) and `graphrag` (2 hops). `GRAPH_TABLE` exposes
+graph results to SQL joins and hybrid retrieval. See the
+[graph query guide](https://github.com/yzsind/wodenbase/blob/main/docs/graph-queries.md)
+and the [SQL vector-to-graph example](https://github.com/yzsind/wodenbase/blob/main/examples/graph-rag/table-seeds.sql).
+
 ## Try vector search
 
 Run the following in the `test` database:
@@ -262,59 +283,50 @@ repositories.
 
 ## Performance overview
 
-Selected native wodenbase 1.1.0 results measured on December 13, 2026,
-compared with the retained December 1/7 MySQL 8.0.46 baseline:
+Selected native-build measurements:
 
-| Workload | wodenbase 1.1.0 | MySQL 8.0.46 | Advantage |
+| Workload | wodenbase | MySQL | Advantage |
 | --- | ---: | ---: | ---: |
 | Point queries, 100M rows, 20 clients | 407,052 queries/s | 209,711 queries/s | **1.94x throughput** |
 | Read-only transactions, 100M rows, 20 clients | 16,839 transactions/s | 7,951 transactions/s | **2.12x throughput** |
+| TPC-C-derived New-Order, 10 warehouses, 20 terminals | 151,238.40 commits/min | 117,943.00 commits/min | **1.28x throughput** |
 | TPC-H-derived analytics, SF=10, sum of 22 matching query medians | 51.031 s | 1,216.016 s | **23.83x speedup** |
 | TPC-DS-derived analytics, SF=10, 85/99 verified query files | 107.243 s | 4,594.374 s | **42.84x speedup on that subset** |
 | TPC-H-derived bulk import, SF=10, LOAD DATA LOCAL INFILE | 25.346 s | 370.317 s | **14.61x speedup** |
 
-Both sets used 16-vCPU Intel Xeon Platinum 8369B hosts, 10 GiB database memory
-limits, and durable commits; MySQL was not rerun. TPC-DS totals cover verified
-query pairs and exclude SF=10 Q30 and Q81.
-TPC-derived results are unaudited and are not official TPC benchmark results.
 See the [detailed comparison](https://github.com/yzsind/wodenbase/blob/main/docs/performance-comparison.md)
-for build identities, methodology, result differences, and measurement scope.
+for full results, methodology, and test conditions.
 
-An independent single-engine sysbench measurement on November 16, 2026 reached
-**1,327,407 queries/s** point select (P95 0.55 ms) with 100M rows and 300 clients
-on 16 vCPU cores. It used a separate client host, sysbench's `special` access
-distribution, and one 300-second run; see the public
-[sysbench record](https://github.com/yzsind/wodenbase/blob/main/docs/sysbench-100m-300clients-2026-11-16.md).
+**Point-query throughput:** **1,327,407.37 queries/s**,
+P95 0.55 ms, on 16 CPU cores with 100M rows and 300 clients. See the
+[sysbench report](https://github.com/yzsind/wodenbase/blob/main/docs/sysbench-100m-300clients-2026-11-16.md).
 
-The [November 24 Cohere 1M HNSW benchmark](https://github.com/yzsind/wodenbase/blob/main/docs/vector-cohere-1m-hnsw-benchmark-2026-11-24.md)
-reports **5,121 vs 2,142 queries/s (2.39x)** at 16 clients with a
-32 GiB database memory limit, and **458 vs 139 queries/s (3.29x)**
-with a 2 GiB limit, for the historical wodenbase build and PostgreSQL 18.6 + pgvector 0.8.7.
-wodenbase query-candidate memoization was disabled. Recall@100 was
-94.741% vs 94.395% at 32 GiB and
-95.331% vs 94.341% at 2 GiB.
+**Cohere 1M HNSW:** at 16 clients, wodenbase achieved
+**5,121 vs 2,142 queries/s (2.39x)** at 32 GiB and
+**458 vs 139 queries/s (3.29x)** at 2 GiB, compared with PostgreSQL + pgvector.
+Recall@100 (wodenbase / PostgreSQL) was 94.741% / 94.395% at 32 GiB and
+95.331% / 94.341% at 2 GiB. See the
+[Cohere benchmark](https://github.com/yzsind/wodenbase/blob/main/docs/vector-cohere-1m-hnsw-benchmark-2026-11-24.md)
+for full results and test conditions.
 
-Both engines used the same 16-vCPU host, cosine Top-100, `m=16`,
-`ef_construction=64`, effective `ef_search=200`, FLOAT32 storage, and durable
-commits. The report provides build times, latency, and measurement details.
-All figures in this section describe their identified builds; the current
-Docker image requires its own workload evaluation.
+## MySQL compatibility
 
-## Compatibility boundaries
+wodenbase is compatible with nearly all core MySQL features and SQL syntax.
+Most applications can keep their existing SQL, MySQL clients, and drivers
+without changes to application code.
 
-- MySQL classic protocol is supported; X Protocol and the MySQL plugin ABI are
-  not. Native storage is not file-compatible with InnoDB.
-- The default isolation level is `READ COMMITTED`. `REPEATABLE READ` uses
-  snapshot isolation without InnoDB gap/next-key locks; `SERIALIZABLE` uses
-  table-level shared locks for range-insert prevention.
-- MySQL binlog integration requires ROW/FULL images. SBR, MIXED, and MINIMAL
-  images are unsupported.
-- Native physical replication uses controlled manual role switching and has no
-  automatic leader election.
-- Time travel depends on undo retention, whose default window is zero; queries
-  across schema DDL boundaries are rejected.
-- Unsupported SQL and protocol capabilities return explicit errors. Validate
-  application SQL and transaction behavior against your actual workloads.
+- **Clients and drivers:** MySQL classic protocol, prepared statements, binary
+  result sets, and read-only server-side cursors support existing tools such as
+  the MySQL CLI and Connector/J.
+- **Core SQL:** DDL, DML, transactions, CTEs and recursive CTEs, subqueries, set
+  operations, window and scalar functions, stored programs, triggers, and
+  privilege management.
+- **binlog ecosystem:** wodenbase can act as a MySQL binlog source or replication
+  receiver, with downstream sync tools consuming supported binlog events.
+
+See the [MySQL 8.0 compatibility matrix](https://github.com/yzsind/wodenbase/blob/main/docs/mysql80-compatibility.md)
+for detailed coverage, transaction differences, and operational requirements.
+Unsupported SQL or protocol features return clear errors.
 
 ## License
 
