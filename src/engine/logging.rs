@@ -523,13 +523,12 @@ impl SqlLogService {
         }
         let config = self.config_snapshot();
         let sql_text = redact_sql_for_log(sql.trim());
+        let lock_wait = Duration::from_micros((metadata.lock_wait_ms.max(0.0) * 1000.0) as u64);
         let row = SlowLogRow {
             start_time: now_ts6(config.log_timestamps),
             user_host: user_host(session),
             query_time: format_time6(elapsed),
-            lock_time: format_time6(Duration::from_micros(
-                (metadata.lock_wait_ms.max(0.0) * 1000.0) as u64,
-            )),
+            lock_time: format_time6(lock_wait),
             rows_sent,
             rows_examined,
             db: session.current_database.clone(),
@@ -546,7 +545,7 @@ impl SqlLogService {
                 if let Some(file) = files.slow.as_mut() {
                     let _ = writeln!(file,
                         "# Time: {}\n# User@Host: {}\n# Query_time: {} Lock_time: {} Rows_sent: {} Rows_examined: {}\nuse {};\n{};",
-                        row.start_time, row.user_host, duration_secs(elapsed), row.lock_time,
+                        slow_file_timestamp(config.log_timestamps), row.user_host, duration_secs(elapsed), duration_secs(lock_wait),
                         row.rows_sent, row.rows_examined, row.db, row.sql_text.trim_end_matches(';'));
                 }
             }
@@ -986,6 +985,17 @@ fn seconds_duration(seconds: f64) -> Duration {
     Duration::from_micros((seconds * 1_000_000.0) as u64)
 }
 
+// FILE output follows MySQL's ISO timestamp contract. TABLE records retain
+// their existing datetime/TIME representation and persistent JSON schema.
+fn slow_file_timestamp(mode: LogTimestampMode) -> String {
+    match mode {
+        LogTimestampMode::System => {
+            Local::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+        }
+        LogTimestampMode::Utc => Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+    }
+}
+
 fn now_ts6(mode: LogTimestampMode) -> String {
     match mode {
         LogTimestampMode::System => Local::now().format("%Y-%m-%d %H:%M:%S%.6f").to_string(),
@@ -1171,12 +1181,16 @@ fn io_err(err: std::io::Error) -> QueryError {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct QueryLogMetadata {
+    pub(crate) sampled_waits_complete: bool,
+    pub(crate) statement_event_id: Option<u64>,
+    pub(crate) statement_detached: bool,
     pub(crate) is_ddl: bool,
     /// A successful statement may have created reclaimable undo/LOB pages or
     /// advanced the transaction boundary that makes them purge-safe.
     pub(crate) wake_purge: bool,
     pub(crate) lock_wait_count: u64,
     pub(crate) lock_wait_ms: f64,
+    pub(crate) work: crate::engine::perf_statement_stats::StatementWork,
     /// P1-D3 — rows actually inspected by storage (sequential scans,
     /// index range scans, etc.), distinct from rows the client saw.
     /// Filled in by the dispatcher right before slow-log emission by

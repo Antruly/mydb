@@ -1638,6 +1638,10 @@ impl Database {
         index_name: &str,
         f: impl FnOnce(&IndexFile) -> Result<T, QueryError>,
     ) -> Result<T, QueryError> {
+        let observation = self.catalog.try_object_name(table_id).and_then(|(schema, name)| {
+            crate::engine::perf_io::entry(crate::engine::perf_io::Key {identity:table_id,kind:1, schema, name, index:index_name.to_owned()})
+        });
+        let _io = crate::engine::perf_io::Observation::new(observation, 0, 1, 0);
         let index = self.index_handle(table_id, index_name)?;
         #[cfg(test)]
         INDEX_HANDLE_READ_TEST_HOOK.with(|hook| {

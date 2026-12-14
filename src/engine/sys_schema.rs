@@ -1182,8 +1182,27 @@ pub(crate) fn rows(
             s(SYS_VERSION),
             s(crate::server_version::MYSQL_COMPAT_VERSION),
         ]]),
+        "user_summary" | "x$user_summary" | "host_summary" | "x$host_summary" => {
+            native_user_summary_rows(&lower, registry)
+        }
+        "schema_table_statistics"
+        | "x$schema_table_statistics"
+        | "schema_index_statistics"
+        | "x$schema_index_statistics"
+        | "io_global_by_file_by_latency"
+        | "x$io_global_by_file_by_latency"
+        | "io_global_by_file_by_bytes"
+        | "x$io_global_by_file_by_bytes" => native_io_rows(&lower, db),
         "schema_object_overview" => Ok(schema_object_overview_rows(db)),
         "metrics" => metrics_rows(db, registry),
+        "user_summary_by_statement_type"
+        | "x$user_summary_by_statement_type"
+        | "user_summary_by_statement_latency"
+        | "x$user_summary_by_statement_latency"
+        | "host_summary_by_statement_type"
+        | "x$host_summary_by_statement_type"
+        | "host_summary_by_statement_latency"
+        | "x$host_summary_by_statement_latency" => statement_identity_rows(&lower),
         "processlist" | "x$processlist" => Ok(processlist_rows(db, registry, false)),
         "session" | "x$session" => Ok(processlist_rows(db, registry, true)),
         other
@@ -1198,6 +1217,91 @@ pub(crate) fn rows(
             format!("Table 'sys.{other}' doesn't exist"),
         )),
     }
+}
+
+fn pico_time(value: u64) -> Value {
+    if value == 0 {
+        return s("0 ps");
+    }
+    for (scale, unit) in [
+        (86_400_000_000_000_000.0, "d"),
+        (3_600_000_000_000_000.0, "h"),
+        (60_000_000_000_000.0, "m"),
+        (1_000_000_000_000.0, "s"),
+        (1_000_000_000.0, "ms"),
+        (1_000_000.0, "us"),
+        (1000.0, "ns"),
+        (1.0, "ps"),
+    ] {
+        if value as f64 >= scale {
+            return s(&format!("{:.2} {unit}", value as f64 / scale));
+        }
+    }
+    s("0 ps")
+}
+
+fn statement_identity_rows(view: &str) -> Result<Vec<Vec<Value>>, QueryError> {
+    use super::perf_statement_stats::{StatementMetrics, WorkField};
+    if !super::perf_setup::enabled() {
+        return Ok(Vec::new());
+    }
+    let hosts = view.contains("host_summary");
+    let by_type = view.ends_with("_type");
+    let raw = view.starts_with("x$");
+    let snapshot = super::perf_events::statement_identity_metrics(hosts);
+    let mut charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+    charge.add_non_spillable(
+        snapshot
+            .len()
+            .saturating_mul(std::mem::size_of::<StatementMetrics>() + 256),
+    )?;
+    let mut groups = std::collections::BTreeMap::<(String, String), StatementMetrics>::new();
+    for (identity, event, metrics) in snapshot {
+        let identity = if identity.is_empty() {
+            "background".to_owned()
+        } else {
+            identity
+        };
+        let event = if by_type {
+            event.rsplit('/').next().unwrap_or(event).to_owned()
+        } else {
+            String::new()
+        };
+        groups.entry((identity, event)).or_default().merge(&metrics);
+    }
+    let timer = |value| {
+        if raw {
+            Value::UInt(value)
+        } else {
+            pico_time(value)
+        }
+    };
+    Ok(groups
+        .into_iter()
+        .map(|((identity, event), metrics)| {
+            let mut row = vec![s(&identity)];
+            if by_type {
+                row.push(s(&event));
+            }
+            row.extend([
+                Value::UInt(metrics.count_star),
+                timer(metrics.sum_timer_wait),
+                timer(metrics.max_timer_wait),
+                timer(metrics.sum_lock_time),
+                timer(metrics.work.get(WorkField::CpuTime)),
+                Value::UInt(metrics.sum_rows_sent),
+                Value::UInt(metrics.sum_rows_examined),
+                Value::UInt(metrics.sum_rows_affected),
+                Value::UInt(
+                    metrics
+                        .work
+                        .get(WorkField::NoIndexUsed)
+                        .saturating_add(metrics.work.get(WorkField::NoGoodIndexUsed)),
+                ),
+            ]);
+            row
+        })
+        .collect())
 }
 
 pub(crate) fn view_information_schema_rows() -> Vec<Vec<Value>> {
@@ -2343,4 +2447,205 @@ mod func_name_tests {
 
 pub(crate) fn invalidate_config(data_dir: &Path) {
     CONFIG.write().remove(data_dir);
+}
+
+fn native_user_summary_rows(
+    view: &str,
+    registry: &SessionRegistry,
+) -> Result<Vec<Vec<Value>>, QueryError> {
+    use super::perf_statement_stats::{StatementMetrics, WorkField};
+    let raw = view.starts_with("x$");
+    let hosts = view.contains("host_summary");
+    let mut summaries = BTreeMap::<String, StatementMetrics>::new();
+    for (identity, _, metrics) in super::perf_events::statement_identity_metrics(hosts) {
+        let identity = if hosts {
+            super::session_registry::normalize_status_host(&identity)
+        } else {
+            identity
+        };
+        summaries.entry(identity).or_default().merge(&metrics);
+    }
+    let mut live: Vec<_> = registry
+        .snapshot()
+        .into_iter()
+        .filter(|process| process.kind == super::session_registry::ProcessKind::Foreground)
+        .collect();
+    for process in &mut live {
+        process.host = super::session_registry::normalize_status_host(&process.host);
+    }
+    let retired = registry.retired_connection_snapshots();
+    for process in &live {
+        summaries
+            .entry(if hosts {
+                process.host.clone()
+            } else {
+                process.user.clone()
+            })
+            .or_default();
+    }
+    for account in &retired {
+        summaries
+            .entry(if hosts {
+                account.host.clone()
+            } else {
+                account.user.clone()
+            })
+            .or_default();
+    }
+    let timer = |value| {
+        if raw {
+            Value::UInt(value)
+        } else {
+            pico_time(value)
+        }
+    };
+    Ok(summaries
+        .into_iter()
+        .map(|(identity, metrics)| {
+            let matches = |user: &str, host: &str| {
+                if hosts {
+                    host == identity
+                } else {
+                    user == identity
+                }
+            };
+            let current: Vec<_> = live
+                .iter()
+                .filter(|process| matches(&process.user, &process.host))
+                .collect();
+            let prior: Vec<_> = retired
+                .iter()
+                .filter(|account| matches(&account.user, &account.host))
+                .collect();
+            let distinct: std::collections::BTreeSet<_> = current
+                .iter()
+                .map(|process| {
+                    if hosts {
+                        process.user.as_str()
+                    } else {
+                        process.host.as_str()
+                    }
+                })
+                .chain(prior.iter().map(|account| {
+                    if hosts {
+                        account.user.as_str()
+                    } else {
+                        account.host.as_str()
+                    }
+                }))
+                .collect();
+            let memory = current.iter().fold(0u64, |total, process| {
+                total
+                    .saturating_add(process.exec_current_bytes)
+                    .saturating_add(process.retained_cache_bytes)
+            });
+            vec![
+                s(if identity.is_empty() {
+                    "background"
+                } else {
+                    &identity
+                }),
+                Value::UInt(metrics.count_star),
+                timer(metrics.sum_timer_wait),
+                timer(
+                    metrics
+                        .sum_timer_wait
+                        .checked_div(metrics.count_star)
+                        .unwrap_or(0),
+                ),
+                Value::UInt(
+                    metrics
+                        .work
+                        .get(WorkField::NoIndexUsed)
+                        .saturating_add(metrics.work.get(WorkField::NoGoodIndexUsed)),
+                ),
+                Value::UInt(metrics.work.get(WorkField::FileIos)),
+                timer(metrics.work.get(WorkField::FileIoTime)),
+                Value::UInt(current.len() as u64),
+                Value::UInt(prior.iter().fold(current.len() as u64, |total, account| {
+                    total.saturating_add(account.total_connections)
+                })),
+                Value::UInt(distinct.len() as u64),
+                Value::UInt(memory),
+                Value::UInt(metrics.work.get(WorkField::MemoryAllocated)),
+            ]
+        })
+        .collect())
+}
+
+fn native_io_rows(view: &str, db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {
+    let raw = view.starts_with("x$");
+    let file = view.contains("io_global_by_file");
+    let index = view.contains("index_statistics");
+    let columns = VIEW_COLUMNS
+        .iter()
+        .find(|(name, _)| *name == view)
+        .unwrap()
+        .1;
+    let timer = |value| {
+        if raw {
+            Value::UInt(value)
+        } else {
+            pico_time(value)
+        }
+    };
+    Ok(super::perf_io::snapshot(
+        if file {
+            2
+        } else if index {
+            1
+        } else {
+            0
+        },
+        db,
+    )?
+    .into_iter()
+    .filter(|(key, _)| !index || !key.index.is_empty())
+    .map(|(key, metrics)| {
+        let mut total = super::perf_io::Metric::default();
+        for m in metrics {
+            total.merge(m);
+        }
+        columns
+            .iter()
+            .map(|name| match *name {
+                "table_schema" => s(&key.schema),
+                "table_name" | "file" => s(&key.name),
+                "index_name" => s(&key.index),
+                "total" => Value::UInt(if view.ends_with("_by_bytes") {
+                    metrics[0].bytes.saturating_add(metrics[1].bytes)
+                } else {
+                    total.count
+                }),
+                "total_latency" => timer(total.sum),
+                "rows_fetched" | "rows_selected" => Value::UInt(metrics[0].rows),
+                "count_read" => Value::UInt(metrics[0].count),
+                "fetch_latency" | "select_latency" | "read_latency" => timer(metrics[0].sum),
+                "rows_inserted" => Value::UInt(metrics[1].rows),
+                "count_write" => Value::UInt(metrics[1].count),
+                "insert_latency" | "write_latency" => timer(metrics[1].sum),
+                "rows_updated" => Value::UInt(metrics[2].rows),
+                "count_misc" => Value::UInt(metrics[2].count),
+                "update_latency" | "misc_latency" => timer(metrics[2].sum),
+                "rows_deleted" => Value::UInt(metrics[3].rows),
+                "delete_latency" => timer(metrics[3].sum),
+                "total_read" => Value::UInt(metrics[0].bytes),
+                "total_written" => Value::UInt(metrics[1].bytes),
+                "avg_read" => {
+                    Value::UInt(metrics[0].bytes.checked_div(metrics[0].count).unwrap_or(0))
+                }
+                "avg_write" => {
+                    Value::UInt(metrics[1].bytes.checked_div(metrics[1].count).unwrap_or(0))
+                }
+                "write_pct" => Value::Double(
+                    100.0 * metrics[1].bytes as f64
+                        / (metrics[0].bytes.saturating_add(metrics[1].bytes)).max(1) as f64,
+                ),
+                // Native handler counters do not imply physical page transfers.
+                // SQL NULL preserves that distinction for the optional sys fields.
+                _ => Value::Null,
+            })
+            .collect()
+    })
+    .collect())
 }

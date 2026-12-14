@@ -1654,6 +1654,7 @@ pub(super) fn execute_prepared_range_update(
             },
         )? as u64
     } else {
+        crate::engine::perf_events::record_rows_examined(candidates.len() as u64);
         db.with_deferred_zone_map_updates(txn.txn_id, table, &update.changed_columns, || {
             let mut changed = 0u64;
             for row_id in candidates.rows {
@@ -1755,6 +1756,7 @@ pub(super) fn execute_prepared_point_update_with_key(
         crate::engine::api::set_statement_matched_rows(0);
         return Ok(QueryResponse::OkAffected { affected_rows: 0 });
     };
+    crate::engine::perf_events::record_rows_examined(1);
     let update_result = match db.try_update_locked_prepared_row_by_id_in_place_delta_noop(
         txn,
         &point.table,
@@ -2382,6 +2384,7 @@ pub(super) fn execute_prepared_point_delete(
         return Ok(QueryResponse::OkAffected { affected_rows: 0 });
     };
     loop {
+        crate::engine::perf_events::record_rows_examined(1);
         let deleted =
             match db.delete_row_by_id_at_if(txn, &point.table, point.table.id, row_id, |values| {
                 match &stmt.selection {

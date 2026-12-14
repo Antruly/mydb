@@ -1190,6 +1190,7 @@ fn release_controlled(category: ControlledMemoryCategory, bytes: usize) {
 pub struct ControlledMemoryCharge {
     category: ControlledMemoryCategory,
     bytes: usize,
+    observation: Option<crate::engine::perf_events::StatementMemoryObserver>,
 }
 
 impl ControlledMemoryCharge {
@@ -1197,7 +1198,38 @@ impl ControlledMemoryCharge {
         if bytes != 0 {
             record_owner_start(category);
         }
-        Self { category, bytes }
+        let controlled = matches!(
+            category,
+            ControlledMemoryCategory::Executor
+                | ControlledMemoryCategory::StorageScratch
+                | ControlledMemoryCategory::ParserTransient
+                | ControlledMemoryCategory::PartitionDmlBatch
+                | ControlledMemoryCategory::PartitionDdl
+        );
+        // Process-wide caches and raw pages outlive their allocating query.
+        // Keep their existing global memory instruments; do not pin a query's
+        // diagnostic allocation through a long-lived cache's weak references.
+        let observation = if matches!(
+            category,
+            ControlledMemoryCategory::BufferRaw
+                | ControlledMemoryCategory::DerivedCache
+                | ControlledMemoryCategory::SystemMetadata
+                | ControlledMemoryCategory::PartitionStats
+                | ControlledMemoryCategory::TemporalHistory
+                | ControlledMemoryCategory::PerformanceSchema
+                | ControlledMemoryCategory::DdlOnlineLog
+                | ControlledMemoryCategory::BinlogTransient
+                | ControlledMemoryCategory::NativeReplicationTransient
+        ) {
+            None
+        } else {
+            crate::engine::perf_events::StatementMemoryObserver::capture(bytes, controlled)
+        };
+        Self {
+            category,
+            bytes,
+            observation,
+        }
     }
 
     pub fn try_new(category: ControlledMemoryCategory, bytes: usize) -> Result<Self, QueryError> {
@@ -1229,6 +1261,13 @@ impl ControlledMemoryCharge {
         charge_controlled_impl(category, bytes, false, false)
             .ok()
             .map(|()| Self::admitted(category, bytes))
+    }
+
+    /// Optional instrumentation must never reclaim under a storage latch.
+    pub(crate) fn try_observation(bytes: usize) -> Option<Self> {
+        let category = ControlledMemoryCategory::PerformanceSchema;
+        charge_controlled_once(category, bytes, false, false).ok()?;
+        Some(Self::admitted(category, bytes))
     }
 
     /// Do not enter global reclamation under buffer or log latches.
@@ -1312,6 +1351,32 @@ impl ControlledMemoryCharge {
         if self.bytes == 0 {
             record_owner_start(self.category);
         }
+        if !matches!(
+            self.category,
+            ControlledMemoryCategory::BufferRaw
+                | ControlledMemoryCategory::DerivedCache
+                | ControlledMemoryCategory::SystemMetadata
+                | ControlledMemoryCategory::PartitionStats
+                | ControlledMemoryCategory::TemporalHistory
+                | ControlledMemoryCategory::PerformanceSchema
+                | ControlledMemoryCategory::DdlOnlineLog
+                | ControlledMemoryCategory::BinlogTransient
+                | ControlledMemoryCategory::NativeReplicationTransient
+        ) {
+            let controlled = matches!(
+                self.category,
+                ControlledMemoryCategory::Executor
+                    | ControlledMemoryCategory::StorageScratch
+                    | ControlledMemoryCategory::ParserTransient
+                    | ControlledMemoryCategory::PartitionDmlBatch
+                    | ControlledMemoryCategory::PartitionDdl
+            );
+            crate::engine::perf_events::StatementMemoryObserver::grow(
+                &mut self.observation,
+                extra,
+                controlled,
+            );
+        }
         self.bytes = self.bytes.saturating_add(extra);
         Ok(())
     }
@@ -1330,12 +1395,19 @@ impl ControlledMemoryCharge {
         Self {
             category: self.category,
             bytes,
+            observation: self
+                .observation
+                .as_mut()
+                .map(|observer| observer.split(bytes)),
         }
     }
 
     pub(crate) fn shrink(&mut self, bytes: usize) {
         let bytes = bytes.min(self.bytes);
         release_controlled(self.category, bytes);
+        if let Some(observer) = self.observation.as_mut() {
+            observer.release(bytes);
+        }
         self.bytes -= bytes;
         if bytes != 0 && self.bytes == 0 {
             record_owner_end(self.category);
@@ -1365,6 +1437,32 @@ impl ControlledMemoryCharge {
         }
         if self.bytes == 0 {
             record_owner_start(self.category);
+        }
+        if !matches!(
+            self.category,
+            ControlledMemoryCategory::BufferRaw
+                | ControlledMemoryCategory::DerivedCache
+                | ControlledMemoryCategory::SystemMetadata
+                | ControlledMemoryCategory::PartitionStats
+                | ControlledMemoryCategory::TemporalHistory
+                | ControlledMemoryCategory::PerformanceSchema
+                | ControlledMemoryCategory::DdlOnlineLog
+                | ControlledMemoryCategory::BinlogTransient
+                | ControlledMemoryCategory::NativeReplicationTransient
+        ) {
+            let controlled = matches!(
+                self.category,
+                ControlledMemoryCategory::Executor
+                    | ControlledMemoryCategory::StorageScratch
+                    | ControlledMemoryCategory::ParserTransient
+                    | ControlledMemoryCategory::PartitionDmlBatch
+                    | ControlledMemoryCategory::PartitionDdl
+            );
+            crate::engine::perf_events::StatementMemoryObserver::grow(
+                &mut self.observation,
+                extra,
+                controlled,
+            );
         }
         self.bytes = self.bytes.saturating_add(extra);
         true
@@ -1963,6 +2061,7 @@ pub struct MemBudget {
     query_id: u64,
     used: AtomicUsize,
     peak_used: AtomicUsize,
+    observation: OnceLock<Arc<crate::engine::perf_events::RowsExaminedCounters>>,
     limit: usize,
     track_process: bool,
     /// Live temp-disk bytes this query currently holds (see
@@ -1984,6 +2083,7 @@ impl MemBudget {
             query_id: NEXT_QUERY_MEMORY_ID.fetch_add(1, Ordering::Relaxed),
             used: AtomicUsize::new(0),
             peak_used: AtomicUsize::new(0),
+            observation: OnceLock::new(),
             limit: limit_bytes,
             track_process: false,
             spill_bytes: AtomicU64::new(0),
@@ -2011,6 +2111,7 @@ impl MemBudget {
             query_id: NEXT_QUERY_MEMORY_ID.fetch_add(1, Ordering::Relaxed),
             used: AtomicUsize::new(0),
             peak_used: AtomicUsize::new(0),
+            observation: OnceLock::new(),
             limit: query_mem_limit_bytes(),
             track_process: true,
             spill_bytes: AtomicU64::new(0),
@@ -2031,6 +2132,7 @@ impl MemBudget {
             query_id: NEXT_QUERY_MEMORY_ID.fetch_add(1, Ordering::Relaxed),
             used: AtomicUsize::new(0),
             peak_used: AtomicUsize::new(0),
+            observation: OnceLock::new(),
             limit: query_mem_limit_bytes(),
             track_process: true,
             spill_bytes: AtomicU64::new(0),
@@ -2050,6 +2152,7 @@ impl MemBudget {
             query_id: NEXT_QUERY_MEMORY_ID.fetch_add(1, Ordering::Relaxed),
             used: AtomicUsize::new(0),
             peak_used: AtomicUsize::new(0),
+            observation: OnceLock::new(),
             limit: query_mem_limit_bytes(),
             track_process: true,
             spill_bytes: AtomicU64::new(0),
@@ -2066,6 +2169,7 @@ impl MemBudget {
             query_id: NEXT_QUERY_MEMORY_ID.fetch_add(1, Ordering::Relaxed),
             used: AtomicUsize::new(0),
             peak_used: AtomicUsize::new(0),
+            observation: OnceLock::new(),
             limit: query_mem_limit_bytes(),
             track_process: true,
             spill_bytes: AtomicU64::new(0),
@@ -2123,6 +2227,25 @@ impl MemBudget {
                 Ok(_) => return true,
                 Err(observed) => cur = observed,
             }
+        }
+    }
+
+    fn observe_allocation(&self, bytes: usize) {
+        if !self.track_process || bytes == 0 {
+            return;
+        }
+        if self.observation.get().is_none() {
+            if let Some(counter) = crate::engine::perf_events::current_memory_counter() {
+                let _ = self.observation.set(counter);
+            }
+        }
+        if let Some(counter) = self.observation.get() {
+            counter.allocate_memory(bytes as u64, true);
+        }
+    }
+    fn observe_release(&self, bytes: usize) {
+        if let Some(counter) = self.observation.get() {
+            counter.release_memory(bytes as u64, true);
         }
     }
 
@@ -2220,6 +2343,7 @@ impl MemBudget {
             }
         }
         self.peak_used.fetch_max(new_used, Ordering::Relaxed);
+        self.observe_allocation(bytes);
         OperatorCharge::Granted
     }
 
@@ -2275,6 +2399,7 @@ impl MemBudget {
                         record_owner_start(ControlledMemoryCategory::Executor);
                     }
                     self.peak_used.fetch_max(next, Ordering::Relaxed);
+                    self.observe_allocation(bytes);
                     return Ok(());
                 }
                 Err(observed) => cur = observed,
@@ -2287,6 +2412,7 @@ impl MemBudget {
             return;
         }
         let to_release = self.remove_owned_bytes(bytes);
+        self.observe_release(to_release);
         if self.track_process {
             record_process_release(to_release);
             crate::engine::memory_reclaimer::note_worker_memory_release(to_release);
@@ -2324,6 +2450,7 @@ impl Drop for MemBudget {
     fn drop(&mut self) {
         if self.track_process {
             let used = self.used.swap(0, Ordering::Relaxed);
+            self.observe_release(used);
             if used > 0 {
                 record_owner_end(ControlledMemoryCategory::Executor);
                 record_process_release(used);
@@ -4013,6 +4140,7 @@ mod tests {
             query_id: NEXT_QUERY_MEMORY_ID.fetch_add(1, Ordering::Relaxed),
             used: AtomicUsize::new(0),
             peak_used: AtomicUsize::new(0),
+            observation: OnceLock::new(),
             limit: 64,
             track_process: true,
             spill_bytes: AtomicU64::new(0),

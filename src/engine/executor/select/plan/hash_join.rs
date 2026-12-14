@@ -235,6 +235,10 @@ pub(in crate::engine::executor::select) fn execute_hash_join(
     residual: Option<&Expr>,
     output_projection: Option<&[usize]>,
 ) -> Result<Vec<PlanRow>, QueryError> {
+    crate::engine::perf_events::record_work(
+        crate::engine::perf_events::WorkField::SelectFullJoin,
+        1,
+    );
     if let Some(leaf_pairs) =
         partition_wise_hash_join_leaf_pairs(left, right, left_keys, right_keys)
     {

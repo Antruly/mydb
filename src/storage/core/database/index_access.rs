@@ -821,6 +821,7 @@ impl Database {
         index: &IndexSchema,
         key: IndexKey,
     ) -> Result<Vec<RowId>, QueryError> {
+        crate::engine::perf_events::record_work(crate::engine::perf_events::WorkField::HandlerReadKey,1);
         let (key, unsatisfiable) = resolve_index_key(index, key)?;
         if unsatisfiable {
             return Ok(Vec::new());
@@ -834,6 +835,7 @@ impl Database {
         index: &IndexSchema,
         key: &IndexKey,
     ) -> Result<Vec<RowId>, QueryError> {
+        let _io=crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table,Some(&index.name),false),0,1,0);
         if table.is_partitioned() {
             // RowId is per-partition; if the active partition prune
             // set narrows the search to one partition, the returned
@@ -856,11 +858,14 @@ impl Database {
                 })?;
                 out.extend(ids);
             }
+            _io.rows(out.len() as u64);
             return Ok(out);
         }
-        self.with_index_read(table.id, &index.name, |index_file| {
+        let rows=self.with_index_read(table.id, &index.name, |index_file| {
             index_file.get(key, !index.unique)
-        })
+        })?;
+        _io.rows(rows.len() as u64);
+        Ok(rows)
     }
 
     pub fn lookup_index_visible(
@@ -954,6 +959,8 @@ impl Database {
         key: IndexKey,
         txn: TxnView,
     ) -> Result<Option<RowId>, QueryError> {
+        let _io=crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table,Some(&index.name),false),0,1,0);
+        crate::engine::perf_events::record_work(crate::engine::perf_events::WorkField::HandlerReadKey,1);
         self.check_index_read_view(table, index, txn)?;
         debug_assert!(index.unique || index.primary);
         debug_assert!(!table.is_partitioned());
@@ -965,6 +972,7 @@ impl Database {
             self.probe_unique_index_candidate(table, index, &key, txn, || {
                 self.with_index_read(table.id, &index.name, |file| file.get_unique_one(&key))
             })?;
+        _io.rows(u64::from(candidate.is_some()).saturating_add(repairs.len() as u64));
         if !recheck {
             return Ok(candidate);
         }
@@ -1007,6 +1015,8 @@ impl Database {
         txn: TxnView,
         mut read: impl FnMut(RowId, Option<&IndexKey>) -> Result<Option<T>, QueryError>,
     ) -> Result<Option<T>, QueryError> {
+        let _io=crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table,Some(&index.name),false),0,1,0);
+        crate::engine::perf_events::record_work(crate::engine::perf_events::WorkField::HandlerReadKey,1);
         self.check_index_read_view(table, index, txn)?;
         debug_assert!(index.unique || index.primary);
         debug_assert!(!table.is_partitioned());
@@ -1018,6 +1028,7 @@ impl Database {
             self.probe_unique_index_candidate(table, index, &key, txn, || {
                 self.with_index_read(table.id, &index.name, |file| file.get_unique_one(&key))
             })?;
+        _io.rows(u64::from(candidate.is_some()).saturating_add(repairs.len() as u64));
         if txn.historical {
             self.record_temporal_history_index_hit();
         }
@@ -1541,6 +1552,10 @@ impl Database {
         low: Option<&IndexBound>,
         high: Option<&IndexBound>,
     ) -> Result<Vec<RowId>, QueryError> {
+        use crate::engine::perf_events::{record_work,WorkField};
+        record_work(if low.is_some()||high.is_some() {WorkField::SelectRange} else {WorkField::SelectScan},1);
+        record_work(if low.is_some() {WorkField::HandlerReadKey} else {WorkField::HandlerReadFirst},1);
+        let _io=crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table,Some(&index.name),false),0,1,0);
         if table.is_partitioned() {
             // Honour the active prune context: a RowId is only unique
             // within one partition, so a caller that fans out per
@@ -1556,11 +1571,14 @@ impl Database {
                 })?;
                 out.extend(ids);
             }
+            _io.rows(out.len() as u64);
             return Ok(out);
         }
-        self.with_index_read(table.id, &index.name, |index_file| {
+        let rows=self.with_index_read(table.id, &index.name, |index_file| {
             index_file.range(low, high, !index.unique)
-        })
+        })?;
+        _io.rows(rows.len() as u64);
+        Ok(rows)
     }
 
     /// Resolve the `storage_id` whose local B-tree the single-partition
@@ -2762,7 +2780,7 @@ impl Database {
                 return Ok(IndexRangeCursor::empty(handle, true));
             }
             // Bare slot IDs can repeat in consecutive entries on this tree.
-            return IndexRangeCursor::new(handle, true, low, high);
+            return IndexRangeCursor::new(handle, true, low, high).map(|cursor|cursor.with_observation(crate::engine::perf_io::table(table,Some(&index.name),false)));
         }
         // The cursor's unique mode also disables adjacent RowId suppression.
         // Each term and payload of a FULLTEXT document must reach visibility checks.
@@ -2780,7 +2798,7 @@ impl Database {
         if low_unsat || high_unsat {
             return Ok(IndexRangeCursor::empty(handle, unique));
         }
-        IndexRangeCursor::new(handle, unique, low, high)
+        IndexRangeCursor::new(handle, unique, low, high).map(|cursor|cursor.with_observation(crate::engine::perf_io::table(table,Some(&index.name),false)))
     }
 
     /// Ordered cursor for a reader's snapshot. Writers physically delete a
@@ -2855,7 +2873,7 @@ impl Database {
             if low_unsat || high_unsat {
                 return Ok(IndexRangeReverseCursor::empty(handle, true));
             }
-            return IndexRangeReverseCursor::new(handle, true, low, high);
+            return IndexRangeReverseCursor::new(handle, true, low, high).map(|cursor|cursor.with_observation(crate::engine::perf_io::table(table,Some(&index.name),false)));
         }
         let unique = index.unique;
         // Same per-partition resolution as the forward cursor.
@@ -2867,7 +2885,7 @@ impl Database {
         if low_unsat || high_unsat {
             return Ok(IndexRangeReverseCursor::empty(handle, unique));
         }
-        IndexRangeReverseCursor::new(handle, unique, low, high)
+        IndexRangeReverseCursor::new(handle, unique, low, high).map(|cursor|cursor.with_observation(crate::engine::perf_io::table(table,Some(&index.name),false)))
     }
 
     /// Keep the returned range alive until every borrowed leaf slice has been

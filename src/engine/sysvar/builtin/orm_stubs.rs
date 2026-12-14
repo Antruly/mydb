@@ -1,7 +1,6 @@
 //! ORM / client probe variables — `innodb_*`, `myisam_*`, `audit_*`,
-//! `keyring_*`. wodenbase has its own storage engine so these are not really
-//! configurable; we return MySQL-default values so clients accept us as
-//! MySQL 8.0.
+//! `keyring_*`. Native equivalents use live, budgeted storage controls;
+//! legacy InnoDB-only probe values are read-only compatibility metadata.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -320,13 +319,46 @@ fn register_innodb_stubs(reg: &mut Registry) {
         }),
     );
 
-    // Writeable u64 stubs — round-trip but no effect.
+    // The byte alias controls the same budgeted native pool as wb_buffer_pool_pages.
+    reg.register(SysVar::settable(
+        SysVarDef::new(
+            "innodb_buffer_pool_size",
+            Scope::Global,
+            DataType::UInt {
+                min: crate::storage::PAGE_SIZE as u64,
+                max: i64::MAX as u64,
+            },
+        )
+        .with_select_type(SelectType::Int)
+        .with_doc("Native buffer pool capacity in bytes; resize obeys the shared memory budget."),
+        |ctx| {
+            SysVarValue::UInt(
+                ctx.db
+                    .map_or_else(
+                        || crate::storage::StorageConfig::from_env().buffer_pool_pages,
+                        |db| db.buffer_pool_pages(),
+                    )
+                    .saturating_mul(crate::storage::PAGE_SIZE as u64),
+            )
+        },
+        |ctx, value| {
+            let bytes = value.as_u64().unwrap_or(0);
+            if bytes % crate::storage::PAGE_SIZE as u64 != 0 {
+                return Err(crate::error::catalog::ER_WRONG_VALUE_FOR_VAR
+                    .error("innodb_buffer_pool_size must be a whole number of native pages"));
+            }
+            let db = ctx.db.ok_or_else(|| {
+                crate::error::catalog::ER_NOT_SUPPORTED_YET
+                    .error("buffer pool resizing requires a live storage engine")
+            })?;
+            db.set_buffer_pool_pages(bytes / crate::storage::PAGE_SIZE as u64)
+        },
+    ));
+    // InnoDB-only capacities have no native counterpart and must not advertise
+    // fictitious limits. Other legacy probe values are read-only metadata.
+
     let u64_stubs: &[(&'static str, u64)] = &[
-        ("innodb_buffer_pool_size", 134_217_728),
         ("innodb_buffer_pool_instances", 1),
-        ("innodb_log_buffer_size", 16 * 1024 * 1024),
-        ("innodb_log_file_size", 48 * 1024 * 1024),
-        ("innodb_log_files_in_group", 2),
         ("innodb_io_capacity", 200),
         ("innodb_io_capacity_max", 2000),
         ("innodb_read_io_threads", 4),
@@ -348,15 +380,13 @@ fn register_innodb_stubs(reg: &mut Registry) {
         ("innodb_thread_sleep_delay", 10_000),
         ("innodb_concurrency_tickets", 5000),
         ("innodb_change_buffer_max_size", 25),
-        ("innodb_redo_log_capacity", 100 * 1024 * 1024),
-        ("innodb_page_size", 16384),
+        ("innodb_page_size", crate::storage::PAGE_SIZE as u64),
         ("innodb_undo_tablespaces", 2),
         ("innodb_max_undo_log_size", 1024 * 1024 * 1024),
         ("innodb_purge_batch_size", 300),
         ("innodb_rollback_segments", 128),
     ];
     for &(name, default) in u64_stubs {
-        let cell: &'static AtomicU64 = leak_atomic_u64(name, default);
         let select_type = match name {
             "innodb_buffer_pool_size" | "innodb_open_files" | "innodb_autoinc_lock_mode" => {
                 SelectType::Int
@@ -369,23 +399,30 @@ fn register_innodb_stubs(reg: &mut Registry) {
         } else {
             u64::MAX
         };
-        reg.register(SysVar::settable(
-            SysVarDef::new(name, Scope::Global, DataType::UInt { min: 0, max })
-                .with_select_type(select_type)
-                .with_doc("InnoDB compat stub (wodenbase does not use InnoDB)."),
-            move |_ctx| SysVarValue::UInt(cell.load(Ordering::Relaxed)),
-            move |_ctx: &mut WriteCtx<'_>, v: SysVarValue| -> Result<(), QueryError> {
-                cell.store(v.as_u64().unwrap_or(0), Ordering::Relaxed);
-                Ok(())
-            },
-        ));
+        reg.register(
+            SysVar::const_read_only(
+                SysVarDef::new(name, Scope::Global, DataType::UInt { min: 0, max })
+                    .with_select_type(select_type)
+                    .with_doc("Read-only legacy probe value; use native wb_* controls for tuning."),
+                SysVarValue::UInt(default),
+            )
+            .with_fallible_read(move |ctx| {
+                Ok(SysVarValue::UInt(match (name, ctx.db) {
+                    ("innodb_buffer_pool_instances", Some(db)) => db.buffer_pool_shard_count(),
+                    ("innodb_read_io_threads" | "innodb_write_io_threads", Some(db)) => {
+                        db.buffer_pool_io_thread_count()
+                    }
+                    _ => default,
+                }))
+            }),
+        );
     }
+
     for (name, default) in [
         ("innodb_max_dirty_pages_pct", 75.0_f64),
         ("innodb_max_dirty_pages_pct_lwm", 10.0_f64),
     ] {
-        let cell = leak_atomic_u64(name, default.to_bits());
-        reg.register(SysVar::settable(
+        reg.register(SysVar::const_read_only(
             SysVarDef::new(
                 name,
                 Scope::Global,
@@ -394,12 +431,8 @@ fn register_innodb_stubs(reg: &mut Registry) {
                     max: u64::MAX as f64,
                 },
             )
-            .with_doc("InnoDB compat stub (wodenbase does not use InnoDB)."),
-            move |_ctx| SysVarValue::Double(f64::from_bits(cell.load(Ordering::Relaxed))),
-            move |_ctx, value| {
-                cell.store(value.as_f64().unwrap().to_bits(), Ordering::Relaxed);
-                Ok(())
-            },
+            .with_doc("Read-only InnoDB compatibility metadata."),
+            SysVarValue::Double(default),
         ));
     }
 }
@@ -844,20 +877,6 @@ fn register_scoped_advisory_variables(reg: &mut Registry) {
 // ---------------------------------------------------------------------------
 // Helpers for leaking atomic cells / RwLocks keyed by variable name.
 // ---------------------------------------------------------------------------
-
-fn leak_atomic_u64(name: &'static str, default: u64) -> &'static AtomicU64 {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    static CELLS: OnceLock<Mutex<HashMap<&'static str, &'static AtomicU64>>> = OnceLock::new();
-    let cells = CELLS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut g = cells.lock().expect("orm_stubs u64 cells");
-    if let Some(c) = g.get(name) {
-        return c;
-    }
-    let leaked: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(default)));
-    g.insert(name, leaked);
-    leaked
-}
 
 fn leak_atomic_i64(name: &'static str, default: i64) -> &'static AtomicI64 {
     use std::collections::HashMap;
