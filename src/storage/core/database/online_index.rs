@@ -606,6 +606,21 @@ mod online_index_log_spill_tests {
 /// of new DML before it fences new writers to let in-flight statements drain.
 const ONLINE_INDEX_BARRIER_UNFENCED_GRACE: Duration = Duration::from_millis(50);
 
+fn candidate_unlink_needs_retry(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    // Rust does not classify ERROR_SHARING_VIOLATION as PermissionDenied.
+    // A reader that omits FILE_SHARE_DELETE must not quarantine the database.
+    #[cfg(windows)]
+    if err.raw_os_error()
+        == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32)
+    {
+        return true;
+    }
+    false
+}
+
 struct OnlineIndexTarget {
     table: TableSchema,
     index: IndexSchema,
@@ -1765,7 +1780,7 @@ impl Database {
                 match fs::remove_file(&path) {
                     Ok(()) => {}
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    Err(err) if candidate_unlink_needs_retry(&err) => {
                         retry = true;
                         crate::util::logging::log_message(format_args!(
                             "online index cleanup: deferring {} to catalog retirement: {}",
