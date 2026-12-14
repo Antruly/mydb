@@ -3243,8 +3243,10 @@ pub(super) fn prepare_select_for_planning(
     // d_week_seq` over `SELECT d1.d_week_seq ...`) must bind to that output
     // column before validation and before the row pipeline reads `order_by`,
     // so a name that is ambiguous across self-joined sources resolves to the
-    // single projected column instead of raising 1052.
-    planner::resolve_order_by_output_refs(db, stmt)?;
+    // single projected column instead of raising 1052. Nested query blocks
+    // are their own scopes and are validated recursively below, so bind them
+    // before this outer block's validation as well.
+    planner::resolve_order_by_output_refs_deep(db, stmt)?;
     planner::resolve_having_aliases(stmt);
     if stmt.group_by.is_empty()
         && stmt.grouping_sets.is_empty()
@@ -5116,6 +5118,17 @@ pub(super) fn describe_statement_columns<'q>(
         crate::parser::QueryRef::Select(stmt) => {
             // Bind query-block names once at the PREPARE boundary. Metadata
             // recursion alone must retain its caller's LATERAL/outer scope.
+            // Resolve JOIN ... USING/NATURAL before ORDER BY binding: an
+            // unaliased parenthesised join still exposes its leaf columns
+            // until the coalescing pass runs, so `SELECT * FROM (a JOIN b
+            // USING(id)) ORDER BY id` would otherwise look ambiguous.
+            let mut bound_order = stmt.clone();
+            planner::resolve_join_using_natural(db, &mut bound_order)?;
+            // ORDER BY output references bind in every nested block before
+            // column validation descends into it (MySQL binds a bare name to
+            // the block's select-list output, not its ambiguous FROM scope).
+            planner::resolve_order_by_output_refs_deep(db, &mut bound_order)?;
+            let stmt: &Select = &bound_order;
             if planner::select_has_join_using_natural(stmt) {
                 let mut bound = stmt.clone();
                 planner::resolve_join_using_natural(db, &mut bound)?;
