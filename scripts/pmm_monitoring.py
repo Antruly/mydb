@@ -96,8 +96,10 @@ class API:
         except (urllib.error.URLError, TimeoutError, ValueError):
             raise CheckFailed(f'PMM connection or JSON failure at {path.split("?")[0]}') from None
 
-    def prom(self, expression):
-        response = self.call('/prometheus/api/v1/query?' +
+    def prom(self, expression, datasource_uid=None):
+        prefix = ('/graph/api/datasources/proxy/uid/' + urllib.parse.quote(datasource_uid, safe='')
+                  if datasource_uid else '/prometheus')
+        response = self.call(prefix + '/api/v1/query?' +
                              urllib.parse.urlencode({'query': expression}))
         require(response.get('status') == 'success', 'Metrics query did not succeed')
         data = response.get('data', {})
@@ -238,11 +240,26 @@ def verify_health(api, services, max_age):
 
 def verify_dashboard(api, services, max_age=120):
     dashboard = api.call('/graph/api/dashboards/uid/' + DASHBOARD_UID).get('dashboard', {})
-    expected = json.loads((ASSETS / 'wodenbase-native.json').read_text())['panels']
+    datasources = {row['uid'] for row in api.call('/graph/api/datasources') if row.get('type') == 'prometheus'}
+    variables = dashboard.get('templating', {}).get('list', [])
+    require(len(variables) == 1, 'Native dashboard service variable is missing or modified')
+    variable = variables[0]
+    reviewed = json.loads((ASSETS / 'wodenbase-native.json').read_text())
+    query = variable.get('query')
+    if isinstance(query, dict):
+        query = query.get('query')
+    require(variable.get('name') == 'service_name' and not variable.get('allValue')
+            and query == reviewed['templating']['list'][0]['query'],
+            'Native dashboard All selection is not scoped to native services')
+    variable_source = variable.get('datasource', {}).get('uid')
+    expected = reviewed['panels']
     require(len(dashboard.get('panels', [])) == len(expected), 'Native dashboard is missing panels')
     # Run the deployed expressions, not a local snapshot of previous results.
     results = []
     for panel, original in zip(dashboard['panels'], expected):
+        uid = panel.get('datasource', {}).get('uid')
+        require(uid in datasources and uid == variable_source,
+                'Native dashboard datasource is missing or differs from its variable datasource')
         require(panel.get('title') == original['title'] and panel.get('targets') == original['targets'],
                 'Native dashboard expressions differ from the reviewed asset')
         expressions = panel['targets']
@@ -251,9 +268,9 @@ def verify_dashboard(api, services, max_age=120):
             literal = json.dumps(re.escape(service))[1:-1]
             for target in expressions:
                 expression = target['expr'].replace('$service_name', literal)
-                rows = api.prom(expression)
+                rows = api.prom(expression, uid)
                 values = vector_values(rows)
-                ages = vector_values(api.prom('time()-timestamp(' + expression + ')'))
+                ages = vector_values(api.prom('time()-timestamp(' + expression + ')', uid))
                 require(all(0 <= age <= max_age for age in ages), 'Native dashboard samples are stale')
                 require(all(row.get('metric', {}).get('service_name') == service for row in rows),
                         'Dashboard query crossed its service filter')

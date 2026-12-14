@@ -172,16 +172,23 @@ class MonitoringTests(unittest.TestCase):
 
     def test_dashboard_queries_live_deployed_asset_and_filters_exact_service(self):
         api = Mock()
-        api.call.return_value = {'dashboard': pmm.render_dashboard('some-real-uid')}
+        dashboard = pmm.render_dashboard('some-real-uid')
+        api.call.side_effect = lambda path: ([{'type': 'prometheus', 'uid': 'some-real-uid'}]
+            if path == '/graph/api/datasources' else {'dashboard': dashboard})
         api.prom.return_value = self.vector(0, 'database.with-special-name')
         self.assertEqual(len(pmm.verify_dashboard(api, ['database.with-special-name'])), 11)
+        dashboard['templating']['list'][0]['allValue'] = '.*'
+        with self.assertRaises(pmm.CheckFailed):
+            pmm.verify_dashboard(api, ['database.with-special-name'])
+        dashboard['templating']['list'][0].pop('allValue')
         expressions = [c.args[0] for c in api.prom.call_args_list]
+        self.assertTrue(all(c.args[1] == 'some-real-uid' for c in api.prom.call_args_list))
         encoded = re.search(r'service_name=~("(?:\\.|[^"])*")', expressions[0]).group(1)
         pattern = json.loads(encoded)
         self.assertIsNotNone(re.fullmatch(pattern, 'database.with-special-name'))
         self.assertIsNone(re.fullmatch(pattern, 'databaseXwith-special-name'))
         self.assertNotIn('$service_name', ''.join(expressions))
-        api.prom.side_effect = lambda q: self.vector(180 if q.startswith('time()') else 0,
+        api.prom.side_effect = lambda q, uid: self.vector(180 if q.startswith('time()') else 0,
                                                       'database.with-special-name')
         with self.assertRaises(pmm.CheckFailed):
             pmm.verify_dashboard(api, ['database.with-special-name'])
@@ -195,7 +202,11 @@ class MonitoringTests(unittest.TestCase):
         api.prom.return_value = self.vector(1, 'database.with-special-name')
         with self.assertRaises(pmm.CheckFailed):
             pmm.verify_dashboard(api, ['database.with-special-name'])
-        api.call.return_value['dashboard']['panels'][0]['targets'][0]['expr'] = 'mysql_up'
+        dashboard['panels'][0]['datasource']['uid'] = 'missing-datasource'
+        with self.assertRaises(pmm.CheckFailed):
+            pmm.verify_dashboard(api, ['native'])
+        dashboard['panels'][0]['datasource']['uid'] = 'some-real-uid'
+        dashboard['panels'][0]['targets'][0]['expr'] = 'mysql_up'
         with self.assertRaises(pmm.CheckFailed):
             pmm.verify_dashboard(api, ['native'])
 

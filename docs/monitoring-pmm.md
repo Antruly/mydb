@@ -223,7 +223,9 @@ supports MongoDB; MySQL verification here concerns Stored metrics.
 ## Live acceptance and regression
 
 Health-only verification reads the current inventory, connected agent, exporter
-status, `mysql_up`, collector success, sample ages, and every deployed native panel:
+status, `mysql_up`, collector success and sample ages. It runs every deployed
+native expression through that panel's Grafana datasource proxy, checks its
+freshness, and rejects a missing datasource or an unscoped All variable:
 
 ```bash
 python3 scripts/pmm_monitoring.py verify --url https://localhost:8443 \
