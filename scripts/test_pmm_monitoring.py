@@ -34,7 +34,7 @@ class MonitoringTests(unittest.TestCase):
 
     @staticmethod
     def vector(value, service='native'):
-        return [{'metric': {'service_name': service}, 'value': [12345, str(value)]}]
+        return [{'metric': {'service_name': service, '__name__': 'fixture_metric'}, 'value': [12345, str(value)]}]
 
     def health_api(self):
         api = Mock()
@@ -205,6 +205,24 @@ class MonitoringTests(unittest.TestCase):
         dashboard['panels'][0]['datasource']['uid'] = 'missing-datasource'
         with self.assertRaises(pmm.CheckFailed):
             pmm.verify_dashboard(api, ['native'])
+
+    def test_wildcard_panel_freshness_retains_metric_names_for_timestamp(self):
+        api = Mock()
+        dashboard = pmm.render_dashboard('some-real-uid')
+        api.call.side_effect = lambda path: ([{'type': 'prometheus', 'uid': 'some-real-uid'}]
+            if path == '/graph/api/datasources' else {'dashboard': dashboard})
+        def prom(expression, uid):
+            # Three loss counters share every label except __name__. PromQL's
+            # timestamp drops it; relabelling before timestamp can also reset
+            # sample time and falsely make stale source data appear fresh.
+            if expression.startswith('time()'):
+                if '__name__=~' in expression or 'label_replace(' in expression or 'rate(' in expression:
+                    raise pmm.CheckFailed('duplicate or recomputed timestamp')
+                return self.vector(0)
+            return [{'metric': {'service_name': 'native', '__name__': name}, 'value': [12345, '0']}
+                    for name in ['wb_io_lost', 'wb_work_lost', 'wb_workers_lost']]
+        api.prom.side_effect = prom
+        self.assertEqual(len(pmm.verify_dashboard(api, ['native'])), 11)
         dashboard['panels'][0]['datasource']['uid'] = 'some-real-uid'
         dashboard['panels'][0]['targets'][0]['expr'] = 'mysql_up'
         with self.assertRaises(pmm.CheckFailed):

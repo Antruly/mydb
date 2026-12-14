@@ -100,7 +100,7 @@ class API:
         prefix = ('/graph/api/datasources/proxy/uid/' + urllib.parse.quote(datasource_uid, safe='')
                   if datasource_uid else '/prometheus')
         response = self.call(prefix + '/api/v1/query?' +
-                             urllib.parse.urlencode({'query': expression}))
+                             urllib.parse.urlencode({'query': expression, 'time': time.time()}))
         require(response.get('status') == 'success', 'Metrics query did not succeed')
         data = response.get('data', {})
         require(data.get('resultType') == 'vector', 'Expected an instant vector')
@@ -126,6 +126,14 @@ def vector_values(rows, nonempty=True):
 
 def selector(service):
     return '{service_name=' + json.dumps(service) + '}'
+
+
+def panel_source(expression):
+    # The reviewed profile contains selectors and rate(selector[1m]). Inspect
+    # original samples: timestamp(rate(...)) or timestamp(label_replace(...))
+    # can observe an implicit subquery's time instead of the original scrape.
+    rate = re.fullmatch(r'rate\((.*)\[1m\]\)', expression)
+    return rate[1] if rate else expression
 
 
 def prepare(directory):
@@ -270,8 +278,16 @@ def verify_dashboard(api, services, max_age=120):
                 expression = target['expr'].replace('$service_name', literal)
                 rows = api.prom(expression, uid)
                 values = vector_values(rows)
-                ages = vector_values(api.prom('time()-timestamp(' + expression + ')', uid))
-                require(all(0 <= age <= max_age for age in ages), 'Native dashboard samples are stale')
+                source = panel_source(expression)
+                sources = rows if source == expression else api.prom(source, uid)
+                names = {row.get('metric', {}).get('__name__') for row in sources}
+                require(bool(names) and all(names), 'Native dashboard source metrics are missing')
+                # timestamp removes __name__; query each metric family so the
+                # wildcard panels cannot produce duplicate-label output.
+                for name in names:
+                    metric = '{__name__=' + json.dumps(name) + ',service_name=' + json.dumps(service) + '}'
+                    ages = vector_values(api.prom('time()-timestamp(' + metric + ')', uid))
+                    require(all(0 <= age <= max_age for age in ages), 'Native dashboard samples are stale')
                 require(all(row.get('metric', {}).get('service_name') == service for row in rows),
                         'Dashboard query crossed its service filter')
                 if panel['title'] == 'Performance Schema observation losses':
