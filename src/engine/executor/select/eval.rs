@@ -4212,6 +4212,7 @@ pub(super) fn sort_plan_rows_by_order(
     if order_by.is_empty() || rows.is_empty() {
         return Ok(());
     }
+    crate::engine::perf_events::record_physical_sort(rows.len());
     sort_plan_rows_by_order_generic(rows, order_by)
 }
 

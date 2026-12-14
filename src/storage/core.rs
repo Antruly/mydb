@@ -3760,6 +3760,7 @@ struct BufferPoolShard {
 #[derive(Debug)]
 struct CachedFile {
     file: File,
+    observation: Option<Arc<crate::engine::perf_io::Entry>>,
     remote: Option<crate::storage::image_io::RemoteImageFile>,
     #[cfg(target_os = "linux")]
     direct_read: Option<File>,
@@ -3800,6 +3801,7 @@ impl CachedFile {
     fn new(file: File, len: u64) -> Self {
         Self {
             file,
+            observation: None,
             remote: None,
             #[cfg(target_os = "linux")]
             direct_read: None,

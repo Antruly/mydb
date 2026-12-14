@@ -19352,9 +19352,16 @@ fn first_key_part_as_i128(key: &IndexKey) -> Option<i128> {
 /// Forward-only range cursor that remembers the current leaf and slot
 /// position so repeated chunk pulls keep walking the sibling chain
 /// instead of re-descending from the root on every refill.
+/// Row cardinality of the native cursor result, independent of batch calls.
+trait ObservedCursorRows { fn observed_rows(&self)->u64; }
+impl<T> ObservedCursorRows for Vec<T> {fn observed_rows(&self)->u64 {self.len() as u64}}
+impl<T> ObservedCursorRows for (Vec<T>,u64) {fn observed_rows(&self)->u64 {self.0.len() as u64}}
+impl<T> ObservedCursorRows for (Vec<T>,u64,usize,usize) {fn observed_rows(&self)->u64 {self.0.len() as u64}}
+
 #[derive(Debug)]
 pub(crate) struct IndexRangeCursor {
     index: IndexHandle,
+    observation: Option<Arc<crate::engine::perf_io::Entry>>,
     low: Option<IndexBound>,
     high: Option<IndexBound>,
     leaf_id: Option<u64>,
@@ -19452,6 +19459,8 @@ impl IndexRangeCursor {
         low: Option<IndexBound>,
         high: Option<IndexBound>,
     ) -> Result<Self, QueryError> {
+        crate::engine::perf_events::record_work(if low.is_some() {crate::engine::perf_events::WorkField::HandlerReadKey} else {crate::engine::perf_events::WorkField::HandlerReadFirst}, 1);
+        crate::engine::perf_events::record_work(if low.is_some()||high.is_some() {crate::engine::perf_events::WorkField::SelectRange} else {crate::engine::perf_events::WorkField::SelectScan}, 1);
         let (leaf_id, observed_mutation_generation) = {
             let index_file = index.read();
             let _structure = index_file.structure_lock.read_recursive();
@@ -19470,6 +19479,7 @@ impl IndexRangeCursor {
         };
         let positioned = low.is_none();
         Ok(Self {
+            observation: None,
             index,
             low,
             high,
@@ -19492,6 +19502,7 @@ impl IndexRangeCursor {
     /// (see `Database::resolve_index_bound`).
     pub(crate) fn empty(index: IndexHandle, unique: bool) -> Self {
         Self {
+            observation: None,
             index,
             low: None,
             high: None,
@@ -19531,12 +19542,18 @@ impl IndexRangeCursor {
     /// Run a physical-only read unless repairs must be merged. A key retired
     /// during the read itself is detected afterwards: the read is discarded
     /// and the caller repeats it through [`Self::repaired_chunk`].
-    fn physical_read<T>(
+    pub(crate) fn with_observation(mut self, observation: Option<Arc<crate::engine::perf_io::Entry>>) -> Self {
+        self.observation=observation;self
+    }
+
+    fn physical_read<T: ObservedCursorRows>(
         &mut self,
         read: impl FnOnce(&mut Self) -> Result<T, QueryError>,
     ) -> Result<Option<T>, QueryError> {
+        let _io=crate::engine::perf_io::Observation::new(self.observation.clone(),0,1,0);
+        crate::engine::perf_events::record_work(crate::engine::perf_events::WorkField::HandlerReadNext, 1);
         if self.repairs.is_none() {
-            return read(self).map(Some);
+            return read(self).map(|value| {_io.rows(value.observed_rows());Some(value)});
         }
         if self.repairs_active() {
             return Ok(None);
@@ -19544,6 +19561,7 @@ impl IndexRangeCursor {
         let before = self.resume_after.clone();
         let epoch = self.repair_rollback_epoch();
         let value = read(self)?;
+        _io.rows(value.observed_rows());
         if self.repairs_active() || self.repair_rollback_epoch() != epoch {
             self.rewind_to(before);
             return Ok(None);
@@ -20306,6 +20324,7 @@ impl IndexRangeCursor {
 #[derive(Debug)]
 pub(crate) struct IndexRangeReverseCursor {
     index: IndexHandle,
+    observation: Option<Arc<crate::engine::perf_io::Entry>>,
     low: Option<IndexBound>,
     high: Option<IndexBound>,
     leaf_id: Option<u64>,
@@ -20364,6 +20383,8 @@ impl IndexRangeReverseCursor {
         low: Option<IndexBound>,
         high: Option<IndexBound>,
     ) -> Result<Self, QueryError> {
+        crate::engine::perf_events::record_work(if high.is_some() {crate::engine::perf_events::WorkField::HandlerReadKey} else {crate::engine::perf_events::WorkField::HandlerReadLast}, 1);
+        crate::engine::perf_events::record_work(if low.is_some()||high.is_some() {crate::engine::perf_events::WorkField::SelectRange} else {crate::engine::perf_events::WorkField::SelectScan}, 1);
         let (leaf_id, observed_mutation_generation) = {
             let index_file = index.read();
             let _structure = index_file.structure_lock.read_recursive();
@@ -20375,6 +20396,7 @@ impl IndexRangeReverseCursor {
             )
         };
         Ok(Self {
+            observation: None,
             index,
             low,
             high,
@@ -20395,6 +20417,7 @@ impl IndexRangeReverseCursor {
     /// touching the index. See [`IndexRangeCursor::empty`].
     pub(crate) fn empty(index: IndexHandle, unique: bool) -> Self {
         Self {
+            observation: None,
             index,
             low: None,
             high: None,
@@ -20424,12 +20447,18 @@ impl IndexRangeReverseCursor {
     }
 
     /// Reverse counterpart of [`IndexRangeCursor::physical_read`].
-    fn physical_read<T>(
+    pub(crate) fn with_observation(mut self, observation: Option<Arc<crate::engine::perf_io::Entry>>) -> Self {
+        self.observation=observation;self
+    }
+
+    fn physical_read<T: ObservedCursorRows>(
         &mut self,
         read: impl FnOnce(&mut Self) -> Result<T, QueryError>,
     ) -> Result<Option<T>, QueryError> {
+        let _io=crate::engine::perf_io::Observation::new(self.observation.clone(),0,1,0);
+        crate::engine::perf_events::record_work(crate::engine::perf_events::WorkField::HandlerReadPrev, 1);
         if self.repairs.is_none() {
-            return read(self).map(Some);
+            return read(self).map(|value| {_io.rows(value.observed_rows());Some(value)});
         }
         if self.repairs_active() {
             return Ok(None);
@@ -20437,6 +20466,7 @@ impl IndexRangeReverseCursor {
         let before = self.resume_before.clone();
         let epoch = self.repair_rollback_epoch();
         let value = read(self)?;
+        _io.rows(value.observed_rows());
         if self.repairs_active() || self.repair_rollback_epoch() != epoch {
             self.rewind_to(before);
             return Ok(None);

@@ -2234,83 +2234,20 @@ fn prepared_dml_cache_enabled() -> bool {
     })
 }
 
-/// Cheap byte-level discriminator that returns true *only* when `sql`
-/// is a `SHOW VARIABLES`/`SHOW STATUS` statement whose live answer must
-/// come from the storage engine (engine status / runtime variables),
-/// not from the stub. The old implementation `parse_statement(sql)`
-/// each call — for a TPC-C-style workload every COM_QUERY-routed SQL
-/// (the 300 K-plus that aren't BEGIN/COMMIT/ROLLBACK) paid one extra
-/// sqlparser run just to answer "is this a SHOW VARIABLES?". The byte
-/// scan below is two orders of magnitude cheaper and the false-positive
-/// rate is zero for any well-formed input: a leading `SHOW` followed by
-/// whitespace and `VARIABLES`/`STATUS` is unambiguous syntax in MySQL.
+/// SHOW statements belong to the storage dispatcher. In particular, a stub
+/// must not answer commented STATUS/VARIABLES without the live Database.
+/// Keep the common non-SHOW path allocation-free; leading executable comments
+/// conservatively bypass the stub and let the shared parser apply version gates.
 fn statement_requires_storage_show_context(sql: &str) -> bool {
-    let bytes = sql.as_bytes();
-    // Skip leading ASCII whitespace + `/* … */` + `-- … \n` comments
-    // using the same logic as `normalize_sql`. We deliberately bound
-    // the comment skipping to a small budget so a pathological input
-    // doesn't slow the discriminator past the cost of `parse_statement`.
-    let body = skip_leading_ws_and_comments_for_probe(bytes);
-    if body.len() < 5 || !body[..4].eq_ignore_ascii_case(b"SHOW") {
-        return false;
+    let body = skip_leading_ws_and_comments_for_probe(sql.as_bytes());
+    if body.starts_with(b"/*!") {
+        return true;
     }
-    let rest = trim_leading_ws(&body[4..]);
-    let after_show = match rest.first().copied() {
-        Some(b) if b.is_ascii_whitespace() => return false,
-        _ => rest,
-    };
-    // `SHOW [GLOBAL|SESSION|LOCAL] {VARIABLES|STATUS}` — the scope prefix
-    // is optional and used to be misread as a non-VARIABLES/STATUS form,
-    // sending the statement to the stub engine which has no `Database`
-    // attached and therefore returns no real status rows.
-    let after_scope = if let Some(after) = consume_keyword_followed_by_ws(after_show, b"GLOBAL")
-        .or_else(|| consume_keyword_followed_by_ws(after_show, b"SESSION"))
-        .or_else(|| consume_keyword_followed_by_ws(after_show, b"LOCAL"))
-    {
-        trim_leading_ws(after)
-    } else {
-        after_show
-    };
-    starts_with_keyword_followed_by_ws(after_scope, b"VARIABLES")
-        || starts_with_keyword_followed_by_ws(after_scope, b"STATUS")
-}
-
-fn consume_keyword_followed_by_ws<'a>(s: &'a [u8], kw: &[u8]) -> Option<&'a [u8]> {
-    if s.len() < kw.len() {
-        return None;
-    }
-    if !s[..kw.len()].eq_ignore_ascii_case(kw) {
-        return None;
-    }
-    let next = s.get(kw.len()).copied();
-    match next {
-        Some(b) if b.is_ascii_whitespace() => Some(&s[kw.len()..]),
-        _ => None,
-    }
-}
-
-fn trim_leading_ws(s: &[u8]) -> &[u8] {
-    let mut i = 0;
-    while i < s.len() && s[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    &s[i..]
-}
-
-/// True iff `s` begins with `kw` (ASCII case-insensitive) and the byte
-/// at `kw.len()` either is whitespace, is `;`, or is past the end —
-/// distinguishing `STATUS` (match) from `STATUSXYZ` (no match).
-fn starts_with_keyword_followed_by_ws(s: &[u8], kw: &[u8]) -> bool {
-    if s.len() < kw.len() {
-        return false;
-    }
-    if !s[..kw.len()].eq_ignore_ascii_case(kw) {
-        return false;
-    }
-    match s.get(kw.len()).copied() {
-        None => true,
-        Some(b) => b.is_ascii_whitespace() || b == b';',
-    }
+    body.len() >= 4
+        && body[..4].eq_ignore_ascii_case(b"SHOW")
+        && body.get(4).is_none_or(|byte| {
+            byte.is_ascii_whitespace() || matches!(byte, b'/' | b'#' | b'-' | b';')
+        })
 }
 
 /// Small helper that mirrors `normalize_sql`'s leading-trivia stripping
@@ -2324,7 +2261,8 @@ fn skip_leading_ws_and_comments_for_probe(input: &[u8]) -> &[u8] {
     };
     let mode =
         crate::sql_lex::SqlLexMode::from_parser_bits(crate::parser::current_parser_sql_mode_bits());
-    let start = crate::sql_lex::skip_trivia(sql, 0, mode, 80045, false).unwrap_or(0);
+    let start = crate::sql_lex::skip_trivia(sql, 0, mode, crate::parser::MYSQL_VERSION_ID, false)
+        .unwrap_or(0);
     &input[start..]
 }
 
@@ -8077,7 +8015,9 @@ impl StorageQueryEngine {
     ) -> StreamingResultSet {
         let counter = crate::engine::perf_events::current_rows_examined_counter();
         crate::engine::perf_events::clear_statement_rows_examined();
-        let metadata = Self::enrich_dml_metadata(metadata);
+        let mut metadata = Self::enrich_dml_metadata(metadata);
+        metadata.statement_event_id = crate::engine::perf_events::detach_statement(session, sql);
+        metadata.statement_detached = true;
         let session = session.clone();
         let sql = sql.to_owned();
         let sql_log = Arc::clone(&self.sql_log);
@@ -8091,8 +8031,22 @@ impl StorageQueryEngine {
             rows_sent: 0,
             warnings: Default::default(),
             finish: Some(Box::new(move |rows_sent, error| {
+                // Completion can run while an unrelated statement owns this
+                // worker. Its TLS work, CPU and waits must survive unchanged.
+                let _completion = crate::engine::perf_events::enter_rows_examined_counter(None);
                 let mut metadata = metadata;
+                if let Some(counter) = &counter {
+                    metadata = counter.finish_wait_metadata(metadata);
+                }
                 let (total, sequential) = counter.as_ref().map_or((0, 0), |counter| counter.take());
+                metadata.work.merge(
+                    &counter
+                        .as_ref()
+                        .map_or_else(Default::default, |counter| counter.take_work()),
+                );
+                if let Some(counter) = &counter {
+                    counter.record_prepared_work(&metadata.work);
+                }
                 metadata.rows_examined = total;
                 metadata.sequential_rows_examined = sequential;
                 let result = match error {
@@ -8137,8 +8091,12 @@ impl StorageQueryEngine {
         // performance_schema digest accounting can also use the real
         // value going forward (it currently ignores it but the field
         // is now plumbed end-to-end).
+        metadata
+            .work
+            .merge(&crate::engine::perf_events::take_statement_work());
         metadata.rows_examined = crate::engine::perf_events::take_rows_examined();
         metadata.sequential_rows_examined = crate::engine::perf_events::take_scan_rows_examined();
+        metadata = crate::engine::perf_events::observed_lock_wait_metadata(metadata);
         crate::engine::perf_events::clear_statement_rows_examined();
         metadata = Self::enrich_dml_metadata(metadata);
         Self::record_query_completion(
@@ -8177,6 +8135,7 @@ impl StorageQueryEngine {
         metadata: QueryLogMetadata,
         result: &Result<QueryResponse, QueryError>,
     ) {
+        crate::engine::status_counters::record_operator_work(session, &metadata.work);
         let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
         let sql = sql.trim();
         // Fold statement totals once: InnoDB reads include index access,

@@ -400,7 +400,31 @@ impl Pool {
             let join = thread::Builder::new()
                 .name(format!("relay-apply-{index}"))
                 .spawn(move || {
+                    let process = runner.engine.session_registry().register_background(
+                        "system user".into(),
+                        "localhost".into(),
+                        None,
+                        "Connect",
+                        crate::engine::session_registry::ProcessState::ReadingRelayLog,
+                        None,
+                    );
+                    runner.update_status(|status| {
+                        status.workers.update(|workers| {
+                            let worker = &mut workers[index + 1];
+                            worker.running = true;
+                            worker.thread_id = process.as_ref().map(|p| p.id());
+                        })
+                    });
                     while let Ok((mut task, turn)) = recv.recv() {
+                        let source_ts = match task.boundary.op {
+                            RelayOp::TxnCommit { commit_ts, .. } => commit_ts,
+                            _ => 0,
+                        };
+                        runner.observe_worker_start(
+                            index + 1,
+                            task.boundary.gtid.as_deref(),
+                            source_ts,
+                        );
                         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             let origin = task.boundary.gtid.clone();
                             crate::binlog::with_apply_origin(origin.as_deref(), || {
@@ -411,11 +435,42 @@ impl Pool {
                             Err(crate::error::catalog::ER_GET_ERRNO
                                 .error("replica worker panicked"))
                         });
+                        if let Err(error) = &out {
+                            runner.update_status(|status| {
+                                status.workers.update(|workers| {
+                                    let worker = &mut workers[index + 1];
+                                    worker.error = Some(ChannelRunner::worker_error_sample(
+                                        &ChannelRunner::thread_error(error),
+                                    ));
+                                    worker.applying.clear();
+                                    worker.started_us = 0;
+                                    worker.source_commit_secs = 0;
+                                })
+                            });
+                        } else if matches!(out, Ok(None)) {
+                            runner.update_status(|status| {
+                                status.workers.update(|workers| {
+                                    workers[index + 1].applying.clear();
+                                    workers[index + 1].started_us = 0;
+                                    workers[index + 1].source_commit_secs = 0;
+                                })
+                            });
+                        }
                         turn.finish(index, out.is_ok());
                         if reply.send(out).is_err() {
                             break;
                         }
                     }
+                    runner.update_status(|status| {
+                        status.workers.update(|workers| {
+                            let worker = &mut workers[index + 1];
+                            worker.running = false;
+                            worker.thread_id = None;
+                            worker.applying.clear();
+                            worker.started_us = 0;
+                            worker.source_commit_secs = 0;
+                        })
+                    });
                 })
                 .ok()?;
             workers.push(Worker {

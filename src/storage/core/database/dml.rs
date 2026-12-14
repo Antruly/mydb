@@ -897,6 +897,7 @@ impl Database {
         })?;
         if table.database == crate::recyclebin::DATABASE { return Err(crate::recyclebin::failure("recycle-bin objects are read only")); }
         self.check_dml_allowed_for_table(txn, table.id)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(&table, None, false), 1, 1, 0);
         if table.is_partitioned() {
             return self.insert_rows_partitioned_detailed(txn, &table, rows);
         }
@@ -1225,6 +1226,7 @@ impl Database {
             )?;
             let last_copied_insert_id = prepared_rows.last().map_or(0, |row| copied_auto_increment_id(&table, row));
             crate::binlog::record_write_rows(txn.txn_id, &table, prepared_rows)?;
+            _io.rows(row_ids.len() as u64);
             self.dml_stats.record_inserts(row_ids.len() as u64);
             Ok(InsertRowsResult {
                 storage_ids: Vec::new(),
@@ -1569,6 +1571,7 @@ impl Database {
         })?;
         if table.database == crate::recyclebin::DATABASE { return Err(crate::recyclebin::failure("recycle-bin objects are read only")); }
         self.check_dml_allowed_for_table(txn, table.id)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(&table, None, false), 1, 1, 0);
         self.insert_rows_bulk_detailed_for(txn, table, rows, skip_unique_check)
     }
 
@@ -1827,6 +1830,8 @@ impl Database {
         debug_assert!(table.foreign_keys.is_empty() || !fk_checks_enabled(),
             "heap-only insert requires foreign-key checks disabled");
         self.check_dml_allowed_for_table(txn, table.id)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(&table, None, false), 1, 1, 0);
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(&table, None, false), 1, 1, 0);
         // Pre-encoded row payloads can't be partition-routed without
         // decoding them first — the row bytes hide the column values
         // the partition function needs to see. Reject for partitioned
@@ -1900,6 +1905,7 @@ impl Database {
                 inserted.len() as u64,
                 inserted.len().min(i64::MAX as usize) as i64,
             )?;
+            _io.rows(inserted.len() as u64);
             self.dml_stats.record_inserts(inserted.len() as u64);
             Ok(InsertRowsResult {
                 storage_ids: Vec::new(),
@@ -1927,6 +1933,7 @@ impl Database {
         debug_assert!(table.foreign_keys.is_empty() || !fk_checks_enabled(),
             "heap-only insert requires foreign-key checks disabled");
         self.check_dml_allowed_for_table(txn, table.id)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(&table, None, false), 1, 1, 0);
         // Partitioned tables go through the partition-aware insert
         // path, which routes each row to the matching partition.
         // The LOAD DATA fast path's "heap-only / build indexes later"
@@ -2006,6 +2013,7 @@ impl Database {
             )?;
             let last_copied_insert_id = prepared_rows.last().map_or(0, |row| copied_auto_increment_id(&table, row));
             crate::binlog::record_write_rows(txn.txn_id, &table, prepared_rows)?;
+            _io.rows(inserted.len() as u64);
             self.dml_stats.record_inserts(inserted.len() as u64);
             Ok(InsertRowsResult {
                 storage_ids: Vec::new(),
@@ -2087,6 +2095,7 @@ impl Database {
         })?;
         if table.database == crate::recyclebin::DATABASE { return Err(crate::recyclebin::failure("recycle-bin objects are read only")); }
         self.check_dml_allowed_for_table(txn, table.id)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(&table, None, false), 2, 1, 0);
         if table.is_partitioned() {
             return self.update_rows_partitioned(
                 txn,
@@ -2617,6 +2626,7 @@ impl Database {
                         .collect(),
                 )?;
             }
+            _io.rows(updates.len() as u64);
             self.dml_stats.record_updates(updates.len() as u64);
             crate::engine::cancel::check_cancelled()?;
             Ok(updates.len())
@@ -2678,6 +2688,7 @@ impl Database {
         })?;
         if table.database == crate::recyclebin::DATABASE { return Err(crate::recyclebin::failure("recycle-bin objects are read only")); }
         self.check_dml_allowed_for_table(txn, table.id)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(&table, None, false), 3, 1, 0);
         if table.is_partitioned() {
             return self.delete_rows_partitioned(
                 txn,
@@ -2878,6 +2889,7 @@ impl Database {
                 deletes.iter().map(|delete| delete.values.clone()).collect(),
             )?;
         }
+        _io.rows(deletes.len() as u64);
         self.dml_stats.record_deletes(deletes.len() as u64);
         crate::engine::cancel::check_cancelled()?;
         Ok(deletes.len())
@@ -2929,6 +2941,7 @@ impl Database {
     {
         if table.database == crate::recyclebin::DATABASE { return Err(crate::recyclebin::failure("recycle-bin objects are read only")); }
         self.check_dml_allowed_for_table(txn, table.id)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(&table, None, false), 3, 1, 0);
         self.acquire_table_write_binding(txn.txn_id, &table)?;
         // Lock the known row id before decoding its payload. Besides removing
         // the normal read-lock-reread duplication, this makes a contended
@@ -3054,6 +3067,7 @@ impl Database {
             );
             self.record_non_temp_table_modifications(txn.txn_id, table, 1, -1)?;
             crate::binlog::record_delete_rows(txn.txn_id, table, vec![current.values])?;
+            _io.rows(1);
             self.dml_stats.record_deletes(1);
             Ok(true)
         })();
@@ -3546,6 +3560,7 @@ impl Database {
 
         if table.database == crate::recyclebin::DATABASE { return Err(crate::recyclebin::failure("recycle-bin objects are read only")); }
         self.check_dml_allowed_for_table(txn, table.id)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(&table, None, false), 2, 1, 0);
         self.acquire_table_write_binding(txn.txn_id, &table)?;
         let storage_id = table.id;
         debug_assert!(
@@ -3747,6 +3762,7 @@ impl Database {
             std::iter::once(row_id),
         );
         self.record_non_temp_table_modifications(txn.txn_id, table, 1, 0)?;
+        _io.rows(1);
         self.dml_stats.record_updates(1);
         Ok(Some(true))
     }
@@ -3772,6 +3788,7 @@ impl Database {
     {
         if table.database == crate::recyclebin::DATABASE { return Err(crate::recyclebin::failure("recycle-bin objects are read only")); }
         self.check_dml_allowed_for_table(txn, table.id)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(&table, None, false), 2, 1, 0);
         self.acquire_table_write_binding(txn.txn_id, &table)?;
         let generated_changed_columns =
             expand_changed_columns_for_generated(table, changed_columns);
@@ -3926,6 +3943,7 @@ impl Database {
                         )?;
                     }
                     self.record_non_temp_table_modifications(txn.txn_id, table, 1, 0)?;
+                    _io.rows(1);
                     self.dml_stats.record_updates(1);
                     return Ok(true);
                 }
@@ -4182,6 +4200,7 @@ impl Database {
                     vec![(current.values, new_values)],
                 )?;
             }
+            _io.rows(1);
             self.dml_stats.record_updates(1);
             Ok(true)
         })();
