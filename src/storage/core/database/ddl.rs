@@ -1124,6 +1124,27 @@ fn validate_table_column_identifiers(table: &TableSchema) -> Result<(), QueryErr
     Ok(())
 }
 
+/// Validate the declared storage engine. Returns true when the declaration is
+/// accepted only as import compatibility, so the caller normalizes the
+/// persisted engine name. Unsupported names keep the MySQL 1286 error.
+fn accept_requested_engine(engine: &str) -> Result<bool, QueryError> {
+    match crate::storage::engine_support(engine, crate::storage::allow_myisam_import()) {
+        crate::storage::EngineSupport::Native => Ok(false),
+        crate::storage::EngineSupport::MyisamImport => {
+            crate::engine::api::push_statement_warning(
+                crate::error::ConditionLevel::Warning,
+                crate::error::catalog::ER_NOT_SUPPORTED_YET,
+                crate::storage::MYISAM_IMPORT_WARNING,
+            );
+            Ok(true)
+        }
+        crate::storage::EngineSupport::Unknown => Err(error(
+            crate::error::catalog::ER_UNKNOWN_STORAGE_ENGINE,
+            format!("Unknown storage engine '{engine}'"),
+        )),
+    }
+}
+
 fn prepare_create_table_schema(
     spec: CreateTableSchemaSpec,
 ) -> Result<PreparedCreateTableSchema, QueryError> {
@@ -1157,15 +1178,12 @@ fn prepare_create_table_schema(
         requested_engine,
         temporary,
     } = spec;
+    let mut requested_engine = requested_engine;
     if let Some(engine) = requested_engine.as_deref() {
-        if !engine.eq_ignore_ascii_case("wodenbase")
-            && !engine.eq_ignore_ascii_case("innodb")
-            && !engine.eq_ignore_ascii_case("myisam")
-        {
-            return Err(error(
-                crate::error::catalog::ER_UNKNOWN_STORAGE_ENGINE,
-                format!("Unknown storage engine '{engine}'"),
-            ));
+        if accept_requested_engine(engine)? {
+            // The table is physically native; never persist or report a
+            // MyISAM claim. The warning above records the original request.
+            requested_engine = Some("InnoDB".to_string());
         }
     }
 
@@ -15704,15 +15722,7 @@ fn validate_partition_options(
         ));
     }
     if let Some(engine) = def.engine.as_deref() {
-        if !engine.eq_ignore_ascii_case("wodenbase")
-            && !engine.eq_ignore_ascii_case("innodb")
-            && !engine.eq_ignore_ascii_case("myisam")
-        {
-            return Err(error(
-                crate::error::catalog::ER_UNKNOWN_STORAGE_ENGINE,
-                format!("Unknown storage engine '{engine}'"),
-            ));
-        }
+        accept_requested_engine(engine)?;
     }
     Ok(())
 }
