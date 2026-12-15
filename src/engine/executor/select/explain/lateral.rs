@@ -1,4 +1,4 @@
-//! Static diagnostics for the executor's per-row LATERAL materialization path.
+//! Diagnostics for the executor's per-row LATERAL materialization path.
 use super::*;
 
 #[derive(Default)]
@@ -119,6 +119,7 @@ pub(super) fn result(mut rows: Vec<planner::ExplainRow>, format: ExplainFormat) 
             }
         }
         return QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: planner::explain_result_columns(),
             rows: values,
         });
@@ -154,6 +155,7 @@ pub(super) fn result(mut rows: Vec<planner::ExplainRow>, format: ExplainFormat) 
         ExplainFormat::Traditional => unreachable!(),
     };
     QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: vec![Column {
             source: Default::default(),
             name: "EXPLAIN".into(),
@@ -161,4 +163,38 @@ pub(super) fn result(mut rows: Vec<planner::ExplainRow>, format: ExplainFormat) 
         }],
         rows: vec![vec![Value::String(text)]],
     })
+}
+
+/// A dependent series has no single fixed child plan. Execute once with
+/// the real outer bindings, measuring generated rows before ON filtering.
+pub(super) fn analyze_series(
+    db: &Arc<Database>,
+    session: &mut SessionContext,
+    registry: &SessionRegistry,
+    select: Select,
+    format: ExplainFormat,
+) -> Result<QueryResponse, QueryError> {
+    let (txn, _guard) = read_view_for_analyze(db, session)?;
+    let started = std::time::Instant::now();
+    let (returned, stats) = super::super::generate_series::measure_invocations(|| {
+        let response = super::super::execute_select(db, txn, select, registry)?;
+        count_response_rows(response)
+    })?;
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    let plan=match format {
+        ExplainFormat::Json=>serde_json::json!({"query_block":{
+            "plan_kind":"lateral_generate_series","actual_rows":returned,"actual_time_ms":ms,
+            "dependent_series":{"loops":stats.loops,"rows_consumed":stats.rows,"max_rows_per_loop":stats.maximum}
+        }}).to_string(),
+        _=>format!("-> LATERAL join (actual time={ms:.3} rows={returned} loops=1)\n    -> Dependent generate_series (rows_consumed={} loops={} max_rows_per_loop={})",stats.rows,stats.loops,stats.maximum)
+    };
+    Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
+        columns: vec![Column {
+            source: Default::default(),
+            name: "EXPLAIN".into(),
+            column_type: ColumnType::VarString,
+        }],
+        rows: vec![vec![Value::String(plan)]],
+    }))
 }

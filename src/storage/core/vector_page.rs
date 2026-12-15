@@ -3749,6 +3749,16 @@ impl VectorIndexFile {
         &self,
         mut f: impl FnMut(VecId, RowId, bool),
     ) -> Result<(), QueryError> {
+        self.visit_node_records(|vid, row, deleted, _| {
+            f(vid, row, deleted);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn visit_node_records(
+        &self,
+        mut f: impl FnMut(VecId, RowId, bool, &[u8]) -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
         let next = self.meta_state.lock().meta.node_next_page_id;
         let require_checksum = !self.build_mode.load(Ordering::Acquire);
         for page_id in 1..next {
@@ -3774,7 +3784,10 @@ impl VectorIndexFile {
                                 vid_make(page_id, slot),
                                 vec_unpack_row(read_u64(bytes, offset + 2)),
                                 flags & REC_FLAG_TOMBSTONE != 0,
-                            );
+                                bytes
+                                    .get(offset + 10..)
+                                    .ok_or_else(crate::engine::vector::persistence::corrupt)?,
+                            )?;
                         }
                     }
                     Ok(())

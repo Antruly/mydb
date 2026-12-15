@@ -106,11 +106,11 @@ impl SearchBuffer {
         if start <= 0 {
             return 0;
         }
-        let count = haystack.chars().count();
         let first = start as usize - 1;
         if needle.is_empty() {
-            return if first <= count { first + 1 } else { 0 };
+            return super::empty_search_position(haystack, first, self.collation);
         }
+        let count = haystack.chars().count();
         if first >= count {
             return 0;
         }

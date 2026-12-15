@@ -4,6 +4,8 @@ CLAUDE.md
 target/
 output/
 outputs/
+/generated-images/
+/generated_images/
 data/
 logs/
 # Local development plans, test procedures, and acceptance records.

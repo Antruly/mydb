@@ -86,6 +86,40 @@ pub(crate) fn show(
     )
     .unwrap();
 
+    if engine.eq_ignore_ascii_case("innodb") {
+        // Legacy exporter keys are aliases of native measurements, not InnoDB
+        // implementation details. The complete native monitor follows below.
+        let scheduler = crate::util::workload::global();
+        let mut active = 0;
+        let mut queued = 0;
+        for priority in [
+            crate::util::workload::Priority::High,
+            crate::util::workload::Priority::Normal,
+            crate::util::workload::Priority::Low,
+        ] {
+            let status = scheduler.status(priority);
+            active += status.active;
+            queued += status.queued;
+        }
+        section(&mut out, "MYSQL EXPORTER COMPATIBILITY ALIASES");
+        writeln!(
+            out,
+            "Native workload admission (active / queued) and pinned MVCC snapshots:"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "{active} queries inside InnoDB, {queued} queries in queue"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "{} read views open inside InnoDB",
+            db.active_snapshot_count()
+        )
+        .unwrap();
+    }
+
     section(&mut out, "OVERVIEW");
     line(&mut out, "Server uptime", format_args!("{uptime} s"));
     line(&mut out, "Durability", st.durability);
@@ -469,6 +503,7 @@ pub(crate) fn show(
     }
     writeln!(out, "{RULE}\nEND OF WB MONITOR OUTPUT").unwrap();
     QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: crate::engine::show::show_engine_wb_status_columns(),
         rows: vec![vec![
             Value::String(

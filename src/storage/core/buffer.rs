@@ -391,7 +391,12 @@ impl BufferPool {
 
     /// Q-1 - register a resident-page count change for `key`'s file kind.
     #[inline]
-    fn note_kind_added(&self, key: &PageKey) {
+    fn note_kind_added(&self, shard_idx: usize, key: &PageKey) {
+        if matches!(key.file.kind, BufferPageFileKind::Heap { .. }) {
+            self.shards[shard_idx]
+                .heap_scan_epoch
+                .fetch_add(1, Ordering::Release);
+        }
         self.kind_used_pages[key.file.kind.slot()].fetch_add(1, Ordering::Relaxed);
     }
 
@@ -652,6 +657,8 @@ impl BufferPool {
             file_generations: RwLock::new(BufferFileGenerationMap::default()),
             next_file_generation: AtomicU64::new(1),
             file_cache: RwLock::new(BufferFileCacheMap::default()),
+            #[cfg(test)]
+            discard_path_failure_for_test: Mutex::new(None),
             file_cache_reclaim_lock: parking_lot::Mutex::new(()),
             log,
             durability,
@@ -1063,14 +1070,12 @@ impl BufferPool {
         );
     }
 
-    fn try_allocate_raw_page_lease(&self) -> Result<Option<RawPageLease>, QueryError> {
-        use crate::engine::executor::mem_budget::{
-            ControlledMemoryCategory, ControlledMemoryCharge,
-        };
-        let Some(mut charge) = ControlledMemoryCharge::try_new_optional(
-            ControlledMemoryCategory::BufferRaw,
-            PAGE_SIZE,
-        ) else {
+    fn try_allocate_raw_page_lease(
+        &self,
+        required: bool,
+    ) -> Result<Option<RawPageLease>, QueryError> {
+        use crate::engine::executor::mem_budget::ControlledMemoryCharge;
+        let Some(mut charge) = ControlledMemoryCharge::try_buffer_page(PAGE_SIZE, required) else {
             return Ok(None);
         };
         let bytes = RawPageBytes::try_zeroed(PAGE_SIZE).map_err(|_| {
@@ -1080,8 +1085,12 @@ impl BufferPool {
             )
         })?;
         let extra = bytes.capacity().saturating_sub(PAGE_SIZE);
-        if !charge.try_grow_optional(extra) {
-            return Ok(None);
+        if extra != 0 {
+            let Some(mut additional) = ControlledMemoryCharge::try_buffer_page(extra, required)
+            else {
+                return Ok(None);
+            };
+            charge.absorb(&mut additional);
         }
         self.raw_page_allocations.fetch_add(1, Ordering::Relaxed);
         Ok(Some(RawPageLease {
@@ -1095,14 +1104,25 @@ impl BufferPool {
         &self,
         preferred_shard: usize,
         scan_file: Option<&Arc<BufferPageFileKey>>,
+        required: bool,
     ) -> Result<RawPageLease, QueryError> {
         let started = Instant::now();
         loop {
             if let Some(lease) = self.pop_recycled_raw_page(preferred_shard) {
-                return Ok(lease);
+                use crate::engine::executor::mem_budget;
+                // A formerly critical frame stays charged until eviction.
+                // Never recycle excess emergency ownership into a normal load.
+                if (required && mem_budget::compensating_pages())
+                    || mem_budget::controlled_bytes()
+                        <= mem_budget::operational_memory_limit_bytes()
+                {
+                    return Ok(lease);
+                }
+                discard_raw_page_lease(lease);
+                continue;
             }
             self.raw_page_reuse_misses.fetch_add(1, Ordering::Relaxed);
-            if let Some(lease) = self.try_allocate_raw_page_lease()? {
+            if let Some(lease) = self.try_allocate_raw_page_lease(required)? {
                 return Ok(lease);
             }
 
@@ -1112,7 +1132,9 @@ impl BufferPool {
                 continue;
             }
             if started.elapsed() >= self.lock_wait {
-                return Err(self.capacity_exhausted_error());
+                return Err(self.capacity_exhausted_error().map_message(|message| {
+                    format!("{message}; raw page reservation unavailable after waiting for reuse")
+                }));
             }
             let remaining = self.lock_wait.saturating_sub(started.elapsed());
             self.waits.fetch_add(1, Ordering::Relaxed);
@@ -2522,7 +2544,8 @@ impl BufferPool {
             // One map lookup serves both the pre-load generation stamp
             // and the post-load re-check below.
             let generation_cell = self.file_generation_cell(&key.file)?;
-            let raw_page = self.claim_raw_page_lease(shard_idx, scan_file)?;
+            let raw_page =
+                self.claim_raw_page_lease(shard_idx, scan_file, intent != AccessIntent::Prefetch)?;
             let load_generation = generation_cell.load(Ordering::Acquire);
             let frame = Arc::new(Frame::new_loading(
                 key.clone(),
@@ -2577,7 +2600,7 @@ impl BufferPool {
             }
             shard.insert(key.clone(), frame.clone());
             self.used_pages.fetch_add(1, Ordering::Relaxed);
-            self.note_kind_added(&key);
+            self.note_kind_added(shard_idx, &key);
             if intent.admits_cold() {
                 self.observe_new_scan_origin(shard_idx, &frame);
             }
@@ -3347,7 +3370,7 @@ impl BufferPool {
             // Reuse the allocation as well as its memory charge. On Linux,
             // replacing a recycled mapping would unmap, remap, and fault a
             // whole page image again for every write admitted to a full pool.
-            let mut raw_page = self.claim_raw_page_lease(shard_idx, None)?;
+            let mut raw_page = self.claim_raw_page_lease(shard_idx, None, true)?;
             raw_page.bytes.copy_from_slice(&bytes);
             let mut shard = self.shards[shard_idx].frames.write().map_err(|_| {
                 error(
@@ -3375,7 +3398,7 @@ impl BufferPool {
             }
             shard.insert(key.clone(), frame.clone());
             self.used_pages.fetch_add(1, Ordering::Relaxed);
-            self.note_kind_added(&key);
+            self.note_kind_added(shard_idx, &key);
             self.dirty_pages.fetch_add(1, Ordering::Relaxed);
             self.note_dirty(&key, dirty_lsn);
             if admission.admits_cold() {
@@ -3793,6 +3816,9 @@ impl BufferPool {
                     "buffer pool shard lock poisoned",
                 )
             })?;
+            if matches!(key.file.kind, BufferPageFileKind::Heap { .. }) {
+                shard.heap_scan_epoch.fetch_add(1, Ordering::Release);
+            }
             let removed = if let Some(frame) = frames.remove(key) {
                 frame.publish_io_state(FrameIoState::Discarded);
                 if frame.dirty.swap(false, Ordering::AcqRel) {
@@ -3830,6 +3856,17 @@ impl BufferPool {
     }
 
     pub(crate) fn discard_pages_for_path(&self, target: &Path) -> Result<(), QueryError> {
+        #[cfg(test)]
+        {
+            let mut failure = self.discard_path_failure_for_test.lock().unwrap();
+            if failure.as_deref() == Some(target) {
+                failure.take();
+                return Err(error(
+                    crate::error::catalog::ER_GET_ERRNO,
+                    "injected buffer page discard failure",
+                ));
+            }
+        }
         // Remove tombstones after publishing a globally unique replacement
         // generation. A later re-open gets another unique value, so stale
         // in-flight frames can never ABA-match a recreated map entry.
@@ -6322,7 +6359,9 @@ impl BufferPool {
         }
         let file = self.open_cached_file(&first_key.file)?;
         let offset = first_key.page_id * PAGE_SIZE as u64;
+        let mut observation = crate::engine::perf_io::Observation::new(file.observation.clone(), 1, 1, 0);
         write_all_at(&file.file, bytes, offset).map_err(io_err)?;
+        observation.completed(bytes.len() as u64);
         file.update_len_at_least(offset + bytes.len() as u64);
         file.mark_needs_sync();
         if self.durability != DurabilityMode::Memory {
@@ -6570,6 +6609,7 @@ impl BufferPool {
             self.file_sync_skipped.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
+        let _io = crate::engine::perf_io::Observation::new(file.observation.clone(), 2, 1, 0);
         let result = sync_buffer_file_data(&file.file);
         match result {
             Ok(()) => {
@@ -6643,6 +6683,7 @@ impl BufferPool {
             None => file.metadata().map_err(io_err)?.len(),
         };
         let mut opened = CachedFile::new(file, len);
+        opened.observation = crate::engine::perf_io::file(&file_key.path);
         if remote.is_some() {
             opened.needs_sync.store(false, Ordering::Relaxed);
         }
@@ -6850,8 +6891,45 @@ impl BufferPool {
         Ok(shard.get(&key).cloned())
     }
 
-    /// Metadata-only per-file residency, without cloning one Arc for every
-    /// resident frame. Used by diagnostics and bounded summary costing.
+    /// One pass per diagnostic query. Full file identity prevents a
+    /// dropped/recreated heap from inheriting its predecessor's counters.
+    fn zone_file_residency(&self) -> Result<ZoneFileResidency, QueryError> {
+        let mut residency = ZoneFileResidency::default();
+        for shard in &self.shards {
+            crate::engine::cancel::check_cancelled()?;
+            let frames = shard.frames.read().map_err(|_| {
+                error(
+                    crate::error::catalog::ER_GET_ERRNO,
+                    "buffer pool shard lock poisoned",
+                )
+            })?;
+            for (key, frame) in frames.iter() {
+                if matches!(key.file.kind, BufferPageFileKind::ZoneMap { .. }) {
+                    let counts = &mut residency.counts;
+                    let entry = if let Some(entry) = counts.get_mut(&key.file) {
+                        entry
+                    } else {
+                        // Optional scratch admission does not reclaim while
+                        // the shard read guard is held. Include hash slack.
+                        if counts.len() == counts.capacity() {
+                            let extra = counts.capacity().max(4);
+                            residency.lease.reserve(extra.saturating_mul(64))?;
+                            counts
+                                .try_reserve(extra)
+                                .map_err(|_| ZoneScratchLease::denied())?;
+                        }
+                        counts.entry(Arc::clone(&key.file)).or_default()
+                    };
+                    entry.0 += 1;
+                    entry.1 += u64::from(frame.dirty.load(Ordering::Acquire));
+                }
+            }
+        }
+        Ok(residency)
+    }
+
+    /// Inspect a single heap for the online exchange fixtures.
+    #[cfg(test)]
     fn file_residency_stats(&self, file: &BufferPageFileKey) -> Result<(u64, u64), QueryError> {
         let mut resident = 0u64;
         let mut dirty = 0u64;
@@ -7722,6 +7800,53 @@ impl BufferPool {
         )
     }
 
+    /// A range absent from the pool can be read directly if no heap frame
+    /// entered its shards during the read. Checking absence alone misses a
+    /// concurrent dirty admission followed by writeback and eviction. The
+    /// caller holds the heap generation stable and only consumes the bytes
+    /// after this proof succeeds. No shard latch is held across file I/O.
+    fn try_read_cold_heap_range(
+        &self,
+        file: &Arc<BufferPageFileKey>,
+        start: u64,
+        count: usize,
+        read: impl FnOnce() -> std::io::Result<u64>,
+    ) -> Result<bool, QueryError> {
+        if let Some(message) = &file.owner_error {
+            return Err(error(crate::error::catalog::ER_GET_ERRNO, message.clone()));
+        }
+        let generation = self.file_generation_cell(file)?;
+        let before_generation = generation.load(Ordering::Acquire);
+        let epochs = self
+            .shards
+            .iter()
+            .map(|shard| shard.heap_scan_epoch.load(Ordering::Acquire))
+            .collect::<Vec<_>>();
+        for page_id in start..start + count as u64 {
+            if self
+                .lookup_frame_ref(PageKeyRef { file, page_id })?
+                .is_some()
+            {
+                return Ok(false);
+            }
+        }
+        // A newly extended dirty page can legitimately be past disk EOF.
+        // Demand pins remain authoritative for I/O errors and racing reads.
+        let Ok(calls) = read() else { return Ok(false) };
+        let pages = count as u64;
+        self.read_ios.fetch_add(pages, Ordering::Relaxed);
+        self.kind_read_ios[file.kind.slot()].fetch_add(pages, Ordering::Relaxed);
+        self.read_ios_scan.fetch_add(pages, Ordering::Relaxed);
+        self.batch_read_pages.fetch_add(pages, Ordering::Relaxed);
+        self.read_syscalls.fetch_add(calls, Ordering::Relaxed);
+        Ok(generation.load(Ordering::Acquire) == before_generation
+            && self
+                .shards
+                .iter()
+                .zip(epochs)
+                .all(|(shard, before)| shard.heap_scan_epoch.load(Ordering::Acquire) == before))
+    }
+
     /// Synchronous scan read-ahead uses the same Loading/Ready publication
     /// protocol as demand reads. It must not wait for capacity: the caller
     /// can still make progress by pinning one page at a time.
@@ -7845,7 +7970,8 @@ impl BufferPool {
             }
             self.ensure_capacity_for_insert(capacity_wait, scan_file)?;
             let shard_idx = self.shard_index_ref(key);
-            let raw_page = self.claim_raw_page_lease(shard_idx, scan_file)?;
+            let raw_page =
+                self.claim_raw_page_lease(shard_idx, scan_file, intent != AccessIntent::Prefetch)?;
             let frame = Arc::new(Frame::new_loading(
                 key.into_owned(),
                 initial_generation,
@@ -7868,7 +7994,7 @@ impl BufferPool {
             let key = &frame.key;
             frames.insert(key.clone(), frame.clone());
             self.used_pages.fetch_add(1, Ordering::Relaxed);
-            self.note_kind_added(key);
+            self.note_kind_added(shard_idx, key);
             self.observe_new_scan_origin(shard_idx, &frame);
             drop(frames);
             let pending = PendingFrameLoad {
@@ -8456,6 +8582,13 @@ impl BufferPool {
 /// read. The scratch allocation remains governed and has ordinary Vec
 /// ownership: only a suitably aligned subslice is passed to the kernel.
 fn read_cached_page_at(file: &CachedFile, buf: &mut [u8], offset: u64) -> std::io::Result<u64> {
+    let mut io = crate::engine::perf_io::Observation::new(file.observation.clone(), 0, 1, 0);
+    let result = read_cached_page_at_inner(file, buf, offset);
+    if result.is_ok() { io.completed(buf.len() as u64); }
+    result
+}
+
+fn read_cached_page_at_inner(file: &CachedFile, buf: &mut [u8], offset: u64) -> std::io::Result<u64> {
     let _wait = crate::engine::cancel::enter_wait(
         crate::engine::process_diagnostics::WaitEvent::BufferRead,
     );
@@ -8593,6 +8726,13 @@ fn read_cached_pages_at(
 }
 
 fn write_cached_page_at(file: &CachedFile, bytes: &[u8], offset: u64) -> std::io::Result<()> {
+    let mut io = crate::engine::perf_io::Observation::new(file.observation.clone(), 1, 1, 0);
+    let result = write_cached_page_at_inner(file, bytes, offset);
+    if result.is_ok() { io.completed(bytes.len() as u64); }
+    result
+}
+
+fn write_cached_page_at_inner(file: &CachedFile, bytes: &[u8], offset: u64) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     if let Some(direct) = file
         .direct_read
@@ -8695,15 +8835,24 @@ fn advise_cached_file_headroom_with(
     }
 }
 
+fn read_exact_at_uninit(
+    file: &File,
+    buf: &mut [std::mem::MaybeUninit<u8>],
+    offset: u64,
+) -> std::io::Result<()> {
+    read_exact_at_uninit_counted(file, buf, offset).map(|_| ())
+}
+
 /// Fill scratch storage without first writing zeros that the read replaces.
 /// Success guarantees every byte is initialized; errors expose no byte slice.
 #[cfg(unix)]
-fn read_exact_at_uninit(
+fn read_exact_at_uninit_counted(
     file: &File,
     mut buf: &mut [std::mem::MaybeUninit<u8>],
     mut offset: u64,
-) -> std::io::Result<()> {
+) -> std::io::Result<u64> {
     use std::os::fd::AsRawFd;
+    let mut calls = 0;
     while !buf.is_empty() {
         let file_offset = libc::off_t::try_from(offset)
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
@@ -8727,36 +8876,37 @@ fn read_exact_at_uninit(
         if read == 0 {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
+        calls += 1;
         offset = offset
             .checked_add(read as u64)
             .ok_or(std::io::ErrorKind::InvalidInput)?;
         buf = &mut buf[read as usize..];
     }
-    Ok(())
+    Ok(calls)
 }
 
 #[cfg(windows)]
-fn read_exact_at_uninit(
+fn read_exact_at_uninit_counted(
     file: &File,
     buf: &mut [std::mem::MaybeUninit<u8>],
     offset: u64,
-) -> std::io::Result<()> {
-    file.read_exact_at_uninit(buf, offset)
+) -> std::io::Result<u64> {
+    file.read_exact_at_uninit_counted(buf, offset)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn read_exact_at_uninit(
+fn read_exact_at_uninit_counted(
     file: &File,
     buf: &mut [std::mem::MaybeUninit<u8>],
     offset: u64,
-) -> std::io::Result<()> {
+) -> std::io::Result<u64> {
     for byte in buf.iter_mut() {
         byte.write(0);
     }
     // SAFETY: every element was initialized above. Portable positioned I/O
     // retains its established implementation on non-Unix targets.
     let bytes = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast(), buf.len()) };
-    read_exact_at_counted(file, bytes, offset).map(|_| ())
+    read_exact_at_counted(file, bytes, offset)
 }
 
 #[cfg(test)]
@@ -9186,6 +9336,44 @@ fn cold_frames_in_io_order(mut frames: Vec<Arc<Frame>>, wanted: usize) -> Vec<Ar
 #[cfg(test)]
 mod oldest_dirty_tests {
     use super::*;
+
+    #[test]
+    fn cold_heap_scan_rechecks_admission_and_invalidation_after_io() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(parking_lot::Mutex::new(
+            LogManager::open(dir.path()).unwrap(),
+        ));
+        let pool =
+            BufferPool::new_with_options(8, log, DurabilityMode::Relaxed, Duration::ZERO, 1, 0);
+        let path = dir.path().join("cold.heap");
+        std::fs::write(&path, vec![0; PAGE_SIZE * 3]).unwrap();
+        let file = Arc::new(BufferPool::heap_file_key(path, 1));
+        let key = PageKey {
+            file: file.clone(),
+            page_id: 1,
+        };
+        assert!(pool
+            .try_read_cold_heap_range(&file, 1, 2, || Ok(1))
+            .unwrap());
+        assert!(!pool
+            .try_read_cold_heap_range(&file, 1, 2, || {
+                pool.discard_page(&key).unwrap();
+                Ok(1)
+            })
+            .unwrap());
+        assert!(!pool
+            .try_read_cold_heap_range(&file, 1, 2, || {
+                drop(
+                    pool.pin_page_with_intent_ref(key.borrowed(), AccessIntent::Scan)
+                        .unwrap(),
+                );
+                Ok(1)
+            })
+            .unwrap());
+        assert!(!pool
+            .try_read_cold_heap_range(&file, 1, 2, || panic!("resident page"))
+            .unwrap());
+    }
 
     #[test]
     fn checkpoint_waits_for_in_progress_file_sync() {

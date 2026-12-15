@@ -65,8 +65,22 @@ pub struct BackupFile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct BinlogBaseline {
+    pub version: u32,
+    pub backup_id: String,
+    pub source_uuid: String,
+    pub source_lsn: u64,
+    pub file: String,
+    pub position: u64,
+    pub executed: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BackupManifest {
     pub backup_format_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binlog_baseline: Option<BinlogBaseline>,
     pub backup_id: String,
     pub source_id: String,
     pub created_unix_ms: u64,
@@ -358,6 +372,9 @@ pub(crate) fn validate_files(files: &[BackupFile]) -> Result<(), QueryError> {
 }
 
 pub(crate) fn validate_manifest(manifest: &BackupManifest) -> Result<(), QueryError> {
+    if let Some(b) = &manifest.binlog_baseline {
+        crate::binlog::baseline::validate(b, &manifest.backup_id, manifest.end_lsn)?;
+    }
     if manifest.rest_key_ids.len() > 16384
         || manifest
             .rest_key_ids

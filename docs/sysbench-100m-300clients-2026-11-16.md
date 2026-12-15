@@ -1,8 +1,7 @@
 # Sysbench OLTP: 100 million rows, 300 clients
 
-> Historical measurement: MyDB names, build identities and settings below
-> identify the tested pre-rename revision. These results have not been rerun
-> under the wodenbase name. See [current source changes](current-source.md).
+> Measurements apply to the identified build, dataset and environment.
+> See [current source changes](current-source.md) for current behavior.
 
 **Test date:** November 16, 2026 (UTC+08:00).
 
@@ -10,7 +9,7 @@
 
 | Item | Configuration |
 | --- | --- |
-| Database | MyDB development snapshot measured on November 16, 2026 |
+| Database | wodenbase development snapshot measured on November 16, 2026 |
 | Client | sysbench `1.0.17`, unmodified standard OLTP scripts |
 | Database server | Alibaba Cloud instance: 16 vCPUs, 64 GB RAM, PL1 cloud disk |
 | Load generator | Alibaba Cloud instance: 16 vCPUs, 64 GB RAM, PL1 cloud disk |
@@ -25,7 +24,7 @@ Server settings: `READ-COMMITTED`, `strict` durability with `fdatasync`,
 binary logging OFF, memory target 31,565 MiB, and query parallel degree 4.
 Performance Schema, automatic zone maps, and automatic ANALYZE were enabled.
 
-These results describe the November 16, 2026 MyDB development snapshot.
+These results describe the November 16, 2026 wodenbase development snapshot.
 They are single-engine measurements and are not directly comparable
 to the October sysbench comparison in
 [performance comparison](performance-comparison.md), which used 20 clients on

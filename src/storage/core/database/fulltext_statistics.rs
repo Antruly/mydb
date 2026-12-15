@@ -37,7 +37,13 @@ fn fulltext_corpus_definition(
     let mut meta = index.fulltext.clone().unwrap_or_default();
     meta.corpus_id = 0;
     meta.snapshot_origin_txn_id = 0;
-    serde_json::to_vec(&(columns, meta)).map_err(fulltext_statistics_error)
+    let bytes = serde_json::to_vec(&(columns, meta)).map_err(fulltext_statistics_error)?;
+    if bytes.len() > 8192 {
+        return Err(fulltext_statistics_error(
+            "corpus definition exceeds dictionary capacity",
+        ));
+    }
+    Ok(bytes)
 }
 
 fn fulltext_document_statistics(
@@ -76,6 +82,83 @@ fn fulltext_document_statistics(
         })?;
     }
     Ok((length, terms))
+}
+
+// A batch never outlives its heap write. Only complete key sets can be
+// used for statistics. In particular, partial indexes must count documents
+// omitted by the predicate and therefore retain the independent text path.
+#[derive(Default)]
+pub(crate) struct FulltextWriteBatch {
+    by_index: std::collections::BTreeMap<String, FulltextWriteDelta>,
+}
+struct FulltextWriteDelta {
+    deltas: std::collections::BTreeMap<String, (i64, i64)>,
+    charge: crate::engine::executor::mem_budget::ScopedCharge,
+    documents: usize,
+}
+impl FulltextWriteBatch {
+    fn observe(
+        &mut self,
+        index: &IndexSchema,
+        keys: &[IndexKey],
+        sign: i64,
+    ) -> Result<(), QueryError> {
+        if !index.is_fulltext() || index.predicate.is_some() {
+            return Ok(());
+        }
+        use crate::storage::fulltext::payload::{stored_positions, FtPayload};
+        if !self.by_index.contains_key(&index.name) {
+            self.by_index.insert(
+                index.name.clone(),
+                FulltextWriteDelta {
+                    deltas: Default::default(),
+                    charge: crate::engine::executor::mem_budget::ScopedCharge::new(0),
+                    documents: 0,
+                },
+            );
+        }
+        let d = self.by_index.get_mut(&index.name).unwrap();
+        let mut length = None;
+        for (i, key) in keys.iter().enumerate() {
+            if i & 4095 == 4095 {
+                crate::engine::cancel::check_cancelled()?;
+            }
+            let [KeyPart::String(term), KeyPart::Bytes(bytes)] = key.0.as_slice() else {
+                return Err(fulltext_statistics_error("malformed generated posting"));
+            };
+            if term.starts_with('\0') {
+                continue;
+            }
+            // The builder emits one logical posting per distinct term.
+            if length.is_none() {
+                let (size, _) = FtPayload::decode_scoring_only(bytes, stored_positions(index))?;
+                length = Some(
+                    i64::try_from(size)
+                        .map_err(|_| fulltext_statistics_error("document length overflow"))?,
+                );
+            }
+            if let Some(entry) = d.deltas.get_mut(term) {
+                entry.0 = entry
+                    .0
+                    .checked_add(sign)
+                    .ok_or_else(|| fulltext_statistics_error("frequency delta overflow"))?;
+            } else {
+                d.charge.add_non_spillable(112 + term.len())?;
+                d.deltas.insert(term.clone(), (sign, 0));
+            }
+        }
+        let header = d.deltas.entry(String::new()).or_default();
+        header.0 = header
+            .0
+            .checked_add(sign)
+            .ok_or_else(|| fulltext_statistics_error("delta overflow"))?;
+        header.1 = header
+            .1
+            .checked_add(sign * length.unwrap_or_default())
+            .ok_or_else(|| fulltext_statistics_error("length delta overflow"))?;
+        d.documents += 1;
+        Ok(())
+    }
 }
 
 fn fulltext_temp_counter_key(owner: u64) -> String {
@@ -188,8 +271,10 @@ impl Database {
         storage_id: u64,
         rows: &[Vec<Value>],
         row_ids: &[RowId],
+        batch: FulltextWriteBatch,
     ) -> Result<(), QueryError> {
-        self.maintain_fulltext_statistics(
+        self.maintain_fulltext_batch(
+            batch,
             txn_id,
             table,
             storage_id,
@@ -229,6 +314,14 @@ impl Database {
             .all(|&(count, length)| count == 0 && length == 0)
         {
             return Ok(());
+        }
+        // This is an internal key. SQL_MODE and IGNORE must never coerce it.
+        if deltas
+            .keys()
+            .any(|term| term.len() > crate::storage::fulltext::payload::MAX_NORMALIZED_TOKEN_BYTES)
+        {
+            return Err(crate::error::catalog::ER_TOO_BIG_ROWSIZE
+                .error("normalized FULLTEXT counter term exceeds 4096 bytes"));
         }
         // Transaction locks are reentrant across workers of the same
         // transaction. Serialize its counter RMW even on parallel storage
@@ -309,13 +402,48 @@ impl Database {
         storage_id: u64,
         changes: impl Clone + Iterator<Item = (Option<&'a [Value]>, Option<&'a [Value]>)>,
     ) -> Result<(), QueryError> {
+        self.maintain_fulltext_batch(
+            FulltextWriteBatch::default(),
+            txn_id,
+            table,
+            storage_id,
+            changes,
+        )
+    }
+
+    fn maintain_fulltext_batch<'a>(
+        &self,
+        mut batch: FulltextWriteBatch,
+        txn_id: u64,
+        table: &TableSchema,
+        storage_id: u64,
+        changes: impl Clone + Iterator<Item = (Option<&'a [Value]>, Option<&'a [Value]>)>,
+    ) -> Result<(), QueryError> {
         let mut corpora = std::collections::BTreeSet::new();
         for index in table.indexes.iter().filter(|index| index.is_fulltext()) {
             let prefix = self.fulltext_counter_prefix(table, index, storage_id)?;
-            let definition = fulltext_corpus_definition(table, index)?;
+            // The prefix already contains the sorted column ids and complete definition.
+            let Some(Value::Bytes(definition)) = prefix.get(3) else {
+                return Err(fulltext_statistics_error("missing corpus definition"));
+            };
             let corpus_id = index.fulltext.as_ref().unwrap().corpus_id;
-            if !corpora.insert((corpus_id, definition)) {
+            if !corpora.insert((corpus_id, definition.clone())) {
                 continue;
+            }
+            if let Some(prepared) = batch.by_index.remove(&index.name) {
+                let expected = changes
+                    .clone()
+                    .map(|(a, b)| usize::from(a.is_some()) + usize::from(b.is_some()))
+                    .sum::<usize>();
+                if expected == prepared.documents {
+                    self.apply_fulltext_counter_deltas(
+                        txn_id,
+                        &prefix,
+                        prepared.deltas,
+                        txn_id % FULLTEXT_COUNTER_SHARDS,
+                    )?;
+                    continue;
+                }
             }
             let mut deltas = std::collections::BTreeMap::<String, (i64, i64)>::new();
             let mut charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);

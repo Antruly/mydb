@@ -26,7 +26,7 @@ Modifies table structure, constraints, indexes, partitions, and table options.
 ## Behavior and Limitations
 
 - `FORCE` performs a physical rebuild through the COPY generation pipeline. It preserves the logical definition and data; unsupported storage/lock combinations fail explicitly.
-- Supported actions are strictly validated by the executor; unknown actions return 1235/1064 and are never silently dropped.
+- An ALTER option cannot include an AS SELECT query. ORDER BY validates the requested column and reports a warning because the heap has no clustered order.
 - Online DDL uses jobs to manage progress; COPY uses a shadow generation, and online index builds retain the heap while building private trees or ANN graphs. Progress can be monitored through information_schema.WB_DDL_JOBS.
 - `ADD INDEX` and `ADD UNIQUE INDEX` support a trailing `WHERE <expr>` for [partial membership](../../partial-indexes.md), including the supported special-index families. The index method still determines online/locking support. Renaming a predicate column rewrites its references; drop dependent indexes before dropping that column.
 - `ADD PRIMARY KEY` supports DML during the build phase by default and also accepts `ALGORITHM=INPLACE, LOCK=NONE`; prepare and publish use brief writer barriers that allow readers. It can be built together with regular and unique BTREE indexes, all published together once every validation passes.
@@ -39,13 +39,13 @@ Modifies table structure, constraints, indexes, partitions, and table options.
 - Supported index-only BTREE/FULLTEXT/SPATIAL/HNSW/IVF additions accept `LOCK=NONE`, including atomic mixed-index batches. Vector construction, initial image logging and model training run outside writer exclusion; only bounded catch-up and publication remain inside. `LOCK=SHARED/EXCLUSIVE` preserves the requested blocking behavior. Primary-key replacements and compound rewrites use the [online COPY path](../../online-column-type-change.md); explicit algorithms that cannot execute the complete plan return 1846. Additive index/primary-key publication preserves older snapshots through snapshot-specific optimizer facts; physical generation changes may still return 1412 to an older snapshot.
 - In strict mode, encoding-compatible NOT NULL, same-width/scale DECIMAL precision, numeric signed-to-unsigned domain narrowing, and VARBINARY/TEXT/BLOB limit validation support `LOCK=NONE` without rebuilding the heap. Integer signedness changes still require COPY because the physical encoding changes. VARCHAR shrink remains COPY because trailing-space trimming can change stored values.
 - Compound ALTER supports column changes, defaults, visibility, comments, table/storage options, AUTO_INCREMENT, index changes, CHECK/FK changes, table renaming and partition operations in one atomic plan. Existing metadata/index/constraint fast paths are retained; other valid combinations use private-generation COPY with DEFAULT or COPY and accept LOCK=NONE.
-- Clause order is retained for row conversions, defaults and partition operations. A preceding DROP/TRUNCATE discards rows using their actual leaf membership before a later conversion, including rows installed by an earlier WITHOUT VALIDATION exchange. Partition-key conversions recompute routing. Defaults assigned when a column is added remain the backfill value if a later clause changes its default.
+- The staged partition plan applies row conversions, defaults and partition actions in clause order. A preceding DROP/TRUNCATE discards rows using their actual leaf membership before a later conversion, including rows installed by an earlier WITHOUT VALIDATION exchange. Partition-key conversions recompute routing. Constant-to-constant default changes preserve the initial backfill value.
 - EXCHANGE can be composed with other actions and repeated with multiple standalone tables. All participating row streams are captured and replayed at a common snapshot; new generations, names, FK references, trigger ownership and counters share one commit. WITH VALIDATION checks the partition at the exchange stage; WITHOUT VALIDATION preserves the selected partition attachment until a later repartition/rebuild.
 - Physical COPY can rename FK columns and tables while updating dependent definitions in the same dictionary transaction. Existing FK type compatibility and partition/FK restrictions still apply; incompatible standalone EXCHANGE definitions remain errors.
 - An unqualified `RENAME TO` destination inherits the source table's schema, including for temporary tables. Permissions and metadata locks use that same destination.
 - CREATE, LIKE, ALTER and RENAME enforce the same 64-character identifier and 1017-live-column limits; dropped column tombstones do not count toward the live-column limit.
-- Multiple actions form the atomic intent of a single DDL statement; on failure, no half-completed new schema is exposed.
-- Explicit ALGORITHM and LOCK requests are validated against the actual execution capability; unsupported combinations fail before mutation.
+- A supported compound plan publishes the candidate definition in one dictionary transaction.
+- Persistent ALTER checks explicit ALGORITHM and LOCK requests against the selected plan.
 
 ## Actions and Requested Algorithms
 
@@ -61,12 +61,40 @@ Column add/modify/change accepts FIRST or AFTER column where valid. Index action
 | Supported partition REBUILD, OPTIMIZE, REPAIR, TRUNCATE and row-moving reorganizations with BTREE, FULLTEXT, vector or SPATIAL indexes | DEFAULT / LOCK=NONE admits writes during private preparation; prepare/publication uses exclusive barriers. TRUNCATE removes all rows in the selected leaves at publication, including concurrent commits; writes to retained leaves survive |
 | EXCHANGE with supported BTREE/FULLTEXT/SPATIAL indexes | DEFAULT / LOCK=NONE permits both participants to write during snapshot preparation; changed inputs retry before atomic dual-table publication. Unsupported physical ownership transfers fail explicitly |
 | CHECK PARTITION with supported BTREE, FULLTEXT, SPATIAL indexes and ANN row registries | DEFAULT / LOCK=NONE compares snapshot-visible heap rows and physical entries outside writer exclusion, retries changed inputs, and publishes check status behind a short barrier. Sustained changes return a clear retry error |
-| ANALYZE PARTITION | DEFAULT / LOCK=NONE permits concurrent writes under a pinned statistics snapshot; aligned global deltas refresh the population baseline without combining leaf counts from different snapshots; busy scans retain their baseline and live deltas |
+| ANALYZE PARTITION | DEFAULT / LOCK=NONE permits concurrent writes under a pinned statistics snapshot; aligned global deltas refresh the population baseline without combining leaf counts from different snapshots; busy scans retain their baseline and live deltas. Enabled [Zone Maps](../../zone-maps.md) are rebuilt only for the selected leaves |
 | Column COPY combined with FULLTEXT/SPATIAL/HNSW/IVF additions | Supported private-generation COPY plans accept LOCK=NONE, including partitioned FULLTEXT; the complete action list is validated before mutation |
 | Mixed column/index/constraint/options/rename/partition actions | Atomic private-generation COPY; DEFAULT and COPY permit concurrent reads/writes with LOCK=NONE; explicit SHARED/EXCLUSIVE retains its blocking contract |
 | Requested SHARED / EXCLUSIVE | Requests the corresponding blocking behavior, even when an online path exists |
 
-INSTANT is only available for implemented metadata actions; it is not a synonym for forcing a physical rewrite to be fast. Unknown actions/options, invalid dependencies and incompatible algorithm requests fail explicitly. [DDL compatibility](../../mysql80-compatibility.md#table-ddl) lists concrete supported online column and partition forms.
+INSTANT applies to eligible metadata changes. See [DDL compatibility](../../mysql80-compatibility.md#table-ddl) for online column and partition forms.
+
+## Previewing an ALTER
+
+`EXPLAIN [FORMAT=TRADITIONAL] ALTER TABLE ...` reports a capability plan without
+running the DDL, committing earlier changes or creating a job. It uses a shared
+read lock on the persistent source. The result includes the plan family,
+algorithm, requested lock, build MDL, row estimate, recorded heap page count,
+schema version and action summary. Row and page statistics may be stale or
+unknown. Prepare and publish may require stronger locks than the build.
+EXPLAIN ANALYZE and TREE/JSON output are unsupported for ALTER.
+
+For [vector index rebuilds](../../vector-indexes.md#rebuilding-a-vector-index),
+the preview checks the index and partition target and reports INDEX_BUILD,
+INPLACE and EXCLUSIVE build MDL.
+
+The preview does not scan existing data, reserve storage or guarantee that all
+dependencies and data will validate. Execution checks the current schema again.
+
+```sql
+EXPLAIN ALTER TABLE orders ADD INDEX ix_created(created_at), LOCK=NONE;
+```
+
+## Column and constraint changes
+
+- A row-dependent ADD default is evaluated at its position in the action list. A subsequent SET or DROP DEFAULT affects future inserts. Repeated column conversions respect intermediate type checks.
+- Temporary tables can add generated columns and columns with row-dependent defaults through a rewrite. Temporary MODIFY and CHANGE require COPY capability. Pure default, comment and visibility changes use a private definition without copying table files.
+- Cross-schema moves check CHECK names in the destination. Table-qualified CHECK expressions follow renames. RENAME KEY and RENAME INDEX are equivalent.
+- Unique validation inside a multi-index build uses the same partial membership rules with NONE, SHARED and EXCLUSIVE locks.
 
 ## Privileges, Transactions, and Dependencies
 

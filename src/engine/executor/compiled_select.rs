@@ -61,6 +61,7 @@ pub(super) fn eligible_select(statement: &Statement) -> Option<std::borrow::Cow<
         aggregate: bool,
         metadata: bool,
         bound_count_test: bool,
+        fulltext_functions: bool,
     }
     impl crate::parser::visit::AstVisitor for MetadataAggregate {
         fn enter_expr(&mut self, expr: &crate::parser::Expr) {
@@ -89,6 +90,7 @@ pub(super) fn eligible_select(statement: &Statement) -> Option<std::borrow::Cow<
                 });
             }
             if let crate::parser::Expr::Function { name, .. } = expr {
+                self.fulltext_functions |= super::select::fulltext_functions::is_function(name);
                 self.aggregate |= name.eq_ignore_ascii_case("GROUP_CONCAT");
                 self.metadata |= name.eq_ignore_ascii_case("COLLATION")
                     || name.eq_ignore_ascii_case("CHARSET")
@@ -100,8 +102,15 @@ pub(super) fn eligible_select(statement: &Statement) -> Option<std::borrow::Cow<
         aggregate: false,
         metadata: false,
         bound_count_test: false,
+        fulltext_functions: false,
     };
     crate::parser::visit::visit_statement(&mut metadata, statement);
+    // Text auto-parameterization and binary EXECUTE both use this path.
+    // Index-aware functions need the dispatcher and the SELECT read view
+    // to bind their tokenizer and corpus for each execution.
+    if metadata.fulltext_functions {
+        return None;
+    }
     // COUNT comparisons can normalize into EXISTS only for particular bound
     // thresholds. Use dispatch's parameter-bound normalization and shared plan
     // cache rather than retaining that rewrite in a parameter-independent memo.

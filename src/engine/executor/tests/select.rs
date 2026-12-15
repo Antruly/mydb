@@ -3611,7 +3611,7 @@ fn information_schema_registry_and_real_producers_are_queryable() {
             let err = engine
                 .execute(&format!("SELECT * FROM information_schema.{name}"))
                 .unwrap_err();
-            assert_eq!(err.code(), 1146, "{name}: {err:?}");
+            assert_eq!(err.code(), 1109, "{name}: {err:?}");
         }
         for metadata in ["tables", "columns"] {
             let QueryResponse::ResultSet(result) = engine
@@ -22914,6 +22914,195 @@ fn parenthesized_join_keeps_leaf_metadata_for_views_and_prepare() {
     );
     assert_eq!(rows, vec![vec![Value::Int(1), Value::Null]]);
     engine.execute("CREATE VIEW nested_metadata_right_group AS SELECT r.id FROM nested_metadata_left b JOIN (nested_metadata_left l LEFT JOIN nested_metadata_right r ON l.id=r.id) ON b.id=l.id").unwrap();
+}
+
+#[test]
+fn parenthesized_using_join_view_exposes_merged_columns() {
+    check_parenthesized_coalescing_join_view("JOIN coalesce_right USING(id)");
+}
+
+#[test]
+fn parenthesized_natural_join_view_exposes_merged_columns() {
+    check_parenthesized_coalescing_join_view("NATURAL JOIN coalesce_right");
+}
+
+fn check_parenthesized_coalescing_join_view(join: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE coalesce_left (id INT PRIMARY KEY, x INT)",
+        "CREATE TABLE coalesce_right (id INT PRIMARY KEY, y INT)",
+        "INSERT INTO coalesce_left VALUES (1,10)",
+        "INSERT INTO coalesce_right VALUES (1,20)",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let select = format!("SELECT * FROM (coalesce_left {join})");
+    let expected = vec![vec![Value::Int(1), Value::Int(10), Value::Int(20)]];
+    assert_eq!(
+        collect_select_response_rows(engine.execute(&select).unwrap()),
+        expected
+    );
+    engine
+        .execute(&format!("CREATE VIEW coalesced_view AS {select}"))
+        .unwrap();
+    for (projection, expected) in [
+        ("*", expected),
+        ("x,y", vec![vec![Value::Int(10), Value::Int(20)]]),
+        ("id", vec![vec![Value::Int(1)]]),
+    ] {
+        let sql = format!("SELECT {projection} FROM coalesced_view");
+        let mut session = SessionContext::default();
+        let columns = engine
+            .describe_prepared_statement(&mut session, &sql)
+            .unwrap();
+        assert_eq!(columns.len(), expected[0].len(), "{sql}");
+        assert_eq!(
+            collect_select_response_rows(engine.execute(&sql).unwrap()),
+            expected,
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        engine
+            .execute(&format!(
+                "CREATE VIEW duplicate_merged_view AS SELECT id AS repeated, id AS repeated FROM (coalesce_left {join})"
+            ))
+            .unwrap_err()
+            .code(),
+        1060
+    );
+}
+
+#[test]
+fn parenthesized_coalescing_join_metadata_matches_views_and_prepare() {
+    use crate::mysql::protocol::{NOT_NULL_FLAG, UNSIGNED_FLAG};
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE merged_left (id BIGINT UNSIGNED PRIMARY KEY, x VARCHAR(8))",
+        "CREATE TABLE merged_right (id BIGINT UNSIGNED PRIMARY KEY, y INT)",
+        "CREATE TABLE merged_outer (k INT PRIMARY KEY)",
+        "INSERT INTO merged_left VALUES (1,'a'),(2,NULL)",
+        "INSERT INTO merged_right VALUES (1,20),(3,NULL)",
+        "INSERT INTO merged_outer VALUES (1)",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let mut session = SessionContext::default();
+    for (index, (source, names, expected)) in [
+        (
+            "(merged_left JOIN merged_right USING(id))",
+            vec!["id", "x", "y"],
+            vec![vec![
+                Value::UInt(1),
+                Value::String("a".into()),
+                Value::Int(20),
+            ]],
+        ),
+        (
+            "((merged_left NATURAL LEFT JOIN merged_right))",
+            vec!["id", "x", "y"],
+            vec![
+                vec![Value::UInt(1), Value::String("a".into()), Value::Int(20)],
+                vec![Value::UInt(2), Value::Null, Value::Null],
+            ],
+        ),
+        (
+            "(merged_left RIGHT JOIN merged_right USING(id))",
+            vec!["id", "y", "x"],
+            vec![
+                vec![Value::UInt(1), Value::Int(20), Value::String("a".into())],
+                vec![Value::UInt(3), Value::Null, Value::Null],
+            ],
+        ),
+        (
+            "merged_outer JOIN (merged_left NATURAL JOIN merged_right) ON k=id",
+            vec!["k", "id", "x", "y"],
+            vec![vec![
+                Value::Int(1),
+                Value::UInt(1),
+                Value::String("a".into()),
+                Value::Int(20),
+            ]],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let select = format!("SELECT * FROM {source} ORDER BY id");
+        let columns = engine
+            .describe_prepared_statement(&mut session, &select)
+            .unwrap();
+        assert_eq!(
+            columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>(),
+            names,
+            "{select}"
+        );
+        let id = columns.iter().find(|column| column.name == "id").unwrap();
+        assert_ne!(id.source.flags & UNSIGNED_FLAG, 0, "{select}");
+        assert_ne!(id.source.flags & NOT_NULL_FLAG, 0, "{select}");
+        assert_eq!(
+            collect_select_response_rows(engine.execute(&select).unwrap()),
+            expected,
+            "{select}"
+        );
+        let view = format!("merged_view_{index}");
+        engine
+            .execute(&format!("CREATE VIEW {view} AS {select}"))
+            .unwrap();
+        let query = format!("SELECT * FROM {view} ORDER BY id");
+        let prepared = engine
+            .describe_prepared_statement(&mut session, &query)
+            .unwrap();
+        assert_eq!(
+            prepared
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>(),
+            names
+        );
+        assert_eq!(
+            prepared
+                .iter()
+                .map(|column| column.column_type)
+                .collect::<Vec<_>>(),
+            columns
+                .iter()
+                .map(|column| column.column_type)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            collect_select_response_rows(engine.execute(&query).unwrap()),
+            expected,
+            "{query}"
+        );
+        let filtered = format!("SELECT id FROM {view} WHERE id=2");
+        let rows = collect_select_response_rows(engine.execute(&filtered).unwrap());
+        assert_eq!(
+            rows,
+            if index == 1 {
+                vec![vec![Value::UInt(2)]]
+            } else {
+                vec![]
+            },
+            "{filtered}"
+        );
+    }
+    // Metadata binding must also preserve the merged shape for empty inputs.
+    engine.execute("DELETE FROM merged_left").unwrap();
+    for view in ["merged_view_0", "merged_view_1", "merged_view_3"] {
+        let query = format!("SELECT * FROM {view}");
+        let prepared = engine
+            .describe_prepared_statement(&mut session, &query)
+            .unwrap();
+        assert!(!prepared.is_empty());
+        assert!(collect_select_response_rows(engine.execute(&query).unwrap()).is_empty());
+    }
 }
 
 #[test]

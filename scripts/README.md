@@ -24,8 +24,7 @@ The release workflows also prefix downloadable GitHub Actions artifact names
 with `wodenbase-`.
 Runtime archives contain the three executables, a short `README.md`, `LICENSE`,
 and `third-party/`; Linux archives also include `install-systemd.sh`. These are
-locally generated wodenbase packages; historical MyDB release assets retain their
-original names and formats. Platform `*.build-manifest.json`, Linux `*.abi.json`, and
+locally generated wodenbase packages. Platform `*.build-manifest.json`, Linux `*.abi.json`, and
 `wodenbase-VERSION.Cargo.lock` and `wodenbase-VERSION-cli.Cargo.lock` are separate attachments;
 `SHA256SUMS` covers the archives and build evidence. The verifier reads the matching
 manifest and lockfiles beside the archive. Use `--files-only` for another platform's
@@ -36,8 +35,11 @@ archive; native execution checks remain enabled by default.
 | Purpose | Entry point |
 |---|---|
 | Portable Linux build and ABI contract | `build_linux_glibc217.py`, `check_elf_abi.py`, `verify_linux_compat.py` |
+| Optional profile-guided Linux x86_64 server build | `bash scripts/build_linux_pgo.sh --help` for isolated training, profile checks and the two build passes |
 | Host-native release packaging and licenses | `package_release.py`, `release_licenses.py` |
+| PGO release packaging on macOS, Windows and Linux | `package_release.py --pgo --output /tmp/mydb/release/package`; install the pinned `llvm-tools-preview` component first. `--zig --target aarch64-unknown-linux-gnu.2.17` cross-builds Linux ARM64; training requires registered ARM64 user-mode emulation and a matching runtime sysroot. |
 | Extracted release package, version, TLS and crash recovery checks | `verify_release_package.py --package ARCHIVE --output /tmp/mydb/package-check` |
+| Account, role and grant reports over TLS and prepared statements | `test_auth_management.py --binary target/debug/wodenbase` |
 | Expression, JSON and authentication protocol release gates | `verify_expression_protocol.py`, `verify_json_protocol.py`, `auth_protocol_gate.py` |
 | MySQL 8.0 function, character set and ROLLUP oracles | `run_mysql80_function_oracle.sh`, `run_mysql80_charset_oracle.sh`, `run_mysql80_rollup_oracle.sh` |
 | Manual XML correctness and performance comparison | `xml_functions_compare.py` |
@@ -47,6 +49,7 @@ archive; native execution checks remain enabled by default.
 | Ubuntu development environment | `setup_ubuntu.sh` |
 | Build and runtime-matrix command regressions | `test_release_build.py`, `test_linux_compat.py`, `test_elf_abi.py` |
 | Native replication recovery and binary protocol | `test_native_readiness.py --binary target/debug/wodenbase` |
+| PMM deployment assets, registration, native panels and live QAN acceptance | `pmm_monitoring.py --help`; see [monitoring guide](../docs/monitoring-pmm.md). Offline negative controls in `test_pmm_monitoring.py` run through `run_script_tests.py`. |
 | Cross-build physical open, backup and replication | `test_storage_format_compatibility.py --baseline PATH --candidate PATH --output /tmp/mydb/format-compatibility` |
 | Acknowledged-state and interrupted-DDL crash recovery | `test_crash_recovery.py --binary target/release/wodenbase --output /tmp/mydb/crash-recovery --rounds 10`; requires PyMySQL and retains an independent typed-row oracle |
 | Physical backup and WAL recovery | `test_backup_recovery.py --profile debug --rows 1000 --pairs 1`; add `--encrypted` for encrypted backups |

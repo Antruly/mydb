@@ -892,6 +892,7 @@ mod tests {
                 }],
                 frame: frame.clone(),
                 output_alias: format!("w{index}"),
+                output_source: Default::default(),
                 output_type: if name == "COUNT" {
                     ColumnType::LongLong
                 } else {
@@ -910,7 +911,7 @@ mod tests {
             alias: None,
             name: window.output_alias.clone(),
             column_type: window.output_type,
-            source: Default::default(),
+            source: window.output_source.as_ref().clone(),
         }));
         let output_schema = Arc::new(BatchSchema::new(output_fields));
         let plan = PhysicalPlan::ValuesScan {

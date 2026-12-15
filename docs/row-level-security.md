@@ -172,7 +172,7 @@ side channel. Existing RC/RR read-view semantics still apply to authorization
 data consulted by a policy.
 
 RLS metadata is stored in transactional dictionary tables and is included in
-the development storage format. See [Storage Format Versions](storage-format-versions.md)
+the versioned storage format. See [Storage Format Versions](storage-format-versions.md)
 before opening an existing data directory. No silent format migration is provided.
 
 ## Validation status

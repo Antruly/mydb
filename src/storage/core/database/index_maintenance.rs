@@ -717,6 +717,8 @@ impl LoadDataIndexKeyBatch {
     }
 }
 
+const PRELOGGED_INSERT_CHUNK_ROWS: usize = 4096;
+
 pub(crate) struct LoadDataIndexBuilders {
     table_id: u64,
     plans: Vec<LoadDataIndexPlan>,
@@ -1588,6 +1590,7 @@ impl LoadDataIndexBuilders {
                     &index,
                     diagnostic_name,
                     sorted,
+                    PRELOGGED_INSERT_CHUNK_ROWS,
                 );
             }
             match sorted {
@@ -1639,8 +1642,9 @@ impl LoadDataIndexBuilders {
         index: &IndexSchema,
         diagnostic_name: &str,
         sorted: LoadDataSortedEntries,
+        chunk_size: usize,
     ) -> Result<(), QueryError> {
-        const CHUNK: usize = 4096;
+        debug_assert!((1..=PRELOGGED_INSERT_CHUNK_ROWS).contains(&chunk_size));
         let mut previous_unique = None;
         let flush = |entries: &mut Vec<(IndexKey, RowId)>| -> Result<(), QueryError> {
             if entries.is_empty() {
@@ -1650,7 +1654,7 @@ impl LoadDataIndexBuilders {
         };
         match sorted {
             LoadDataSortedEntries::Encoded { program, sorted } => {
-                let mut chunk = Vec::with_capacity(CHUNK);
+                let mut chunk = Vec::with_capacity(chunk_size);
                 for entry in validated_encoded_index_iter(sorted, program, index)? {
                     let entry = entry?;
                     Self::validate_prelogged_unique_entry(
@@ -1661,14 +1665,14 @@ impl LoadDataIndexBuilders {
                         &entry,
                     )?;
                     chunk.push((entry.key, entry.row_id));
-                    if chunk.len() == CHUNK {
+                    if chunk.len() == chunk_size {
                         flush(&mut chunk)?;
                     }
                 }
                 flush(&mut chunk)
             }
             LoadDataSortedEntries::Generic(SortedIndexEntries::Memory(entries)) => {
-                let mut chunk = Vec::with_capacity(CHUNK);
+                let mut chunk = Vec::with_capacity(chunk_size);
                 for entry in entries {
                     Self::validate_prelogged_unique_entry(
                         file,
@@ -1678,7 +1682,7 @@ impl LoadDataIndexBuilders {
                         &entry,
                     )?;
                     chunk.push((entry.key, entry.row_id));
-                    if chunk.len() == CHUNK {
+                    if chunk.len() == chunk_size {
                         flush(&mut chunk)?;
                     }
                 }
@@ -1686,7 +1690,7 @@ impl LoadDataIndexBuilders {
             }
             LoadDataSortedEntries::Generic(SortedIndexEntries::Spilled(runs)) => {
                 let mut merger = runs.into_merger()?;
-                let mut chunk = Vec::with_capacity(CHUNK);
+                let mut chunk = Vec::with_capacity(chunk_size);
                 while let Some(entry) = merger.next_entry()? {
                     Self::validate_prelogged_unique_entry(
                         file,
@@ -1696,7 +1700,7 @@ impl LoadDataIndexBuilders {
                         &entry,
                     )?;
                     chunk.push((entry.key, entry.row_id));
-                    if chunk.len() == CHUNK {
+                    if chunk.len() == chunk_size {
                         flush(&mut chunk)?;
                     }
                 }
@@ -2912,11 +2916,7 @@ impl Database {
                             Self::index_write_address(table, index, storage_id, old_key)?;
                         repairs.push((
                             IndexRepairKey {
-                                table_id: if index.is_spatial() {
-                                    storage_id
-                                } else {
-                                    table.id
-                                },
+                                table_id: index.repair_owner_id(table.id, storage_id),
                                 index_name: normalize_name(&index.name),
                                 key,
                             },
@@ -2976,11 +2976,7 @@ impl Database {
             let (_, key) = Self::index_write_address(table, index, storage_id, old_key)?;
             repairs.push((
                 IndexRepairKey {
-                    table_id: if index.is_spatial() {
-                        storage_id
-                    } else {
-                        table.id
-                    },
+                    table_id: index.repair_owner_id(table.id, storage_id),
                     index_name: normalize_name(&index.name),
                     key,
                 },
@@ -3146,6 +3142,7 @@ impl Database {
         table: &TableSchema,
         rows: &[Vec<Value>],
         row_ids: &[RowId],
+        fulltext: &mut FulltextWriteBatch,
     ) -> Result<(), QueryError> {
         debug_assert_eq!(rows.len(), row_ids.len());
         if table.indexes.is_empty() {
@@ -3250,7 +3247,9 @@ impl Database {
             let mut entries = Vec::with_capacity(rows.len());
             if index.predicate.is_some() || index.is_fulltext() || index.has_multi_valued_parts() {
                 for (values, row_id) in rows.iter().zip(row_ids.iter().copied()) {
-                    for key in table.index_keys(index, values)? {
+                    let keys = table.index_keys(index, values)?;
+                    fulltext.observe(index, &keys, 1)?;
+                    for key in keys {
                         entries.push((key, row_id));
                     }
                 }
@@ -3526,6 +3525,7 @@ impl Database {
         table: &TableSchema,
         updates: &[DmlUpdate],
         changed_columns: Option<&[usize]>,
+        fulltext: &mut FulltextWriteBatch,
     ) -> Result<(), QueryError> {
         if updates.is_empty() {
             return Ok(());
@@ -3552,6 +3552,8 @@ impl Database {
                     // Token/MVI-set diff per updated row (see the single-row path).
                     let old_keys = table.stored_index_keys(index, &update.old_values)?;
                     let new_keys = table.index_keys(index, &update.new_values)?;
+                    fulltext.observe(index, &old_keys, -1)?;
+                    fulltext.observe(index, &new_keys, 1)?;
                     let old_set: std::collections::HashSet<&IndexKey> = old_keys.iter().collect();
                     let new_set: std::collections::HashSet<&IndexKey> = new_keys.iter().collect();
                     for key in &old_keys {
@@ -4169,18 +4171,17 @@ impl Database {
         if locks.is_empty() {
             return Ok(());
         }
-        // Encoded batches already contain canonical index keys. Reuse the
-        // same exact integer-range reservation as the row-value entry point;
-        // this covers ascending/descending contiguous keys without allocating
-        // one lock identity per key. Conflicts and all other shapes retain
-        // the point-lock path, including its wait and rollback bookkeeping.
+        // Only coalesce a complete, gap-free run of canonical keys. A
+        // constant integer prefix keeps the serialized key of each logical
+        // lock exact, including when reconstructing locks for XA PREPARE.
         if locks.len() > 1 {
-            let number = |key: &IndexKey| match key.0.as_slice() {
-                [KeyPart::Int(value)] => Some((false, i128::from(*value))),
-                [KeyPart::UInt(value)] => Some((true, i128::from(*value))),
+            let (table_id, index_name, first_key) = &locks[0];
+            let prefix = &first_key.0[..first_key.0.len().saturating_sub(1)];
+            let number = |key: &IndexKey| match key.0.split_last()? {
+                (KeyPart::Int(value), p) if p == prefix => Some((false, i128::from(*value))),
+                (KeyPart::UInt(value), p) if p == prefix => Some((true, i128::from(*value))),
                 _ => None,
             };
-            let (table_id, index_name, first_key) = &locks[0];
             if let (Some((unsigned, first)), Some((next_unsigned, second))) =
                 (number(first_key), number(&locks[1].2))
             {
@@ -4194,13 +4195,13 @@ impl Database {
                     })
                 {
                     let last = first + step * (locks.len() - 1) as i128;
-                    if self.lock_manager().try_lock_integer_range(
+                    if self.lock_manager().try_lock_integer_suffix_range(
                         txn_id,
                         *table_id,
                         index_name,
+                        prefix,
                         unsigned,
-                        first.min(last),
-                        first.max(last),
+                        first.min(last)..=first.max(last),
                     )? {
                         return Ok(());
                     }
@@ -4490,7 +4491,7 @@ impl Database {
     }
 
     /// Drops the index entry from the per-partition index file at
-    /// `storage_id`. Spatial repairs use that same physical identity.
+    /// `storage_id`. Spatial and FULLTEXT repairs use the physical identity.
     pub(crate) fn delete_indexes_deferred_at(
         &self,
         txn_id: u64,
@@ -4506,11 +4507,7 @@ impl Database {
                 let (owner, key) = Self::index_write_address(table, index, storage_id, key)?;
                 repairs.push((
                     IndexRepairKey {
-                        table_id: if index.is_spatial() {
-                            storage_id
-                        } else {
-                            table.id
-                        },
+                        table_id: index.repair_owner_id(table.id, storage_id),
                         index_name: normalize_name(&index.name),
                         key: key.clone(),
                     },
@@ -4543,6 +4540,7 @@ impl Database {
         txn_id: u64,
         table: &TableSchema,
         deletes: &[DmlDelete],
+        fulltext: &mut FulltextWriteBatch,
     ) -> Result<(), QueryError> {
         if deletes.is_empty() {
             return Ok(());
@@ -4564,7 +4562,9 @@ impl Database {
                 let batch = by_index
                     .get_mut(&index.name)
                     .expect("index should have a batch entry");
-                for key in table.stored_index_keys(index, &delete.values)? {
+                let keys = table.stored_index_keys(index, &delete.values)?;
+                fulltext.observe(index, &keys, -1)?;
+                for key in keys {
                     batch.push(IndexBatchEntry {
                         kind: WalIndexOpKind::Delete,
                         key: key.clone(),
@@ -5265,7 +5265,6 @@ impl Database {
         path: PathBuf,
     ) -> Result<(), QueryError> {
         self.remove_index_cache_entry(table_id, index_name)?;
-        let _ = fs::remove_file(&path);
         let empty = IndexFile::create_rebuilt_from_sorted_with_durability(
             path,
             Vec::new(),

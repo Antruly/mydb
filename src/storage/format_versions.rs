@@ -37,7 +37,11 @@
 /// v75: FULLTEXT posting/corpus snapshot publication fences.
 /// v76: table-wide B-tree generations and partition member bindings.
 /// v77 introduces the wodenbase catalog and WB product namespace.
-pub const CATALOG_VERSION: u32 = 77;
+/// v78: lossless FULLTEXT counter keys and collation-aware stopword matching.
+/// Older counters may have been silently truncated in non-strict sessions.
+/// v79: segmented FULLTEXT position streams and mixed tokenization.
+/// v80 persists the creation environment of every functional index part.
+pub const CATALOG_VERSION: u32 = 80;
 /// v27: adds `AutoIncrementAdvance` and the AUTO_INCREMENT coverage fence in
 /// `CheckpointEnd`.
 /// v29: CRC covers the WAL frame header and payload.
@@ -106,7 +110,7 @@ pub const BACKUP_LINEAGE_VERSION: u32 = 2;
 pub const NATIVE_IMAGE_VERSION: u32 = 7;
 /// The image mode pointer is the single promotion commit point.
 pub const IMAGE_MODE_VERSION: u32 = 3;
-pub const BINLOG_MANIFEST_VERSION: u32 = 2;
+pub const BINLOG_MANIFEST_VERSION: u32 = 3;
 /// v3 rejects pre-wodenbase storage before recovery or metadata writes.
 pub const STORAGE_CONTROL_VERSION: u32 = 3;
 pub const ROW_CODEC_SPEC_VERSION: u16 = 1;
@@ -117,15 +121,16 @@ pub const PAGE_OWNER_PROOF_VERSION: u32 = 2;
 
 pub const REPLICA_PROGRESS_VERSION: u16 = 2;
 pub const REPLICATION_SLOT_VERSION: u16 = 2;
-pub const MYSQL_CHANNEL_VERSION: u16 = 2;
-pub const MYSQL_RELAY_VERSION: u16 = 3;
+pub const MYSQL_CHANNEL_VERSION: u16 = 4;
+pub const MYSQL_RELAY_VERSION: u16 = 4;
 pub const COMMIT_LEDGER_VERSION: u32 = 3;
 pub const HISTORY_INDEX_VERSION: u32 = 3;
 pub const PERSISTED_SYSVARS_VERSION: u32 = 2;
 pub const AI_KEYRING_VERSION: u32 = 1;
 pub const WAL_RETENTION_VERSION: u32 = 2;
 
-pub const VECTOR_STATE_VERSION: u16 = 2;
+/// v3 adds the build and calibration baselines to checked native definitions.
+pub const VECTOR_STATE_VERSION: u16 = 3;
 pub const JSONB_VERSION: u16 = 1;
 pub const GEOMETRY_VALUE_VERSION: u16 = 1;
 pub const NATIVE_VECTOR_VALUE_VERSION: u8 = 1;
@@ -138,6 +143,8 @@ pub const GRAPH_STORAGE_VERSION: u16 = 2;
 /// Catalog predicate SQL, settings and membership evaluation semantics.
 pub const INDEX_PREDICATE_VERSION: u16 = 1;
 pub const CTAS_INTENT_VERSION: u16 = 2;
+/// DROP, TRUNCATE and partition reorganization or exchange files.
+pub const DDL_JOURNAL_VERSION: u16 = 1;
 pub const BASE_BACKUP_INSTALL_VERSION: u16 = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -191,6 +198,7 @@ const FORMATS: &[(Scope, &str, u32)] = entries! {
     Image "vector_binlog" VECTOR_BINLOG_VERSION;
     Image "sysvars" PERSISTED_SYSVARS_VERSION;
     LocalFile "ctas" CTAS_INTENT_VERSION;
+    LocalFile "ddl_journal" DDL_JOURNAL_VERSION;
     LocalFile "base_backup_install" BASE_BACKUP_INSTALL_VERSION;
     LocalFile "binlog_manifest" BINLOG_MANIFEST_VERSION;
     LocalFile "replmeta" NATIVE_REPLICATION_METADATA_VERSION;

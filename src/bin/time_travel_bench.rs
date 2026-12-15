@@ -324,7 +324,7 @@ fn create_schema(db: &Database) -> Result<(), QueryError> {
             index_type: "BTREE".into(),
             visible: true,
             comment: String::new(),
-            fulltext_parser: String::new(),
+            fulltext_parser: Default::default(),
             vector_options: None,
         }],
     )

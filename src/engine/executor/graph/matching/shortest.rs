@@ -40,6 +40,7 @@ pub(super) fn bound_path(
         return Ok((step.lower == 0).then_some(Some(Path {
             nodes: vec![start.id],
             edges: vec![],
+            cost: None,
         })));
     }
     let backward = match step.direction {
@@ -106,6 +107,7 @@ pub(super) fn bound_path(
             let mut path = Path {
                 nodes: vec![id],
                 edges: vec![],
+                cost: None,
             };
             extend(&mut path, id, &from_left);
             path.nodes.reverse();

@@ -164,6 +164,16 @@ pub(super) fn ranker(db: &Database, query: &QueryExpr) -> serde_json::Value {
     let Some(select) = query.leftmost_select() else {
         return serde_json::json!({"kind":"sql_order"});
     };
+    if let Some(order) = select.order_by.first() {
+        if crate::planner::match_dot_similarity_call(&order.expr).is_some() {
+            return serde_json::json!({"kind":"vector_similarity","metric":"DOT","higher_is_better":true});
+        }
+        if crate::planner::match_distance_call(&order.expr)
+            .is_some_and(|(_, _, metric)| metric == crate::engine::vector::Metric::Dot)
+        {
+            return serde_json::json!({"kind":"vector_distance","metric":"DOT","higher_is_better":false});
+        }
+    }
     if let Some(Expr::Function { name, args, .. }) =
         select.order_by.first().map(|order| &order.expr)
     {
@@ -374,4 +384,77 @@ pub(crate) fn plan_metadata(spec: &RrfFusion, columns: &[Column]) -> serde_json:
             })
         }).collect::<Vec<_>>(),
     })
+}
+
+/// The invariant part of every explanation is built once per execution.
+/// Only the three hit-dependent fields change between emitted identities.
+pub(super) struct Details {
+    template: serde_json::Value,
+}
+
+impl Details {
+    pub(super) fn new(
+        db: &Database,
+        spec: &RrfFusion,
+        weights: &[f64],
+        charge: &mut crate::engine::executor::mem_budget::ScopedCharge,
+    ) -> Result<Self, QueryError> {
+        let mut branches = Vec::with_capacity(spec.branches.len());
+        for (i, branch) in spec.branches.iter().enumerate() {
+            let select = branch
+                .query
+                .leftmost_select()
+                .expect("validated RRF branch");
+            // Allow for the reusable object trees and JSONB container plan.
+            charge.add_non_spillable(2048 + branch.name.len() + 1024 * select.order_by.len())?;
+            let ordering = select
+                .order_by
+                .iter()
+                .map(|order| {
+                    serde_json::json!({
+                        "ascending": order.asc, "nulls_first": order.nulls_first_effective()
+                    })
+                })
+                .collect::<Vec<_>>();
+            branches.push(serde_json::json!({
+                "branch_id":i+1, "name":branch.name, "weight":weights[i],
+                "disabled":weights[i]==0.0, "rank":null, "contribution":0.0,
+                "ordered_values":null, "ordering":ordering, "ranker":ranker(db,&branch.query),
+            }));
+        }
+        Ok(Self {
+            template: serde_json::Value::Array(branches),
+        })
+    }
+
+    pub(super) fn encode<'a>(
+        &mut self,
+        hits: impl Iterator<Item = (u64, &'a [Value])>,
+        weights: &[f64],
+        constant: f64,
+        output: &mut crate::engine::executor::mem_budget::ScopedCharge,
+    ) -> Result<Vec<u8>, QueryError> {
+        use serde_json::Value as Json;
+        let mut scratch = output.sibling();
+        let branches = self.template.as_array_mut().expect("explanation array");
+        for ((element, (rank, values)), weight) in branches.iter_mut().zip(hits).zip(weights) {
+            if rank == 0 {
+                element["rank"] = Json::Null;
+                element["contribution"] = Json::from(0.0);
+                element["ordered_values"] = Json::Null;
+            } else {
+                let bytes = values.iter().map(Value::heap_capacity).sum::<usize>();
+                scratch.add_non_spillable(bytes.saturating_mul(2))?;
+                element["rank"] = Json::from(rank);
+                element["contribution"] = Json::from(weight / (constant + rank as f64));
+                element["ordered_values"] = Json::Array(values.iter().map(ordered_json).collect());
+            }
+        }
+        let bytes = crate::engine::json::encode_charged(&self.template, output)?;
+        // Release variable-width DOM values before returning the scratch budget.
+        for branch in self.template.as_array_mut().expect("explanation array") {
+            branch["ordered_values"] = Json::Null;
+        }
+        Ok(bytes)
+    }
 }

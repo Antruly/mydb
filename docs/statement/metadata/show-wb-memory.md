@@ -48,7 +48,9 @@ Percentages keep 4 decimal places. Values that cannot be collected return NULL i
 - `controlled_memory` is the governor's total accounted amount; each controlled category is counted only once.
 - `tracked_engine` is the sum of the controlled categories plus independent process cache estimates; it is neither a complete physical memory census nor a dedicated hard limit.
 - `undo_resident` is already accounted for in `system_metadata` and is not summed again. Its resident amount includes a catalog overhead estimate.
-- `controlled_derived` includes function caches, expression programs, column metadata, and storage/vector derived caches. The individual cache rows serve attribution and are not summed again; they do not exhaust all derived caches.
+- `controlled_derived` includes estimates for cached statement trees, physical plans and prepared DML, as well as function caches, expression programs, column metadata and storage/vector caches. The detail rows are subsets. An evicted object can remain charged while a caller still holds it. Retired references are checked during subsequent cache maintenance and sampling.
+- `query_execution` includes retained materialized row payloads. Encoding a row can also require a simultaneous `protocol_transient` reservation. Metadata and allocator overhead can differ from these estimates.
+- In `performance_schema.memory_summary_global_by_event_name`, governed allocation and free counts follow ownership. Growth and partial releases change the byte counters. Splitting a charge creates another owner and absorbing it ends that owner.
 - Expression L1/L2 may share the same Arc object; logical sizes are shown separately but not double-counted in totals.
 - `thread` refers to the worker thread executing the SHOW, not all threads, and not a cache exclusive to the current connection. Its hit counters may be process-scoped; check COUNTER_SCOPE as well. Thread-local estimates outside the governor (such as the time zone cache) are not added to the process total.
 - `prepared_total` and `cte_result_total` roll up into `retained_total`, which only represents session retained caches, not all session memory.
@@ -84,6 +86,14 @@ SHOW ENGINE WB STATUS;
 ```
 
 Focus on the `idle_memory_reclaim_*` metrics in the output.
+
+`information_schema.WB_MEMORY_ADVISOR` reports `memory_config_version`,
+`memory_target_explicit`, configured and effective target bytes, actual pool
+capacity and `session_result_limit_bytes`. After a recorded admission failure,
+`last_rejection_requested_bytes`, `last_rejection_used_bytes` and
+`last_rejection_limit_bytes` describe the latest recorded reservation. The
+description identifies the category, boundary and ordinary or critical scope.
+Concurrent requests can replace this process-wide sample.
 
 ## Diagnostic Workflow
 

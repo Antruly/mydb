@@ -41,8 +41,10 @@ pub(super) fn with_roles<R>(
         Some(result)
     });
     if let Some(hit) = hit {
+        stats::Event::RoleHit.add(1);
         return f(&hit.roles);
     }
+    stats::Event::RoleMiss.add(1);
     let roles = auth.compute_effective_roles(ctx);
     let bytes = 4 * std::mem::size_of::<Entry>()
         + std::mem::size_of::<Closure>()

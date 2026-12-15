@@ -2,6 +2,7 @@
 """Build and query a tiny GraphRAG knowledge base on a local wodenbase server."""
 
 import argparse
+import json
 import os
 
 import mysql.connector
@@ -36,20 +37,24 @@ def demo(connection):
             ORDER BY L2_DISTANCE(embedding, TO_VECTOR(%s)), id LIMIT 1
         """, ("[1,0,0]",))
         seeds = [row[0] for row in prepared.fetchall()]
-        marks = ", ".join(["%s"] * len(seeds))
-        gql = f"""
-            FOR seed IN [{marks}]
-            MATCH (start:Entity {{key: seed}})-[edge:Explains]->(related:Passage)
+        gql = """
+            FOR seed IN JSON(%s)
+            MATCH (start:Entity {key: seed})-[edge:Explains]->(related:Passage)
             RETURN DISTINCT CAST(related.key AS STRING) AS document_id,
                             CAST(edge.citation AS STRING) AS citation
             ORDER BY document_id
         """
-        prepared.execute(gql, tuple(seeds))
+        prepared.execute(gql, (json.dumps(seeds),))
         citations = dict(prepared.fetchall())
         ids = sorted(set(seeds) | citations.keys())
-        marks = ", ".join(["%s"] * len(ids))
-        prepared.execute(f"SELECT id, passage FROM rag_documents WHERE id IN ({marks}) ORDER BY id", tuple(ids))
-        passages = prepared.fetchall()
+        passages = []
+        if ids:
+            marks = ", ".join(["%s"] * len(ids))
+            prepared.execute(
+                f"SELECT id, passage FROM rag_documents WHERE id IN ({marks}) ORDER BY id",
+                tuple(ids),
+            )
+            passages = prepared.fetchall()
         assert passages == [
             ("d1", "wodenbase uses MVCC for concurrent transactions."),
             ("d2", "Snapshots determine which row versions are visible."),

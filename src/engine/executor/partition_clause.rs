@@ -105,6 +105,16 @@ pub(crate) fn check_partition_write(table: u64, storage: u64) -> Result<(), Quer
     })
 }
 
+pub(crate) fn explicit_write_partitions(table: u64) -> Option<Vec<u64>> {
+    WRITE_PARTITIONS.with(|state| {
+        state
+            .borrow()
+            .as_ref()
+            .filter(|(target, _)| *target == table)
+            .map(|(_, allowed)| allowed.clone())
+    })
+}
+
 pub(crate) fn has_partition_write_constraint(table: u64) -> bool {
     WRITE_PARTITIONS.with(|state| {
         state

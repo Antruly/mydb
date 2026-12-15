@@ -9,7 +9,11 @@ fn truncate_table_intent_dir(data_dir: &Path) -> PathBuf {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct TruncateTableIntent {
+    version: DdlJournalVersion,
+    generation: u64,
+    schema_version: u64,
     pub(crate) table_id: u64,
     pub(crate) database: String,
     pub(crate) table_name: String,
@@ -42,6 +46,9 @@ impl Database {
             }
         }
         TruncateTableIntent {
+            version: DdlJournalVersion,
+            generation: table.active_generation,
+            schema_version: table.schema_version,
             table_id: table.id,
             database: table.database.clone(),
             table_name: table.name.clone(),
@@ -100,27 +107,18 @@ impl Database {
         // order — back-to-back TRUNCATEs on the same table finish in order.
         paths.sort();
         for path in paths {
-            let bytes = match std::fs::read(&path) {
-                Ok(bytes) => bytes,
-                Err(_) => continue,
-            };
-            let intent: TruncateTableIntent = match serde_json::from_slice(&bytes) {
-                Ok(intent) => intent,
-                Err(err) => {
-                    log_message(&format!(
-                        "truncate-table recovery: skipping unparseable intent {}: {err}",
-                        path.display()
-                    ));
-                    continue;
-                }
-            };
-            // Table gone means a subsequent DROP TABLE ate it after the
-            // TRUNCATE intent was written but before recovery ran — the drop
-            // recovery already made those files absent, so this intent is
-            // moot.
-            if self.table_by_id(intent.table_id).is_none() {
+            let intent: TruncateTableIntent = read_ddl_journal(&path)?;
+            let live = self.table_by_id_checked(intent.table_id)?;
+            if live.as_ref().is_none_or(|table| {
+                table.id != intent.table_id
+                    || table.active_generation != intent.generation
+                    || table.schema_version != intent.schema_version
+                    || !table.database.eq_ignore_ascii_case(&intent.database)
+                    || !table.name.eq_ignore_ascii_case(&intent.table_name)
+                    || table.storage_ids() != intent.storage_ids
+            }) {
                 log_message(&format!(
-                    "truncate-table recovery: dropping stale intent for {}.{} (table no longer present)",
+                    "truncate-table recovery: dropping stale intent for {}.{} (physical identity no longer current)",
                     intent.database, intent.table_name
                 ));
                 let _ = std::fs::remove_file(&path);
@@ -135,15 +133,7 @@ impl Database {
             ));
             // Physical wipe is idempotent — safe to redo even if the primary
             // completed some or all of it before crashing.
-            if let Err(err) = self.apply_truncate_table_wipe(&intent) {
-                log_message(&format!(
-                    "truncate-table recovery: wipe for {}.{} failed: {}",
-                    intent.database,
-                    intent.table_name,
-                    err.message()
-                ));
-                continue;
-            }
+            self.apply_truncate_table_wipe(&intent)?;
             // Vector graph files are derived; drop the cached graphs + files
             // so the next query lazily rebuilds them empty from the (now
             // empty) heap.
@@ -157,7 +147,7 @@ impl Database {
             // Publish a new AUTO_INCREMENT version so pre-TRUNCATE redo can
             // never be merged into the reset counter.
             if intent.had_auto_increment {
-                let _ = self.reset_auto_increment(intent.table_id);
+                self.reset_auto_increment(intent.table_id)?;
             }
             let _ = std::fs::remove_file(&path);
         }

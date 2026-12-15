@@ -56,12 +56,16 @@ struct GraphTableBatchStream<'a> {
     txn: TxnView,
     descriptor: &'a Arc<crate::storage::TableSchema>,
     program: &'a crate::graph::Program,
+    row_goal: Option<usize>,
+    trace_key: Option<crate::planner::PlanNodeId>,
+    filter: Option<&'a Expr>,
+    columns: &'a [crate::types::Column],
     schema: Arc<BatchSchema>,
     pending: Option<GraphTableBatchRows>,
 }
 
 struct GraphTableBatchRows {
-    rows: std::vec::IntoIter<Vec<Value>>,
+    rows: crate::engine::executor::graph::GraphRows,
     charge: crate::engine::executor::mem_budget::ScopedCharge,
 }
 
@@ -82,14 +86,21 @@ impl BatchOperator for GraphTableBatchStream<'_> {
                 self.descriptor,
                 self.program,
                 self.txn,
+                self.filter,
+                self.columns,
+                self.row_goal,
+                self.trace_key,
             )?;
-            self.pending = Some(GraphTableBatchRows {
-                rows: rows.into_iter(),
-                charge,
-            });
+            self.pending = Some(GraphTableBatchRows { rows, charge });
         }
         let input = self.pending.as_mut().expect("graph scan has opened");
-        let rows: Vec<_> = input.rows.by_ref().take(DEFAULT_BATCH_ROWS).collect();
+        let mut rows = Vec::new();
+        while rows.len() < DEFAULT_BATCH_ROWS.min(1024) {
+            let Some(row) = input.rows.next_row()? else {
+                break;
+            };
+            rows.push(row);
+        }
         if rows.is_empty() {
             return Ok(None);
         }
@@ -99,9 +110,10 @@ impl BatchOperator for GraphTableBatchStream<'_> {
                     - std::mem::size_of::<Vec<Value>>(),
             )
         });
-        let charge = input
+        let mut charge = input
             .charge
             .split(consumed_bytes.min(input.charge.charged()));
+        charge.add_non_spillable(consumed_bytes.saturating_sub(charge.charged()))?;
         value_rows_into_batches(self.schema.clone(), rows)
             .pop()
             .map(|batch| batch.with_memory_charge(charge))
@@ -116,6 +128,7 @@ pub(super) fn try_build_graph_table_batch<'a>(
 ) -> Result<Option<VecBatchInput<'a>>, QueryError> {
     let PhysicalPlan::GraphTableScan {
         source,
+        row_goal,
         descriptor,
         relation,
         columns,
@@ -132,6 +145,10 @@ pub(super) fn try_build_graph_table_batch<'a>(
         txn,
         descriptor,
         program: &source.program,
+        row_goal: row_goal.map(|g| g.resolve()),
+        trace_key: crate::engine::executor::select::analyze_stats::plan_key(plan),
+        filter: filter.as_ref(),
+        columns,
         schema: schema.clone(),
         pending: None,
     });
@@ -141,15 +158,13 @@ pub(super) fn try_build_graph_table_batch<'a>(
     Ok(Some(VecBatchInput { stream, template }))
 }
 
-pub(super) struct JsonTableBatchStream {
-    pub(super) source: crate::parser::JsonTableSource,
-    pub(super) schema: Arc<BatchSchema>,
-    pub(super) roots: Option<Vec<Vec<u8>>>,
-    pub(super) root_index: usize,
-    pub(super) pending: std::collections::VecDeque<Vec<Value>>,
+struct JsonTableBatchStream<'a> {
+    source: &'a crate::parser::JsonTableSource,
+    schema: Arc<BatchSchema>,
+    cursor: Option<super::super::JsonTableRows<'a>>,
 }
 
-impl BatchOperator for JsonTableBatchStream {
+impl BatchOperator for JsonTableBatchStream<'_> {
     fn schema(&self) -> &Arc<BatchSchema> {
         &self.schema
     }
@@ -160,33 +175,15 @@ impl BatchOperator for JsonTableBatchStream {
 
     fn next_batch(&mut self) -> Result<Option<Batch>, QueryError> {
         crate::engine::cancel::check_cancelled()?;
-        if self.roots.is_none() {
-            let value = crate::engine::expr::eval_const(&self.source.expr)?;
-            self.roots = Some(if matches!(value, Value::Null) {
-                Vec::new()
-            } else {
-                let doc = crate::engine::executor::select::json_table_doc_arg(&value)?;
-                crate::engine::executor::select::json_table_eval_path(&doc, &self.source.path)?
-            });
+        if self.cursor.is_none() {
+            self.cursor = Some(super::super::JsonTableRows::new(self.source)?);
         }
-        let roots = self.roots.as_ref().expect("JSON roots initialized");
-        let mut rows = Vec::with_capacity(DEFAULT_BATCH_ROWS);
-        while rows.len() < DEFAULT_BATCH_ROWS {
-            if let Some(row) = self.pending.pop_front() {
-                rows.push(row);
-                continue;
-            }
-            let Some(root) = roots.get(self.root_index) else {
-                break;
-            };
-            self.root_index += 1;
-            self.pending.extend(
-                crate::engine::executor::select::json_table_rows_for_columns(
-                    root,
-                    &self.source.columns,
-                    self.root_index as u64,
-                )?,
-            );
+        let cursor = self.cursor.as_mut().expect("initialized JSON_TABLE");
+        let target = DEFAULT_BATCH_ROWS.min(1024);
+        let mut rows = Vec::new();
+        while rows.len() < target {
+            let Some(row) = cursor.next()? else { break };
+            rows.push(row);
         }
         if rows.is_empty() {
             Ok(None)
@@ -278,11 +275,9 @@ pub(super) fn try_build_json_table_batch<'a>(
     let template = synthetic_source_template(relation, columns);
     let schema = template_to_batch_schema(&template);
     let mut stream: Box<dyn BatchOperator + 'a> = Box::new(JsonTableBatchStream {
-        source: source.clone(),
+        source,
         schema: schema.clone(),
-        roots: None,
-        root_index: 0,
-        pending: std::collections::VecDeque::new(),
+        cursor: None,
     });
     if let Some(predicate) = filter {
         let Some(program) = expr_batch::BatchExprProgram::compile(predicate, &schema)? else {
@@ -306,6 +301,7 @@ pub(super) struct SystemBatchStream<'a> {
     pub(super) name: &'a str,
     pub(super) registry: crate::engine::session_registry::SessionRegistry,
     pub(super) request: crate::engine::information_schema::SystemScanRequest,
+    prefix: Option<usize>,
     pub(super) projected_columns: Vec<usize>,
     pub(super) schema: Arc<BatchSchema>,
     pub(super) output: Option<std::vec::IntoIter<Batch>>,
@@ -313,6 +309,12 @@ pub(super) struct SystemBatchStream<'a> {
 }
 
 impl BatchOperator for SystemBatchStream<'_> {
+    fn restrict_output_prefix(&mut self, rows: usize) {
+        if self.output.is_none() {
+            self.prefix = Some(self.prefix.map_or(rows, |limit| rows.min(limit)));
+        }
+    }
+
     fn schema(&self) -> &Arc<BatchSchema> {
         &self.schema
     }
@@ -324,11 +326,12 @@ impl BatchOperator for SystemBatchStream<'_> {
     fn next_batch(&mut self) -> Result<Option<Batch>, QueryError> {
         crate::engine::cancel::check_cancelled()?;
         if self.output.is_none() {
-            let governed = crate::engine::executor::select::system_table_rows(
+            let governed = crate::engine::executor::select::system_table_rows_limited(
                 self.db,
                 self.name,
                 &self.registry,
                 &self.request,
+                self.prefix,
             )?;
             let (rows, charge) = governed.into_parts();
             let rows = rows
@@ -348,8 +351,16 @@ impl BatchOperator for SystemBatchStream<'_> {
 }
 
 pub(in crate::engine::executor::select) fn system_scan_request(
+    name: &str,
     filter: Option<&Expr>,
 ) -> crate::engine::information_schema::SystemScanRequest {
+    // The display form of a bound number is not a safe text equality.
+    if name.rsplit('.').next().is_some_and(|table| {
+        table.eq_ignore_ascii_case("wb_zone_maps")
+            || table.eq_ignore_ascii_case("wb_zone_map_storage")
+    }) {
+        return crate::engine::executor::select::diagnostic_scan_request(filter);
+    }
     fn value(expr: &Expr) -> Option<String> {
         match expr {
             Expr::Literal(crate::parser::Literal::String(value)) => Some(value.clone()),
@@ -446,7 +457,8 @@ pub(super) fn try_build_system_batch<'a>(
         db,
         name,
         registry,
-        request: system_scan_request(filter.as_ref()),
+        request: system_scan_request(name, filter.as_ref()),
+        prefix: None,
         projected_columns: projected,
         schema: schema.clone(),
         output: None,

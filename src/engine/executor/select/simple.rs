@@ -1,4 +1,5 @@
 use super::super::*;
+pub(crate) mod point_join;
 use super::*;
 use crate::engine::expr_program::CompiledTableExpr;
 use crate::storage::{ProjectedReadPlan, RowDecodePlan};
@@ -120,6 +121,26 @@ pub(crate) fn compile_projected_point_lookup_operator(
             }
         }
     }
+    let table_alias = stmt.from.first().and_then(|from| from.alias.as_deref());
+    let result_columns = simple_result_columns(stmt, &table.schema, table_alias)
+        .ok()?
+        .into();
+    Some(compile_point_projection(
+        table,
+        index,
+        key,
+        &requested,
+        result_columns,
+    ))
+}
+
+fn compile_point_projection(
+    table: &PlanTable,
+    index: &IndexSchema,
+    key: &IndexKey,
+    requested: &[usize],
+    result_columns: Arc<[Column]>,
+) -> crate::engine::cache::ProjectedPointLookupOperator {
     let mut unique = Vec::with_capacity(requested.len());
     let mut output_map = Vec::with_capacity(requested.len());
     for column in requested.iter().copied() {
@@ -170,11 +191,7 @@ pub(crate) fn compile_projected_point_lookup_operator(
             columns: key_columns,
         }
     });
-    let table_alias = stmt.from.first().and_then(|from| from.alias.as_deref());
-    let result_columns = simple_result_columns(stmt, &table.schema, table_alias)
-        .ok()?
-        .into();
-    Some(crate::engine::cache::ProjectedPointLookupOperator {
+    crate::engine::cache::ProjectedPointLookupOperator {
         table: Arc::clone(&table.schema),
         index: index.clone(),
         key: key.clone(),
@@ -190,7 +207,7 @@ pub(crate) fn compile_projected_point_lookup_operator(
             projected_plan: ProjectedReadPlan::new(&columns, &table.schema),
             columns,
         },
-    })
+    }
 }
 
 /// Execute a compiled unique-point operator.  All structural work (plan-tree
@@ -205,6 +222,7 @@ pub(crate) fn execute_compiled_projected_point_lookup(
 ) -> Result<ResultSet, QueryError> {
     let rows = execute_compiled_projected_point_lookup_rows(db, txn, stmt, operator)?;
     Ok(ResultSet {
+        memory: Default::default(),
         columns: projected_point_result_columns(stmt, operator)?.to_vec(),
         rows,
     })
@@ -424,7 +442,7 @@ fn execute_fused_single_table_from_source(
         if let Some(rows) =
             execute_descriptor_lob_projection(db, txn, stmt, &table.schema, ids.as_deref())?
         {
-            return Ok(Some(ResultSet { columns, rows }));
+            return Ok(Some(ResultSet::new(columns, rows)));
         }
     }
 
@@ -438,6 +456,7 @@ fn execute_fused_single_table_from_source(
     if select_projection_has_aggregate(&stmt.projection) {
         if select_limit(stmt)? == Some(0) || select_offset(stmt)? > 0 {
             return Ok(Some(ResultSet {
+                memory: Default::default(),
                 columns,
                 rows: Vec::new(),
             }));
@@ -470,6 +489,7 @@ fn execute_fused_single_table_from_source(
                 stream_direct_index_sum(db, txn, &table.schema, ids_ref, filter.as_ref(), stmt)?
             {
                 return Ok(Some(ResultSet {
+                    memory: Default::default(),
                     columns,
                     rows: vec![row],
                 }));
@@ -496,6 +516,7 @@ fn execute_fused_single_table_from_source(
         };
         return Ok(
             project_single_table_aggregate(stmt, &table.schema, &rows)?.map(|row| ResultSet {
+                memory: Default::default(),
                 columns,
                 rows: vec![row],
             }),
@@ -540,7 +561,7 @@ fn execute_fused_single_table_from_source(
                 select_offset(stmt)?,
                 limit,
             )?;
-            return Ok(Some(ResultSet { columns, rows }));
+            return Ok(Some(ResultSet::new(columns, rows)));
         }
     }
 
@@ -555,7 +576,7 @@ fn execute_fused_single_table_from_source(
                 referenced,
                 stmt,
             )? {
-                return Ok(Some(ResultSet { columns, rows }));
+                return Ok(Some(ResultSet::new(columns, rows)));
             }
             collect_single_table_rows_projected(
                 db,
@@ -634,7 +655,7 @@ fn execute_fused_single_table_from_source(
     rows.truncate(end);
     let rows: Vec<Vec<Value>> = rows.drain(offset..).map(|(values, _)| values).collect();
 
-    Ok(Some(ResultSet { columns, rows }))
+    Ok(Some(ResultSet::new(columns, rows)))
 }
 
 #[derive(Clone, Copy)]
@@ -3002,6 +3023,7 @@ pub(crate) fn execute_streaming_prefix_sum(
     })?;
     row.map(|row| {
         Ok(ResultSet {
+            memory: Default::default(),
             columns: single_table_result_columns(stmt, &table.schema, table.alias.as_deref())?,
             rows: vec![row],
         })
@@ -3977,7 +3999,11 @@ fn compact_range_result(
         simple_result_columns(stmt, table, table_alias)?.into()
     };
     Ok(QueryResponse::SharedResultSet(
-        crate::engine::api::SharedResultSet { columns, rows },
+        crate::engine::api::SharedResultSet {
+            memory: Default::default(),
+            columns,
+            rows,
+        },
     ))
 }
 

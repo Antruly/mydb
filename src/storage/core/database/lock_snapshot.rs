@@ -99,7 +99,7 @@ impl Database {
         let wait = locks.waits_for.get(&txn)?;
         let (event, table_id) = match &wait.resource {
             LockWaitResource::Row(table, _) => (WaitEvent::RowLock, *table),
-            LockWaitResource::Table(table) => (WaitEvent::TableLock, *table),
+            LockWaitResource::Table(table, _) => (WaitEvent::TableLock, *table),
             LockWaitResource::Unique(key) => (WaitEvent::UniqueKeyLock, key.table_id()),
         };
         if event != expected || wait.owners.len() > 16 {
@@ -118,11 +118,10 @@ impl Database {
                 }
                 (owners.len() == 1).then(|| owners[0])
             }
-            LockWaitResource::Table(table) => {
+            LockWaitResource::Table(table, mode) => {
                 let mut owners = LockBlockers::new();
                 for &owner in &wait.owners {
-                    if self.table_locks_sharded.try_holds(owner, *table)?
-                        || locks.lock_wait_owner_still_blocks(txn, wait, owner)
+                    if self.table_locks_sharded.try_blocks(owner, *table, *mode)?
                     {
                         owners.push(owner);
                     }
@@ -228,15 +227,11 @@ impl Database {
                     wait.mode.unwrap_or(LockMode::Exclusive),
                 )
             }
-            resource => wait
+            _ => wait
                 .owners
                 .iter()
                 .copied()
-                .filter(|&owner| {
-                    matches!(resource, LockWaitResource::Table(table)
-                    if self.table_locks_sharded.holds(owner, *table))
-                        || locks.lock_wait_owner_still_blocks(waiter, wait, owner)
-                })
+                .filter(|&owner| locks.lock_wait_owner_still_blocks(waiter, wait, owner))
                 .collect(),
         }
     }
@@ -377,7 +372,7 @@ impl Database {
             }) {
                 let (_table_id, _lock_type, _data, key) = describe_resource(&wait.resource);
                 row.state = "LOCK WAIT";
-                row.requested_lock_id = Some(lock_id(row.transaction_id, &key));
+                row.requested_lock_id = Some(wait_id(row.transaction_id, &key));
                 row.wait_started_unix_ms = Some(wait.started_unix_ms);
             }
         }
@@ -446,8 +441,8 @@ impl Database {
 
         // Granted unique-key locks (exclusive; held while a unique insert is
         // in flight). Reported as RECORD locks on the backing index.
-        let mut add_unique = |table_id: u64, index_name: &str, owner: u64| {
-            let key = unique_resource_key(table_id, index_name);
+        let mut add_unique = |table_id: u64, index_name: &str, value: &IndexKey, owner: u64| {
+            let key = unique_resource_key(table_id, index_name, value);
             let (schema, name) = resolve_object(&names, table_id);
             let id = lock_id(owner, &key);
             rows.push(DataLockRow {
@@ -464,11 +459,11 @@ impl Database {
             });
         };
         for (uk, &owner) in &lm.unique_locks {
-            add_unique(uk.table_id(), uk.index_name(), owner);
+            add_unique(uk.table_id(), uk.index_name(), uk.key(), owner);
         }
         for (range, owner) in lm.unique_range_locks() {
-            for _ in 0..range.len() {
-                add_unique(range.table_id, &range.index_name, owner);
+            for value in range.keys() {
+                add_unique(range.table_id, &range.index_name, &value, owner);
             }
         }
 
@@ -480,20 +475,21 @@ impl Database {
             }
             let (table_id, lock_type, data, key) = describe_resource(&wait.resource);
             let (schema, name) = resolve_object(&names, table_id);
-            let id = lock_id(waiter, &key);
-            let mode = wait
-                .mode
-                .map(|m| m.as_str().to_string())
-                .unwrap_or_else(|| "X".to_string());
+            let id = wait_id(waiter, &key);
+            let (mode, index_name) = match &wait.resource {
+                LockWaitResource::Table(_, mode) => (mode.as_str(), None),
+                LockWaitResource::Unique(key) => ("X", Some(key.index_name().to_string())),
+                LockWaitResource::Row(..) => (wait.mode.unwrap_or(LockMode::Exclusive).as_str(), None),
+            };
             rows.push(DataLockRow {
                 object_instance: fnv1a_64(&id),
                 engine_lock_id: id,
                 transaction_id: waiter,
                 object_schema: schema,
                 object_name: name,
-                index_name: None,
+                index_name,
                 lock_type,
-                lock_mode: mode,
+                lock_mode: mode.to_string(),
                 lock_status: "WAITING",
                 lock_data: data,
             });
@@ -514,7 +510,7 @@ impl Database {
             .flat_map(|(&waiter, wait)| {
                 let (table_id, _lock_type, _data, key) = describe_resource(&wait.resource);
                 let (schema, name) = resolve_object(&names, table_id);
-                let requesting_lock_id = lock_id(waiter, &key);
+                let requesting_lock_id = wait_id(waiter, &key);
                 self.diagnostic_wait_blockers(&lm, waiter, wait)
                     .into_iter()
                     .map(move |owner| {
@@ -577,14 +573,14 @@ fn describe_resource(resource: &LockWaitResource) -> (u64, &'static str, Option<
             Some(format_row_id(row_id)),
             row_resource_key(*table_id, row_id),
         ),
-        LockWaitResource::Table(table_id) => {
+        LockWaitResource::Table(table_id, _) => {
             (*table_id, "TABLE", None, table_resource_key(*table_id))
         }
         LockWaitResource::Unique(uk) => (
             uk.table_id(),
             "RECORD",
             None,
-            unique_resource_key(uk.table_id(), uk.index_name()),
+            unique_resource_key(uk.table_id(), uk.index_name(), uk.key()),
         ),
     }
 }
@@ -597,8 +593,13 @@ fn table_resource_key(table_id: u64) -> String {
     format!("T:{table_id}")
 }
 
-fn unique_resource_key(table_id: u64, index_name: &str) -> String {
-    format!("U:{table_id}:{index_name}")
+fn unique_resource_key(table_id: u64, index_name: &str, key: &IndexKey) -> String {
+    // Use the logical key's equality domain for point and range reservations.
+    // Independent per-process salts keep key values out of diagnostics.
+    static SALTS: OnceLock<[std::collections::hash_map::RandomState; 2]> = OnceLock::new();
+    let salts = SALTS.get_or_init(Default::default);
+    let identity = (index_name, key);
+    format!("U:{table_id}:{:016x}{:016x}", salts[0].hash_one(identity), salts[1].hash_one(identity))
 }
 
 /// `ENGINE_LOCK_ID` = `<txn>:<resource-key>`, deterministic so the same
@@ -606,6 +607,11 @@ fn unique_resource_key(table_id: u64, index_name: &str) -> String {
 /// across the two lock tables.
 fn lock_id(txn: u64, resource_key: &str) -> String {
     format!("{txn}:{resource_key}")
+}
+
+// Upgrade requests coexist with the owner's granted lock on the same resource.
+fn wait_id(txn: u64, resource_key: &str) -> String {
+    format!("{txn}:W:{resource_key}")
 }
 
 fn format_row_id(row_id: &RowId) -> String {

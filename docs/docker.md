@@ -1,12 +1,11 @@
 # Docker Deployment
 
 [GitHub repository](https://github.com/yzsind/wodenbase) ·
-[Docker Hub](https://hub.docker.com/r/ninedata/mydb) ·
+[Docker Hub](https://hub.docker.com/r/ninedata/wodenbase) ·
 [Releases](https://github.com/yzsind/wodenbase/releases)
 
-Build this checkout locally and tag the result `wodenbase:local` as shown below.
-Historical images at `ninedata/mydb` use the pre-rename configuration and formats;
-see the [namespace and storage boundary](wodenbase-renaming.md).
+Run a published image using the [Docker Hub quick start](dockerhub.md#quick-start),
+or build this checkout locally as `wodenbase:local` using the commands below.
 The image enables TLS, `fast-alloc`, and `zstd-compression` by default, and the
 database process runs as the non-root user with UID/GID `10001:10001`. It contains
 the server, `wodenbase-backup`, the native Rust `wodenbase-cli`, a MySQL-compatible SQL
@@ -20,8 +19,8 @@ reusing an existing volume with another image version.
 
 ## Quick start
 
-Run the following commands from the repository root. They build and use the
-local image; they do not download or publish a replacement Docker Hub image.
+Run the following commands from the repository root to build an image from
+this source revision and start it with persistent storage.
 
 ```bash
 docker build -t wodenbase:local .
@@ -54,6 +53,9 @@ docker exec wodenbase wodenbase-backup --help
 On a fresh volume, wodenbase creates the `test` database. `WB_ROOT_PASSWORD` sets
 the initial administrator password only; it does not change accounts in an
 existing volume. If omitted on first start, the initial password is `root`.
+For [offline password recovery](password-recovery.md), stop the database container
+and run the recovery command in a separate container with the same data volume
+and OS UID; do not run it alongside the database process.
 
 The SQL client bundled by Debian also supports `--ssl`; an external MySQL 8.0
 client negotiates TLS by default when the server offers it. These first-start

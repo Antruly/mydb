@@ -27,6 +27,7 @@
 
 pub(crate) mod bm25;
 pub(crate) mod boolean;
+pub(crate) mod expression;
 pub(crate) mod payload;
 mod runs;
 pub(crate) mod tokenizer;

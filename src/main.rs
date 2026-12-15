@@ -49,8 +49,18 @@ fn main() -> std::io::Result<()> {
 
 fn run_main(args: Vec<String>) -> std::io::Result<()> {
     let startup_started = Instant::now();
-    if args.first().is_some_and(|arg| arg == "backup") {
-        let args = args[1..].to_vec();
+    let mut args = args.into_iter();
+    let first_arg = args.next();
+    if first_arg.as_deref() == Some("admin") {
+        // SAFETY: early dispatch precedes configuration and thread creation.
+        std::process::exit(unsafe {
+            wodenbase::admin::cli_main(
+                args.map(std::ffi::OsString::from).collect(),
+            )
+        });
+    }
+    if first_arg.as_deref() == Some("backup") {
+        let args = args.collect::<Vec<_>>();
         if let Err(err) = wodenbase::backup::cli_main(args) {
             eprintln!("wodenbase-backup: {} ({})", err.message(), err.sql_state());
             if let Some(detail) = err.diagnostic_detail() {
@@ -60,6 +70,7 @@ fn run_main(args: Vec<String>) -> std::io::Result<()> {
         }
         return Ok(());
     }
+    let args = args.collect::<Vec<_>>();
     wodenbase::util::system_memory::configure_allocator_page_policy();
     wodenbase::engine::initialize_server_status_clock();
     // Snapshot argv / exe path up front so a later `RESTART` can re-exec
@@ -306,11 +317,18 @@ async fn async_main(startup: StartupConfig, startup_started: Instant) -> std::io
     // pulls a streaming base backup from its master BEFORE the engine
     // opens, so recovery starts from a consistent snapshot.
     let snapshot = wodenbase::backup::native::is_snapshot(&data_dir).map_err(startup_error)?;
-    let _startup_directory_guard = if !snapshot {
+    let writable_directory = !snapshot
+        || wodenbase::storage::image::inspect(&data_dir)
+            .map_err(startup_error)?
+            .is_some_and(|image| image.state == wodenbase::storage::image::State::Writable);
+    let _startup_directory_guard = if writable_directory {
         Some(wodenbase::backup::lock_data_directory(&data_dir).map_err(startup_error)?)
     } else {
         None
     };
+    if writable_directory {
+        wodenbase::admin::context::begin_startup(&data_dir).map_err(startup_error)?;
+    }
     let _startup_retention_guard = if !snapshot {
         wodenbase::replication::prepare_private_metadata_directory(&data_dir)?;
         // Reject corrupt role metadata before recovery can mistake a physical
@@ -323,6 +341,8 @@ async fn async_main(startup: StartupConfig, startup_started: Instant) -> std::io
     } else {
         None
     };
+    let binlog_recovery =
+        (!snapshot && config.binlog.enabled).then(wodenbase::binlog::startup::begin_server_open);
     let engine = if let Some(runtime) = runtime {
         StorageQueryEngine::open_backup_image(
             data_dir.clone(),
@@ -347,6 +367,7 @@ async fn async_main(startup: StartupConfig, startup_started: Instant) -> std::io
         let binlog_started = Instant::now();
         wodenbase::binlog::init_global(data_dir.clone(), config.binlog.clone())
             .map_err(startup_error)?;
+        drop(binlog_recovery);
         log_startup_debug(format_args!(
             "wodenbase startup: binlog_init={}ms",
             binlog_started.elapsed().as_millis()
@@ -356,6 +377,9 @@ async fn async_main(startup: StartupConfig, startup_started: Instant) -> std::io
         wodenbase::replication::maybe_start_from_env(&repl).map_err(startup_error)?;
         let _wb_repl =
             wodenbase::repl::init_global(data_dir, Arc::clone(&engine)).map_err(startup_error)?;
+        let remote = _wb_repl.config().mode == wodenbase::repl::config::ReplMode::SemiSync;
+        wodenbase::admin::context::finish_startup(engine.db_handle(), remote)
+            .map_err(startup_error)?;
     }
     let tls_acceptor = match (config.ssl_mode, &config.ssl_cert, &config.ssl_key) {
         (SslMode::Disabled, Some(_), _) | (SslMode::Disabled, _, Some(_)) => {
@@ -500,6 +524,7 @@ impl Config {
 }
 
 fn print_help() {
+    println!("Offline recovery: wodenbase admin reset-root-password --help");
     println!(
         "Usage: wodenbase [OPTIONS]\n\
          \x20      wodenbase backup <COMMAND> [OPTIONS]\n\

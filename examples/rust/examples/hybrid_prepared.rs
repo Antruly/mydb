@@ -17,9 +17,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .unwrap_or_else(|_| "8738".into())
                     .parse()?,
             )
-            .user(Some(
-                env::var("WB_USER").unwrap_or_else(|_| "root".into()),
-            ))
+            .user(Some(env::var("WB_USER").unwrap_or_else(|_| "root".into())))
             .pass(Some(
                 env::var("WB_PASSWORD").unwrap_or_else(|_| "root".into()),
             ))
@@ -95,6 +93,27 @@ fn main() -> Result<(), Box<dyn Error>> {
         )?;
         assert_eq!(rows, vec![(33, 3.0)]);
         conn.close(reordered)?;
+
+        // A metadata-only branch and a materialized branch must agree even
+        // when a derived ranking column is renamed before fusion.
+        let branch = "SELECT k FROM (SELECT ROW_NUMBER() OVER(ORDER BY id) AS pos FROM docs) AS d(k) ORDER BY 1 LIMIT ?";
+        let windowed = conn.prep(format!(
+            "SELECT k,best_rank,match_count FROM (({branch}) RRF ({branch}) WITH(WEIGHTS=(?,?))) h ORDER BY best_rank"
+        ))?;
+        assert_eq!(windowed.num_params(), 4);
+        assert!(windowed.columns().iter().all(|column| column
+            .flags()
+            .contains(mysql::consts::ColumnFlags::UNSIGNED_FLAG)));
+        for (limits, weights, matches) in [
+            ((2, 0), (1, 1), 1),
+            ((2, 2), (0, 1), 1),
+            ((2, 2), (1, 1), 2),
+        ] {
+            let rows: Vec<(u64, u64, u64)> =
+                conn.exec(&windowed, (limits.0, limits.1, weights.0, weights.1))?;
+            assert_eq!(rows, vec![(1, 1, matches), (2, 2, matches)]);
+        }
+        conn.close(windowed)?;
         println!(
             "PASS binary prepared RRF metadata, vector/weight/window rebinding and error recovery"
         );

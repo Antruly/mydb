@@ -6,7 +6,7 @@
 
 use crate::engine::api::{QueryResponse, ResultSet};
 use crate::engine::executor::{mem_budget, work_area};
-use crate::engine::session_registry::{ProcessInfo, SessionRegistry};
+use crate::engine::session_registry::{SessionMemoryInfo, SessionRegistry};
 use crate::storage::{Database, PAGE_SIZE};
 use crate::types::{Column, ColumnType, Value};
 
@@ -153,16 +153,8 @@ pub(crate) fn summary(db: &Database, registry: &SessionRegistry) -> QueryRespons
     let categories = mem_budget::pfs_memory_category_snapshots();
     let rejections = mem_budget::controlled_memory_rejections_by_category();
     let work = work_area::snapshot();
-    let sessions = registry.snapshot();
-    let retained_sessions = sessions.iter().fold(0u64, |sum, session| {
-        sum.saturating_add(session.retained_cache_bytes)
-    });
-    let prepared_sessions = sessions.iter().fold(0u64, |sum, session| {
-        sum.saturating_add(session.prepared_cache_bytes)
-    });
-    let cte_sessions = sessions.iter().fold(0u64, |sum, session| {
-        sum.saturating_add(session.cte_cache_bytes)
-    });
+    let (prepared_sessions, cte_sessions) = registry.retained_memory_totals();
+    let retained_sessions = prepared_sessions.saturating_add(cte_sessions);
     let page_bytes = PAGE_SIZE as u64;
     let raw_capacity = status.buffer_pool_pages.saturating_mul(page_bytes);
     let raw_children = [
@@ -346,7 +338,7 @@ pub(crate) fn summary(db: &Database, registry: &SessionRegistry) -> QueryRespons
         "executor",
         "query_execution",
         Some(executor),
-        Some(mem_budget::pfs_memory_category_snapshots()[2].peak_bytes),
+        Some(categories[2].peak_bytes),
         Some(mem_budget::operational_memory_limit_bytes() as u64),
         None,
         None,
@@ -609,6 +601,7 @@ pub(crate) fn summary(db: &Database, registry: &SessionRegistry) -> QueryRespons
     }
 
     QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: summary_columns(),
         rows: rows.into_iter().map(MemoryRow::values).collect(),
     })
@@ -653,19 +646,20 @@ fn nonzero(value: u64) -> Option<u64> {
 }
 
 pub(crate) fn sessions(registry: &SessionRegistry, connection_id: Option<u32>) -> QueryResponse {
-    let mut sessions = registry.snapshot();
-    sessions.retain(|session| connection_id.is_none_or(|id| session.id == id));
+    let mut sessions = registry.memory_snapshot(connection_id);
     sessions.sort_by_key(|session| session.id);
     QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: session_columns(),
         rows: sessions.into_iter().map(session_values).collect(),
     })
 }
 
-fn session_values(session: ProcessInfo) -> Vec<Value> {
+fn session_values(session: SessionMemoryInfo) -> Vec<Value> {
     let total = session
         .exec_current_bytes
-        .saturating_add(session.retained_cache_bytes);
+        .saturating_add(session.retained_cache_bytes)
+        .saturating_add(session.response_bytes);
     vec![
         Value::UInt(session.id as u64),
         Value::String(session.user),

@@ -366,7 +366,11 @@ impl<'a> SourcePlan<'a> {
                 for (offset, index) in definitions.iter().enumerate() {
                     let spec = &index.spec;
                     let label = spec.label.as_bytes();
-                    if names.contains(spec.property.as_str())
+                    if (names.contains(spec.property.as_str())
+                        || spec
+                            .parts
+                            .iter()
+                            .any(|(key, _)| names.contains(key.as_str())))
                         && (labels.iter().any(|candidate| candidate == label)
                             || extra.as_ref().is_some_and(|(_, values)| {
                                 values.values().any(|candidate| candidate == label)
@@ -503,12 +507,8 @@ impl<'a> SourcePlan<'a> {
             {
                 continue;
             }
-            if let Some(value) = properties
-                .get(&spec.property)
-                .filter(|value| !value.is_null())
-            {
-                property_entries
-                    .push((*owner, property::ordered_property_token(spec.kind, value)?));
+            if let Some(key) = property::index_key(spec, &properties)? {
+                property_entries.push((*owner, key));
             }
         }
         let properties = if properties.is_empty() {
@@ -997,16 +997,8 @@ pub(in crate::engine::executor) fn import(
             "Graph import delimiter must be a printable ASCII character",
         ));
     }
-    if manifest.graph.is_empty()
-        || manifest.graph.len() > 51
-        || !manifest
-            .graph
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-    {
-        return Err(invalid(
-            "Graph names must be ASCII identifiers of at most 51 bytes",
-        ));
+    if !crate::graph::valid_name(&manifest.graph) {
+        return Err(invalid(crate::graph::GRAPH_NAME_ERROR));
     }
     db.create_database_with_options(&manifest.database, true, None, None)?;
     let name = table_key(
@@ -1040,6 +1032,9 @@ fn import_new_graph(
 ) -> Result<GraphImportStatistics, QueryError> {
     let started = Instant::now();
     db.check_dml_allowed(txn)?;
+    if manifest.indexes.iter().any(|index| index.spec.edge) {
+        return Err(invalid("Create UNIQUE EDGE indexes after graph import"));
+    }
     let mut dictionary = LabelIds::new();
     for edge in &manifest.edges {
         for label in &edge.source.labels {

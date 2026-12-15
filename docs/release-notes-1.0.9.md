@@ -1,30 +1,41 @@
 # wodenbase 1.0.9
 
-**wodenbase is the official product name of the database previously released
-as MyDB.** Since MyDB 1.0.0, the project has fixed **more than 1,000 bugs** and
-added **37 new features**. Work across query execution, storage, replication,
-and recovery has substantially improved performance and stability.
-[MyDB 1.0.0 release notes](release-notes-1.0.0.md)
+## Downloads
 
-Teams can now begin validating wodenbase 1.0.9 as the database for business
-applications using representative data and workloads.
+| Platform | GitHub | China download acceleration |
+| --- | --- | --- |
+| macOS Apple Silicon | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/wodenbase-1.0.9-macos-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/wodenbase-1.0.9-macos-arm64.tar.gz) |
+| Linux x86_64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/wodenbase-1.0.9-linux-x86_64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/wodenbase-1.0.9-linux-x86_64.tar.gz) |
+| Linux ARM64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/wodenbase-1.0.9-linux-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/wodenbase-1.0.9-linux-arm64.tar.gz) |
+| Windows x64 | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/wodenbase-1.0.9-windows-x86_64.zip) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/wodenbase-1.0.9-windows-x86_64.zip) |
+| Build information | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/wodenbase-1.0.9-build-info.json) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/wodenbase-1.0.9-build-info.json) |
+| SHA-256 checksums | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.0.9/SHA256SUMS) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.9/SHA256SUMS) |
 
-Changes since MyDB 1.0.8 include the new product namespace, online graph
-indexes and transactional graph projections, atomic multi-action online
-`ALTER TABLE`, and ShangMi SQL functions. The MySQL compatibility baseline is
-**8.0.46**. [MyDB 1.0.8 release notes](release-notes-1.0.8.md)
+Verify the archive against `SHA256SUMS` before extracting it.
 
-## Moving from MyDB 1.0.8
+## Overview
+
+**wodenbase brings MySQL-compatible SQL, HTAP execution, and native AI retrieval
+together in one database.** Version 1.0.9 introduces the wodenbase product name,
+online graph indexes and transactional graph projections, atomic multi-action
+online `ALTER TABLE`, and ShangMi SQL functions.
+
+Business applications can combine transactional SQL, analytical queries and AI
+retrieval over one dataset, using MySQL clients and native REST/MCP access.
+
+The MySQL compatibility baseline is **8.0.46**. See the
+[1.0.8 release notes](release-notes-1.0.8.md) for the preceding release.
+
+## Moving from 1.0.8 to 1.0.9
 
 **Use a logical migration into a fresh data directory and backup repository.**
-Pre-rename MyDB data directories and physical backups are incompatible with
-1.0.9. Native replication peers must run compatible wodenbase builds.
+The physical formats used by 1.0.8 are incompatible with 1.0.9. Native
+replication peers must run compatible builds.
 
 1. Keep the original binary, data, backups, and keys. Quiesce writes and
    export the schema and data using the original compatible build.
-2. Update service units, application commands, environment files, and
-   monitoring queries for the wodenbase namespace. Review exported routines,
-   views, and other definitions that refer to product-specific SQL names.
+2. Review exported routines, views and other definitions for compatibility
+   with the destination version.
 3. Start 1.0.9 with a fresh data directory and import the reviewed schema and
    data. Check results, indexes, permissions, and representative transactions.
 4. Recreate native replicas from the destination build and verify a new
@@ -33,7 +44,7 @@ Pre-rename MyDB data directories and physical backups are incompatible with
 The data directory uses storage control format 3, catalog format 77, and WAL
 format 45. Graph storage is at format 2 and collation-key semantics at version
 7. Native replication uses protocol 5, and native backup images and bundles
-use formats 7 and 4 respectively. See the [migration checklist](wodenbase-renaming.md#migration-checklist)
+use formats 7 and 4 respectively. See [changing versions](changing-versions.md)
 and [storage format versions](storage-format-versions.md).
 
 ## Product and configuration names
@@ -46,8 +57,7 @@ and [storage format versions](storage-format-versions.md).
 - Use `WB_*` for server environment variables, `WB_CLI_*` for client settings,
   `wb_*` for native SQL variables, and `WB_*` for native information-schema
   views. Native commands use `WB`, as in `SHOW ENGINE WB STATUS`.
-  Remove inherited `MYDB_*` variables before startup.
-  [Namespace reference](wodenbase-renaming.md)
+  [Configuration reference](configuration.md)
 - `SELECT VERSION(), @@version_comment` reports
   `8.0.46-wodenbase-1.0.9-<build-date>` and `wodenbase`.
   [Version reporting](function/information-system/version.md)
@@ -133,8 +143,7 @@ backup launcher, and license materials. The Linux archive also includes
 `install-systemd.sh`. Verify the archive against the accompanying
 `SHA256SUMS` before extracting. [Release tooling](../scripts/README.md)
 
-| Build | Archive |
-| --- | --- |
-| macOS Apple Silicon | `wodenbase-1.0.9-macos-arm64.tar.gz` |
-| Linux x86-64, portable glibc 2.17 baseline | `wodenbase-1.0.9-linux-x86_64.tar.gz` |
-| Windows x64 | `wodenbase-1.0.9-windows-x86_64.zip` |
+The OSS links provide downloads in China. GitHub and OSS publish identical files.
+Build information records source provenance, toolchains, platform manifests, ABI
+checks, and package validation. Linux ARM64 is cross-compiled on the designated
+x86-64 Linux build server and validated with ARM64 user-mode emulation.

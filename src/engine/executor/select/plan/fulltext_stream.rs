@@ -1,17 +1,215 @@
 //! Pull-based heap materialization after full-text candidate evaluation.
 
+use super::super::analyze_stats::{self, FulltextStats};
 use super::*;
 use crate::engine::executor::mem_budget::{estimate_row_bytes, ScopedCharge};
 
 pub(in crate::engine::executor::select) const FULLTEXT_BATCH_ROWS: usize = 256;
 
+// Only the immediate ordered consumer can supply a rank goal. A LIMIT
+// above a join, aggregate or DISTINCT cannot restrict the posting set.
+#[derive(Clone, Copy)]
+pub(super) struct Rank {
+    k: usize,
+    asc: bool,
+    ties: bool,
+    fingerprint: u64,
+}
+impl Rank {
+    pub(super) fn for_order(plan: &PhysicalPlan, order: &[OrderBy], k: usize) -> Option<Self> {
+        use crate::parser::{BinaryOp, Literal};
+        let PhysicalPlan::FulltextScan {
+            table,
+            filter,
+            like_prefilter: None,
+            restrict_to_matches: true,
+            match_fingerprint,
+            needs_score,
+            additional_matches,
+            ..
+        } = plan
+        else {
+            return None;
+        };
+        fn safe_filter(expr: &Expr, table: &PlanTable) -> bool {
+            match expr {
+                Expr::Identifier(col) => table
+                    .schema
+                    .column_index(col)
+                    .is_ok_and(|i| table.schema.columns[i].data_type.is_integer()),
+                Expr::CompoundIdentifier(parts) => parts.last().is_some_and(|col| {
+                    table
+                        .schema
+                        .column_index(col)
+                        .is_ok_and(|i| table.schema.columns[i].data_type.is_integer())
+                }),
+                Expr::Literal(Literal::Int(_))
+                | Expr::BoundValue(Value::Int(_) | Value::UInt(_)) => true,
+                Expr::Binary { left, op, right }
+                    if matches!(
+                        op,
+                        BinaryOp::Eq
+                            | BinaryOp::NotEq
+                            | BinaryOp::Gt
+                            | BinaryOp::GtEq
+                            | BinaryOp::Lt
+                            | BinaryOp::LtEq
+                            | BinaryOp::And
+                            | BinaryOp::Or
+                    ) =>
+                {
+                    safe_filter(left, table) && safe_filter(right, table)
+                }
+                _ => false,
+            }
+        }
+        let first = order.first()?;
+        if k == 0
+            || table.schema.row_security.enabled
+            || filter.as_ref().is_some_and(|x| !safe_filter(x, table))
+            || order[1..]
+                .iter()
+                .any(|item| !matches!(item.expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)))
+        {
+            return None;
+        }
+        let fingerprint = crate::engine::expr_program::expr_fingerprint(&first.expr);
+        if !(*needs_score && *match_fingerprint == fingerprint
+            || additional_matches
+                .iter()
+                .any(|m| m.needs_score && m.match_fingerprint == fingerprint))
+        {
+            return None;
+        }
+        Some(Self {
+            k,
+            asc: first.asc,
+            ties: order.len() > 1,
+            fingerprint,
+        })
+    }
+}
+
+struct RankedRows {
+    rank: Rank,
+    runtime: usize,
+    returned: usize,
+    cutoff: Option<f64>,
+    plan_key: Option<PlanNodeId>,
+    unsorted_tail: usize,
+    next_window: usize,
+}
+
+impl Rank {
+    fn compare(&self, scores: &AhHashMap<RowId, f64>, a: &RowId, b: &RowId) -> std::cmp::Ordering {
+        let value = |id| scores.get(id).copied().unwrap_or_default();
+        let c = value(a)
+            .partial_cmp(&value(b))
+            .unwrap_or(std::cmp::Ordering::Equal);
+        (if self.asc { c } else { c.reverse() }).then_with(|| a.cmp(b))
+    }
+}
+
 pub(super) fn open(
     db: &Arc<Database>,
     txn: TxnView,
     plan: &PhysicalPlan,
+    rank: Option<Rank>,
+) -> Result<Box<dyn PlanStream>, QueryError> {
+    let plan_key = analyze_stats::plan_key(plan);
+    if let PhysicalPlan::FulltextScan {
+        table,
+        index,
+        mode,
+        filter,
+        additional_matches,
+        restrict_to_matches: true,
+        like_prefilter: None,
+        ..
+    } = plan
+    {
+        if table.schema.is_partitioned()
+            && *mode != crate::parser::FtMode::QueryExpansion
+            && additional_matches
+                .iter()
+                .all(|spec| spec.mode != crate::parser::FtMode::QueryExpansion)
+            && crate::storage::rowid::query_column_index(&table.schema).is_none()
+            && table.system_time.is_none()
+            && !txn.historical
+        {
+            let mut covered = true;
+            for idx in std::iter::once(index).chain(additional_matches.iter().map(|m| &m.index)) {
+                covered &= idx.predicate.is_none()
+                    && !idx.is_global()
+                    && db.fulltext_index_covers_snapshot(idx, txn)?;
+            }
+            if covered {
+                let ids = table
+                    .resolved_partition_storage_ids(filter.as_ref())
+                    .unwrap_or_else(|| table.schema.storage_ids());
+                return Ok(Box::new(PartitionStreams {
+                    db: Arc::clone(db),
+                    txn,
+                    plan: plan.clone(),
+                    plan_key,
+                    rank,
+                    remaining: ids.into_iter(),
+                    current: None,
+                }));
+            }
+        }
+    }
+    open_leaf(db, txn, plan, None, plan_key, rank)
+}
+
+// A local RowId never escapes its physical stream. Only one set of posting
+// lists is live at a time, while df and document lengths use the logical
+// table (including any explicit PARTITION clause) in the same snapshot.
+struct PartitionStreams {
+    db: Arc<Database>,
+    txn: TxnView,
+    plan: PhysicalPlan,
+    plan_key: Option<PlanNodeId>,
+    remaining: std::vec::IntoIter<u64>,
+    rank: Option<Rank>,
+    current: Option<Box<dyn PlanStream>>,
+}
+
+impl PlanStream for PartitionStreams {
+    fn next(&mut self) -> Result<Option<PlanRow>, QueryError> {
+        loop {
+            if let Some(stream) = &mut self.current {
+                if let Some(row) = stream.next()? {
+                    return Ok(Some(row));
+                }
+                self.current = None;
+            }
+            let Some(sid) = self.remaining.next() else {
+                return Ok(None);
+            };
+            crate::engine::cancel::check_cancelled()?;
+            self.current = Some(open_leaf(
+                &self.db,
+                self.txn,
+                &self.plan,
+                Some(sid),
+                self.plan_key,
+                self.rank,
+            )?);
+        }
+    }
+}
+
+fn open_leaf(
+    db: &Arc<Database>,
+    txn: TxnView,
+    plan: &PhysicalPlan,
+    storage_id: Option<u64>,
+    plan_key: Option<PlanNodeId>,
+    rank: Option<Rank>,
 ) -> Result<Box<dyn PlanStream>, QueryError> {
     let PhysicalPlan::FulltextScan {
-        table,
+        table: corpus_table,
         index,
         mode,
         query,
@@ -31,8 +229,19 @@ pub(super) fn open(
     else {
         unreachable!("full-text stream requires a FulltextScan");
     };
-    let txn = crate::engine::executor::temporal::txn_for_table(txn, table);
-    // A membership-only positive prefix has no scoring/global set work.
+    let mut local;
+    let table = if let Some(sid) = storage_id {
+        local = corpus_table.clone();
+        let schema = Arc::make_mut(&mut local.schema);
+        schema.id = sid;
+        schema.partitioning = None;
+        schema.indexes.retain(|idx| !idx.is_global());
+        &local
+    } else {
+        corpus_table
+    };
+    let txn = crate::engine::executor::temporal::txn_for_table(txn, corpus_table);
+    // A single positive term or prefix needs no global set for membership.
     // Pull bounded posting chunks so LIMIT can stop before reading every
     // expansion. Other boolean shapes retain the complete-set evaluator.
     // The row goal selects access/batch size only; the stream is never capped.
@@ -47,60 +256,117 @@ pub(super) fn open(
         && !table.schema.is_partitioned()
         && index.predicate.is_none()
         && db.fulltext_index_covers_snapshot(index, txn)?
-        && *mode == crate::parser::FtMode::Boolean
     {
         use crate::storage::fulltext::boolean::{parse_boolean_query, Matcher, Occur};
         let query = resolve_fulltext_query(query, *query_param)?;
         let meta = index.fulltext.clone().unwrap_or_default();
         let tokenizer = crate::storage::fulltext::build_tokenizer_from_meta(&meta);
-        let clauses = parse_boolean_query(&query, tokenizer.as_ref())?;
-        if let [clause] = clauses.as_slice() {
-            if clause.occur != Occur::MustNot {
-                if let Matcher::Prefix(prefix) = &clause.matcher {
-                    let low = Some(crate::storage::IndexBound {
-                        key: IndexKey::from(vec![KeyPart::String(prefix.clone())]),
-                        inclusive: true,
-                    });
-                    let high =
-                        crate::storage::fulltext::boolean::prefix_successor(prefix).map(|upper| {
-                            crate::storage::IndexBound {
-                                key: IndexKey::from(vec![KeyPart::String(upper)]),
-                                inclusive: false,
-                            }
-                        });
-                    let cursor =
-                        db.range_index_snapshot_cursor(&table.schema, index, low, high, txn)?;
-                    let mut stream = FulltextScanStream::new(
-                        db,
-                        txn,
-                        table,
-                        filter,
-                        projected_columns.as_ref(),
-                        Vec::new(),
-                        Vec::new(),
-                        None,
-                    )?;
-                    stream.prefix = Some(PrefixCandidates {
-                        cursor,
-                        index: index.clone(),
-                        prefix: prefix.clone(),
-                        seen: ah_hash_set(),
-                        charge: ScopedCharge::new(0),
-                        batch_rows: row_goal
-                            .unwrap_or(FULLTEXT_BATCH_ROWS)
-                            .clamp(1, FULLTEXT_BATCH_ROWS),
-                        rollback_epoch: db
-                            .index_repair_rollback_epoch(table.schema.id, &index.name),
-                    });
-                    return Ok(Box::new(stream));
+        let single = match mode {
+            crate::parser::FtMode::QueryExpansion => None,
+            crate::parser::FtMode::Boolean
+                if crate::storage::fulltext::expression::extended(&query) =>
+            {
+                None
+            }
+            crate::parser::FtMode::NaturalLanguage => match tokenizer.tokenize(&query).as_slice() {
+                [term] => Some((term.clone(), true)),
+                _ => None,
+            },
+            crate::parser::FtMode::Boolean => {
+                match parse_boolean_query(&query, tokenizer.as_ref())?.as_slice() {
+                    [clause] if clause.occur != Occur::MustNot => match &clause.matcher {
+                        Matcher::Prefix(prefix) => Some((prefix.clone(), false)),
+                        Matcher::Term(tokens) if tokens.len() == 1 => {
+                            Some((tokens[0].clone(), true))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
                 }
             }
+        };
+        if let Some((prefix, exact)) = single {
+            let (low, high) = crate::storage::fulltext::boolean::posting_bounds(&prefix, exact);
+            let cursor = db.range_index_snapshot_cursor(&table.schema, index, low, high, txn)?;
+            let mut stream = FulltextScanStream::new(
+                db,
+                txn,
+                table,
+                filter,
+                projected_columns.as_ref(),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )?;
+            if let Some(key) = plan_key {
+                analyze_stats::add_fulltext_stats(
+                    key,
+                    FulltextStats {
+                        path: if exact {
+                            "term_cursor"
+                        } else {
+                            "prefix_cursor"
+                        },
+                        statistics: "none",
+                        ..Default::default()
+                    },
+                );
+            }
+            stream.prefix = Some(PrefixCandidates {
+                plan_key,
+                cursor,
+                index: index.clone(),
+                prefix,
+                exact,
+                seen: ah_hash_set(),
+                charge: ScopedCharge::new(0),
+                batch_rows: row_goal
+                    .unwrap_or(FULLTEXT_BATCH_ROWS)
+                    .clamp(1, FULLTEXT_BATCH_ROWS),
+                rollback_epoch: db.index_repair_rollback_epoch(table.schema.id, &index.name),
+            });
+            return Ok(Box::new(stream));
+        }
+    }
+    if *mode == crate::parser::FtMode::NaturalLanguage
+        && *restrict_to_matches
+        && additional_matches.is_empty()
+        && like_prefilter.is_none()
+        && !txn.historical
+        && !table.schema.is_partitioned()
+        && index.predicate.is_none()
+    {
+        if let Some((spill, runtime)) = super::fulltext_spill::try_open(
+            db,
+            txn,
+            table,
+            corpus_table,
+            index,
+            query,
+            *query_param,
+            *match_fingerprint,
+            *needs_score,
+            plan_key,
+        )? {
+            let mut stream = FulltextScanStream::new(
+                db,
+                txn,
+                table,
+                filter,
+                projected_columns.as_ref(),
+                vec![runtime],
+                Vec::new(),
+                None,
+            )?;
+            stream.spill = Some(spill);
+            return Ok(Box::new(stream));
         }
     }
     open_fulltext_scan(
         db,
         txn,
         table,
+        corpus_table,
         index,
         *mode,
         query,
@@ -114,13 +380,17 @@ pub(super) fn open(
         additional_matches,
         like_prefilter.as_ref(),
         base_access.as_ref(),
+        plan_key,
+        rank,
     )
 }
 
 struct PrefixCandidates {
+    plan_key: Option<PlanNodeId>,
     cursor: crate::storage::IndexRangeCursor,
     index: IndexSchema,
     prefix: String,
+    exact: bool,
     seen: AhHashSet<RowId>,
     charge: ScopedCharge,
     batch_rows: usize,
@@ -169,7 +439,7 @@ impl PrefixCandidates {
             let mut ids = Vec::with_capacity(entries.len());
             for ((key, row_id), visible) in entries.into_iter().zip(visible) {
                 if !visible
-                    || !matches!(key.0.first(), Some(KeyPart::String(token)) if token.starts_with(&self.prefix))
+                    || !matches!(key.0.first(), Some(KeyPart::String(token)) if token.starts_with(&self.prefix) && (!self.exact || token == &self.prefix))
                 {
                     continue;
                 }
@@ -180,6 +450,16 @@ impl PrefixCandidates {
                     self.seen.insert(row_id);
                     ids.push(row_id);
                 }
+            }
+            if let Some(key) = self.plan_key {
+                analyze_stats::add_fulltext_stats(
+                    key,
+                    FulltextStats {
+                        candidates: ids.len() as u64,
+                        reserved_bytes: (chunk_charge.charged() + self.charge.charged()) as u64,
+                        ..Default::default()
+                    },
+                );
             }
             if !ids.is_empty() {
                 return Ok(ids);
@@ -197,6 +477,8 @@ pub(super) struct FulltextScanStream {
     runtimes: Vec<FtMatchRuntime>,
     candidates: std::vec::IntoIter<RowId>,
     prefix: Option<PrefixCandidates>,
+    ranked: Option<RankedRows>,
+    spill: Option<super::fulltext_spill::Spilled>,
     heap_documents: Option<(Vec<Vec<Value>>, ScopedCharge)>,
     heap: Option<HeapHandle>,
     columns: Vec<usize>,
@@ -278,6 +560,8 @@ impl FulltextScanStream {
             runtimes,
             candidates: candidates.into_iter(),
             prefix: None,
+            ranked: None,
+            spill: None,
             heap_documents,
             heap,
             columns,
@@ -290,7 +574,103 @@ impl FulltextScanStream {
         })
     }
 
+    pub(super) fn apply_rank(&mut self, rank: Rank, plan_key: Option<PlanNodeId>) {
+        let Some(runtime) = self
+            .runtimes
+            .iter()
+            .position(|r| r.fingerprint == rank.fingerprint && r.need_score)
+        else {
+            return;
+        };
+        let candidates = self.candidates.as_mut_slice();
+        if candidates.len() <= rank.k {
+            return;
+        }
+        let scores = &self.runtimes[runtime].scores;
+        let value = |id: &RowId| scores.get(id).copied().unwrap_or_default();
+        if rank.ties {
+            // All peers must reach the outer comparison of secondary
+            // keys. Keep the original heap order when selection cannot
+            // eliminate any rows, even after applying a residual filter.
+            let first = value(&candidates[0]);
+            if value(candidates.last().unwrap()) == first
+                && candidates.iter().all(|id| value(id) == first)
+            {
+                return;
+            }
+        }
+        let mut unsorted_tail = 0;
+        if self.filter.is_none() {
+            // Candidate sets have passed snapshot visibility. Partition
+            // before fetching projected columns. The outer heap still
+            // handles secondary keys, collations and the final order.
+            candidates.select_nth_unstable_by(rank.k - 1, |a, b| rank.compare(scores, a, b));
+            let boundary = value(&candidates[rank.k - 1]);
+            let mut keep = rank.k;
+            if rank.ties {
+                for i in rank.k..candidates.len() {
+                    if value(&candidates[i]) == boundary {
+                        candidates.swap(keep, i);
+                        keep += 1;
+                    }
+                }
+            }
+            let mut selected =
+                std::mem::replace(&mut self.candidates, Vec::new().into_iter()).collect::<Vec<_>>();
+            selected.truncate(keep);
+            selected.sort_unstable();
+            self.candidates = selected.into_iter();
+        } else {
+            // Restrict only after k rows have actually passed the residual.
+            unsorted_tail = candidates.len();
+        }
+        self.ranked = Some(RankedRows {
+            rank,
+            runtime,
+            returned: 0,
+            cutoff: None,
+            plan_key,
+            unsorted_tail,
+            next_window: rank.k.saturating_mul(2).max(2 * FULLTEXT_BATCH_ROWS),
+        });
+        if let Some(key) = plan_key {
+            analyze_stats::add_fulltext_stats(
+                key,
+                FulltextStats {
+                    rank_goal: rank.k as u64,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    // Keep the unvisited suffix in place. A sparse residual may require
+    // more windows, including all peers of a score that straddles a cut.
+    // Geometric growth bounds the number of passes over the suffix.
+    fn ready_candidates(&mut self) -> usize {
+        let ids = self.candidates.as_mut_slice();
+        let Some(state) = &mut self.ranked else {
+            return ids.len();
+        };
+        if state.unsorted_tail != 0 && ids.len() == state.unsorted_tail {
+            let n = state.next_window.min(ids.len());
+            let scores = &self.runtimes[state.runtime].scores;
+            let cmp = |a: &RowId, b: &RowId| state.rank.compare(scores, a, b);
+            if n < ids.len() {
+                ids.select_nth_unstable_by(n, cmp);
+            }
+            ids[..n].sort_unstable_by(cmp);
+            state.unsorted_tail -= n;
+            state.next_window = state.next_window.saturating_mul(2);
+        }
+        ids.len() - state.unsorted_tail
+    }
+
     fn refill_candidates(&mut self) -> Result<bool, QueryError> {
+        if let Some(spill) = &mut self.spill {
+            self.candidates = spill.batch(&mut self.runtimes[0])?.into_iter();
+            return Ok(self.candidates.len() != 0);
+        }
         let Some(prefix) = &mut self.prefix else {
             return Ok(false);
         };
@@ -310,12 +690,17 @@ impl FulltextScanStream {
                 if self.candidates.as_slice().is_empty() && !self.refill_candidates()? {
                     return Ok(None);
                 }
-                let remaining = self.candidates.as_slice();
-                if remaining.is_empty() {
+                crate::engine::cancel::check_cancelled()?;
+                let ready = self.ready_candidates();
+                if ready == 0 {
                     return Ok(None);
                 }
-                crate::engine::cancel::check_cancelled()?;
-                let count = remaining.len().min(FULLTEXT_BATCH_ROWS);
+                let remaining = self.candidates.as_slice();
+                let count = ready.min(FULLTEXT_BATCH_ROWS).min(
+                    self.ranked.as_ref().map_or(FULLTEXT_BATCH_ROWS, |r| {
+                        r.rank.k.saturating_sub(r.returned).max(16)
+                    }),
+                );
                 let rows = self.db.read_row_columns_many_with_handle(
                     self.heap.as_ref().unwrap(),
                     &self.table.schema,
@@ -332,6 +717,9 @@ impl FulltextScanStream {
             }
         }
         loop {
+            if self.ranked.is_some() {
+                self.ready_candidates();
+            }
             let row_id = match self.candidates.next() {
                 Some(id) => id,
                 None if self.refill_candidates()? => continue,
@@ -362,6 +750,24 @@ impl PlanStream for FulltextScanStream {
             let Some((row_id, mut values)) = self.next_values()? else {
                 return Ok(None);
             };
+            if let Some(r) = &self.ranked {
+                if let Some(key) = r.plan_key {
+                    analyze_stats::add_fulltext_stats(
+                        key,
+                        FulltextStats {
+                            rank_rows: 1,
+                            ..Default::default()
+                        },
+                    );
+                }
+                if let Some(cutoff) = r.cutoff {
+                    if !r.rank.ties
+                        || fulltext_runtime_score(&self.runtimes[r.runtime], row_id) != cutoff
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
             let mut fields = Vec::with_capacity(self.column_metas.len() + self.score_metas.len());
             for (offset, (&column, meta)) in self.columns.iter().zip(&self.column_metas).enumerate()
             {
@@ -391,6 +797,12 @@ impl PlanStream for FulltextScanStream {
             if let Some(filter) = &self.filter {
                 if !eval_plan_bool_with_db(&self.db, self.txn, filter, &row, &mut self.eval_ctx)? {
                     continue;
+                }
+            }
+            if let Some(r) = &mut self.ranked {
+                r.returned += 1;
+                if self.filter.is_some() && r.returned == r.rank.k {
+                    r.cutoff = Some(fulltext_runtime_score(&self.runtimes[r.runtime], row_id));
                 }
             }
             return Ok(Some(row));

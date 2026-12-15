@@ -53,6 +53,100 @@ pub(super) fn definition(
 }
 
 impl GraphStore<'_> {
+    pub(in crate::engine::executor::graph) fn published_ranges(&self) -> Vec<Vec<Value>> {
+        let table = &self.table;
+        let mut ranges = table
+            .iter_public_indexes()
+            .filter_map(|idx| {
+                let direction = if idx.name.starts_with("g_range_in_") {
+                    "IN"
+                } else if idx.name.starts_with("g_range_out_") {
+                    "OUT"
+                } else {
+                    return None;
+                };
+                Some((direction, idx.comment.as_str()))
+            })
+            .collect::<Vec<_>>();
+        ranges.sort_unstable();
+        ranges
+            .into_iter()
+            .map(|(d, f)| vec![Value::String(d.to_owned()), Value::String(f.to_owned())])
+            .collect()
+    }
+}
+
+pub(in crate::engine::executor::graph) fn alter_range(
+    db: &Database,
+    table: &TableSchema,
+    property: String,
+    incoming: bool,
+    create: bool,
+    owner: u64,
+) -> Result<(), QueryError> {
+    use crate::storage::{compile_index_key_expressions, IndexColumnDirection};
+    let (prefix, direction) = if incoming {
+        ("g_range_in_", RangeDirection::In)
+    } else {
+        ("g_range_out_", RangeDirection::Out)
+    };
+    let existing = table
+        .iter_public_indexes()
+        .find(|i| i.name.starts_with(prefix) && i.comment == property);
+    if !create {
+        let index = existing.ok_or_else(|| invalid("Unknown graph edge range index"))?;
+        return db.drop_graph_range_index(table, &index.name, owner);
+    }
+    if existing.is_some() {
+        return Err(invalid("Duplicate graph edge range index"));
+    }
+    let ordinal = (0..=table.indexes.len())
+        .find(|n| {
+            let name = format!("{prefix}{n}");
+            !table.indexes.iter().any(|i| i.name == name)
+        })
+        .unwrap();
+    let def = definition(
+        &EdgeRange {
+            property,
+            direction,
+        },
+        ordinal,
+    )?;
+    let slots = def
+        .key_expressions
+        .into_iter()
+        .map(|sql| (sql, false))
+        .collect::<Vec<_>>();
+    let key_expressions = compile_index_key_expressions(table, &def.columns, &slots)?;
+    let index = IndexSchema {
+        global: None,
+        predicate: def
+            .predicate
+            .map(crate::storage::schema::IndexPredicate::new),
+        readable_from_scn: 0,
+        index_id: 0,
+        name: def
+            .name
+            .ok_or_else(|| invalid("Missing graph range name"))?,
+        column_directions: vec![IndexColumnDirection::Asc; def.columns.len()],
+        columns: def.columns,
+        column_prefix_lengths: def.column_prefix_lengths,
+        key_expressions,
+        unique: false,
+        primary: false,
+        included_columns: Vec::new(),
+        state: IndexState::Public,
+        index_type: "BTREE".into(),
+        visible: true,
+        comment: def.comment,
+        vector: None,
+        fulltext: None,
+    };
+    db.add_graph_range_index(table, index, owner)
+}
+
+impl GraphStore<'_> {
     /// Bounds are inclusive, including at a rounded floating point boundary.
     /// The GQL evaluator checks the original comparison and property type.
     pub(in crate::engine::executor::graph) fn range_neighbors(
@@ -98,6 +192,10 @@ impl GraphStore<'_> {
         let mut unique = anchors.to_vec();
         unique.sort_unstable();
         unique.dedup();
+        if let Some(t) = &mut self.trace {
+            t.index_probes += unique.len() as u64;
+            t.index(&name);
+        }
         let mut hits = ah_hash_map::<u64, Vec<LabeledNeighbor>>();
         let mut examined = ah_hash_map::<u64, usize>();
         let bound = |anchor, value: Option<f64>| {
@@ -120,6 +218,7 @@ impl GraphStore<'_> {
         let mut inspected = 0;
         let mut consume = |entries: &[(IndexKey, RowId)], page| -> Result<(), QueryError> {
             crate::engine::cancel::check_cancelled()?;
+            self.claim_edges(entries.len())?;
             inspected += entries.len();
             if inspected > MAX_EDGES.saturating_sub(self.edges_examined) {
                 return Err(invalid("GQL adjacency examination limit exceeded"));
@@ -222,12 +321,19 @@ impl GraphStore<'_> {
             }
         }
         for edges in hits.values_mut() {
+            // Index repairs can supply several retired keys for one visible
+            // heap row, including keys in different leaf chunks. Collapse
+            // those aliases before expanding repeated logical anchors.
             edges.sort_unstable_by_key(|e| (e.node, e.edge));
+            edges.dedup_by_key(|e| (e.node, e.edge));
         }
         let total = anchors
             .iter()
             .map(|id| examined.get(id).copied().unwrap_or(0))
             .sum::<usize>();
+        if total > inspected {
+            self.claim_edges(total - inspected)?;
+        }
         self.add_worker_edges(total)?;
         self.charge(total * std::mem::size_of::<LabeledNeighbor>())?;
         if let Some(c) = &self.profile.counters {

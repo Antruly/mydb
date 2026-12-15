@@ -1,5 +1,6 @@
 # Shared Python runtime and offline-regression dependencies (Python >= 3.12).
 PyMySQL==1.1.2
+PyYAML==6.0.4
 mysql-connector-python==26.10.0
 cryptography==50.0.2
 jsonschema==4.26.0

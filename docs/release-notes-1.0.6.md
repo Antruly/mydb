@@ -1,9 +1,4 @@
-# MyDB 1.0.6 — Public Preview
-
-> Historical release: this page describes MyDB before the wodenbase rename.
-> Its commands, configuration names and physical formats apply to that release.
-> For this checkout, use [current source changes](current-source.md) and the
-> [namespace and storage boundary](wodenbase-renaming.md).
+# wodenbase 1.0.6
 
 ## Downloads
 
@@ -19,12 +14,10 @@ Verify the archive against `SHA256SUMS` before extracting it.
 
 ## Overview
 
-MyDB 1.0.6 brings property graph results into SQL with `GRAPH_TABLE`, improves
+wodenbase 1.0.6 brings property graph results into SQL with `GRAPH_TABLE`, improves
 IVF and HNSW retrieval, reduces MySQL TLS and transactional read overhead, and
 fixes correctness issues across SQL, transactions, recovery, and replication.
-The release remains a public preview for feature validation, compatibility
-testing, and evaluation in controlled environments. The MySQL compatibility
-baseline remains **8.0.46**.
+The MySQL compatibility baseline remains **8.0.46**.
 
 See the [source changes since 1.0.5](https://github.com/yzsind/wodenbase/compare/v1.0.5...v1.0.6)
 and the [1.0.5 release notes](release-notes-1.0.5.md).
@@ -88,7 +81,7 @@ See [graph tables](graph-rag.md#use-a-graph-as-a-sql-table),
   including batched scoring and architecture-specific kernels. Eligible IVF
   centroid assignment can use runtime-detected SME on supported macOS Arm64
   hosts, with fallback paths for other hosts and numeric domains.
-- The session variable `mydb_vector_query_cache` defaults to `ON`. Set it to
+- The session variable `wb_vector_query_cache` defaults to `ON`. Set it to
   `OFF` to bypass reading and populating repeated-query candidate caches for
   IVF and HNSW, including when measuring uncached searches.
 - Correctness fixes cover NULL query vectors, zero and high-precision numeric
@@ -238,7 +231,7 @@ compatible formats and external fencing for promotion. See
 | B-tree index file / page | 26 / 18 | 26 / 18 |
 | Native replication protocol | 4 | 4 |
 | Native backup image | 5 | 6 |
-| Backup repository | MYDB_BACKUP_REPOSITORY/2 | MYDB_BACKUP_REPOSITORY/3 |
+| Backup repository | 2 | 3 |
 
 **Use a fresh data directory.** The directory admission fingerprint changes;
 unchanged catalog and WAL numbers do not make older directories compatible.
@@ -269,8 +262,8 @@ See [changing versions](changing-versions.md) and the
 ## Packages and feedback
 
 Use [GitHub Releases](https://github.com/yzsind/wodenbase/releases) for published
-packages and checksums. Release archives include `mydb`, `mydb-cli`,
-`mydb-backup`, the Apache-2.0 license, third-party notices, and corresponding MPL
+packages and checksums. Release archives include `wodenbase`, `wodenbase-cli`,
+`wodenbase-backup`, the Apache-2.0 license, third-party notices, and corresponding MPL
 source archives. Verify archives against their matching `SHA256SUMS`.
 
 - [Documentation](README.md) and [issue reporting](reporting-issues.md)

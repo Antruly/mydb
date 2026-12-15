@@ -37,9 +37,9 @@ use super::auth::{
     SslRequirement,
 };
 use super::expr::{
-    compare_values, const_expr_type, eval_arithmetic, eval_bool, eval_case, eval_expr,
-    eval_function, expr_column_index, expr_column_name, expr_literal_value, expr_name,
-    expr_result_type, flip_cmp, int_value, literal_value, numeric, uint_value, ValueKey,
+    compare_values, const_expr_type, eval_arithmetic, eval_bool, eval_expr, eval_function,
+    expr_column_index, expr_column_name, expr_literal_value, expr_name, expr_result_type, flip_cmp,
+    int_value, literal_value, numeric, uint_value, ValueKey,
 };
 #[cfg(test)]
 use super::logging::truncate_sql_for_log;
@@ -983,6 +983,23 @@ fn response_row_count(response: &QueryResponse) -> i64 {
     }
 }
 
+fn should_log_table_ddl(session: &SessionContext, statement: &Statement) -> bool {
+    !matches!(
+        statement,
+        // Zone IDs and repair cursors are local to a physical heap.
+        // Native replication carries published summaries through WAL.
+        Statement::RepairZoneMap { .. }
+            | Statement::CheckTable {
+                no_write_to_binlog: true,
+                ..
+            }
+            | Statement::RepairTable {
+                no_write_to_binlog: true,
+                ..
+            }
+    ) && !statement_is_temp_ddl(session, statement)
+}
+
 /// Routine and SQL EXECUTE bodies own their DDL context, just like top-level SQL.
 fn execute_child_statement(
     db: &Arc<Database>,
@@ -997,7 +1014,7 @@ fn execute_child_statement(
             statement,
             Statement::OptimizeTable { .. } | Statement::RecycleBin(_)
         )
-        && !statement_is_temp_ddl(session, &statement);
+        && should_log_table_ddl(session, &statement);
     let _context = (binloggable && session.sql_log_bin && crate::binlog::enabled()).then(|| {
         crate::binlog::enter_ddl_txn_context(
             &session.current_database,
@@ -1394,6 +1411,29 @@ pub(crate) fn credential_safe_binlog_sql_from_catalog(
             })
     };
     match statement {
+        Statement::SetDefaultRole(stmt) => {
+            let crate::parser::DefaultRoleTargets::Alter {
+                account: None,
+                if_exists,
+            } = stmt.targets()
+            else {
+                return Ok(sql.to_string());
+            };
+            let target = account.role_sql_name();
+            let condition = if *if_exists { "IF EXISTS " } else { "" };
+            let choice = match &stmt {
+                crate::parser::SetDefaultRole::All { .. } => "ALL".to_owned(),
+                crate::parser::SetDefaultRole::None { .. } => "NONE".to_owned(),
+                crate::parser::SetDefaultRole::Roles { roles, .. } => roles
+                    .iter()
+                    .map(|r| AccountKey::new(&r.user, &r.host).role_sql_name())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            };
+            Ok(format!(
+                "ALTER USER {condition}{target} DEFAULT ROLE {choice}"
+            ))
+        }
         Statement::Grant(grant) => bind_binlog_account_targets(
             sql,
             &grant.targets,
@@ -2194,83 +2234,20 @@ fn prepared_dml_cache_enabled() -> bool {
     })
 }
 
-/// Cheap byte-level discriminator that returns true *only* when `sql`
-/// is a `SHOW VARIABLES`/`SHOW STATUS` statement whose live answer must
-/// come from the storage engine (engine status / runtime variables),
-/// not from the stub. The old implementation `parse_statement(sql)`
-/// each call — for a TPC-C-style workload every COM_QUERY-routed SQL
-/// (the 300 K-plus that aren't BEGIN/COMMIT/ROLLBACK) paid one extra
-/// sqlparser run just to answer "is this a SHOW VARIABLES?". The byte
-/// scan below is two orders of magnitude cheaper and the false-positive
-/// rate is zero for any well-formed input: a leading `SHOW` followed by
-/// whitespace and `VARIABLES`/`STATUS` is unambiguous syntax in MySQL.
+/// SHOW statements belong to the storage dispatcher. In particular, a stub
+/// must not answer commented STATUS/VARIABLES without the live Database.
+/// Keep the common non-SHOW path allocation-free; leading executable comments
+/// conservatively bypass the stub and let the shared parser apply version gates.
 fn statement_requires_storage_show_context(sql: &str) -> bool {
-    let bytes = sql.as_bytes();
-    // Skip leading ASCII whitespace + `/* … */` + `-- … \n` comments
-    // using the same logic as `normalize_sql`. We deliberately bound
-    // the comment skipping to a small budget so a pathological input
-    // doesn't slow the discriminator past the cost of `parse_statement`.
-    let body = skip_leading_ws_and_comments_for_probe(bytes);
-    if body.len() < 5 || !body[..4].eq_ignore_ascii_case(b"SHOW") {
-        return false;
+    let body = skip_leading_ws_and_comments_for_probe(sql.as_bytes());
+    if body.starts_with(b"/*!") {
+        return true;
     }
-    let rest = trim_leading_ws(&body[4..]);
-    let after_show = match rest.first().copied() {
-        Some(b) if b.is_ascii_whitespace() => return false,
-        _ => rest,
-    };
-    // `SHOW [GLOBAL|SESSION|LOCAL] {VARIABLES|STATUS}` — the scope prefix
-    // is optional and used to be misread as a non-VARIABLES/STATUS form,
-    // sending the statement to the stub engine which has no `Database`
-    // attached and therefore returns no real status rows.
-    let after_scope = if let Some(after) = consume_keyword_followed_by_ws(after_show, b"GLOBAL")
-        .or_else(|| consume_keyword_followed_by_ws(after_show, b"SESSION"))
-        .or_else(|| consume_keyword_followed_by_ws(after_show, b"LOCAL"))
-    {
-        trim_leading_ws(after)
-    } else {
-        after_show
-    };
-    starts_with_keyword_followed_by_ws(after_scope, b"VARIABLES")
-        || starts_with_keyword_followed_by_ws(after_scope, b"STATUS")
-}
-
-fn consume_keyword_followed_by_ws<'a>(s: &'a [u8], kw: &[u8]) -> Option<&'a [u8]> {
-    if s.len() < kw.len() {
-        return None;
-    }
-    if !s[..kw.len()].eq_ignore_ascii_case(kw) {
-        return None;
-    }
-    let next = s.get(kw.len()).copied();
-    match next {
-        Some(b) if b.is_ascii_whitespace() => Some(&s[kw.len()..]),
-        _ => None,
-    }
-}
-
-fn trim_leading_ws(s: &[u8]) -> &[u8] {
-    let mut i = 0;
-    while i < s.len() && s[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    &s[i..]
-}
-
-/// True iff `s` begins with `kw` (ASCII case-insensitive) and the byte
-/// at `kw.len()` either is whitespace, is `;`, or is past the end —
-/// distinguishing `STATUS` (match) from `STATUSXYZ` (no match).
-fn starts_with_keyword_followed_by_ws(s: &[u8], kw: &[u8]) -> bool {
-    if s.len() < kw.len() {
-        return false;
-    }
-    if !s[..kw.len()].eq_ignore_ascii_case(kw) {
-        return false;
-    }
-    match s.get(kw.len()).copied() {
-        None => true,
-        Some(b) => b.is_ascii_whitespace() || b == b';',
-    }
+    body.len() >= 4
+        && body[..4].eq_ignore_ascii_case(b"SHOW")
+        && body.get(4).is_none_or(|byte| {
+            byte.is_ascii_whitespace() || matches!(byte, b'/' | b'#' | b'-' | b';')
+        })
 }
 
 /// Small helper that mirrors `normalize_sql`'s leading-trivia stripping
@@ -2284,7 +2261,8 @@ fn skip_leading_ws_and_comments_for_probe(input: &[u8]) -> &[u8] {
     };
     let mode =
         crate::sql_lex::SqlLexMode::from_parser_bits(crate::parser::current_parser_sql_mode_bits());
-    let start = crate::sql_lex::skip_trivia(sql, 0, mode, 80045, false).unwrap_or(0);
+    let start = crate::sql_lex::skip_trivia(sql, 0, mode, crate::parser::MYSQL_VERSION_ID, false)
+        .unwrap_or(0);
     &input[start..]
 }
 
@@ -3082,6 +3060,7 @@ impl UndoPurgeHandle {
                         break;
                     }
                     db.gc_committed_txn_slots();
+                    let graph_pending = graph::purge_retired(&db);
                     let mut behind = false;
                     for _ in 0..DRAIN_BATCHES {
                         if db.purge_obsolete_undo() {
@@ -3094,7 +3073,7 @@ impl UndoPurgeHandle {
                             break;
                         }
                     }
-                    if behind {
+                    if behind || graph_pending {
                         current_ms = MIN_INTERVAL_MS;
                     } else {
                         let grown = current_ms.saturating_add(current_ms / 2);
@@ -3324,8 +3303,7 @@ impl StorageQueryEngine {
         } else {
             result
         };
-        let result =
-            result.and_then(|response| response.localize_timestamps(&session.sysvars.time_zone));
+        let result = result.and_then(|response| response.localize_timestamps(session));
         if metadata.wake_purge && result.is_ok() {
             self.undo_purge_worker.wake();
         }
@@ -4248,7 +4226,7 @@ impl QueryEngine for StorageQueryEngine {
                 }
             }
         }
-        routines::validate_prepared_function_names(&self.db, session, &statement)?;
+        routines::validate_expression_function_names(&self.db, session, &statement)?;
         // Templates bind the database, never a temporary table's physical key.
         // EXECUTE resolves the logical name against the current session registry.
         if session.temp_tables.is_empty() {
@@ -4951,6 +4929,9 @@ impl QueryEngine for StorageQueryEngine {
                 // repeated cache-key construction on every COM_QUERY hit.
                 let result = dispatch::ensure_xa_statement_allowed(session, &statement)
                     .and_then(|()| {
+                        routines::validate_expression_function_names(&self.db, session, &statement)
+                    })
+                    .and_then(|()| {
                         if dispatch::statement_calls_keyring_function(&statement) {
                             dispatch::enforce_session_write_access(&self.db, session, &statement)?;
                             authorize_statement(&self.db, session, &statement)
@@ -4985,8 +4966,7 @@ impl QueryEngine for StorageQueryEngine {
         } else {
             result
         };
-        let result =
-            result.and_then(|response| response.localize_timestamps(&session.sysvars.time_zone));
+        let result = result.and_then(|response| response.localize_timestamps(session));
         drop(_cancel_guard);
         finish_statement_diagnostics(&self.db, session, preserve_warnings, &result);
         self.finish_or_observe_query(session, sql, started, metadata, result, None)
@@ -5266,8 +5246,7 @@ impl QueryEngine for StorageQueryEngine {
                 } else {
                     result
                 };
-                let result = result
-                    .and_then(|response| response.localize_timestamps(&session.sysvars.time_zone));
+                let result = result.and_then(|response| response.localize_timestamps(session));
                 drop(_cancel_guard);
                 finish_statement_diagnostics(&self.db, session, preserve_warnings, &result);
                 Some(result)
@@ -5520,13 +5499,15 @@ impl QueryEngine for StorageQueryEngine {
     ) -> Option<Result<QueryResponse, QueryError>> {
         let config = crate::util::workload::config();
         let cost = memo.workload_cost?;
+        let progress = workload_execution::transaction_progress(session);
         if !config.enabled
             || config.classify(Some(cost)) != crate::util::workload::Priority::High
             || !self.plan_cache_enabled
             || permit.is_some()
             || session.workload.is_some()
             || crate::util::workload::current().is_some()
-            || workload_execution::transaction_progress(session)
+            || session.xa_branch.is_some()
+            || session.has_explicit_table_locks()
             || !session.temp_tables.is_empty()
             || crate::engine::cbo::trace::optimizer_trace_setting_enabled(
                 &session.sysvars.optimizer_trace,
@@ -5557,12 +5538,28 @@ impl QueryEngine for StorageQueryEngine {
                 return None;
             }
         }
-        // No parking or worker handoff separates validation from execution.
-        // The runner still checks rights and revalidates under the granted MDL.
+        // Apply the worker guard to the artifact selected for *this*
+        // binding. A plan switch can turn two bounded probes into a scan.
+        match memo.compiled.executable.as_ref() {
+            crate::engine::cache::CompiledOperator::ProjectedPointJoin(join) => {
+                if !join.can_run_inline(
+                    &self.db,
+                    &memo.presentation_select,
+                    &memo.compiled.semantic_select,
+                ) {
+                    return None;
+                }
+            }
+            _ if self.read_requires_worker(session, parsed) => return None,
+            _ => {}
+        }
+        // Use the same progress bypass as queued dispatch for an existing
+        // writer. A fresh CPU request could park behind a reader of our locks.
+        // The runner still selects the transaction view and validates under MDL.
         let mut workload = workload_execution::ExecutionGuard::try_begin(
             session,
             crate::util::workload::Priority::High,
-            false,
+            progress,
         )?;
         if let Some(handle) = &session.cancel_handle {
             let handle = handle.session_handle_ref();
@@ -5913,8 +5910,7 @@ impl QueryEngine for StorageQueryEngine {
         } else {
             result
         };
-        let result =
-            result.and_then(|response| response.localize_timestamps(&session.sysvars.time_zone));
+        let result = result.and_then(|response| response.localize_timestamps(session));
         drop(_cancel_guard);
         finish_statement_diagnostics(&self.db, session, preserve_warnings, &result);
         self.finish_or_observe_query(session, sql, started, metadata, result, Some(shape_sql))
@@ -5966,8 +5962,7 @@ impl StorageQueryEngine {
         } else {
             result
         };
-        let result =
-            result.and_then(|response| response.localize_timestamps(&session.sysvars.time_zone));
+        let result = result.and_then(|response| response.localize_timestamps(session));
         if metadata.wake_purge && result.is_ok() {
             self.undo_purge_worker.wake();
         }
@@ -6147,8 +6142,7 @@ impl StorageQueryEngine {
                 })
             })
         });
-        let result =
-            result.and_then(|response| response.localize_timestamps(&session.sysvars.time_zone));
+        let result = result.and_then(|response| response.localize_timestamps(session));
         drop(_cancel_guard);
         if result.as_ref().is_err_and(|err| {
             is_lock_wait_pending(err) || err.is(crate::error::catalog::ER_NEED_REPREPARE)
@@ -7003,8 +6997,7 @@ impl StorageQueryEngine {
             ..QueryLogMetadata::default()
         };
         let (result, wait_stats) = self.execute_prepared_dml_core(session, dp, params, started);
-        let result =
-            result.and_then(|response| response.localize_timestamps(&session.sysvars.time_zone));
+        let result = result.and_then(|response| response.localize_timestamps(session));
         if result.is_ok() {
             self.undo_purge_worker.wake();
         }
@@ -7052,6 +7045,11 @@ fn validate_text_bind_markers(sql: &str, statement: &Statement) -> Result<(), Qu
 }
 
 fn can_use_prepared_dml(session: &SessionContext) -> bool {
+    // Compiled point writes can return on a miss before a table is opened.
+    // The general path protects the predicate even when it matches no rows.
+    if session.effective_isolation() == IsolationLevel::Serializable {
+        return false;
+    }
     // Originally `autocommit && !explicit_txn && current_txn.is_none()`.
     // Relaxed to also cover explicit / non-autocommit transactions
     // (BenchmarkSQL TPC-C, anything using JDBC `con.setAutoCommit(false)`,
@@ -7606,7 +7604,7 @@ impl StorageQueryEngine {
                 statement,
                 Statement::OptimizeTable { .. } | Statement::RecycleBin(_) | Statement::Graph(_)
             )
-            && !statement_is_temp_ddl(session, &statement);
+            && should_log_table_ddl(session, &statement);
         let ddl_binlog_context =
             (binloggable_ddl && session.sql_log_bin && crate::binlog::enabled()).then(|| {
                 let ctx = binlog_ctx_from_session(&self.db, session);
@@ -7679,7 +7677,7 @@ impl StorageQueryEngine {
                 statement,
                 Statement::OptimizeTable { .. } | Statement::RecycleBin(_) | Statement::Graph(_)
             )
-            && !statement_is_temp_ddl(session, &statement);
+            && should_log_table_ddl(session, &statement);
         let ddl_binlog_context =
             (binloggable_ddl && session.sql_log_bin && crate::binlog::enabled()).then(|| {
                 let ctx = binlog_ctx_from_session(&self.db, session);
@@ -7721,7 +7719,7 @@ impl StorageQueryEngine {
                 statement,
                 Statement::OptimizeTable { .. } | Statement::RecycleBin(_) | Statement::Graph(_)
             )
-            && !statement_is_temp_ddl(session, &statement);
+            && should_log_table_ddl(session, &statement);
         let ddl_binlog_context =
             (binloggable_ddl && session.sql_log_bin && crate::binlog::enabled()).then(|| {
                 let ctx = binlog_ctx_from_session(&self.db, session);
@@ -8017,7 +8015,9 @@ impl StorageQueryEngine {
     ) -> StreamingResultSet {
         let counter = crate::engine::perf_events::current_rows_examined_counter();
         crate::engine::perf_events::clear_statement_rows_examined();
-        let metadata = Self::enrich_dml_metadata(metadata);
+        let mut metadata = Self::enrich_dml_metadata(metadata);
+        metadata.statement_event_id = crate::engine::perf_events::detach_statement(session, sql);
+        metadata.statement_detached = true;
         let session = session.clone();
         let sql = sql.to_owned();
         let sql_log = Arc::clone(&self.sql_log);
@@ -8031,8 +8031,22 @@ impl StorageQueryEngine {
             rows_sent: 0,
             warnings: Default::default(),
             finish: Some(Box::new(move |rows_sent, error| {
+                // Completion can run while an unrelated statement owns this
+                // worker. Its TLS work, CPU and waits must survive unchanged.
+                let _completion = crate::engine::perf_events::enter_rows_examined_counter(None);
                 let mut metadata = metadata;
+                if let Some(counter) = &counter {
+                    metadata = counter.finish_wait_metadata(metadata);
+                }
                 let (total, sequential) = counter.as_ref().map_or((0, 0), |counter| counter.take());
+                metadata.work.merge(
+                    &counter
+                        .as_ref()
+                        .map_or_else(Default::default, |counter| counter.take_work()),
+                );
+                if let Some(counter) = &counter {
+                    counter.record_prepared_work(&metadata.work);
+                }
                 metadata.rows_examined = total;
                 metadata.sequential_rows_examined = sequential;
                 let result = match error {
@@ -8077,8 +8091,12 @@ impl StorageQueryEngine {
         // performance_schema digest accounting can also use the real
         // value going forward (it currently ignores it but the field
         // is now plumbed end-to-end).
+        metadata
+            .work
+            .merge(&crate::engine::perf_events::take_statement_work());
         metadata.rows_examined = crate::engine::perf_events::take_rows_examined();
         metadata.sequential_rows_examined = crate::engine::perf_events::take_scan_rows_examined();
+        metadata = crate::engine::perf_events::observed_lock_wait_metadata(metadata);
         crate::engine::perf_events::clear_statement_rows_examined();
         metadata = Self::enrich_dml_metadata(metadata);
         Self::record_query_completion(
@@ -8117,6 +8135,7 @@ impl StorageQueryEngine {
         metadata: QueryLogMetadata,
         result: &Result<QueryResponse, QueryError>,
     ) {
+        crate::engine::status_counters::record_operator_work(session, &metadata.work);
         let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
         let sql = sql.trim();
         // Fold statement totals once: InnoDB reads include index access,
@@ -8156,12 +8175,16 @@ impl StorageQueryEngine {
         // nextest captures stderr separately for every case. Successful DDL
         // and load-inflated "slow" lines add large formatting/capture costs
         // without diagnostic value; production builds retain both logs, and
-        // failures remain visible in tests.
+        // opted-in failure details retain the same bounded path in tests.
         let emit_routine_test_log = !cfg!(test);
         let emit_ddl_log = metadata.is_ddl && emit_routine_test_log;
         let emit_slow_log = elapsed > log_config.slow_sql_threshold && emit_routine_test_log;
+        if result.is_err() && !crate::util::logging::statement_limit::admit_failure() {
+            return;
+        }
         if emit_ddl_log || emit_slow_log || result.is_err() {
-            let sql_for_log = redact_sql_for_log(sql);
+            let redacted_sql = redact_sql_for_log(sql);
+            let sql_for_log = crate::util::logging::statement_limit::bounded_text(&redacted_sql);
             if emit_ddl_log {
                 let status = if result.is_ok() { "ok" } else { "failed" };
                 log_message(format_args!(
@@ -8193,13 +8216,14 @@ impl StorageQueryEngine {
                     session.current_database,
                     err.code(),
                     err.sql_state(),
-                    if crate::engine::ai::sql::sql_may_have_ai(sql)
-                        || crate::engine::http::sensitive(sql)
-                    {
-                        crate::engine::http::redaction_marker(sql, true)
-                    } else {
-                        err.message()
-                    },
+                    crate::util::logging::statement_limit::bounded_text(
+                        if crate::engine::ai::sql::sql_may_have_ai(sql)
+                            || crate::engine::http::sensitive(sql)
+                        {
+                            crate::engine::http::redaction_marker(sql, true)
+                        } else {
+                            err.message()
+                        }),
                 ));
             }
         }
@@ -8492,7 +8516,7 @@ fn wait_for_lock_signal_or_cancel(
             let resource = db.process_lock_wait_resource(txn)?;
             let event = match &resource {
                 LockWaitResource::Row(..) => WaitEvent::RowLock,
-                LockWaitResource::Table(_) => WaitEvent::TableLock,
+                LockWaitResource::Table(..) => WaitEvent::TableLock,
                 LockWaitResource::Unique(_) => WaitEvent::UniqueKeyLock,
             };
             Some((
@@ -8561,3 +8585,6 @@ mod parameterized_update_gate_tests {
         }
     }
 }
+
+// Restricted to the offline command; no general SQL bypass is exposed.
+pub(crate) use dispatch::{check_root_password_recovery_target, recover_root_password};

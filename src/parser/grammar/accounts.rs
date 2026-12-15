@@ -88,7 +88,19 @@ pub(in crate::parser) fn parse_account_statement(
         }
         Statement::RenameUser { renames }
     } else if cursor.keyword(b"SHOW")? {
-        if cursor.keyword(b"GRANTS")? {
+        if cursor.keyword(b"WB")? {
+            use super::super::WbAuthShow;
+            cursor.expect_keyword(b"AUTH")?;
+            Statement::ShowWbAuth(if cursor.keyword(b"STATUS")? {
+                WbAuthShow::Status
+            } else if cursor.keyword(b"SOURCES")? {
+                WbAuthShow::Sources
+            } else {
+                cursor.expect_keyword(b"EXPORT")?;
+                cursor.expect_keyword(b"FOR")?;
+                WbAuthShow::Export(cursor.accounts()?)
+            })
+        } else if cursor.keyword(b"GRANTS")? {
             if cursor.keyword(b"FOR")? {
                 let account = current_or_account(&mut cursor)?;
                 let using_roles = if cursor.keyword(b"USING")? {

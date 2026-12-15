@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import statistics
 import xml.etree.ElementTree as ET
 
@@ -87,10 +88,32 @@ def verify_completed(plan, junit):
     return actual
 
 
+def latest_shard_plans(reports, count):
+    # Partial reruns retain earlier attempts for shards that did not rerun.
+    # Select by attempt before inspecting pass/fail state or report contents.
+    latest = {}
+    for directory in reports.iterdir():
+        if not directory.is_dir():
+            continue
+        match = re.fullmatch(r'test-results-([1-9][0-9]*)-attempt-([1-9][0-9]*)', directory.name)
+        if not match:
+            raise ValueError(f'invalid shard report directory: {directory.name}')
+        shard, attempt = map(int, match.groups())
+        if shard not in range(1, count + 1):
+            raise ValueError(f'invalid shard number: {shard}')
+        if shard not in latest or attempt > latest[shard][0]:
+            latest[shard] = (attempt, directory / 'shard-plan.json')
+    if len(latest) != count:
+        raise ValueError(f'expected {count} shard plans, found {len(latest)}')
+    plans = [latest[shard][1] for shard in range(1, count + 1)]
+    for path in plans:
+        if not path.is_file():
+            raise ValueError(f'missing shard plan: {path}')
+    return plans
+
+
 def collect_timings(reports, output, count=3):
-    plans = sorted(reports.glob('*/shard-plan.json'))
-    if len(plans) != count:
-        raise ValueError(f'expected {count} shard plans, found {len(plans)}')
+    plans = latest_shard_plans(reports, count)
     combined = {}
     weights = {}
     speeds = {}
@@ -103,14 +126,12 @@ def collect_timings(reports, output, count=3):
         if len(snapshots) != 1:
             raise ValueError('test shards used different timing snapshots')
         prior = load_timings(histories[0])
-    seen = set()
     universe = None
-    for path in plans:
+    for shard, path in enumerate(plans, start=1):
         plan = json.loads(path.read_text())
         if (plan['version'] != VERSION or plan['shard_count'] != count
-                or plan['shard'] not in range(1, count + 1) or plan['shard'] in seen):
+                or plan['shard'] != shard):
             raise ValueError('invalid or duplicate shard plan')
-        seen.add(plan['shard'])
         identity = (plan['universe_count'], plan['universe_digest'])
         if universe is not None and universe != identity:
             raise ValueError('test shards used different test inventories')

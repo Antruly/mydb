@@ -14,11 +14,15 @@ Modifies the authentication, password policy, SSL, resource, lock status, or def
 <user-change> ::= <account>
                   [ 'IDENTIFIED' <authentication-clause> ]
                   [ 'ACCOUNT' ( 'LOCK' | 'UNLOCK' ) ]
+<alter-default-role> ::= 'ALTER USER' [ 'IF EXISTS' ]
+                         ( <account> | 'CURRENT_USER' [ '()' ] )
+                         'DEFAULT ROLE' ( 'ALL' | 'NONE' | <role-list> )
 ```
 
 ## Behavior and Limitations
 
-- Multi-account changes are validated first and then committed atomically; IF EXISTS produces a 3162 Note for missing accounts.
+- Multi-account changes are validated first and committed atomically. `IF EXISTS` produces a 3162 Note for each missing account, including the default-role form.
+- `DEFAULT ROLE` follows the [SET DEFAULT ROLE](set-default-role.md) privilege rules. `CURRENT_USER` and `CURRENT_USER()` resolve to the matched account including its host. The change applies on the next login or after `SET ROLE DEFAULT`.
 - Supports the current account-model fields such as PASSWORD REQUIRE CURRENT, FAILED_LOGIN_ATTEMPTS, PASSWORD_LOCK_TIME, and RETAIN CURRENT PASSWORD.
 - Changing authentication safely updates the related caches and account indexes; whether the current connection remains valid follows credential rotation semantics.
 

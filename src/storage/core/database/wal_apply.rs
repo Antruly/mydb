@@ -1980,20 +1980,19 @@ impl Database {
                     .map(|slot| slot.undo_head.clone());
                 if let Some(head) = head {
                     let table = self.table_by_id(table_id);
-                    let owner = table.as_ref().map_or(table_id, |table| table.id);
-                    let single_key = table
+                    let logical = table.as_ref().map_or(table_id, |table| table.id);
+                    let index = table
                         .as_ref()
                         .and_then(|table| {
                             table
                                 .indexes
                                 .iter()
                                 .find(|index| index.name.eq_ignore_ascii_case(&index_name))
-                        })
-                        .is_none_or(|index| {
-                            !index.is_global()
-                                && !index.is_fulltext()
-                                && !index.has_multi_valued_parts()
                         });
+                    let owner = index.map_or(logical, |idx| idx.repair_owner_id(logical, table_id));
+                    let single_key = index.is_none_or(|index| {
+                        !index.is_global() && !index.is_fulltext() && !index.has_multi_valued_parts()
+                    });
                     self.index_repair_state.register(
                         txn_id,
                         entries

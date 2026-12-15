@@ -552,10 +552,12 @@ impl PageFile {
             } else {
                 let started = Instant::now();
                 let decoded = View::open(bytes, self.identity(page));
-                ZONE_MAP_METADATA_DECODE_NS.fetch_add(
-                    started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-                    Ordering::Relaxed,
-                );
+                if let Some(stats) = current_shared_operator_buffer_stats() {
+                    stats.zone.metadata_ns.fetch_add(
+                        started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                        Ordering::Relaxed,
+                    );
+                }
                 let view = decoded?;
                 frame
                     .index_header_validated_epoch

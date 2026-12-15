@@ -1,5 +1,8 @@
 # Client Examples
 
+For server monitoring, see the [PMM deployment and native dashboard profile](../docs/monitoring-pmm.md)
+and its [configuration assets](monitoring/pmm).
+
 The Java, Python, Go, C++, and Rust examples are runnable programs with result
 checks. They cover connections, SELECT, DDL, parameterized DML, batch inserts,
 generated keys, transaction commit/rollback, savepoints, visibility across two

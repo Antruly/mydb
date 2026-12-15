@@ -11,6 +11,8 @@ fn prepared_replication_show_metadata_matches_execution_without_side_effects() {
         "SHOW SLAVE STATUS",
         "SHOW REPLICA STATUS FOR CHANNEL 'channel'",
         "SHOW RELAYLOG EVENTS LIMIT 0",
+        "SHOW  RELAYLOG STATUS",
+        "SHOW RELAYLOG STATUS FOR CHANNEL 'channel'",
     ] {
         session.warnings.clear();
         let described = engine
