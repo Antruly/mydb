@@ -294,6 +294,25 @@ pub(crate) fn register(reg: &mut Registry) {
         },
     ));
 
+    reg.register(
+        SysVar::settable(
+            SysVarDef::new(
+                "replica_transaction_retries",
+                Scope::Global,
+                DataType::UInt { min: 0, max: u64::MAX },
+            )
+            .with_aliases(&["slave_transaction_retries"])
+            .with_access(Access::SuperReadWrite)
+            .with_doc("Retries after a replica transaction deadlock or lock wait timeout. Zero disables retries."),
+            |_ctx| SysVarValue::UInt(crate::replication::transaction_retries()),
+            |_ctx: &mut WriteCtx<'_>, value: SysVarValue| -> Result<(), QueryError> {
+                crate::replication::set_transaction_retries(value.as_u64().expect("validated unsigned integer"));
+                Ok(())
+            },
+        )
+        .with_default(SysVarValue::UInt(crate::replication::DEFAULT_TRANSACTION_RETRIES)),
+    );
+
     // slave_exec_mode / replica_exec_mode (MySQL) — STRICT (default) stops
     // the applier on a WRITE_ROWS key conflict or an absent UPDATE/DELETE
     // before-image (surfacing divergence); IDEMPOTENT skips those. Real
