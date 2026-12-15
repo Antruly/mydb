@@ -7,7 +7,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -1093,20 +1092,8 @@ fn persist_config(
     rows: &BTreeMap<String, ConfigRow>,
 ) -> Result<(), QueryError> {
     let bytes = serde_json::to_vec(rows).map_err(|err| config_io_error("serialize", err))?;
-    db.log_persisted_system_file(path, &bytes)?;
-    let parent = path.parent().expect("configuration path has parent");
-    fs::create_dir_all(parent).map_err(|err| config_io_error("write", err))?;
-    let tmp = path.with_extension("json.tmp");
-    {
-        let mut file = fs::File::create(&tmp).map_err(|err| config_io_error("write", err))?;
-        file.write_all(&bytes)
-            .map_err(|err| config_io_error("write", err))?;
-        file.sync_all()
-            .map_err(|err| config_io_error("sync", err))?;
-    }
-    fs::rename(&tmp, path).map_err(|err| config_io_error("rename", err))?;
-    crate::platform::fs::sync_path(parent).map_err(|err| config_io_error("sync", err))?;
-    Ok(())
+    db.publish_system_file(path, &path.with_extension("json.tmp"), &bytes)
+        .map_err(|err| config_io_error("publish", err))
 }
 
 static DEFINITIONS: LazyLock<Vec<SystemTableDef>> = LazyLock::new(|| {

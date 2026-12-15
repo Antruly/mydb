@@ -3102,3 +3102,33 @@ fn copy_file_publication_base_and_pitr_cover_both_decisions() {
         }
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn live_capture_allows_config_replacement_and_retains_the_old_image() {
+    use std::io::Read;
+    let dir = root();
+    let system = dir.path().join("system");
+    std::fs::create_dir_all(&system).unwrap();
+    for name in ["sys_config.json", "mysqld-auto.cnf"] {
+        let path = system.join(name);
+        std::fs::write(&path, b"old").unwrap();
+        let mut sources = SourceCollector {
+            skip: None,
+            files: Vec::new(),
+            live: true,
+            owner: None,
+            threshold: usize::MAX,
+            generation_disappeared: false,
+        };
+        push_source_file(dir.path(), path.clone(), &mut sources, None).unwrap();
+        let staging = path.with_extension("tmp");
+        std::fs::write(&staging, b"new").unwrap();
+        std::fs::rename(staging, &path).unwrap();
+        let mut old = Vec::new();
+        let source = sources.files[0].file.open().unwrap();
+        (&*source).read_to_end(&mut old).unwrap();
+        assert_eq!(old, b"old");
+        assert_eq!(std::fs::read(path).unwrap(), b"new");
+    }
+}

@@ -2601,11 +2601,7 @@ impl Database {
     }
 
     fn remove_temp_file(&self, path: PathBuf) -> Result<(), QueryError> {
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(io_err(err)),
-        }
+        crate::platform::fs::retire_temporary_file(&path).map_err(io_err)?;
         crate::storage::temp_quota::release_file(&path);
         retire_page_owner_proof(&path);
         Ok(())
@@ -2614,6 +2610,53 @@ impl Database {
     /// Idempotent internal cleanup used by error recovery and session teardown.
     /// SQL DROP existence checks belong to the session registry in the executor.
     pub fn drop_temp_table(&self, internal_key: &str) -> Result<(), QueryError> {
+        self.detach_temp_table(internal_key, false)
+    }
+
+    pub(crate) fn close_temp_table(&self, internal_key: &str) -> Result<(), QueryError> {
+        self.detach_temp_table(internal_key, true)
+    }
+
+    // Only final session teardown can defer deletion. ALTER and rollback
+    // can still reuse their original names. Closed table IDs are never
+    // reused by this database instance. Startup sweeps leftover files.
+    #[cfg(windows)]
+    fn defer_closed_temp_file(&self, path: PathBuf) -> bool {
+        let mut pending = self.closed_temp_files.lock();
+        if pending.len() >= 256 {
+            return false;
+        }
+        pending.push(path);
+        true
+    }
+
+    #[cfg(windows)]
+    fn retry_closed_temp_files(&self) {
+        let pending = std::mem::take(&mut *self.closed_temp_files.lock());
+        for path in pending {
+            if let Err(err) = fs::remove_file(&path) {
+                if err.kind() != std::io::ErrorKind::NotFound && !self.defer_closed_temp_file(path.clone()) {
+                    eprintln!("temporary file cleanup deferred until restart {}: {err}", path.display());
+                }
+            }
+        }
+    }
+
+    fn detach_temp_table(&self, internal_key: &str, closing: bool) -> Result<(), QueryError> {
+        let remove = |path: PathBuf| {
+            if closing {
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    #[cfg(windows)]
+                    Err(err) if err.raw_os_error() == Some(32) && self.defer_closed_temp_file(path.clone()) => {}
+                    Err(err) => return Err(io_err(err)),
+                }
+                retire_page_owner_proof(&path);
+                return Ok(());
+            }
+            self.remove_temp_file(path)
+        };
         let table = self
             .temp_tables
             .write()
@@ -2627,23 +2670,31 @@ impl Database {
         let Some(table) = table else {
             return Ok(());
         };
-        self.drop_temp_table(&fulltext_temp_counter_key(table.id))?;
+        // This table is already detached. A reader can deny removal of
+        // one file until after session teardown. Still release every other
+        // handle and charge, and report the first cleanup error.
+        let mut first_error = self.detach_temp_table(&fulltext_temp_counter_key(table.id), closing).err();
+        let mut cleanup = |result: Result<(), QueryError>| {
+            if let Err(err) = result {
+                first_error.get_or_insert(err);
+            }
+        };
         for sid in table.storage_ids() {
-            self.remove_heap_cache_entry(sid)?;
-            self.remove_overflow_cache_entry(sid)?;
-            self.forget_zone_map(sid)?;
-            self.remove_temp_file(self.table_path(sid))?;
-            self.remove_temp_file(self.overflow_path(sid))?;
-            self.remove_temp_file(self.zone_map_file_path(sid))?;
+            cleanup(self.remove_heap_cache_entry(sid));
+            cleanup(self.remove_overflow_cache_entry(sid));
+            cleanup(self.forget_zone_map(sid));
+            cleanup(remove(self.table_path(sid)));
+            cleanup(remove(self.overflow_path(sid)));
+            cleanup(remove(self.zone_map_file_path(sid)));
             for index in &table.indexes {
-                self.remove_index_cache_entry(sid, &index.name)?;
-                self.remove_temp_file(self.index_path_for_table_schema(&table, sid, &index.name))?;
+                cleanup(self.remove_index_cache_entry(sid, &index.name));
+                cleanup(remove(self.index_path_for_table_schema(&table, sid, &index.name)));
             }
         }
         crate::storage::temp_quota::unregister(&self.data_dir, table.id);
         self.auto_increment.forget_table(table.id);
-        self.drop_table_vector_graphs(&table)?;
-        Ok(())
+        cleanup(self.drop_table_vector_graphs(&table));
+        first_error.map_or(Ok(()), Err)
     }
 
     pub fn truncate_temp_table(&self, internal_key: &str) -> Result<(), QueryError> {
@@ -2659,6 +2710,8 @@ impl Database {
             .get(internal_key)
             .cloned()
             .ok_or_else(|| ddl_table_not_found(&internal_key))?;
+        #[cfg(windows)]
+        let _delete_access = self.reserve_temp_deletes(&table)?;
         self.drop_temp_table(&fulltext_temp_counter_key(table.id))?;
         for sid in table.storage_ids() {
             self.remove_heap_cache_entry(sid)?;
@@ -2841,6 +2894,8 @@ impl Database {
             None
         };
         Ok(TempTableSnapshot {
+            #[cfg(windows)]
+            _delete_access: self.reserve_temp_deletes(&table)?,
             _directory: directory,
             _session_charges: session_charges,
             internal_key: internal_key.to_string(),
@@ -2889,7 +2944,7 @@ impl Database {
             if let Some(parent) = file.original.parent() {
                 fs::create_dir_all(parent).map_err(io_err)?;
             }
-            let _ = fs::remove_file(&file.original);
+            self.remove_temp_file(file.original.clone())?;
             if file.existed {
                 crate::storage::temp_quota::reserve_extent(
                     &file.original,
@@ -2922,6 +2977,25 @@ impl Database {
     ) -> Result<(), QueryError> {
         drop(snapshot);
         Ok(())
+    }
+
+    // Hold DELETE access through the mutation, so a new reader that denies
+    // delete sharing cannot appear between validation and retirement.
+    #[cfg(windows)]
+    fn reserve_temp_deletes(&self, table: &TableSchema) -> Result<Vec<fs::File>, QueryError> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut guards = Vec::new();
+        for path in self.temp_table_file_paths(table) {
+            match fs::OpenOptions::new()
+                .access_mode(windows_sys::Win32::Storage::FileSystem::DELETE)
+                .open(path)
+            {
+                Ok(file) => guards.push(file),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(io_err(err)),
+            }
+        }
+        Ok(guards)
     }
 
     fn temp_table_file_paths(&self, table: &TableSchema) -> Vec<PathBuf> {
@@ -2964,7 +3038,6 @@ impl Database {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(io_err)?;
         }
-        self.remove_temp_file(path.clone())?;
         let empty = IndexFile::create_rebuilt_from_sorted_with_durability(
             path,
             Vec::new(),
@@ -3131,6 +3204,8 @@ impl Database {
                 format!("index '{index_name}' does not exist"),
             ));
         }
+        #[cfg(windows)]
+        let _delete_access = self.reserve_temp_deletes(&table)?;
         next.bump_schema_version();
         for sid in table.storage_ids() {
             self.remove_index_cache_entry(sid, index_name)?;
