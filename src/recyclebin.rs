@@ -228,6 +228,7 @@ pub(crate) fn metadata_row(e: &Entry) -> Vec<Value> {
 }
 pub(crate) fn result(rows: Vec<Vec<Value>>) -> crate::engine::QueryResponse {
     crate::engine::QueryResponse::ResultSet(crate::engine::ResultSet {
+        memory: Default::default(),
         columns: COLUMNS
             .iter()
             .enumerate()

@@ -492,6 +492,11 @@ fn index_column_usage_table() -> TableSchema {
             ),
             col("is_expression_multi_valued", DataTypeKind::Bool, false),
             ucol("expression_collation_id", DataTypeKind::Int, true),
+            col(
+                "expression_context_json",
+                DataTypeKind::Text { max_len: 65_535 },
+                true,
+            ),
         ],
     )
 }
@@ -930,7 +935,15 @@ fn build_dd_tables() -> Vec<Arc<TableSchema>> {
                     false,
                 ),
                 ucol("storage_id", DataTypeKind::BigInt, false),
-                col("term", DataTypeKind::VarBinary { len: Some(1024) }, false),
+                col(
+                    "term",
+                    DataTypeKind::VarBinary {
+                        len: Some(
+                            crate::storage::fulltext::payload::MAX_NORMALIZED_TOKEN_BYTES as _,
+                        ),
+                    },
+                    false,
+                ),
                 ucol("shard", DataTypeKind::BigInt, false),
                 col("document_count", DataTypeKind::BigInt, false),
                 col("total_tokens", DataTypeKind::BigInt, false),
@@ -1494,6 +1507,7 @@ fn push_table_rows(
                 expr.map_or(Value::Null, |e| jsonv(&e.referenced_columns)),
                 bv(expr.is_some_and(|e| e.multi_valued)),
                 opt_uv(expr.and_then(|e| e.collation_id).map(u64::from)),
+                expr.map_or(Value::Null, |e| jsonv(&e.context)),
             ]);
             ord += 1;
         }
@@ -1511,6 +1525,7 @@ fn push_table_rows(
                 bv(false),
                 Value::Null,
                 bv(false),
+                Value::Null,
                 Value::Null,
             ]);
             ord += 1;
@@ -2068,7 +2083,7 @@ fn catalog_from_dd_rows_with_auth(
             }
         }
         table.build_column_index();
-        table.compile_index_predicates()?;
+        table.compile_pending_index_expressions()?;
         table.stats = match super::stats_store::load(set, &table) {
             Ok(stats) => stats,
             Err(err) if err.message() == "corrupt optimizer statistics object" => {
@@ -2441,6 +2456,7 @@ fn reconstruct_index(
                 // SQL text; the real key shape lives in `key_expressions`.
                 columns.push(expr_sql.clone());
                 key_expressions.push(Some(IndexExpression {
+                    context: r_json(p, 13)?,
                     expr_sql,
                     data_type: r_data_type(p, 8)?,
                     nullable: r_bool(p, 9),
@@ -2475,13 +2491,29 @@ fn reconstruct_index(
     // must never change the tokenizer of an existing physical index.
     let fulltext = r_json::<Option<crate::storage::schema::FulltextMeta>>(irow, 11)?;
     if index_type.eq_ignore_ascii_case("FULLTEXT")
-        && fulltext
-            .as_ref()
-            .is_none_or(|meta| meta.corpus_id == 0 || meta.snapshot_origin_txn_id == u64::MAX)
+        && fulltext.as_ref().is_none_or(|meta| {
+            meta.corpus_id == 0
+                || meta.snapshot_origin_txn_id == u64::MAX
+                || !matches!(meta.parser.as_str(), "" | "ngram" | "mixed")
+                || meta.min_token_size.unwrap_or(0) == 0
+                || meta.max_token_size < meta.min_token_size
+                || meta.ngram_size.unwrap_or(0) == 0
+                || meta.position_gap.unwrap_or(0) == 0
+                || meta.positions.is_none()
+                || meta.use_stopwords.is_none()
+                || meta.stopword_list.as_ref().is_some_and(|words| {
+                    meta.use_stopwords != Some(true)
+                        || !crate::storage::fulltext::tokenizer::valid_stopword_list(words)
+                })
+                || meta
+                    .collation_id
+                    .and_then(crate::charset::resolve_collation_id)
+                    .is_none()
+        })
     {
         return Err(super::error(
             crate::error::catalog::ER_GET_ERRNO,
-            "invalid persisted FULLTEXT corpus identity",
+            "invalid persisted FULLTEXT corpus identity or tokenizer configuration",
         ));
     }
     let global = index_global_metadata(irow)?;
@@ -3011,12 +3043,15 @@ mod tests {
         idx.fulltext = Some(crate::storage::schema::FulltextMeta {
             corpus_id: idx.index_id,
             snapshot_origin_txn_id: 0,
-            collation_id: None,
+            collation_id: Some(crate::charset::collation_id(
+                crate::charset::DEFAULT_COLLATION,
+            )),
             parser: "ngram".into(),
             ngram_size: Some(2),
             min_token_size: Some(4),
             max_token_size: Some(60),
             use_stopwords: Some(false),
+            stopword_list: None,
             positions: Some(false),
             position_gap: Some(7),
         });
@@ -3026,6 +3061,13 @@ mod tests {
             serde_json::to_value(&rebuilt.tables["test.t"].indexes[1].fulltext).unwrap(),
             expected
         );
+        let table = std::sync::Arc::make_mut(catalog.tables.get_mut("test.t").unwrap());
+        table.indexes[1].fulltext.as_mut().unwrap().collation_id = None;
+        let rows = catalog_to_dd_rows(&catalog).unwrap();
+        let err = catalog_from_dd_rows(&rows)
+            .err()
+            .expect("missing frozen collation");
+        assert_eq!(err.code(), 1030);
     }
 
     #[test]

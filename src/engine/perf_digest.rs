@@ -114,6 +114,7 @@ impl DigestStat {
             self.last_seen = now;
         }
         self.metrics.record(StatementSample {
+            work: Default::default(),
             timer_wait: timer_ps,
             lock_time: lock_ps,
             errors: u64::from(is_error),
@@ -288,6 +289,7 @@ impl DigestEntry {
             sample.sql,
             sample.now,
         );
+        stripe.stat.metrics.work.accumulate(&sample.work);
         true
     }
 
@@ -334,6 +336,7 @@ struct DigestObservation<'a> {
     rows_affected: u64,
     rows_sent: u64,
     rows_examined: u64,
+    work: super::perf_statement_stats::StatementWork,
     now: i64,
 }
 
@@ -673,6 +676,7 @@ pub(crate) fn record(
     rows_affected: u64,
     rows_sent: u64,
     rows_examined: u64,
+    work: super::perf_statement_stats::StatementWork,
 ) {
     if digest_text.is_empty() {
         return;
@@ -686,6 +690,7 @@ pub(crate) fn record(
         rows_affected,
         rows_sent,
         rows_examined,
+        work,
         now: now_us(),
     };
     WRITER_CACHE.with(|cache| {
@@ -763,22 +768,22 @@ fn digest_row(schema: Option<&str>, digest: Option<&str>, stat: &DigestStat) -> 
         u(stat.metrics.sum_rows_affected),                 // SUM_ROWS_AFFECTED
         u(stat.metrics.sum_rows_sent),                     // SUM_ROWS_SENT
         u(stat.metrics.sum_rows_examined),                 // SUM_ROWS_EXAMINED
-        u(0),                                              // SUM_CREATED_TMP_DISK_TABLES
-        u(0),                                              // SUM_CREATED_TMP_TABLES
-        u(0),                                              // SUM_SELECT_FULL_JOIN
-        u(0),                                              // SUM_SELECT_FULL_RANGE_JOIN
-        u(0),                                              // SUM_SELECT_RANGE
-        u(0),                                              // SUM_SELECT_RANGE_CHECK
-        u(0),                                              // SUM_SELECT_SCAN
-        u(0),                                              // SUM_SORT_MERGE_PASSES
-        u(0),                                              // SUM_SORT_RANGE
-        u(0),                                              // SUM_SORT_ROWS
-        u(0),                                              // SUM_SORT_SCAN
-        u(0),                                              // SUM_NO_INDEX_USED
-        u(0),                                              // SUM_NO_GOOD_INDEX_USED
-        u(0),                                              // SUM_CPU_TIME (not measured)
-        u(0),                                              // MAX_CONTROLLED_MEMORY
-        u(0),                                              // MAX_TOTAL_MEMORY
+        u(stat.metrics.work.values[0]),                    // SUM_CREATED_TMP_DISK_TABLES
+        u(stat.metrics.work.values[1]),                    // SUM_CREATED_TMP_TABLES
+        u(stat.metrics.work.values[2]),                    // SUM_SELECT_FULL_JOIN
+        u(stat.metrics.work.values[3]),                    // SUM_SELECT_FULL_RANGE_JOIN
+        u(stat.metrics.work.values[4]),                    // SUM_SELECT_RANGE
+        u(stat.metrics.work.values[5]),                    // SUM_SELECT_RANGE_CHECK
+        u(stat.metrics.work.values[6]),                    // SUM_SELECT_SCAN
+        u(stat.metrics.work.values[7]),                    // SUM_SORT_MERGE_PASSES
+        u(stat.metrics.work.values[8]),                    // SUM_SORT_RANGE
+        u(stat.metrics.work.values[9]),                    // SUM_SORT_ROWS
+        u(stat.metrics.work.values[10]),                   // SUM_SORT_SCAN
+        u(stat.metrics.work.values[11]),                   // SUM_NO_INDEX_USED
+        u(stat.metrics.work.values[12]),                   // SUM_NO_GOOD_INDEX_USED
+        u(stat.metrics.work.values[13]),                   // SUM_CPU_TIME (not measured)
+        u(stat.metrics.work.values[14]),                   // MAX_CONTROLLED_MEMORY
+        u(stat.metrics.work.values[15]),                   // MAX_TOTAL_MEMORY
         u(0),                                              // COUNT_SECONDARY
         Value::String(format_ts6(stat.first_seen)),        // FIRST_SEEN
         Value::String(format_ts6(stat.last_seen)),         // LAST_SEEN
@@ -977,6 +982,7 @@ mod tests {
             rows_affected: 4,
             rows_sent: 5,
             rows_examined: 6,
+            work: Default::default(),
             now,
         }
     }

@@ -350,9 +350,21 @@ fn expand_views_in_select(
 ) -> Result<(), QueryError> {
     for source in stmt
         .from
-        .iter()
-        .chain(stmt.joins.iter().map(|join| &join.table))
+        .iter_mut()
+        .chain(stmt.joins.iter_mut().map(|join| &mut join.table))
     {
+        if let Some(graph) = &mut source.graph_table {
+            for atom in &mut graph.program.atoms {
+                if let Expr::Subquery(seed) = atom {
+                    expand_views_in_select(db, session, seed, depth, trail)?;
+                    if !crate::graph::valid_seed_select(seed) {
+                        return Err(crate::mysql::errors::unsupported(
+                            "TABLE seed views must be nonlocking relational reads in the statement snapshot",
+                        ));
+                    }
+                }
+            }
+        }
         if source.sample.is_some() && lookup_view_definition(db, session, &source.name)?.is_some() {
             return Err(error(crate::error::catalog::ER_NOT_SUPPORTED_YET,
                 "TABLESAMPLE cannot qualify a view; place it on base tables inside the view definition"));

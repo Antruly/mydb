@@ -171,16 +171,160 @@ pub enum QueryResponse {
     MultiResult(Vec<QueryResponse>),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// Memory stays with the row owner across timezone conversion, multi-result
+/// dispatch and socket backpressure. Metadata sharing does not clone rows.
+#[derive(Debug, Default)]
+pub struct ResultMemory {
+    owner: Option<(
+        std::sync::Weak<crate::engine::session_registry::SessionHandle>,
+        u64,
+    )>,
+    payload: Option<crate::engine::executor::mem_budget::ControlledMemoryCharge>,
+    precharged: Option<crate::engine::executor::mem_budget::ScopedCharge>,
+}
+
+pub(crate) fn session_result_limit() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        crate::util::env::var("WB_SESSION_RESULT_LIMIT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+impl Drop for ResultMemory {
+    fn drop(&mut self) {
+        if let Some((handle, bytes)) = &self.owner {
+            if let Some(handle) = handle.upgrade() {
+                handle.release_response(*bytes);
+            }
+        }
+    }
+}
+
+impl ResultMemory {
+    fn attach(&mut self, session: &SessionContext) -> Result<(), QueryError> {
+        // RETURNING already owns its query reservation, taken before commit.
+        // A new rejection at this point could misreport a committed mutation.
+        if self.owner.is_none() {
+            if let (Some(charge), Some(handle)) = (&self.payload, &session.cancel_handle) {
+                let bytes = charge.bytes() as u64;
+                let owner = handle.session_handle_ref();
+                owner.retain_response(bytes, session_result_limit())?;
+                self.owner = Some((Arc::downgrade(owner), bytes));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn precharged(charge: crate::engine::executor::mem_budget::ScopedCharge) -> Self {
+        Self {
+            payload: None,
+            precharged: Some(charge),
+            owner: None,
+        }
+    }
+
+    fn grow(&mut self, additional: usize) -> Result<(), QueryError> {
+        use crate::engine::executor::mem_budget::{
+            ControlledMemoryCategory, ControlledMemoryCharge,
+        };
+        if additional != 0 {
+            if let Some(memory) = &mut self.payload {
+                memory.try_grow(additional)?;
+            } else {
+                self.payload = Some(ControlledMemoryCharge::try_new(
+                    ControlledMemoryCategory::Executor,
+                    additional,
+                )?);
+            }
+        }
+        Ok(())
+    }
+
+    fn retain_rows(&mut self, rows: &Vec<Vec<Value>>) -> Result<(), QueryError> {
+        if self.precharged.is_some() || self.payload.is_some() {
+            return Ok(());
+        }
+        use crate::engine::executor::mem_budget::estimate_row_bytes;
+        let unused = rows
+            .capacity()
+            .saturating_sub(rows.len())
+            .saturating_mul(std::mem::size_of::<Vec<Value>>());
+        self.grow(rows.iter().fold(unused, |sum, row| {
+            sum.saturating_add(estimate_row_bytes(row)).saturating_add(
+                (row.capacity() - row.len()).saturating_mul(std::mem::size_of::<Value>()),
+            )
+        }))
+    }
+}
+
 pub struct ResultSet {
     pub columns: Vec<Column>,
     pub rows: Vec<Vec<Value>>,
+    pub memory: ResultMemory,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+// Preserve the logical result across execution paths with different capacities.
+// The backing reservation is observable through the memory diagnostics.
+impl std::fmt::Debug for ResultSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResultSet")
+            .field("columns", &self.columns)
+            .field("rows", &self.rows)
+            .finish()
+    }
+}
+
+impl PartialEq for ResultSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.columns == other.columns && self.rows == other.rows
+    }
+}
+
+impl ResultSet {
+    /// Admit the additional payload before deep-copying any row.
+    pub fn try_clone(&self) -> Result<Self, QueryError> {
+        let mut memory = ResultMemory::default();
+        memory.retain_rows(&self.rows)?;
+        Ok(Self {
+            columns: self.columns.clone(),
+            rows: self.rows.clone(),
+            memory,
+        })
+    }
+
+    pub fn new(columns: Vec<Column>, rows: Vec<Vec<Value>>) -> Self {
+        Self {
+            columns,
+            rows,
+            memory: ResultMemory::default(),
+        }
+    }
+}
+
 pub struct SharedResultSet {
     pub columns: Arc<[Column]>,
     pub rows: Vec<Vec<Value>>,
+    pub memory: ResultMemory,
+}
+
+// Preserve the logical result across execution paths with different capacities.
+// The backing reservation is observable through the memory diagnostics.
+impl std::fmt::Debug for SharedResultSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedResultSet")
+            .field("columns", &self.columns)
+            .field("rows", &self.rows)
+            .finish()
+    }
+}
+
+impl PartialEq for SharedResultSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.columns == other.columns && self.rows == other.rows
+    }
 }
 
 #[derive(Debug)]
@@ -544,11 +688,39 @@ fn diagnostic_input_message(message: String) -> String {
     message
 }
 
+thread_local! {
+    static PROBE_WARNING: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Speculative predicate conversion must neither publish nor consume a SQL
+/// diagnostic. Reject the proof instead, before deduplication or worker routing.
+pub(crate) fn try_silent_conversion<T>(probe: impl FnOnce() -> Option<T>) -> Option<T> {
+    crate::util::scoped_cell::with_value(&PROBE_WARNING, Some(false), || {
+        let result = probe();
+        if PROBE_WARNING.get() == Some(true) {
+            None
+        } else {
+            result
+        }
+    })
+}
+
+fn capture_probe_warning() -> bool {
+    if PROBE_WARNING.get().is_some() {
+        PROBE_WARNING.set(Some(true));
+        return true;
+    }
+    false
+}
+
 pub(crate) fn push_statement_warning(
     level: crate::error::ConditionLevel,
     spec: crate::error::ErrorSpec,
     message: impl Into<String>,
 ) {
+    if capture_probe_warning() {
+        return;
+    }
     if level == crate::error::ConditionLevel::Warning
         && crate::engine::expr::capture_functional_index_condition(spec.code().get())
     {
@@ -591,6 +763,9 @@ pub(crate) fn push_static_statement_warning(
     spec: crate::error::ErrorSpec,
     message: &'static str,
 ) {
+    if capture_probe_warning() {
+        return;
+    }
     if level == crate::error::ConditionLevel::Warning
         && crate::engine::expr::capture_functional_index_condition(spec.code().get())
     {
@@ -602,6 +777,9 @@ pub(crate) fn push_static_statement_warning(
 }
 
 pub(crate) fn push_sql_warning(warning: SqlWarning) {
+    if capture_probe_warning() {
+        return;
+    }
     if warning.level() == crate::error::ConditionLevel::Warning
         && crate::engine::expr::capture_functional_index_condition(warning.code())
     {
@@ -1267,16 +1445,21 @@ pub trait ResultCursor: Send + std::fmt::Debug {
 #[derive(Debug)]
 pub struct VecResultCursor {
     rows: std::vec::IntoIter<Vec<Value>>,
-    _charge: Option<crate::engine::executor::mem_budget::ScopedCharge>,
+    _memory: ResultMemory,
 }
 
 impl VecResultCursor {
     pub fn new(rows: Vec<Vec<Value>>) -> Self {
+        Self::with_memory(rows, ResultMemory::default())
+    }
+
+    pub(crate) fn with_memory(rows: Vec<Vec<Value>>, memory: ResultMemory) -> Self {
         Self {
             rows: rows.into_iter(),
-            _charge: None,
+            _memory: memory,
         }
     }
+
     pub(crate) fn new_governed(rows: Vec<Vec<Value>>) -> Result<Self, QueryError> {
         use crate::engine::executor::mem_budget;
         let mut charge =
@@ -1289,7 +1472,7 @@ impl VecResultCursor {
         charge.add(bytes)?;
         Ok(Self {
             rows: rows.into_iter(),
-            _charge: Some(charge),
+            _memory: ResultMemory::precharged(charge),
         })
     }
 }
@@ -1527,19 +1710,46 @@ impl QueryResponse {
         }
     }
 
-    pub(crate) fn localize_timestamps(self, time_zone: &str) -> Result<Self, QueryError> {
+    // Compiled prepared statements can bypass timestamp localization. Make
+    // response admission idempotent and run it before any protocol metadata.
+    pub(crate) fn retain_for_delivery(
+        mut self,
+        session: &SessionContext,
+    ) -> Result<Self, QueryError> {
+        self.retain_materialized(session)?;
+        Ok(self)
+    }
+
+    fn retain_materialized(&mut self, session: &SessionContext) -> Result<(), QueryError> {
+        let (memory, rows) = match self {
+            QueryResponse::ResultSet(result) => (&mut result.memory, &result.rows),
+            QueryResponse::SharedResultSet(result) => (&mut result.memory, &result.rows),
+            QueryResponse::MultiResult(results) => {
+                for response in results {
+                    response.retain_materialized(session)?;
+                }
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
+        memory.retain_rows(rows)?;
+        memory.attach(session)
+    }
+
+    pub(crate) fn localize_timestamps(self, session: &SessionContext) -> Result<Self, QueryError> {
+        let time_zone = &session.sysvars.time_zone;
         match self {
             QueryResponse::ResultSet(mut result) => {
                 for row in &mut result.rows {
                     localize_timestamp_row(row, time_zone)?;
                 }
-                Ok(QueryResponse::ResultSet(result))
+                QueryResponse::ResultSet(result).retain_for_delivery(session)
             }
             QueryResponse::SharedResultSet(mut result) => {
                 for row in &mut result.rows {
                     localize_timestamp_row(row, time_zone)?;
                 }
-                Ok(QueryResponse::SharedResultSet(result))
+                QueryResponse::SharedResultSet(result).retain_for_delivery(session)
             }
             QueryResponse::StreamingResultSet(mut result) => {
                 result.cursor = Box::new(TimestampLocalizingCursor {
@@ -1551,7 +1761,7 @@ impl QueryResponse {
             QueryResponse::MultiResult(results) => Ok(QueryResponse::MultiResult(
                 results
                     .into_iter()
-                    .map(|response| response.localize_timestamps(time_zone))
+                    .map(|response| response.localize_timestamps(session))
                     .collect::<Result<Vec<_>, _>>()?,
             )),
             other => Ok(other),
@@ -1610,14 +1820,41 @@ impl QueryResponse {
     pub(crate) fn materialize_preserving_precision(self) -> Result<Self, QueryError> {
         match self {
             QueryResponse::SharedResultSet(result) => Ok(QueryResponse::ResultSet(ResultSet {
+                memory: result.memory,
                 columns: result.columns.to_vec(),
                 rows: result.rows,
             })),
             QueryResponse::StreamingResultSet(mut result) => {
                 let mut rows = Vec::new();
+                let mut memory = ResultMemory::default();
                 loop {
                     match result.cursor.next_row() {
-                        Ok(Some(row)) => rows.push(row),
+                        Ok(Some(row)) => {
+                            use crate::engine::executor::mem_budget::estimate_row_bytes;
+                            let slots = if rows.len() == rows.capacity() {
+                                rows.len().max(4)
+                            } else {
+                                0
+                            };
+                            memory.grow(
+                                estimate_row_bytes(&row)
+                                    .saturating_sub(std::mem::size_of::<Vec<Value>>())
+                                    .saturating_add(
+                                        (row.capacity() - row.len())
+                                            .saturating_mul(std::mem::size_of::<Value>()),
+                                    )
+                                    .saturating_add(
+                                        slots.saturating_mul(std::mem::size_of::<Vec<Value>>()),
+                                    ),
+                            )?;
+                            if slots > 0 {
+                                rows.try_reserve_exact(slots).map_err(|_| {
+                                    crate::error::catalog::ER_OUTOFMEMORY
+                                        .error("cannot materialize response rows")
+                                })?;
+                            }
+                            rows.push(row);
+                        }
                         Ok(None) => break,
                         Err(err) => {
                             append_statement_warnings(result.cursor.take_warnings());
@@ -1627,6 +1864,7 @@ impl QueryResponse {
                 }
                 append_statement_warnings(result.cursor.take_warnings());
                 Ok(QueryResponse::ResultSet(ResultSet {
+                    memory,
                     columns: result.columns,
                     rows,
                 }))
@@ -2730,6 +2968,9 @@ pub struct SessionContext {
     pub(crate) spare_txn_runtime: Option<Arc<TxnRuntime>>,
     pub(crate) mdl_fast_cache: std::cell::RefCell<crate::storage::mdl::MdlFastCache>,
     pub(crate) txn_snapshot_scn: Option<u64>,
+    /// Scoped to a composite statement. Its owner keeps the registration
+    /// alive until the last materializer and the body have opened their views.
+    pub(crate) statement_snapshot_scn: Option<u64>,
     /// Lifetime pin for a REPEATABLE READ transaction's consistent-read
     /// snapshot. Statement guards protect an executing SELECT, but RR must
     /// also keep its undo history between statements. `Arc` preserves the
@@ -3722,6 +3963,7 @@ impl SessionContext {
             spare_txn_runtime: None,
             mdl_fast_cache: std::cell::RefCell::new(Default::default()),
             txn_snapshot_scn: None,
+            statement_snapshot_scn: None,
             txn_snapshot_guard: None,
             binlog_snapshot_status: None,
             explicit_txn: false,

@@ -223,6 +223,17 @@ class BenchmarkTests(unittest.TestCase):
         )
         self.assertEqual(len(cases), len({case["id"] for case in cases}))
 
+    def test_prime_workloads_have_exact_extension_results(self):
+        cases = {case["name"]: case for case in build_cases()}
+        for name in ("IS_PRIME", "PRIME", "PRIME_FACTORS"):
+            with self.subTest(name=name):
+                case = cases[name]
+                self.assertEqual(case["oracle_class"], "wb_extension")
+                self.assertEqual(case["mysql_unavailable"], "wb_extension")
+                self.assertEqual(case["comparison"], "exact")
+                self.assertIn(" FROM bench", case["sql"])
+                self.assertRegex(case["sql"], r"\bu\b")
+
     def test_native_mysql_helpers_are_not_replaced_by_sys_routines(self):
         cases = {case["id"]: case for case in build_cases()}
         for name in (

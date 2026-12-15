@@ -15,8 +15,9 @@ Shows the binlog event catalog by file and position.
 
 ## Behavior, Prerequisites, and Limitations
 
-- FROM values below the binlog header position are normalized to 4; invalid numbers or trailing tokens return an error.
-- When the current wodenbase binlog manager has no enumerable events, a MySQL-compatible empty column shape is returned; events are never fabricated.
+- FROM values below the binlog header position are normalized to 4. Invalid numbers or trailing tokens return an error.
+- `IN` selects a single file. Without it the listing starts in the oldest retained file. Continue in the next file explicitly. A streaming dump follows ROTATE events automatically.
+- When the current wodenbase binlog manager has no enumerable events, the result is empty and retains the MySQL-compatible column layout.
 - A single result reads at most 100,000 events and 64 MiB of raw event data; exceeding the limit returns an error, and `LIMIT` and `FROM` can be used to query in segments.
 
 ## Privileges, Results, and Operational Details

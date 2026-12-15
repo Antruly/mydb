@@ -407,6 +407,12 @@ s VARCHAR(1024), b VARBINARY(128), dt DATETIME(6), sdate VARCHAR(32), j JSON,
 gp GEOMETRY, gq GEOMETRY, gl GEOMETRY, gl2 GEOMETRY, poly GEOMETRY, gc GEOMETRY
 )"""
 
+TEXT_DDL = """CREATE TABLE text_bench(
+id BIGINT PRIMARY KEY, s TEXT, title TEXT, FULLTEXT(s), FULLTEXT(title,s)
+)"""
+TEXT_LOAD = """INSERT INTO text_bench
+SELECT id,CONCAT('database engine token',id%1000),CONCAT('topic token',id%10) FROM seed"""
+
 
 def prepare(args):
     args.directory.mkdir(parents=True, exist_ok=True)
@@ -471,8 +477,8 @@ def prepare(args):
                 "CREATE TABLE lookup(v INT PRIMARY KEY)",
                 "INSERT INTO lookup VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)",
                 "DROP TABLE IF EXISTS text_bench",
-                "CREATE TABLE text_bench(id BIGINT PRIMARY KEY,s TEXT,FULLTEXT(s))",
-                "INSERT INTO text_bench SELECT id,CONCAT('database engine token',id%1000) FROM seed",
+                TEXT_DDL,
+                TEXT_LOAD,
                 "ANALYZE TABLE bench",
                 "ANALYZE TABLE text_bench",
             ]:
@@ -492,6 +498,8 @@ def prepare(args):
                     fingerprint=count,
                     schema=DDL,
                     load_sql=insert_sql,
+                    text_schema=TEXT_DDL,
+                    text_load_sql=TEXT_LOAD,
                     seed_sha256=digest_file(seed),
                 ),
             )

@@ -542,7 +542,7 @@ pub(in crate::engine::executor::select) fn execute_window_agg(
                 alias: None,
                 column: w.output_alias.clone(),
                 column_type: w.output_type,
-                source: Default::default(),
+                source: w.output_source.as_ref().clone(),
             })
         })
         .collect();
@@ -808,7 +808,7 @@ pub(super) fn execute_window_agg_limited(
                 alias: None,
                 column: window.output_alias.clone(),
                 column_type: window.output_type,
-                source: Default::default(),
+                source: window.output_source.as_ref().clone(),
             })
         })
         .collect();

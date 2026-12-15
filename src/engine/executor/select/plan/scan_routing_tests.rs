@@ -447,8 +447,8 @@ fn dirty_read_scan_tasks_keep_all_physical_heaps() {
         };
         assert!(!expected.is_empty());
         assert_eq!(
-            ranges(actual),
-            ranges(expected),
+            ranges(actual.items),
+            ranges(expected.items),
             "dirty-read ranges: {name}"
         );
     }
@@ -637,5 +637,86 @@ fn projected_and_streamed_routes_preserve_old_snapshot_after_later_writes() {
         assert!(!current.iter().any(|row| row[0] == Value::Int(1)));
         let updated = current.iter().find(|row| row[0] == Value::Int(0)).unwrap();
         assert_eq!(updated[1].to_display_string(), "changed");
+    }
+}
+
+#[test]
+fn sorted_exchange_merges_only_matching_orders_and_protects_volatile_input() {
+    let (_dir, engine) = fixture();
+    let db = engine.db_for_tests();
+    let txn = TxnView::read_only(db.visible_scn(), IsolationLevel::ReadCommitted);
+    let scan = PhysicalPlan::ParallelSeqScan {
+        table: table(db, "route_plain"),
+        filter: None,
+        estimated_rows: 4.0,
+        access_rows: 4.0,
+        cost: crate::engine::cbo::Cost::scalar(1.0),
+        degree: 4,
+        possible_keys: Vec::new(),
+        hint_note: None,
+        runtime_filters: Vec::new(),
+        projected_columns: None,
+        output_columns_in_projection: None,
+    };
+
+    let key = crate::parser::parse_expr_fragment("id").unwrap();
+    let volatile = crate::parser::parse_expr_fragment("SUM(RAND())").unwrap();
+    assert!(hash_aggregate_can_replay(
+        &scan,
+        std::slice::from_ref(&key),
+        None,
+        &[]
+    ));
+    assert!(!hash_aggregate_can_replay(
+        &scan,
+        std::slice::from_ref(&key),
+        None,
+        &[volatile]
+    ));
+    let mut unsafe_scan = scan.clone();
+    if let PhysicalPlan::ParallelSeqScan { filter, .. } = &mut unsafe_scan {
+        *filter = Some(crate::parser::parse_expr_fragment("RAND()>0.5").unwrap());
+    }
+    assert!(!hash_aggregate_can_replay(
+        &unsafe_scan,
+        std::slice::from_ref(&key),
+        None,
+        &[]
+    ));
+    for asc in [true, false] {
+        let keys = vec![OrderBy {
+            expr: key.clone(),
+            asc,
+            names_bound: false,
+            nulls_first: None,
+        }];
+        let plan = PhysicalPlan::Exchange {
+            input: Box::new(scan.clone()),
+            degree: 4,
+            output_order: crate::planner::ExchangeOrder::Sorted,
+            merge_keys: keys.clone(),
+            estimated_rows: 1024.0,
+            cost: crate::engine::cbo::Cost::scalar(1.0),
+        };
+        let mut expected = (0..512)
+            .chain(1000..1512)
+            .map(Value::Int)
+            .collect::<Vec<_>>();
+        if !asc {
+            expected.reverse();
+        }
+        let serial = execute_plan_rows(db, txn, &plan)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.fields[0].value.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(serial, expected);
+        let mut stream = super::super::vec_bridge::try_native_plan_row_stream(db, txn, &plan)
+            .unwrap()
+            .unwrap();
+        for value in &expected {
+            assert_eq!(&stream.next().unwrap().unwrap().fields[0].value, value);
+        }
+        assert!(stream.next().unwrap().is_none());
     }
 }

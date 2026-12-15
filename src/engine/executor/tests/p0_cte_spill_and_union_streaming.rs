@@ -140,12 +140,8 @@ fn recursive_union_distinct_uses_spillable_history_set() {
 
 #[test]
 fn union_all_cte_streaming_pushdown_matches_full_materialisation() {
-    // Two-branch UNION ALL inside a CTE consumed by GROUP BY SUM().
-    // This is exactly the shape the lazy_union_aggregate_plans path
-    // targets (TPC-DS Q2 / Q5 / Q14 family). With pushdown ON, the
-    // executor must NOT materialise the full union (which would be
-    // 2 * branch_rows wide); with OFF, the executor materialises and
-    // groups conventionally. Both paths must yield identical rows.
+    // Keep the direct consumer as a semantic control. A second CTE below
+    // exercises the lazy union consumer rather than only toggling its flag.
     let setup = [
         "CREATE TABLE store_sales (k INT NOT NULL, v INT NOT NULL, PRIMARY KEY(k, v))",
         "CREATE TABLE web_sales (k INT NOT NULL, v INT NOT NULL, PRIMARY KEY(k, v))",
@@ -169,6 +165,17 @@ fn union_all_cte_streaming_pushdown_matches_full_materialisation() {
         "pushdown must preserve semantics"
     );
 
+    let nested = "WITH u AS (SELECT k,v FROM store_sales UNION ALL SELECT k,v FROM web_sales),
+        g AS (SELECT k,SUM(v) AS sv FROM u GROUP BY k)
+        SELECT a.k,a.sv FROM g a JOIN g b ON a.k=b.k ORDER BY a.k";
+    for (setting, expected) in [(None, 1), (Some("off"), 0)] {
+        crate::engine::executor::cte::LAZY_UNION_MERGES.with(|hits| {
+            hits.set(0);
+            let actual = rows_with_env(&[("WB_CTE_UNION_AGG_PUSHDOWN", setting)], &setup, nested);
+            assert_eq!(actual, pushdown_on);
+            assert_eq!(hits.get(), expected, "pushdown flag {setting:?}");
+        });
+    }
     // Sanity: k=1 → 10+20+100 = 130; k=2 → 30+200+300 = 530;
     // k=3 → 40; k=4 → 400.
     let kv: Vec<(i64, i128)> = pushdown_on

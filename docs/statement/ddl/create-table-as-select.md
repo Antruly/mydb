@@ -23,6 +23,10 @@ Creates a table and loads the query result into it; columns, constraints, table 
 - For persistent CTAS, the CREATE and the row events enter the same GTID/XID binlog transaction.
 - IGNORE/REPLACE control load conflicts; on query or write failure, no half-built visible table is left behind.
 
+The server checks explicit column names for duplicates before merging the
+projection. The resulting table must have at least one visible column.
+These checks apply to persistent and session temporary targets.
+
 ## Privileges, Transactions, and Dependencies
 
 AS is optional. Query result names drive explicit-definition merging: declared matching columns use their specified types/constraints; unmatched declared columns use defaults and unmatched query columns are added. Use explicit SELECT aliases when a declared target name is intended, as in day/amount below. Query rows do not imply inheritance of every source index, constraint or AUTO_INCREMENT property.

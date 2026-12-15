@@ -420,7 +420,7 @@ fn engine_monitor_bounds_wait_edges_and_preserves_multiple_blockers() {
                 waiter,
                 crate::storage::txn::LockWait {
                     owners: owners.into_iter().collect(),
-                    resource: LockWaitResource::Table(999),
+                    resource: LockWaitResource::Table(999, TableLockMode::Exclusive),
                     started_unix_ms: started,
                     mode: None,
                 },
@@ -3347,7 +3347,7 @@ fn spatial_index_search_over_persistent_pages() {
             index_type: "SPATIAL".to_string(),
             visible: true,
             comment: String::new(),
-            fulltext_parser: String::new(),
+            fulltext_parser: Default::default(),
             vector_options: None,
         }],
     )
@@ -3563,7 +3563,7 @@ fn char_rows_store_compact_and_read_compact() {
             index_type: "BTREE".to_string(),
             visible: true,
             comment: String::new(),
-            fulltext_parser: String::new(),
+            fulltext_parser: Default::default(),
             vector_options: None,
         }],
     )
@@ -5221,7 +5221,7 @@ fn analyze_table_keeps_small_table_stats_exact() {
             index_type: "BTREE".to_string(),
             visible: true,
             comment: String::new(),
-            fulltext_parser: String::new(),
+            fulltext_parser: Default::default(),
             vector_options: None,
         }],
     )
@@ -5320,7 +5320,7 @@ fn drop_index_removes_index_stats_without_refreshing_table_stats() {
             index_type: "BTREE".to_string(),
             visible: true,
             comment: String::new(),
-            fulltext_parser: String::new(),
+            fulltext_parser: Default::default(),
             vector_options: None,
         }],
     )
@@ -5420,7 +5420,7 @@ fn analyze_table_large_high_cardinality_stats_are_bounded_and_stable() {
             index_type: "BTREE".to_string(),
             visible: true,
             comment: String::new(),
-            fulltext_parser: String::new(),
+            fulltext_parser: Default::default(),
             vector_options: None,
         }],
     )
@@ -5598,7 +5598,7 @@ fn analyze_table_sampled_pages_estimate_stats_for_large_tables() {
             index_type: "BTREE".to_string(),
             visible: true,
             comment: String::new(),
-            fulltext_parser: String::new(),
+            fulltext_parser: Default::default(),
             vector_options: None,
         }],
     )
@@ -11342,7 +11342,7 @@ fn rollback_persists_restored_heap_and_indexes_before_end_txn() {
                 index_type: "BTREE".to_string(),
                 visible: true,
                 comment: String::new(),
-                fulltext_parser: String::new(),
+                fulltext_parser: Default::default(),
                 vector_options: None,
             }],
         )
@@ -11440,7 +11440,7 @@ fn create_concurrent_index_update_table(db: &Database, rows: i64) {
             index_type: "BTREE".to_string(),
             visible: true,
             comment: String::new(),
-            fulltext_parser: String::new(),
+            fulltext_parser: Default::default(),
             vector_options: None,
         }],
     )
@@ -12528,7 +12528,7 @@ fn rollback_to_savepoint_rebuilds_indexes_after_secondary_update() {
             index_type: "BTREE".to_string(),
             visible: true,
             comment: String::new(),
-            fulltext_parser: String::new(),
+            fulltext_parser: Default::default(),
             vector_options: None,
         }],
     )
@@ -12640,7 +12640,7 @@ fn rollback_to_savepoint_removes_batch_inserted_rows_and_indexes() {
             index_type: "BTREE".to_string(),
             visible: true,
             comment: String::new(),
-            fulltext_parser: String::new(),
+            fulltext_parser: Default::default(),
             vector_options: None,
         }],
     )
@@ -12921,7 +12921,7 @@ fn concurrent_composite_pk_insert_batches_commit_and_recover_consistently() {
             index_type: "BTREE".to_string(),
             visible: true,
             comment: String::new(),
-            fulltext_parser: String::new(),
+            fulltext_parser: Default::default(),
             vector_options: None,
         };
         db.create_table(
@@ -16224,6 +16224,88 @@ fn row_lock_waiters_are_served_before_newcomers() {
 }
 
 #[test]
+fn uncontended_sharded_row_grants_do_not_enter_waiter_latches() {
+    if !row_lock_sharding_enabled() || !row_lock_direct_wake_enabled() {
+        return;
+    }
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let db = Arc::new(open_memory_test_db(dir.path()));
+    let txn = db.begin_txn().unwrap().txn_id;
+    let row = RowId::new(4, 5);
+    let registration = db.row_lock_parkers.shard(txn).lock().unwrap();
+    let generation = db.row_lock_signals.shards[RowLockSignals::shard_index_for(row)]
+        .counter
+        .lock()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker_db = Arc::clone(&db);
+    let worker = std::thread::spawn(move || {
+        tx.send(worker_db.acquire_row_lock_blocking(txn, 9, row, LockMode::Exclusive))
+            .unwrap();
+    });
+    let grant = rx.recv_timeout(Duration::from_secs(1));
+    drop(generation);
+    drop(registration);
+    worker.join().unwrap();
+    db.rollback_txn(txn).unwrap();
+    grant.unwrap().unwrap();
+}
+
+#[test]
+fn unique_key_parking_only_arms_the_signal_it_uses() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let db = Arc::new(open_memory_test_db(dir.path()));
+    let owner = db.begin_txn().unwrap().txn_id;
+    let waiter = db.begin_txn().unwrap().txn_id;
+    let key = IndexKey::from(vec![KeyPart::Int(55)]);
+    db.lock_unique_keys_nonblocking(owner, vec![(9, "uk", key.clone())])
+        .unwrap();
+    let worker_db = Arc::clone(&db);
+    let worker =
+        std::thread::spawn(move || worker_db.check_unique_key_lock_blocking(waiter, 9, "uk", &key));
+    let direct = row_lock_direct_wake_enabled();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut registered = false;
+    let mut broadcasts = false;
+    let unrelated = RowId::new(42, 1);
+    let signal = db.row_lock_signals.snapshot(unrelated);
+    while Instant::now() < deadline {
+        if matches!(
+            db.process_lock_wait_resource(waiter),
+            Some(LockWaitResource::Unique(_))
+        ) {
+            registered = true;
+            db.notify_lock_waiters_for_rows([(7, unrelated)]);
+            broadcasts |= db.lock_wait_waiters.load(Ordering::SeqCst) != 0;
+            if broadcasts || (direct && db.row_lock_signals.snapshot(unrelated) != signal) {
+                break;
+            }
+            if direct {
+                std::thread::sleep(Duration::from_millis(2));
+                broadcasts |= db.lock_wait_waiters.load(Ordering::SeqCst) != 0;
+                break;
+            }
+        }
+        std::thread::yield_now();
+    }
+    let unrelated_changed = db.row_lock_signals.snapshot(unrelated) != signal;
+    db.commit_txn(owner).unwrap();
+    assert!(worker.join().unwrap().unwrap());
+    db.rollback_txn(waiter).unwrap();
+    assert!(registered);
+    assert_eq!(broadcasts, !direct);
+    assert!(!unrelated_changed);
+    assert_eq!(db.row_lock_parkers.registered_rows(), 0);
+    assert!(!db
+        .row_lock_parkers
+        .shard(waiter)
+        .lock()
+        .unwrap()
+        .contains_key(&waiter));
+    assert_eq!(db.lock_wait_waiters.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn non_row_lock_notification_does_not_wake_row_parker() {
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(open_memory_test_db(dir.path()));
@@ -16628,7 +16710,7 @@ fn read_committed_dml_serializes_delete_insert_pairs() {
             index_type: "BTREE".to_string(),
             visible: true,
             comment: String::new(),
-            fulltext_parser: String::new(),
+            fulltext_parser: Default::default(),
             vector_options: None,
         }],
     )
@@ -17346,7 +17428,7 @@ fn unique_key_wait_participates_in_deadlock_detection() {
             index_type: "BTREE".to_string(),
             visible: true,
             comment: String::new(),
-            fulltext_parser: String::new(),
+            fulltext_parser: Default::default(),
             vector_options: None,
         }],
     )
@@ -18284,7 +18366,7 @@ fn analyze_sparse_heap_sample_preserves_repeated_composite_index_fanout() {
                 index_type: "BTREE".into(),
                 visible: true,
                 comment: String::new(),
-                fulltext_parser: String::new(),
+                fulltext_parser: Default::default(),
                 vector_options: None,
             }],
         )
@@ -27819,8 +27901,8 @@ mod insert_optimization;
 
 #[test]
 fn fulltext_unicode_prefix_generic_matches_fast_path() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = open_memory_test_db(dir.path());
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let db = std::sync::Arc::new(open_memory_test_db(dir.path()));
     db.create_table(
         "docs",
         vec![
@@ -27916,7 +27998,13 @@ fn fulltext_unicode_prefix_generic_matches_fast_path() {
             db.index_repair_version.fetch_and(!1, Ordering::Release);
         }
         let batches = db
-            .fulltext_scan_prefix(&table, index, &prefix, txn)
+            .fulltext_scan_prefix(
+                &table,
+                index,
+                &prefix,
+                txn,
+                &mut crate::engine::executor::mem_budget::ScopedCharge::new(0),
+            )
             .unwrap();
         assert_eq!(batches.len(), 1, "pending={pending}");
         assert_eq!(batches[0].0, token);
@@ -30391,6 +30479,41 @@ fn fulltext_corrupt_posting_fails_scans_and_persists_corruption_fence() {
 }
 
 #[test]
+fn fulltext_skipped_position_segment_fences_index_on_phrase_read() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = crate::engine::StorageQueryEngine::open(dir.path()).unwrap();
+    engine
+        .execute("CREATE TABLE docs(id INT PRIMARY KEY,body LONGTEXT,FULLTEXT ft(body))")
+        .unwrap();
+    engine
+        .execute("INSERT INTO docs VALUES(1,CONCAT(REPEAT('alpha ',7500),'omega'))")
+        .unwrap();
+    let db = engine.database();
+    let table = db.table("test.docs").unwrap();
+    db.with_index_mut(table.id, "ft", |index| {
+        let (key, row) = index
+            .entries()?
+            .into_iter()
+            .find(
+                |(key, _)| matches!(key.0.first(), Some(KeyPart::String(s)) if s.starts_with('\0')),
+            )
+            .unwrap();
+        index.delete_deferred(0, key, row, None)?;
+        index.flush()
+    })
+    .unwrap();
+    let result = engine
+        .execute(
+            r#"SELECT id FROM docs WHERE MATCH(body) AGAINST('"alpha omega"' IN BOOLEAN MODE)"#,
+        )
+        .and_then(|response| response.materialize());
+    let err = result.unwrap_err();
+    assert!(err.is(crate::error::catalog::ER_INDEX_CORRUPT), "{err:?}");
+    let path = db.index_path_for_table_schema(&table, table.id, "ft");
+    assert!(path.with_extension("idx.corrupt").exists());
+}
+
+#[test]
 fn blackbox_fulltext_structural_recovery_rebuilds_from_heap() {
     use crate::engine::{QueryResponse, StorageQueryEngine};
     let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
@@ -31262,7 +31385,7 @@ fn buffered_partial_index_insert_recovers_and_rolls_back_across_leaf_boundaries(
                 index_type: "BTREE".into(),
                 visible: true,
                 comment: String::new(),
-                fulltext_parser: String::new(),
+                fulltext_parser: Default::default(),
                 vector_options: None,
             }],
         )
@@ -32052,6 +32175,117 @@ fn heap_extent_baseline_preparation_does_not_hold_the_wal_latch() {
 }
 
 #[test]
+fn composite_integer_reservations_are_exact_and_survive_savepoint_replay() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let db = open_memory_test_db(dir.path());
+    let first = db.begin_txn().unwrap();
+    let other = db.begin_txn().unwrap();
+    let key = |prefix: i64, suffix| {
+        IndexKey::from(vec![KeyPart::UInt(u64::MAX), KeyPart::Int(prefix), suffix])
+    };
+    let batch = |prefix| {
+        (-4..=3)
+            .rev()
+            .map(|n| (9, "Pk", key(prefix, KeyPart::Int(n))))
+            .collect()
+    };
+    db.lock_unique_keys_nonblocking(first.txn_id, batch(1))
+        .unwrap();
+    let reserved = key(1, KeyPart::Int(0));
+    assert!(!db
+        .unique_reservations
+        .may_reserve_key(first.txn_id, 9, "pk", &reserved));
+    assert!(db
+        .unique_reservations
+        .may_reserve_key(other.txn_id, 9, "pk", &reserved));
+    let sp = db.statement_savepoint(first.txn_id).unwrap();
+    db.lock_unique_keys_nonblocking(first.txn_id, batch(2))
+        .unwrap();
+    {
+        let manager = db.lock_manager_read();
+        assert_eq!(manager.unique_range_locks().count(), 2);
+        assert_eq!(manager.unique_key_lock_count(), 16);
+        let mut actual = collect_prepared_locks(&manager, first.txn_id)
+            .unwrap()
+            .into_iter()
+            .map(|entry| match entry {
+                crate::wal::PreparedLockEntry::UniqueKey { key_bytes, .. } => {
+                    serde_json::from_slice::<IndexKey>(&key_bytes).unwrap()
+                }
+                _ => panic!("unexpected lock type"),
+            })
+            .collect::<Vec<_>>();
+        actual.sort();
+        let expected = (1..=2)
+            .flat_map(|prefix| (-4..=3).map(move |n| key(prefix, KeyPart::Int(n))))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+    }
+    let free = |key: IndexKey| {
+        db.lock_manager_read().unique_key_uncontended(
+            other.txn_id,
+            9,
+            "pK",
+            &key,
+            &db.lock_owner_status(),
+        )
+    };
+    for n in [-4, -1, 3] {
+        assert!(!free(key(1, KeyPart::Int(n))));
+        assert!(!free(key(2, KeyPart::Int(n))));
+    }
+    assert!(free(key(3, KeyPart::Int(0))));
+    assert!(free(key(1, KeyPart::Int(4))));
+    assert!(free(key(1, KeyPart::UInt(1))));
+    assert!(free(IndexKey::from(vec![KeyPart::Int(1)])));
+    db.rollback_to_statement_savepoint(first.txn_id, sp)
+        .unwrap();
+    assert!(!free(key(1, KeyPart::Int(0))));
+    assert!(free(key(2, KeyPart::Int(0))));
+    db.lock_unique_keys_nonblocking(other.txn_id, batch(2))
+        .unwrap();
+    let err = db
+        .lock_unique_keys_nonblocking(other.txn_id, batch(1))
+        .unwrap_err();
+    assert!(is_lock_wait_pending_error(&err));
+    db.rollback_txn(other.txn_id).unwrap();
+    db.commit_txn(first.txn_id).unwrap();
+    assert_eq!(db.lock_manager_read().unique_key_lock_count(), 0);
+}
+
+#[test]
+fn composite_integer_reservations_never_cover_gaps_or_different_prefixes() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let db = open_memory_test_db(dir.path());
+    let key = |p, n| IndexKey::from(vec![KeyPart::Int(p), KeyPart::UInt(n)]);
+    for entries in [
+        [(1, 1), (1, 2), (1, 4), (1, 5)],
+        [(1, 1), (1, 2), (2, 3), (2, 4)],
+    ] {
+        let txn = db.begin_txn().unwrap();
+        let locks = entries
+            .into_iter()
+            .map(|(p, n)| (9, "pk", key(p, n)))
+            .collect();
+        db.lock_unique_keys_nonblocking(txn.txn_id, locks).unwrap();
+        let manager = db.lock_manager_read();
+        assert_eq!(manager.unique_range_locks().count(), 0);
+        assert_eq!(manager.unique_locks.len(), 4);
+        for (p, n) in [(1, 3), (2, 2), (2, 5)] {
+            assert!(manager.unique_key_uncontended(
+                txn.txn_id + 1,
+                9,
+                "pk",
+                &key(p, n),
+                &db.lock_owner_status(),
+            ));
+        }
+        drop(manager);
+        db.rollback_txn(txn.txn_id).unwrap();
+    }
+}
+
+#[test]
 fn canonical_integer_key_batches_use_existing_range_reservations() {
     let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
     let db = open_memory_test_db(dir.path());
@@ -32128,6 +32362,55 @@ fn private_heap_page_buffer_alignment_and_capacity() {
         assert!(pages.iter().all(|byte| *byte == 0x5a));
     }
     assert!(ShadowPageBuffer::new(usize::MAX).is_err());
+}
+
+#[test]
+fn private_heap_seals_out_of_order_writes_before_reopen() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let path = dir.path().join("ordered.heap");
+    let log = test_log(dir.path());
+    let heap = HeapFile::open(path.clone(), 1, log.clone()).unwrap();
+    let mut first = HeapFile::prepare_shadow_payload_batch_direct(17, &[b"first"]).unwrap();
+    let mut last = HeapFile::prepare_shadow_payload_batch_direct(17, &[b"last"]).unwrap();
+    let lo = heap
+        .reserve_prepared_shadow_batch_direct(&mut first)
+        .unwrap();
+    let hi = heap
+        .reserve_prepared_shadow_batch_direct(&mut last)
+        .unwrap();
+    assert!(heap.finish_shadow_allocation(17).is_err());
+    assert_eq!(
+        heap.write_reserved_shadow_batch_direct(last, hi).unwrap(),
+        [RowId::new(2, 0)]
+    );
+    assert_eq!(
+        heap.write_reserved_shadow_batch_direct(first, lo).unwrap(),
+        [RowId::new(1, 0)]
+    );
+    heap.finish_shadow_allocation(17).unwrap();
+    let meta = heap.buffer_pool.read_raw_page(heap.page_key(0)).unwrap();
+    assert_eq!(decode_heap_meta(&meta, &page_owner(&path)).unwrap(), 3);
+    assert_eq!(page_lsn(&meta), 17);
+    heap.sync_shadow_direct().unwrap();
+    drop(heap);
+    let bytes = fs::read(&path).unwrap();
+    let owner = page_owner(&path);
+    let meta = &bytes[..PAGE_SIZE];
+    assert_eq!(decode_heap_meta(meta, &owner).unwrap(), 3);
+    assert_eq!(page_lsn(meta), 17);
+    for (page_id, expected) in [(1, b"first".as_slice()), (2, b"last".as_slice())] {
+        let page = &bytes[page_id * PAGE_SIZE..][..PAGE_SIZE];
+        validate_page_owner(page, &owner, page_id as u64).unwrap();
+        assert_eq!(read_u32(page, 16), page_checksum(page, 16));
+        assert_eq!(
+            HeapPageView::from_validated(page).payload(0).unwrap(),
+            Some(expected)
+        );
+    }
+    assert_eq!(
+        HeapFile::open(path, 1, log).unwrap().page_count().unwrap(),
+        3
+    );
 }
 
 #[test]
@@ -32880,4 +33163,37 @@ fn report1204_abandoned_published_commit_quarantines_database() {
         crate::error::catalog::ER_SERVER_SHUTDOWN.code()
     );
     assert!(error.message().contains("dropped before"));
+}
+
+#[test]
+fn txn_concurrency_table_wait_includes_every_owner_and_effective_mode() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let db = open_memory_test_db(dir.path());
+    let a = db.begin_txn().unwrap().txn_id;
+    let b = db.begin_txn().unwrap().txn_id;
+    let writer = db.begin_txn().unwrap().txn_id;
+    for reader in [a, b] {
+        db.acquire_table_shared(reader, 87).unwrap();
+    }
+    db.acquire_table_exclusive(writer, 88).unwrap();
+    assert_eq!(
+        db.acquire_table_lock_sharded(writer, 87, TableLockMode::IntentExclusive)
+            .unwrap_err()
+            .code(),
+        1205
+    );
+    let blockers = db
+        .data_lock_wait_snapshot()
+        .into_iter()
+        .map(|v| v.blocking_transaction_id)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(blockers, BTreeSet::from([a, b]));
+    assert!(db
+        .data_lock_snapshot()
+        .iter()
+        .any(|r| r.transaction_id == writer && r.lock_status == "WAITING" && r.lock_mode == "IX"));
+    assert_eq!(db.acquire_table_shared(b, 88).unwrap_err().code(), 1213);
+    for txn in [b, a, writer] {
+        db.rollback_txn(txn).unwrap();
+    }
 }

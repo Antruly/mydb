@@ -27,6 +27,7 @@ pub(super) struct JsonRead {
     column: usize,
     paths: SmallVec<[Arc<Governed<JsonPath>>; 2]>,
     output: Output,
+    unquoted_cast: bool,
     keys_path: Option<usize>,
     probes: SmallVec<[Arc<Governed<JsonPath>>; 2]>,
     all: bool,
@@ -46,6 +47,7 @@ impl JsonRead {
                     column: *column,
                     paths: SmallVec::new(),
                     output: Output::Binary,
+                    unquoted_cast: false,
                     keys_path: None,
                     probes: SmallVec::new(),
                     all: false,
@@ -145,6 +147,24 @@ impl JsonRead {
                     input.output = Output::SearchOne;
                     input.pattern = Some(pattern.into_owned());
                     input.escape = escape;
+                    return Some(input);
+                }
+                // Only borrow integers whose text would round-trip without
+                // warnings. Every other JSON value must keep CAST semantics,
+                // including JSON null (the unquoted string "null").
+                if matches!(kernel, FunctionKernel::LegacyDeterministic("CAST")) && args.len() == 2
+                {
+                    let output = match text(&args[1])?.as_ref() {
+                        "SIGNED" => Output::ValueSigned,
+                        "UNSIGNED" => Output::ValueUnsigned,
+                        _ => return None,
+                    };
+                    let mut input = Self::bind(&args[0], schema)?;
+                    if input.output != Output::Unquoted {
+                        return None;
+                    }
+                    input.output = output;
+                    input.unquoted_cast = true;
                     return Some(input);
                 }
                 if matches!(kernel, FunctionKernel::LegacyDeterministic("JSON_VALUE"))
@@ -432,6 +452,17 @@ impl JsonRead {
             let value = self
                 .select(column, row)?
                 .filter(|value| self.output != Output::Keys || value.is_object());
+            if self.unquoted_cast
+                && value.is_some_and(|v| {
+                    !matches!(
+                        v.json_type(),
+                        crate::engine::json::JsonType::Integer
+                            | crate::engine::json::JsonType::UnsignedInteger
+                    )
+                })
+            {
+                return None;
+            }
             let value = value.filter(|value| {
                 !matches!(self.output, Output::ValueSigned | Output::ValueUnsigned)
                     || !value.is_null()
@@ -479,7 +510,7 @@ impl JsonRead {
                         let v = match value.json_type() {
                             crate::engine::json::JsonType::Integer => Value::Int(value.as_i64()?),
                             crate::engine::json::JsonType::UnsignedInteger => {
-                                Value::UInt(u64::try_from(value.exact_number()?.0).ok()?)
+                                Value::UInt(value.as_u64()?)
                             }
                             crate::engine::json::JsonType::Boolean => {
                                 Value::Int(i64::from(value.as_bool()?))

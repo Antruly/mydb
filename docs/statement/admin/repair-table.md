@@ -2,7 +2,7 @@
 
 ## Description
 
-Provides a table repair entry point for MySQL tooling compatibility.
+Rebuilds GLOBAL B-tree indexes on partitioned tables or rebuilds tables with FULLTEXT indexes. Reports repair support per table.
 
 ## Syntax
 
@@ -14,8 +14,17 @@ Provides a table repair entry point for MySQL tooling compatibility.
 
 ## Behavior, Privileges, and Limitations
 
-- wodenbase tables are transactional MVCC tables; there is no in-place repair algorithm, and `REPAIR TABLE` returns a `Msg_type=note` result row stating that the engine does not support repair. For damage recovery, use a verified replica rebuild or point-in-time recovery.
-- The statement does not rewrite pages, and the listed compatibility options do not change the operation. The note is a result row, not a session warning; `SHOW WARNINGS` can still be empty.
+- For a partitioned table with GLOBAL indexes, the server rebuilds each global B-tree online from the heap. Each validated tree is published separately with a new physical generation and the same logical index identity. A successful operation returns a status row. Use [CHECK TABLE](check-table.md) to verify the indexes.
+- For a persistent table with FULLTEXT indexes on a durable backend, online
+  COPY builds a new heap, indexes and corpus counters from the source rows,
+  replays concurrent writes, then publishes the replacement atomically.
+  The engine checks FULLTEXT contents after publication. A post-publication
+  verification failure reports an error and leaves the published copy in
+  place. Allow space for both copies and for the verification pass. Temporary
+  tables and tables combining FULLTEXT and GLOBAL indexes are unsupported.
+  A damaged source heap or an active corruption fence may require a restore.
+- Tables without GLOBAL or FULLTEXT indexes return a `Msg_type=note` row indicating that the storage engine does not support repair. This is a result row, so SHOW WARNINGS can be empty.
+- This statement does not repair arbitrary heap or local index damage. The accepted trailing options do not select a different repair algorithm. Trailing LOCAL and NO_WRITE_TO_BINLOG suppress the logical binlog event.
 
 ## Privileges, Transaction, and Result Details
 
@@ -29,5 +38,6 @@ REPAIR TABLE orders;
 
 ## See Also
 
+- [REPAIR ZONE MAP](repair-zone-map.md) for summary maintenance
 - [Maintenance and administration index](README.md)
 - [Syntax conventions](../syntax-conventions.md)

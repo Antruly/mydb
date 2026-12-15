@@ -47,6 +47,17 @@ fn lock_select_rows_with_policy(
     }
 }
 
+fn bind_lock_order_aliases(stmt: &Select) -> std::borrow::Cow<'_, Select> {
+    let mut result = std::borrow::Cow::Borrowed(stmt);
+    for (position, item) in stmt.order_by.iter().enumerate() {
+        let expr = crate::planner::resolve_order_alias(&item.expr, &stmt.projection);
+        if !std::ptr::eq(expr, &item.expr) {
+            result.to_mut().order_by[position].expr = expr.clone();
+        }
+    }
+    result
+}
+
 fn lock_select_rows_attempt(
     db: &Arc<Database>,
     txn: TxnView,
@@ -63,6 +74,16 @@ fn lock_select_rows_attempt(
         return Ok(None);
     }
     validate_lock_targets(stmt)?;
+    let bound = bind_lock_order_aliases(stmt);
+    let stmt = bound.as_ref();
+    let explicit = super::partition_clause::resolve_partition_clause(
+        db,
+        &stmt.from[0].name,
+        &stmt.from[0].partitions,
+    )?;
+    let _scope = explicit
+        .clone()
+        .map(super::partition_router::push_pruned_partitions);
     if let Some(def) = crate::engine::information_schema::find_system_table_name(
         stmt.table.as_deref().unwrap_or_default(),
     ) {
@@ -137,6 +158,7 @@ fn lock_select_rows_attempt(
         db.try_acquire_row_locks_nowait(txn, &table, &[], mode)?;
     }
     let fulltext = super::select::fulltext_row::Providers::new(db, txn, &table, stmt)?;
+    let candidates_table = crate::planner::locking_read_indexes(&table, stmt, false);
     // Fast path: unique-key exact match (the common SELECT pk = ? FOR UPDATE
     // shape used by TPC-C's district/customer/warehouse access). Skips the
     // candidate read+filter step entirely — the post-lock re-read in
@@ -152,7 +174,7 @@ fn lock_select_rows_attempt(
         if let Some((index, EngineIndexAccess::Lookup { key, exact: true })) = stmt
             .selection
             .as_ref()
-            .and_then(|selection| best_index_access(&table, selection))
+            .and_then(|selection| best_index_access(&candidates_table, selection))
         {
             if index.unique
                 && !table.is_partitioned()
@@ -181,8 +203,14 @@ fn lock_select_rows_attempt(
         }
     }
     if fulltext.is_empty()
+        && explicit.is_none()
         && stmt.from[0].sample.is_none()
-        && (stmt.order_by.is_empty() || stmt.limit.is_none())
+        && (stmt.limit.is_none()
+            || (stmt.offset.is_none()
+                && stmt
+                    .selection
+                    .as_ref()
+                    .is_some_and(crate::planner::expr_is_deterministic)))
     {
         if let Some(row_ids) = ordered_select_for_update_candidates(db, txn, &table, stmt)? {
             return Ok(Some(row_ids));
@@ -193,24 +221,32 @@ fn lock_select_rows_attempt(
         .as_ref()
         .map(|_| super::select::sampling::selected_refs(db, txn, &stmt.from[0]))
         .transpose()?;
+    let mut candidate_memory = mem_budget::ScopedCharge::new(0);
     let candidates = if let Some((rows, _charge)) = &mut sampled {
         Some(std::mem::take(rows))
     } else {
         super::indexes::candidate_row_refs_with_wait(
             db,
             txn,
-            &table,
+            &candidates_table,
             if fulltext.is_empty() {
                 stmt.selection.as_ref()
             } else {
                 None
             },
+            &mut candidate_memory,
             lock_clause.wait,
         )?
     };
     let rows = db.dml_candidate_rows_with_origin_for_write(&table, txn, candidates)?;
     let mut matched = Vec::new();
     for row in rows {
+        if explicit
+            .as_ref()
+            .is_some_and(|ids| !ids.contains(&row.row_ref.storage_id))
+        {
+            continue;
+        }
         let _rowid_scope = crate::storage::rowid::RowScope::enter(&table, row.row_ref)?;
         let _scores = fulltext.enter(row.row_ref);
         crate::engine::cancel::check_cancelled()?;
@@ -265,6 +301,7 @@ fn lock_select_rows_attempt(
     let mut locked = Vec::new();
     let mut new_locks = Vec::new();
     let mut matched_count = 0usize;
+    let mut refreshed: Option<super::select::fulltext_row::Providers> = None;
     for row in matched {
         if locked.len() >= limit {
             break;
@@ -279,10 +316,20 @@ fn lock_select_rows_attempt(
         }
         let current = db.dml_candidate_row_at_for_write(&table, row_ref, txn)?;
         let matches = if let Some(current) = current {
+            if refreshed.as_ref().unwrap_or(&fulltext).stale(db) {
+                refreshed = Some(super::select::fulltext_row::Providers::new(
+                    db, txn, &table, stmt,
+                )?);
+            }
+            let active = refreshed.as_ref().unwrap_or(&fulltext);
             let mut changed = false;
-            if stmt.limit.is_some() && row.values != current.values {
+            if stmt.limit.is_some() && (row.values != current.values || refreshed.is_some()) {
                 for item in &stmt.order_by {
-                    let before = eval_expr(&item.expr, &table, &row.values)?;
+                    let before = {
+                        let _scores = fulltext.enter(row_ref);
+                        eval_expr(&item.expr, &table, &row.values)?
+                    };
+                    let _scores = active.enter(row_ref);
                     let after = eval_expr(&item.expr, &table, &current.values)?;
                     let mut field = crate::engine::executor::sort::SortField::from_order_by(item);
                     field.collation_id = crate::engine::expr::expr_collation(&item.expr, &table)
@@ -314,7 +361,7 @@ fn lock_select_rows_attempt(
                 ));
             }
             let _rowid = crate::storage::rowid::RowScope::enter(&table, row_ref)?;
-            let _scores = fulltext.enter(row_ref);
+            let _scores = active.enter(row_ref);
             stmt.selection
                 .as_ref()
                 .map(|expr| eval_bool(expr, &table, &current.values))
@@ -426,7 +473,7 @@ pub(super) fn ordered_select_for_update_candidates(
     let candidates = ordered_index_limited_dml_candidates_with_lock(
         db,
         txn,
-        table,
+        &crate::planner::locking_read_indexes(table, stmt, true),
         Some(selection),
         &stmt.order_by,
         Some(fetch),
@@ -477,6 +524,8 @@ pub(super) fn execute_locked_single_table_select(
         return Ok(None);
     }
 
+    let bound = bind_lock_order_aliases(stmt);
+    let stmt = bound.as_ref();
     let table = db.table(stmt.table.as_deref().unwrap_or_default())?;
     let fulltext = super::select::fulltext_row::Providers::new(db, txn, &table, stmt)?;
     let columns = single_table_result_columns(stmt, &table, None)?;
@@ -545,7 +594,9 @@ pub(super) fn execute_locked_single_table_select(
 
     // Candidate selection already applied OFFSET/LIMIT before acquiring locks.
     let rows = rows.into_iter().map(|(values, _)| values).collect();
-    Ok(Some(QueryResponse::ResultSet(ResultSet { columns, rows })))
+    Ok(Some(QueryResponse::ResultSet(ResultSet::new(
+        columns, rows,
+    ))))
 }
 
 pub(super) fn validate_assignment_qualifier(
@@ -555,7 +606,12 @@ pub(super) fn validate_assignment_qualifier(
 ) -> Result<(), QueryError> {
     if let Some(qualifier) = &assignment.table_qualifier {
         let expected = alias.unwrap_or(table.rsplit('.').next().unwrap_or(table));
-        if !qualifier.eq_ignore_ascii_case(expected) {
+        let matches = if qualifier.contains('.') {
+            alias.is_none() && qualifier.eq_ignore_ascii_case(table)
+        } else {
+            qualifier.eq_ignore_ascii_case(expected)
+        };
+        if !matches {
             return Err(error(
                 crate::error::catalog::ER_BAD_FIELD_ERROR,
                 format!("unknown column '{}.{}'", qualifier, assignment.column),
@@ -635,7 +691,7 @@ pub(super) fn execute_update(
         .to_string();
     let table = db.table(&stmt.table)?.clone();
     for assignment in &stmt.assignments {
-        validate_assignment_qualifier(assignment, &outer_tname, outer_alias.as_deref())?;
+        validate_assignment_qualifier(assignment, &stmt.table, outer_alias.as_deref())?;
     }
     let selection_is_correlated = stmt.selection.as_ref().is_some_and(|selection| {
         expr_has_correlated_subquery(
@@ -702,7 +758,14 @@ pub(super) fn execute_update(
     let view_check_predicate = stmt.view_check_predicate.clone();
     let mut updates: Vec<(usize, Expr, bool)> = Vec::with_capacity(stmt.assignments.len());
     let mut changed_column_indexes = Vec::new();
+    let mut assignment_matches = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for assignment in std::mem::take(&mut stmt.assignments) {
+        crate::planner::collect_fulltext_matches_in_expr(
+            &assignment.value,
+            &mut seen,
+            &mut assignment_matches,
+        );
         let idx = table.column_index(&assignment.column)?;
         if table.columns[idx].generated_expr.is_some() {
             if !update_expr_is_generated_default(&assignment.value, &table.columns[idx].name) {
@@ -839,6 +902,7 @@ pub(super) fn execute_update(
             &table,
             registry,
             candidate_set,
+            &assignment_matches,
             has_update_triggers,
             &changed_column_indexes,
             &user_changed_columns,
@@ -850,7 +914,7 @@ pub(super) fn execute_update(
             validate_view_check,
         );
     }
-    if !has_update_triggers && stmt.returning.is_none() {
+    if assignment_matches.is_empty() && !has_update_triggers && stmt.returning.is_none() {
         if let Some(row_id) =
             unique_row_id_for_exact_write(db, txn, &table, selection_for_scan, true)?
         {
@@ -892,19 +956,24 @@ pub(super) fn execute_update(
     } else {
         candidate_row_ids_for_write(db, txn, &table, selection_for_scan)?
     };
+    let mut candidate_memory = mem_budget::ScopedCharge::new(0);
     let origin_candidates = if table.is_partitioned() {
-        candidate_row_refs_for_write(db, txn, &table, selection_for_scan)?
+        candidate_row_refs_for_write(db, txn, &table, selection_for_scan, &mut candidate_memory)?
     } else {
-        candidates.map(|rows| {
-            rows.into_iter()
-                .map(|row_id| crate::storage::DmlRowRef {
-                    storage_id: table.id,
-                    row_id,
-                })
-                .collect()
-        })
+        candidates
+            .map(|rows| rows.into_refs(table.id, &mut candidate_memory))
+            .transpose()?
     };
-    if has_update_triggers || stmt.returning.is_some() {
+    // A proven empty candidate set needs only the predicate S lock.
+    // Do not upgrade to SIX until there is a candidate to write.
+    if txn.isolation == IsolationLevel::Serializable
+        && origin_candidates.as_ref().is_some_and(Vec::is_empty)
+        && stmt.returning.is_none()
+    {
+        crate::engine::api::set_statement_matched_rows(0);
+        return Ok(QueryResponse::OkAffected { affected_rows: 0 });
+    }
+    if !assignment_matches.is_empty() || has_update_triggers || stmt.returning.is_some() {
         let rows = db.dml_candidate_rows_with_origin_for_write(&table, txn, origin_candidates)?;
         let candidate_set = DmlCandidateSet {
             rows: rows.into_iter().map(|r| r.row_ref).collect(),
@@ -918,6 +987,7 @@ pub(super) fn execute_update(
             &table,
             registry,
             candidate_set,
+            &assignment_matches,
             has_update_triggers,
             &changed_column_indexes,
             &user_changed_columns,
@@ -988,6 +1058,7 @@ fn execute_update_candidates<E, A, V>(
     table: &TableSchema,
     registry: &SessionRegistry,
     candidates: DmlCandidateSet,
+    assignment_matches: &[Expr],
     has_triggers: bool,
     changed_columns: &[usize],
     compare_columns: &[usize],
@@ -1000,7 +1071,17 @@ where
     A: Fn(&[Value]) -> Result<Vec<Value>, QueryError>,
     V: Fn(&[Value]) -> Result<(), QueryError>,
 {
-    let fulltext = dml_fulltext_providers(db, txn, table, stmt.selection.as_ref(), &stmt.order_by)?;
+    let build_scores = || {
+        dml_fulltext_providers(
+            db,
+            txn,
+            table,
+            stmt.selection.as_ref(),
+            &stmt.order_by,
+            assignment_matches,
+        )
+    };
+    let mut fulltext = build_scores()?;
     let mut returning = super::returning::ReturningCollector::new(
         stmt.returning.as_ref(),
         table,
@@ -1016,11 +1097,21 @@ where
         Vec::new()
     };
     for row_ref in candidates.rows {
-        let _scores = fulltext.enter(row_ref);
         if matched_rows as usize >= candidates.limit.unwrap_or(usize::MAX) {
             break;
         }
         crate::engine::cancel::check_cancelled()?;
+        // Take the row lock before installing any score. A writer that
+        // committed during the wait may have replaced or removed the term.
+        let new_lock = !fulltext.is_empty()
+            && !db.txn_holds_row_lock(txn.txn_id, row_ref.storage_id, row_ref.row_id);
+        if !fulltext.is_empty() {
+            db.lock_rows_for_update(txn, table, &[row_ref])?;
+            if fulltext.stale(db) {
+                fulltext = build_scores()?;
+            }
+        }
+        let _scores = fulltext.enter(row_ref);
         let mut matched = false;
         let mut trigger_failed = false;
         let update = |old: &[Value]| {
@@ -1095,6 +1186,9 @@ where
             Err(err) => return Err(err),
         };
         if !matched {
+            if new_lock {
+                db.release_new_row_lock(txn.txn_id, row_ref.storage_id, row_ref.row_id);
+            }
             continue;
         }
         affected_rows += u64::from(changed);
@@ -1129,7 +1223,9 @@ fn execute_delete_candidates(
     outer_alias: Option<&str>,
     outer_tname: &str,
 ) -> Result<QueryResponse, QueryError> {
-    let fulltext = dml_fulltext_providers(db, txn, table, stmt.selection.as_ref(), &stmt.order_by)?;
+    let build_scores =
+        || dml_fulltext_providers(db, txn, table, stmt.selection.as_ref(), &stmt.order_by, &[]);
+    let mut fulltext = build_scores()?;
     let mut returning = super::returning::ReturningCollector::new(
         stmt.returning.as_ref(),
         table,
@@ -1139,11 +1235,21 @@ fn execute_delete_candidates(
     let needs_old = has_triggers || stmt.returning.is_some();
     let mut affected_rows = 0u64;
     for row_ref in candidates.rows {
-        let _scores = fulltext.enter(row_ref);
         if affected_rows as usize >= candidates.limit.unwrap_or(usize::MAX) {
             break;
         }
         crate::engine::cancel::check_cancelled()?;
+        // Take the row lock before installing any score. A writer that
+        // committed during the wait may have replaced or removed the term.
+        let new_lock = !fulltext.is_empty()
+            && !db.txn_holds_row_lock(txn.txn_id, row_ref.storage_id, row_ref.row_id);
+        if !fulltext.is_empty() {
+            db.lock_rows_for_update(txn, table, &[row_ref])?;
+            if fulltext.stale(db) {
+                fulltext = build_scores()?;
+            }
+        }
+        let _scores = fulltext.enter(row_ref);
         let mut old_image = None;
         let mut trigger_failed = false;
         let result =
@@ -1186,6 +1292,9 @@ fn execute_delete_candidates(
             }
             Err(err) => return Err(err),
         };
+        if !deleted && new_lock {
+            db.release_new_row_lock(txn.txn_id, row_ref.storage_id, row_ref.row_id);
+        }
         if deleted {
             if let Some(old) = old_image {
                 if has_triggers {
@@ -1445,7 +1554,14 @@ pub(super) fn execute_update_borrowed_simple(
         }
     }
 
-    let candidates = candidate_row_refs_for_write(db, txn, &table, stmt.selection.as_ref())?;
+    let mut candidate_memory = mem_budget::ScopedCharge::new(0);
+    let candidates = candidate_row_refs_for_write(
+        db,
+        txn,
+        &table,
+        stmt.selection.as_ref(),
+        &mut candidate_memory,
+    )?;
     // B7 — track matched (WHERE hits) separately from changed (rows that
     // actually differed), with no-op detection on user-set columns, exactly
     // like the text path. `matched` feeds CLIENT_FOUND_ROWS.
@@ -1526,7 +1642,7 @@ pub(super) fn execute_prepared_range_update(
         db.update_rows_with_changed_columns_noop(
             txn,
             &table.qualified_name(),
-            Some(candidates),
+            Some(candidates.rows),
             Some(&update.changed_columns),
             Some(&update.user_changed_columns),
             &predicate,
@@ -1538,9 +1654,10 @@ pub(super) fn execute_prepared_range_update(
             },
         )? as u64
     } else {
+        crate::engine::perf_events::record_rows_examined(candidates.len() as u64);
         db.with_deferred_zone_map_updates(txn.txn_id, table, &update.changed_columns, || {
             let mut changed = 0u64;
-            for row_id in candidates {
+            for row_id in candidates.rows {
                 crate::engine::cancel::check_cancelled()?;
                 let row_matched = std::cell::Cell::new(false);
                 let mut predicate = |values: &[Value]| {
@@ -1639,6 +1756,7 @@ pub(super) fn execute_prepared_point_update_with_key(
         crate::engine::api::set_statement_matched_rows(0);
         return Ok(QueryResponse::OkAffected { affected_rows: 0 });
     };
+    crate::engine::perf_events::record_rows_examined(1);
     let update_result = match db.try_update_locked_prepared_row_by_id_in_place_delta_noop(
         txn,
         &point.table,
@@ -1911,22 +2029,24 @@ pub(super) fn execute_delete(
     } else {
         None
     };
+    let mut candidate_memory = mem_budget::ScopedCharge::new(0);
     let origin_candidates = if table.is_partitioned() {
-        candidate_row_refs_for_write(db, txn, &table, scan_selection)?
+        candidate_row_refs_for_write(db, txn, &table, scan_selection, &mut candidate_memory)?
     } else {
         let candidates = match exact_candidates {
-            Some(ids) => Some(ids),
+            Some(ids) => Some(super::indexes::WriteIds::adopt(ids)?),
             None => candidate_row_ids_for_write(db, txn, &table, scan_selection)?,
         };
-        candidates.map(|rows| {
-            rows.into_iter()
-                .map(|row_id| crate::storage::DmlRowRef {
-                    storage_id: table.id,
-                    row_id,
-                })
-                .collect()
-        })
+        candidates
+            .map(|rows| rows.into_refs(table.id, &mut candidate_memory))
+            .transpose()?
     };
+    if txn.isolation == IsolationLevel::Serializable
+        && origin_candidates.as_ref().is_some_and(Vec::is_empty)
+        && stmt.returning.is_none()
+    {
+        return Ok(QueryResponse::OkAffected { affected_rows: 0 });
+    }
     if has_delete_triggers || stmt.returning.is_some() || stmt.ignore {
         let rows = db.dml_candidate_rows_with_origin_for_write(&table, txn, origin_candidates)?;
         let candidate_set = DmlCandidateSet {
@@ -2090,7 +2210,14 @@ pub(super) fn execute_delete_borrowed_simple(
         }
         return Ok(Some(QueryResponse::OkAffected { affected_rows }));
     }
-    let candidates = candidate_row_refs_for_write(db, txn, &table, stmt.selection.as_ref())?;
+    let mut candidate_memory = mem_budget::ScopedCharge::new(0);
+    let candidates = candidate_row_refs_for_write(
+        db,
+        txn,
+        &table,
+        stmt.selection.as_ref(),
+        &mut candidate_memory,
+    )?;
     if stmt.ignore {
         let rows = db.dml_candidate_rows_with_origin_for_write(&table, txn, candidates.clone())?;
         let mut affected_rows = 0u64;
@@ -2257,6 +2384,7 @@ pub(super) fn execute_prepared_point_delete(
         return Ok(QueryResponse::OkAffected { affected_rows: 0 });
     };
     loop {
+        crate::engine::perf_events::record_rows_examined(1);
         let deleted =
             match db.delete_row_by_id_at_if(txn, &point.table, point.table.id, row_id, |values| {
                 match &stmt.selection {
@@ -2316,6 +2444,7 @@ fn dml_fulltext_providers(
     table: &TableSchema,
     selection: Option<&Expr>,
     order_by: &[OrderBy],
+    extra: &[Expr],
 ) -> Result<super::select::fulltext_row::Providers, QueryError> {
     let has_match = |expr: &Expr| {
         crate::parser::visit::any_expr(
@@ -2323,10 +2452,18 @@ fn dml_fulltext_providers(
             |node| matches!(node, Expr::Function { name, .. } if name.eq_ignore_ascii_case(crate::parser::FT_MATCH_FUNCTION)),
         )
     };
-    if !selection.is_some_and(has_match) && !order_by.iter().any(|order| has_match(&order.expr)) {
+    if extra.is_empty()
+        && !selection.is_some_and(has_match)
+        && !order_by.iter().any(|order| has_match(&order.expr))
+    {
         return Ok(super::select::fulltext_row::Providers::empty());
     }
     let select = Select {
+        projection: extra
+            .iter()
+            .cloned()
+            .map(|expr| SelectItem::Expr { expr, alias: None })
+            .collect(),
         selection: selection.cloned(),
         order_by: order_by.to_vec(),
         ..Select::default()
@@ -2374,7 +2511,7 @@ pub(super) fn ordered_limited_dml_candidates(
             limit: optional_limit_value(limit)?,
         }));
     }
-    let fulltext = dml_fulltext_providers(db, txn, table, selection, order_by)?;
+    let fulltext = dml_fulltext_providers(db, txn, table, selection, order_by, &[])?;
     if order_by.is_empty() && limit.is_none() && fulltext.is_empty() {
         return Ok(None);
     }
@@ -2420,7 +2557,9 @@ pub(super) fn ordered_limited_dml_candidates(
     }
     // Preserve the physical origin for every index candidate. RowId alone
     // is not globally unique across a partitioned table.
-    let base_candidates = candidate_row_refs_for_write(db, txn, table, selection)?;
+    let mut candidate_memory = mem_budget::ScopedCharge::new(0);
+    let base_candidates =
+        candidate_row_refs_for_write(db, txn, table, selection, &mut candidate_memory)?;
     if order_by.is_empty() && limit_counts_matches && !retain_refill_candidates {
         if let Some(limit) = limit {
             let mut matched_refs = Vec::with_capacity(limit.min(1024));
@@ -2780,7 +2919,8 @@ pub(super) fn plan_ordered_dml_index<'a>(
         (index, low, high, residual)
     } else {
         let Some(index) = table.iter_queryable_indexes().find(|index| {
-            index.columns.len() >= order_by.len()
+            index.supports_scalar_access()
+                && index.columns.len() >= order_by.len()
                 && order_by.iter().enumerate().all(|(idx, item)| {
                     index.column_prefix_len(idx).is_none()
                         && expr_column_name(&item.expr)
@@ -2840,12 +2980,51 @@ fn ordered_index_limited_dml_candidates_with_lock(
     };
     let all_asc = order_by.iter().all(|item| item.asc);
     let all_desc = !all_asc;
+    let bounded_lock = clause.is_some() && limit.is_some_and(|n| n != usize::MAX);
+    // A bounded lock scan must not consume a retained, lossy or misordered
+    // index entry as a page position. The sort path handles those cases.
+    let epochs = if bounded_lock {
+        let version = db.index_repair_scope_version(table.id, &index.name);
+        if version & 1 != 0
+            || db.has_active_write_txns()
+            || db.has_pending_index_repairs_for(table.id, &index.name)
+            || index.has_prefix_columns()
+            || index.has_multi_valued_parts()
+            || !index.included_columns.is_empty()
+            || index.predicate.is_some()
+            || index.key_expressions.iter().any(Option::is_some)
+            || index
+                .column_directions
+                .iter()
+                .any(|d| *d != crate::storage::IndexColumnDirection::Asc)
+        {
+            return Ok(None);
+        }
+        Some((version, db.table_write_epoch(table.id)))
+    } else {
+        None
+    };
 
     if limit == Some(0) {
         return Ok(Some(Vec::new()));
     }
     let max_rows = limit.unwrap_or(usize::MAX);
-    let mut rows = Vec::new();
+    let mut rows: Vec<crate::storage::DmlRowRef> = Vec::new();
+    // Every row appended in the bounded path was newly locked. If the
+    // physical order changes, discard only those locks before re-sorting.
+    let fallback = |rows: &[crate::storage::DmlRowRef]| {
+        for origin in rows.iter().rev() {
+            db.release_new_row_lock(txn.txn_id, origin.storage_id, origin.row_id);
+        }
+        Ok(None)
+    };
+    let moved = || {
+        epochs.is_some_and(|(version, epoch)| {
+            db.table_write_epoch(table.id) != epoch
+                || db.index_repair_scope_version(table.id, &index.name) != version
+                || db.has_active_write_txns()
+        })
+    };
     let mut forward = all_asc
         .then(|| db.range_index_entries_cursor(table, index, low.clone(), high.clone()))
         .transpose()?;
@@ -2861,7 +3040,8 @@ fn ordered_index_limited_dml_candidates_with_lock(
         if chunk.is_empty() {
             break;
         }
-        for (_key, row_id) in chunk {
+        crate::engine::cancel::check_cancelled()?;
+        for (key, row_id) in chunk {
             let row_ref = crate::storage::DmlRowRef {
                 storage_id: storage_id_override.unwrap_or(table.id),
                 row_id,
@@ -2877,10 +3057,24 @@ fn ordered_index_limited_dml_candidates_with_lock(
             };
             if let Some(clause) = &clause {
                 let held = db.txn_holds_row_lock(txn.txn_id, row_ref.storage_id, row_ref.row_id);
+                if bounded_lock && (held || moved() || table.index_key(index, &row.values)? != key)
+                {
+                    return fallback(&rows);
+                }
                 if apply_lock_clause(db, txn, table, &[row_ref], clause.clone())?.is_empty() {
                     continue;
                 }
                 let current = db.dml_candidate_row_at_for_write(table, row_ref, txn)?;
+                if bounded_lock
+                    && (moved()
+                        || match &current {
+                            Some(row) => table.index_key(index, &row.values)? != key,
+                            None => true,
+                        })
+                {
+                    db.release_new_row_lock(txn.txn_id, row_ref.storage_id, row_ref.row_id);
+                    return fallback(&rows);
+                }
                 let matches = current
                     .as_ref()
                     .map(|row| {
@@ -2905,6 +3099,9 @@ fn ordered_index_limited_dml_candidates_with_lock(
         }
     }
 
+    if moved() {
+        return fallback(&rows);
+    }
     Ok(Some(rows))
 }
 
@@ -3013,6 +3210,53 @@ pub(super) fn eval_view_check(
     eval_bool(&resolved, table, values)
 }
 
+/// Bind a row-valued scalar subquery without collapsing its width to one.
+fn materialize_row_subquery(
+    db: &Arc<Database>,
+    txn: TxnView,
+    expr: &mut Expr,
+    width: usize,
+) -> Result<(), QueryError> {
+    let Expr::Subquery(subquery) = expr else {
+        unreachable!()
+    };
+    let response =
+        execute_expression_subquery(db, txn, *subquery.clone(), dml_subquery_registry())?
+            .materialize_preserving_precision()?;
+    let QueryResponse::ResultSet(result) = response else {
+        return Err(
+            crate::error::catalog::ER_NOT_SUPPORTED_YET.error("row subquery must return rows")
+        );
+    };
+    if result.columns.len() != width {
+        return Err(crate::engine::expr::operand_columns_error(width));
+    }
+    let values = if result.rows.len() > 1 {
+        crate::engine::expr::multiple_subquery_rows_value()?;
+        vec![Value::Null; width]
+    } else {
+        result
+            .rows
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| vec![Value::Null; width])
+    };
+    *expr = Expr::Tuple(
+        values
+            .into_iter()
+            .zip(&result.columns)
+            .map(|(value, column)| {
+                crate::engine::expr_type::typed_constant(
+                    literal_value_to_expr(value),
+                    column.column_type,
+                    &column.source,
+                )
+            })
+            .collect(),
+    );
+    Ok(())
+}
+
 pub(super) fn materialize_subqueries(
     db: &Arc<Database>,
     txn: TxnView,
@@ -3087,7 +3331,19 @@ pub(super) fn materialize_subqueries(
         Expr::Unary { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => {
             materialize_subqueries(db, txn, inner)?;
         }
-        Expr::Binary { left, right, .. } => {
+        Expr::Binary { left, op, right } => {
+            if crate::parser::boolean::is_comparison!(*op) {
+                if let (Expr::Tuple(items), Expr::Subquery(_)) = (&**left, &**right) {
+                    let width = items.len();
+                    materialize_subqueries(db, txn, left)?;
+                    return materialize_row_subquery(db, txn, right, width);
+                }
+                if let (Expr::Subquery(_), Expr::Tuple(items)) = (&**left, &**right) {
+                    let width = items.len();
+                    materialize_row_subquery(db, txn, left, width)?;
+                    return materialize_subqueries(db, txn, right);
+                }
+            }
             materialize_subqueries(db, txn, left)?;
             materialize_subqueries(db, txn, right)?;
         }
@@ -3519,10 +3775,7 @@ fn scalar_subquery_value(response: QueryResponse) -> Result<Value, QueryError> {
         ));
     }
     if result.rows.len() > 1 {
-        return Err(error(
-            crate::error::catalog::ER_SUBQUERY_NO_1_ROW,
-            "Subquery returns more than 1 row",
-        ));
+        return crate::engine::expr::multiple_subquery_rows_value();
     }
     Ok(result
         .rows
@@ -3549,6 +3802,9 @@ pub(super) fn execute_expression_subquery(
                 crate::error::catalog::ER_NOT_SUPPORTED_YET,
                 "locking subquery requires an active transaction",
             ));
+        }
+        if let Some(response) = super::locking_join::execute(db, txn, &stmt, registry)? {
+            return Ok(response);
         }
         let Some(ids) = lock_select_rows_for_update(db, txn, &stmt)? else {
             return Err(error(
@@ -3645,7 +3901,7 @@ fn execute_exists_subquery(
             }
         }
     }
-    let response = execute_select(db, txn, subquery, dml_subquery_registry())?
+    let response = execute_expression_subquery(db, txn, subquery, dml_subquery_registry())?
         .materialize_preserving_precision()?;
     let QueryResponse::ResultSet(result) = response else {
         return Err(error(

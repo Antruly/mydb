@@ -25,6 +25,8 @@ use crate::storage::schema::{DataTypeKind, TableSchema};
 use crate::storage::{error, Database};
 use crate::types::{Column, ColumnType, QueryError, Value};
 
+pub(crate) mod prepare;
+mod reader;
 mod stream;
 pub(crate) use stream::begin_bulk_transaction_spool;
 use stream::{EncodedSpool, StagedWrite};
@@ -33,8 +35,11 @@ pub(crate) use admin::admin_result_columns;
 use admin::AdminCommand;
 #[cfg(test)]
 mod audit_tests;
+pub(crate) mod baseline;
 mod disk;
+mod history;
 pub(crate) mod prepared;
+pub mod startup;
 #[cfg(test)]
 mod value_encoding_tests;
 
@@ -131,7 +136,7 @@ impl BinlogChecksum {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BinlogConfig {
     pub enabled: bool,
     pub server_id: u32,
@@ -463,14 +468,18 @@ impl BinlogDumpRequest {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BinaryLogInfo {
+    // Immutable once sealed. The active interval set stays in BinlogState.
+    gtids: Arc<str>,
     pub name: String,
     pub size: u64,
 }
 
 #[derive(Debug)]
 pub struct BinlogCommit {
+    _staged_memory: Option<crate::engine::executor::mem_budget::ControlledMemoryCharge>,
     reference: crate::wal::WalBinlogRef,
     chunks: Vec<BinlogEventChunk>,
     streamed: bool,
@@ -827,6 +836,7 @@ pub struct BinlogSourceManager {
     active_dump_leases: AtomicUsize,
     dump_file_pins: parking_lot::Mutex<HashMap<String, usize>>,
     reset_generation: AtomicU64,
+    history_failed: AtomicBool,
     dir: PathBuf,
     index_path: PathBuf,
     manifest_path: PathBuf,
@@ -1084,6 +1094,7 @@ struct BinlogState {
     active_file: String,
     active_pos: u64,
     files: Vec<BinaryLogInfo>,
+    active_gtids: crate::gtid::GtidSet,
     events: Vec<BinlogEventChunk>,
     live_event_bytes: usize,
     // Published prefixes recovered at open or evicted from the live cache;
@@ -1444,15 +1455,71 @@ pub fn config_from_env_defaults() -> BinlogConfig {
     config.normalize()
 }
 
+fn checked_uuid(input: &str) -> Result<String, QueryError> {
+    crate::util::uuid::parse(input)
+        .filter(|v| *v != [0; 16])
+        .map(|v| crate::util::uuid::format(&v))
+        .filter(|id| id.eq_ignore_ascii_case(input))
+        .ok_or_else(|| {
+            error(
+                crate::error::catalog::ER_WRONG_VALUE_FOR_VAR,
+                "server_uuid must be a non-nil UUID in 8-4-4-4-12 format",
+            )
+        })
+}
+
+// Receiver identity must survive restarts even when there is no source log.
+fn instance_uuid(data_dir: &Path, configured: &str) -> Result<String, QueryError> {
+    let configured = checked_uuid(configured)?;
+    let dir = data_dir.join("binlog");
+    fs::create_dir_all(&dir).map_err(io_error)?;
+    let path = dir.join("server-uuid");
+    let existing = match fs::read_to_string(&path) {
+        Ok(value) => Some(checked_uuid(&value)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(io_error(e)),
+    };
+    let manifest = read_manifest_file(&dir.join("manifest.json"))?
+        .map(|m| checked_uuid(&m.config.server_uuid))
+        .transpose()?;
+    let id = existing
+        .as_ref()
+        .or(manifest.as_ref())
+        .unwrap_or(&configured);
+    if manifest.as_ref().is_some_and(|old| old != id)
+        || (crate::util::env::var("WB_SERVER_UUID").is_ok() && &configured != id)
+    {
+        return Err(error(
+            crate::error::catalog::ER_WRONG_VALUE_FOR_VAR,
+            "server_uuid conflicts with the persisted instance identity",
+        ));
+    }
+    if existing.is_none() {
+        crate::repl::durable::atomic_write_sync(&path, &dir.join("uuid.tmp"), id.as_bytes())
+            .map_err(io_error)?;
+    }
+    Ok(id.clone())
+}
+
 pub fn init_global(data_dir: PathBuf, config: BinlogConfig) -> Result<(), QueryError> {
+    init_global_with_retention(data_dir, config, true)
+}
+
+pub(crate) fn init_for_admin(data_dir: PathBuf, config: BinlogConfig) -> Result<(), QueryError> {
+    init_global_with_retention(data_dir, config, false)
+}
+
+fn init_global_with_retention(
+    data_dir: PathBuf,
+    config: BinlogConfig,
+    background: bool,
+) -> Result<(), QueryError> {
     shutdown_retention();
     let mut retention_worker = None;
     let mut config = config.normalize();
+    config.server_uuid = instance_uuid(&data_dir, &config.server_uuid)?;
     let manager = if config.enabled {
-        Some(Arc::new(BinlogSourceManager::open(
-            data_dir,
-            config.clone(),
-        )?))
+        Some(Arc::new(startup::open(data_dir, config.clone())?))
     } else {
         None
     };
@@ -1460,7 +1527,7 @@ pub fn init_global(data_dir: PathBuf, config: BinlogConfig) -> Result<(), QueryE
         // open() restores the durable UUID. Report the same identity that
         // subsequent GTID events actually use.
         config = manager.config.clone();
-        {
+        if background {
             let weak = Arc::downgrade(manager);
             let stop = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
             let thread_stop = Arc::clone(&stop);
@@ -1856,6 +1923,14 @@ pub fn binary_logs() -> Result<Vec<BinaryLogInfo>, QueryError> {
 
 /// Restore imported history before replication or client connections can allocate GTIDs.
 pub fn restore_imported_gtids(db: &Database) -> Result<(), QueryError> {
+    baseline::install(db)?;
+    let dir = db.data_dir().join("binlog");
+    if history::ResetIntent::read(&dir.join("reset-history"))?.is_some() {
+        db.persist_imported_gtids("")?;
+        db.set_replication_property("mysql-replication-executed-gtids", None)?;
+        crate::replication::clear_persisted_gtid_history(db.data_dir())?;
+        history::finish_history_reset(&dir)?;
+    }
     let imported = db.imported_gtid_set()?;
     if let Some(manager) = manager() {
         let _retention = RETENTION_GATE.lock();
@@ -2192,6 +2267,17 @@ pub fn handle_admin_sql(sql: &str, session: &SessionContext) -> Result<QueryResp
     })
 }
 
+pub(crate) fn admin_transaction_policy(sql: &str) -> Result<(bool, bool), QueryError> {
+    let command = AdminCommand::parse(sql)?;
+    Ok((
+        matches!(
+            command,
+            AdminCommand::FlushBinaryLogs | AdminCommand::ResetMaster | AdminCommand::LockTables
+        ),
+        command == AdminCommand::LockTables,
+    ))
+}
+
 pub(crate) fn handle_admin_sql_for_database(
     db: &Database,
     sql: &str,
@@ -2202,35 +2288,37 @@ pub(crate) fn handle_admin_sql_for_database(
             db.reset_binlog_wal_cutoff()
         });
     }
-    require_manager()?;
+    let dir = require_manager()?.dir.clone();
     let reset = || {
         let _mutation = db.imported_gtids.mutation.lock();
         let _apply = import_apply_lease(db)?;
-        let previous = db.imported_gtid_set()?;
-        // Clear the durable baseline before resetting the source manifest. Until
-        // reset succeeds, the source still owns the complete prior executed set.
-        db.persist_imported_gtids("")?;
-        let result = handle_admin_sql_scoped(sql, session, db.global_read_lock_scope(), || {
+        let response = handle_admin_sql_scoped(sql, session, db.global_read_lock_scope(), || {
             db.reset_binlog_wal_cutoff()
-        });
-        if result.is_err() {
-            if let Err(err) = db.persist_imported_gtids(&previous) {
-                db.quarantine_mvcc(format!(
-                    "failed to restore GTID history after RESET MASTER failure: {}",
-                    err.message()
-                ));
-                return Err(err);
-            }
-        }
-        result
+        })?;
+        db.persist_imported_gtids("")?;
+        Ok(response)
     };
-    if let Some(manager) = crate::replication::global_manager() {
+    let result = if let Some(manager) = crate::replication::global_manager() {
         manager.with_gtid_reset(db, reset)
     } else {
-        let response = reset()?;
-        db.set_replication_property("mysql-replication-executed-gtids", None)?;
-        Ok(response)
-    }
+        reset().and_then(|response| {
+            db.set_replication_property("mysql-replication-executed-gtids", None)?;
+            Ok(response)
+        })
+    };
+    result
+        .and_then(|response| {
+            history::finish_history_reset(&dir)?;
+            Ok(response)
+        })
+        .inspect_err(|err| {
+            if dir.join("reset-pending").exists() || dir.join("reset-history").exists() {
+                db.quarantine_mvcc(format!(
+                    "incomplete binlog reset requires recovery: {}",
+                    err.message()
+                ));
+            }
+        })
 }
 
 /// Serialize explicit rotation with commit reservation and publication.
@@ -2282,6 +2370,9 @@ pub fn handle_admin_sql_scoped(
         AdminCommand::Profiles | AdminCommand::Profile => Err(crate::error::catalog::ER_NOT_SUPPORTED_YET.error("Statement profiling is not supported; use performance_schema statement instrumentation")),
         // SHOW BINLOG EVENTS uses the bounded historical/live event reader.
         AdminCommand::BinlogEvents => show_binlog_events(sql),
+        AdminCommand::History=>require_manager()?.history_rows(None,false),
+        AdminCommand::HistoryVerify=>require_manager()?.history_rows(None,true),
+        AdminCommand::HistoryTo=>require_manager()?.history_rows(Some(&unquote_admin_string(sql,"SHOW BINLOG HISTORY TO")?),false),
         AdminCommand::PurgeTo(prefix) => {
             let target = unquote_admin_string(sql, prefix)?;
             require_manager()?.purge_to(&target)?;
@@ -2304,12 +2395,14 @@ fn show_binlog_events(sql: &str) -> Result<QueryResponse, QueryError> {
     // A disabled log has no events, matching MySQL 8.0 even for IN names.
     let Some(manager) = manager() else {
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: show_binlog_events_columns(),
             rows: Vec::new(),
         }));
     };
     if req.limit == Some(0) {
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: show_binlog_events_columns(),
             rows: Vec::new(),
         }));
@@ -2364,6 +2457,7 @@ fn show_binlog_events(sql: &str) -> Result<QueryResponse, QueryError> {
         ]);
     }
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: show_binlog_events_columns(),
         rows,
     }))
@@ -2385,32 +2479,33 @@ struct ShowBinlogEventsRequest {
 /// Token-stream based to stay close to MySQL's permissive whitespace handling.
 fn parse_show_binlog_events_clause(sql: &str) -> Result<ShowBinlogEventsRequest, QueryError> {
     let trimmed = sql.trim().trim_end_matches(';').trim();
-    let upper = trimmed.to_ascii_uppercase();
-    if !upper.starts_with("SHOW BINLOG EVENTS") {
-        return Err(error(
-            crate::error::catalog::ER_PARSE_ERROR,
-            "expected SHOW BINLOG EVENTS prefix",
-        ));
+    fn keyword<'a>(input: &'a str, word: &str) -> Option<&'a str> {
+        let (token, rest) = input.split_at_checked(word.len())?;
+        (token.eq_ignore_ascii_case(word)
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace)))
+        .then(|| rest.trim_start())
     }
-    let mut tail = trimmed["SHOW BINLOG EVENTS".len()..].trim();
+    let mut tail = keyword(trimmed, "SHOW")
+        .and_then(|s| keyword(s, "BINLOG"))
+        .and_then(|s| keyword(s, "EVENTS"))
+        .ok_or_else(|| {
+            error(
+                crate::error::catalog::ER_PARSE_ERROR,
+                "expected SHOW BINLOG EVENTS prefix",
+            )
+        })?;
     let mut req = ShowBinlogEventsRequest {
         file: String::new(),
         from: 4,
         offset: 0,
         limit: None,
     };
-    let upper_tail = tail.to_ascii_uppercase();
-    if let Some(rest) = upper_tail.strip_prefix("IN ") {
-        let pos_after_in = tail.len() - rest.len();
-        let value_part = tail[pos_after_in..].trim();
+    if let Some(value_part) = keyword(tail, "IN") {
         let (quoted, after) = extract_quoted_string(value_part)?;
         req.file = quoted;
         tail = after.trim();
     }
-    let upper_tail = tail.to_ascii_uppercase();
-    if let Some(rest) = upper_tail.strip_prefix("FROM ") {
-        let pos_after_from = tail.len() - rest.len();
-        let value_part = tail[pos_after_from..].trim();
+    if let Some(value_part) = keyword(tail, "FROM") {
         let (num_str, after) = take_number(value_part)?;
         req.from = num_str.parse::<u64>().map_err(|_| {
             error(
@@ -2420,10 +2515,7 @@ fn parse_show_binlog_events_clause(sql: &str) -> Result<ShowBinlogEventsRequest,
         })?;
         tail = after.trim();
     }
-    let upper_tail = tail.to_ascii_uppercase();
-    if let Some(rest) = upper_tail.strip_prefix("LIMIT ") {
-        let pos_after_limit = tail.len() - rest.len();
-        let limit_part = tail[pos_after_limit..].trim();
+    if let Some(limit_part) = keyword(tail, "LIMIT") {
         let (first, after) = take_number(limit_part)?;
         let after = after.trim();
         if after.starts_with(',') {
@@ -2669,7 +2761,11 @@ fn query_event_client_charset(mut status: &[u8]) -> Option<&'static str> {
 pub(crate) fn admin_privilege(sql: &str) -> Option<crate::engine::auth::Privilege> {
     use crate::engine::auth::Privilege;
     Some(match AdminCommand::classify(sql)? {
-        AdminCommand::MasterStatus | AdminCommand::BinaryLogs => Privilege::ReplClient,
+        AdminCommand::MasterStatus
+        | AdminCommand::BinaryLogs
+        | AdminCommand::History
+        | AdminCommand::HistoryVerify
+        | AdminCommand::HistoryTo => Privilege::ReplClient,
         AdminCommand::BinlogEvents | AdminCommand::Replicas => Privilege::ReplSlave,
         AdminCommand::PurgeTo(_) | AdminCommand::PurgeBefore(_) => {
             Privilege::Dynamic("BINLOG_ADMIN".into())
@@ -2688,6 +2784,9 @@ pub(crate) fn is_read_only_admin_sql(sql: &str) -> bool {
             AdminCommand::MasterStatus
                 | AdminCommand::BinaryLogs
                 | AdminCommand::BinlogEvents
+                | AdminCommand::History
+                | AdminCommand::HistoryVerify
+                | AdminCommand::HistoryTo
                 | AdminCommand::Replicas
                 | AdminCommand::Profiles
                 | AdminCommand::Profile
@@ -2916,6 +3015,23 @@ pub fn record_ddl_transactional_with(
     )
 }
 
+pub(crate) fn record_ctas_transactional_with(
+    txn_id: u64,
+    database: &str,
+    sql: &str,
+    ctx: &BinlogQueryContext,
+) -> Result<(), QueryError> {
+    record_ddl_transactional_with(txn_id, database, sql, ctx)?;
+    // The canonical CREATE is already part of the load. Do not publish a
+    // second standalone CREATE when the catalog batch is flushed.
+    DDL_TXN_CONTEXT.with(|slot| {
+        if let Some(context) = slot.borrow_mut().as_mut() {
+            context.staged_txn = Some(txn_id);
+        }
+    });
+    Ok(())
+}
+
 pub fn stage_txn_commit(txn_id: u64, commit_scn: u64) -> Result<Option<BinlogCommit>, QueryError> {
     let Some(manager) = manager() else {
         return Ok(None);
@@ -3011,7 +3127,10 @@ pub fn truncate_txn(txn_id: u64, len: usize) {
 /// Opening publishes WAL-proven positions and GTIDs atomically to the manifest.
 pub(crate) fn recover_before_checkpoint(data_dir: &Path) -> Result<(), QueryError> {
     if let Some(manifest) = read_manifest_file(&data_dir.join("binlog/manifest.json"))? {
-        let _ = BinlogSourceManager::open(data_dir.to_path_buf(), manifest.config)?;
+        startup::recover(data_dir, manifest.config)?;
+    } else if let Some(intent) = history::ResetIntent::read(&data_dir.join("binlog/reset-pending"))?
+    {
+        startup::recover(data_dir, intent.config)?;
     }
     Ok(())
 }
@@ -3023,11 +3142,13 @@ pub(crate) fn validate_persisted_format(data_dir: &Path) -> Result<(), QueryErro
 
 impl BinlogSourceManager {
     fn open(data_dir: PathBuf, mut config: BinlogConfig) -> Result<Self, QueryError> {
+        config.server_uuid = checked_uuid(&config.server_uuid)?;
         let dir = data_dir.join("binlog");
         fs::create_dir_all(&dir).map_err(io_error)?;
         let index_path = dir.join(format!("{}.index", config.base_name));
         let manifest_path = dir.join("manifest.json");
         finish_interrupted_reset(&dir, &config)?;
+        history::finish_purge(&dir, &index_path, &manifest_path)?;
         finish_interrupted_cleanup_rotation(&dir, &index_path, &manifest_path)?;
         let manifest = read_manifest_file(&manifest_path)?;
         if manifest
@@ -3039,20 +3160,23 @@ impl BinlogSourceManager {
                 "binlog checksum differs from the existing manifest; restart with the stored checksum algorithm",
             ));
         }
-        if crate::util::env::var("WB_SERVER_UUID").is_err() {
-            if let Some(stored) = manifest
-                .as_ref()
-                .map(|m| m.config.server_uuid.trim())
-                .filter(|uuid| !uuid.is_empty())
-            {
-                config.server_uuid = stored.to_string();
-            }
+        if let Some(m) = &manifest {
+            config.server_uuid = checked_uuid(&m.config.server_uuid)?;
         }
         let active_file = manifest
             .as_ref()
             .map(|m| m.active_file.clone())
             .unwrap_or_else(|| format!("{}.000001", config.base_name));
         let mut file_names = read_index_file(&index_path)?;
+        if let Some(m) = manifest.as_ref() {
+            m.verify_index(&dir, &file_names)?;
+        }
+        if manifest.is_none()
+            && (file_names.len() > 1 || file_names.first().is_some_and(|n| n != &active_file))
+        {
+            return Err(crate::error::catalog::ER_SOURCE_FATAL_ERROR_READING_BINLOG
+                .error("cannot reconstruct sealed binary logs without a manifest"));
+        }
         let new_log = file_names.is_empty() && manifest.is_none();
         if file_names.is_empty() && manifest.is_none() {
             file_names.push(active_file.clone());
@@ -3089,7 +3213,12 @@ impl BinlogSourceManager {
             if new_log {
                 ensure_binlog_file(&path)?;
             }
-            let mut size = disk::validated_file_size(&path)?;
+            // verify_index already verified the magic, length, FDE and
+            // terminal ROTATE of every sealed file using one descriptor.
+            let mut size = match manifest.as_ref().and_then(|m| m.sealed.get(files.len())) {
+                Some(info) => info.size,
+                None => disk::validated_file_size(&path)?,
+            };
             // Without a manifest there is no trusted publication boundary.
             // Recover complete events using bounded scratch instead.
             if manifest.is_none() {
@@ -3105,6 +3234,11 @@ impl BinlogSourceManager {
                 disk_prefixes.insert(file_name.clone(), size);
             }
             files.push(BinaryLogInfo {
+                gtids: manifest
+                    .as_ref()
+                    .and_then(|m| m.sealed.get(files.len()))
+                    .map(|file| Arc::clone(&file.gtids))
+                    .unwrap_or_default(),
                 name: file_name,
                 size,
             });
@@ -3116,6 +3250,7 @@ impl BinlogSourceManager {
             append_bytes(&active_path, &concat_event_bytes(&bootstrap))?;
             let size = fs::metadata(&active_path).map_err(io_error)?.len();
             files.push(BinaryLogInfo {
+                gtids: Arc::default(),
                 name: active_file.clone(),
                 size,
             });
@@ -3127,7 +3262,7 @@ impl BinlogSourceManager {
             .filter(|m| m.active_file == active_file)
             .map(|m| m.active_position);
         let durable_refs = committed_binlog_refs_from_wal(&data_dir)?;
-        let active_pos = reconcile_binlog_tail(
+        let (active_pos, recovered_sequence) = reconcile_binlog_tail(
             &dir,
             &active_file,
             manifest_active_pos,
@@ -3138,20 +3273,23 @@ impl BinlogSourceManager {
         if let Some(end) = disk_prefixes.get_mut(&active_file) {
             *end = active_pos;
         }
-        let mut gtid_executed = manifest
+        let gtid_executed = manifest
             .as_ref()
             .map(|m| m.gtid_executed.clone())
             .unwrap_or_default();
+        let mut executed = crate::gtid::GtidSet::parse(&gtid_executed);
+        let sizes: HashMap<_, _> = files.iter().map(|f| (f.name.as_str(), f.size)).collect();
         for reference in &durable_refs {
-            if files
-                .iter()
-                .any(|info| info.name == reference.file && info.size >= reference.end_pos)
+            if sizes
+                .get(reference.file.as_str())
+                .is_some_and(|size| *size >= reference.end_pos)
             {
-                if let Some(gtid) = &reference.gtid {
-                    gtid_executed = append_gtid(&gtid_executed, gtid);
+                if let Some(gtid) = reference.gtid.as_deref() {
+                    executed.insert(gtid);
                 }
             }
         }
+        let gtid_executed = executed.render();
         let gtid_purged = manifest
             .as_ref()
             .map(|m| m.gtid_purged.clone())
@@ -3166,6 +3304,7 @@ impl BinlogSourceManager {
             .as_ref()
             .map(|m| m.sequence_number)
             .unwrap_or_default()
+            .max(recovered_sequence)
             .max(next_gno.saturating_sub(1));
         for info in &files {
             let file = OpenOptions::new()
@@ -3184,9 +3323,12 @@ impl BinlogSourceManager {
             &gtid_purged,
             next_gno,
             sequence_number,
+            &files[..files.len() - 1],
         )?;
 
+        let active_gtids = history::active_intervals(&files, &gtid_executed, &gtid_purged);
         let mut binlog_state = BinlogState {
+            active_gtids,
             active_file,
             active_pos,
             files,
@@ -3213,6 +3355,7 @@ impl BinlogSourceManager {
             active_dump_leases: AtomicUsize::new(0),
             dump_file_pins: parking_lot::Mutex::new(HashMap::new()),
             reset_generation: AtomicU64::new(0),
+            history_failed: AtomicBool::new(false),
             dir,
             index_path,
             manifest_path,
@@ -3238,6 +3381,7 @@ impl BinlogSourceManager {
             // notify_one retains a permit if the old dump is not polling yet.
             previous.replaced.store(true, Ordering::Release);
             previous.notify.notify_one();
+            crate::replication::wait::notify();
             self.notify.notify_waiters();
         }
         let regid = registry.insert(info);
@@ -3420,13 +3564,49 @@ impl BinlogSourceManager {
             ("no_tx", no_tx.to_string()),
             ("wait_sessions", wait_sessions.to_string()),
         ];
-        let mut out = Vec::with_capacity(base.len() * 2 + 8);
+        let mut out = Vec::with_capacity(base.len() * 2 + 24);
+        prepare::timing_status(&mut out);
         for (suffix, value) in &base {
             out.push((format!("Rpl_semi_sync_source_{suffix}"), value.clone()));
             out.push((format!("Rpl_semi_sync_master_{suffix}"), value.clone()));
         }
         let (cached_events, cached_bytes) = {
             let state = self.state.lock();
+            let pins = self.dump_file_pins.lock();
+            let order = self.commit_order.state.lock();
+            let retained = state
+                .files
+                .iter()
+                .fold(0u64, |n, f| n.saturating_add(f.size));
+            out.push(("Wb_binlog_retained_bytes".into(), retained.to_string()));
+            out.push((
+                "Wb_binlog_retained_files".into(),
+                state.files.len().to_string(),
+            ));
+            out.push((
+                "Wb_binlog_oldest_file".into(),
+                state
+                    .files
+                    .first()
+                    .map(|f| f.name.clone())
+                    .unwrap_or_default(),
+            ));
+            out.push((
+                "Wb_binlog_pending_transactions".into(),
+                state.pending.len().to_string(),
+            ));
+            out.push((
+                "Wb_binlog_pending_publications".into(),
+                order
+                    .next_alloc
+                    .saturating_sub(order.next_publish)
+                    .to_string(),
+            ));
+            out.push(("Wb_binlog_pinned_files".into(), pins.len().to_string()));
+            out.push((
+                "Wb_binlog_recovery_required".into(),
+                self.history_failed.load(Ordering::Acquire).to_string(),
+            ));
             (state.events.len(), state.live_event_bytes)
         };
         out.push(("Wb_binlog_cached_events".into(), cached_events.to_string()));
@@ -3638,6 +3818,7 @@ impl BinlogSourceManager {
         max_bytes: usize,
     ) -> Result<Vec<BinlogEventChunk>, QueryError> {
         let state = self.state.lock();
+        self.check_history()?;
         let requested_file = if file.is_empty() {
             &state.active_file
         } else {
@@ -3698,45 +3879,47 @@ impl BinlogSourceManager {
         max_events: usize,
         max_bytes: usize,
     ) -> Result<(Vec<BinlogEventChunk>, bool), QueryError> {
+        let _pin = self.pin_dump_file(file);
         let state = self.state.lock();
+        self.check_history()?;
         let generation = self.reset_generation.load(Ordering::Relaxed);
-        let snapshot = (
-            state.active_file.clone(),
-            state.files.clone(),
-            state.disk_prefixes.clone(),
-            state.file_first.clone(),
-            state.events.clone(),
-        );
+        let index = state
+            .files
+            .binary_search_by(|info| binlog_pos_cmp((&info.name, 0), (file, 0)))
+            .map_err(|_| {
+                crate::error::catalog::ER_SOURCE_FATAL_ERROR_READING_BINLOG
+                    .error(format!("requested binlog file '{file}' does not exist"))
+            })?;
+        let info = state.files[index].clone();
+        let next = state.files.get(index + 1).map(|f| f.name.clone());
         drop(state);
-        let chunks = self.events_after_from_index(
+        if position > info.size {
+            return Err(
+                crate::error::catalog::ER_SOURCE_FATAL_ERROR_READING_BINLOG.error(format!(
+                    "requested binlog position {position} exceeds '{file}' published size {}",
+                    info.size
+                )),
+            );
+        }
+        let path = self.dir.join(file);
+        if let Some(next) = next {
+            disk::verify_seal(&path, info.size, &next, self.config.checksum)?;
+        }
+        let mut chunks = Vec::new();
+        let mut used = 0;
+        let more = !disk::read_events(
+            &path,
             file,
-            position,
+            position.max(4),
+            info.size,
             max_events,
             max_bytes,
-            &snapshot.0,
-            &snapshot.1,
-            &snapshot.2,
-            &snapshot.3,
-            &snapshot.4,
+            &mut used,
+            &mut chunks,
             true,
+            None,
         )?;
         self.check_read_generation(generation)?;
-        let (next_file, next_pos) = chunks
-            .last()
-            .map(|chunk| (chunk.file.as_str(), chunk.end_pos))
-            .unwrap_or((file, position));
-        let next_file = if next_file.is_empty() {
-            snapshot.0.as_str()
-        } else {
-            next_file
-        };
-        let more = snapshot
-            .2
-            .iter()
-            .any(|(name, end)| binlog_pos_cmp((name, *end), (next_file, next_pos)).is_gt())
-            || snapshot.4.iter().any(|event| {
-                binlog_pos_cmp((&event.file, event.end_pos), (next_file, next_pos)).is_gt()
-            });
         Ok((chunks, more))
     }
 
@@ -3832,6 +4015,7 @@ impl BinlogSourceManager {
                         &mut bytes,
                         &mut out,
                         strict_byte_limit,
+                        None,
                     )?;
                     if !complete {
                         break;
@@ -3872,11 +4056,22 @@ impl BinlogSourceManager {
         requested_position: u64,
         executed_gtid_set: &str,
     ) -> Result<BinlogPosition, QueryError> {
+        // Never acquire a channel lock under the publication latch.
+        let replicated = crate::replication::global_manager()
+            .filter(|_| manager().is_some_and(|m| std::ptr::eq(self, m.as_ref())))
+            .map(|r| r.executed_gtid_set())
+            .transpose()?
+            .unwrap_or_default();
         let state = self.state.lock();
-        if !gtid_subset(&state.gtid_purged, executed_gtid_set) {
+        self.check_history()?;
+        let unavailable = crate::gtid::union(
+            &state.gtid_purged,
+            &crate::gtid::subtract(&replicated, &state.gtid_executed),
+        );
+        if !gtid_subset(&unavailable, executed_gtid_set) {
             return Err(error(
                 crate::error::catalog::ER_SOURCE_FATAL_ERROR_READING_BINLOG,
-                "requested GTID set is older than the binary logs available on this server",
+                format!("requested GTID set is older than the binary logs available on this server; missing history: {}",crate::gtid::subtract(&unavailable,executed_gtid_set)),
             ));
         }
         if executed_gtid_set.trim().is_empty() {
@@ -3894,45 +4089,66 @@ impl BinlogSourceManager {
                 position: requested_position.max(4),
             });
         }
-        let executed = crate::gtid::GtidSet::parse(executed_gtid_set);
-        for info in &state.files {
-            if let Some(&end) = state.disk_prefixes.get(&info.name) {
-                let mut found = None;
-                disk::visit_gtids(&self.dir.join(&info.name), end, |pos, gtid| {
-                    if !executed.contains(gtid) {
-                        found = Some(pos);
-                        false
-                    } else {
-                        true
-                    }
-                })?;
-                if let Some(position) = found {
-                    return Ok(BinlogPosition {
-                        file: info.name.clone(),
-                        position,
-                    });
-                }
-            }
-            if let Some(&start) = state.file_first.get(&info.name) {
-                for event in state.events[start..]
-                    .iter()
-                    .take_while(|e| e.file == info.name)
-                {
-                    if let Some(gtid) = &event.gtid {
-                        if !executed.contains(gtid) {
-                            return Ok(BinlogPosition {
-                                file: event.file.clone(),
-                                position: event.start_pos,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        Ok(BinlogPosition {
+        let tail = BinlogPosition {
             file: state.active_file.clone(),
             position: state.published_position(),
-        })
+        };
+        let executed = crate::gtid::GtidSet::parse(executed_gtid_set);
+        // The disk prefixes precede the retained hot suffix. Pin the oldest
+        // selected file while scanning, without stalling writers on cold I/O.
+        let hot = state
+            .events
+            .iter()
+            .find(|event| event.gtid.as_ref().is_some_and(|g| !executed.contains(g)))
+            .map(|event| BinlogPosition {
+                file: event.file.clone(),
+                position: event.start_pos,
+            })
+            .unwrap_or(tail);
+        if state.disk_prefixes.is_empty() {
+            return Ok(hot);
+        }
+        let generation = self.reset_generation.load(Ordering::Acquire);
+        let _pin = self.pin_oldest_locked(&state);
+        let cold: Vec<_> = state
+            .files
+            .iter()
+            .filter_map(|info| {
+                state.disk_prefixes.get(&info.name).map(|&end| {
+                    (
+                        info.name.clone(),
+                        end,
+                        (info.name != state.active_file).then(|| Arc::clone(&info.gtids)),
+                    )
+                })
+            })
+            .collect();
+        drop(state);
+        for (file, end, summary) in cold {
+            crate::engine::cancel::check_cancelled()?;
+            if summary.is_some_and(|s| executed.covers(&s)) {
+                continue;
+            }
+            let mut found = None;
+            disk::visit_gtids(&self.dir.join(&file), end, |pos, gtid| {
+                if executed.contains(gtid) {
+                    return true;
+                }
+                found = Some(pos);
+                false
+            })?;
+            self.check_read_generation(generation)?;
+            self.check_history()?;
+            if let Some(position) = found {
+                return Ok(BinlogPosition { file, position });
+            }
+            if file == hot.file {
+                break;
+            }
+        }
+        self.check_read_generation(generation)?;
+        self.check_history()?;
+        Ok(hot)
     }
 
     pub fn active_file_for_empty_request(&self) -> String {
@@ -3969,19 +4185,22 @@ impl BinlogSourceManager {
         let barrier = self.commit_order.state.lock().next_alloc;
         self.commit_order.wait_publish(barrier)?;
         let mut state = self.state.lock();
+        self.check_history()?;
+        // A failed preflight cannot leave an ambiguous directory generation.
+        // Keep the published cache readable but stop writes to the old inode.
+        if !self.dir.join(&state.active_file).is_file() {
+            let message = "binlog rotation requires an existing active file".to_owned();
+            self.group_sync.state.lock().fatal_error = Some(message.clone());
+            self.group_sync.cv.notify_all();
+            self.commit_order.fail(message.clone());
+            return Err(crate::error::catalog::ER_GET_ERRNO.error(message));
+        }
         if let Err(err) = self.rotate_locked(&mut state, durable_cleanup) {
-            if durable_cleanup {
-                let message = format!(
-                    "binlog cleanup rotation requires recovery: {}",
-                    err.message()
-                );
-                self.group_sync.state.lock().fatal_error = Some(message.clone());
-                self.group_sync.cv.notify_all();
-                self.commit_order.fail(message);
-            }
+            self.halt_history(&err);
             return Err(err);
         }
         drop(state);
+        crate::replication::wait::notify();
         self.notify.notify_waiters();
         Ok(())
     }
@@ -4031,7 +4250,14 @@ impl BinlogSourceManager {
         // Persisting the boundary also prevents post-restart LSN reuse from
         // making the first new commit disappear behind an inclusive cutoff.
         let cutoff = wal_boundary()?;
-        write_reset_marker(&self.dir, "reset-pending", cutoff)?;
+        self.check_history()?;
+        let first_name = format!("{}.000001", self.config.base_name);
+        if !state.files.iter().any(|f| f.name == first_name)
+            && self.dir.join(&first_name).try_exists().map_err(io_error)?
+        {
+            return Err(crate::error::catalog::ER_GET_ERRNO
+                .error("RESET MASTER would overwrite an unindexed file"));
+        }
         self.reset_generation.fetch_add(1, Ordering::Release);
         // RESET reuses the .000001 name with a new inode. Close the cached
         // descriptor before unlinking any old files.
@@ -4045,42 +4271,25 @@ impl BinlogSourceManager {
             }
         }
         self.group_sync.state.lock().writer = None;
+        let intent = history::ResetIntent::new(&self.config, &state, cutoff);
+        let (first, bootstrap) = intent
+            .write(&self.dir, "reset-pending")
+            .and_then(|()| intent.install(&self.dir))
+            .inspect_err(|err| self.halt_history(err))?;
         // Drop in-memory event index and pending txns.
         state.events.clear();
         state.live_event_bytes = 0;
         state.disk_prefixes.clear();
         state.file_first.clear();
         state.pending.clear();
-        // Remove on-disk binary log files.
-        for info in state.files.drain(..) {
-            let _ = fs::remove_file(self.dir.join(&info.name));
-        }
-        // Restart numbering.
-        let new_file = format!("{}.000001", self.config.base_name);
-        let path = self.dir.join(&new_file);
-        ensure_binlog_file(&path)?;
-        let bootstrap = bootstrap_file_events(&self.config, 4, "");
-        let mut bootstrap_writer = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .truncate(true)
-            .open(&path)
-            .map_err(io_error)?;
-        bootstrap_writer.write_all(BINLOG_MAGIC).map_err(io_error)?;
-        for (_, bytes) in &bootstrap {
-            bootstrap_writer.write_all(bytes).map_err(io_error)?;
-        }
-        crate::wal::sync_wal_file(&bootstrap_writer)?;
-        let size = fs::metadata(&path).map_err(io_error)?.len();
-        state.files.push(BinaryLogInfo {
-            name: new_file.clone(),
-            size,
-        });
-        for chunk in chunks_from_encoded_events(&new_file, 4, bootstrap) {
+        state.files.clear();
+        state.active_file = first.name.clone();
+        state.active_pos = first.size;
+        state.files.push(first);
+        for chunk in bootstrap {
             state.push_event(chunk);
         }
-        state.active_file = new_file;
-        state.active_pos = size;
+        state.active_gtids = crate::gtid::GtidSet::default();
         state.gtid_executed.clear();
         state.gtid_purged.clear();
         // Keep this server UUID's allocation watermark. Reusing a GTID
@@ -4094,11 +4303,6 @@ impl BinlogSourceManager {
         self.group_sync
             .groups_since_sync
             .store(0, Ordering::Relaxed);
-        write_index_file(&self.index_path, &state.files)?;
-        self.persist_locked(&state)?;
-        write_reset_marker(&self.dir, "reset-cutoff", cutoff)?;
-        fs::remove_file(self.dir.join("reset-pending")).map_err(io_error)?;
-        crate::platform::fs::sync_path(&self.dir).map_err(io_error)?;
         if binlog_failed {
             let mut group = self.group_sync.state.lock();
             group.writes.clear();
@@ -4108,6 +4312,7 @@ impl BinlogSourceManager {
             self.commit_order.state.lock().fatal_error = None;
         }
         drop(state);
+        crate::replication::wait::notify();
         self.notify.notify_waiters();
         Ok(())
     }
@@ -4174,17 +4379,7 @@ impl BinlogSourceManager {
         if purge_indices.is_empty() {
             return Ok(());
         }
-        let mut cold_purged = state.gtid_purged.clone();
-        for &idx in &purge_indices {
-            self.append_disk_gtids(&state, &state.files[idx].name, &mut cold_purged)?;
-        }
-        // Drain in reverse order so earlier indices stay valid as we go.
-        let mut purged: Vec<String> = Vec::with_capacity(purge_indices.len());
-        for idx in purge_indices.into_iter().rev() {
-            purged.push(state.files.remove(idx).name);
-        }
-        purged.reverse();
-        self.finish_purge_locked(&mut state, purged, cold_purged)
+        self.purge_prefix(&mut state, purge_indices.len())
     }
 
     pub fn purge_to(&self, target_file: &str) -> Result<(), QueryError> {
@@ -4202,22 +4397,11 @@ impl BinlogSourceManager {
             .iter()
             .position(|info| info.name == state.active_file || pins.contains_key(&info.name))
             .unwrap_or(target_idx);
-        let mut cold_purged = state.gtid_purged.clone();
-        for info in &state.files[..target_idx] {
-            self.append_disk_gtids(&state, &info.name, &mut cold_purged)?;
-        }
-        let purged: Vec<String> = state
-            .files
-            .drain(..target_idx)
-            .map(|info| info.name)
-            .collect();
-        if purged.is_empty() {
-            return Ok(());
-        }
-        self.finish_purge_locked(&mut state, purged, cold_purged)
+        self.purge_prefix(&mut state, target_idx)
     }
 
     fn check_cleanup_rotation_resolved(&self) -> Result<(), QueryError> {
+        self.check_history()?;
         if cleanup_rotation_manifest(&self.manifest_path)
             .try_exists()
             .map_err(io_error)?
@@ -4225,50 +4409,6 @@ impl BinlogSourceManager {
             return Err(io_error(std::io::Error::other(
                 "binary log cleanup rotation requires a restart",
             )));
-        }
-        Ok(())
-    }
-
-    /// Merge only removed events into gtid_purged, then persist the live
-    /// index/manifest before unlinking files. Both purge selectors use this
-    /// ordering while retaining the state lock throughout.
-    fn finish_purge_locked(
-        &self,
-        state: &mut BinlogState,
-        purged: Vec<String>,
-        cold_purged: String,
-    ) -> Result<(), QueryError> {
-        let purged_set: HashSet<&str> = purged.iter().map(String::as_str).collect();
-        let mut purged_gtid = cold_purged;
-        for event in state.events.iter() {
-            if purged_set.contains(event.file.as_str()) {
-                if let Some(gtid) = &event.gtid {
-                    purged_gtid = append_gtid(&purged_gtid, gtid);
-                }
-            }
-        }
-        state.gtid_purged = purged_gtid;
-        state
-            .events
-            .retain(|event| !purged_set.contains(event.file.as_str()));
-        state
-            .disk_prefixes
-            .retain(|name, _| !purged_set.contains(name.as_str()));
-        state.rebuild_file_index();
-        self.sync_manifest_target(&state.active_file)?;
-        write_index_file(&self.index_path, &state.files)?;
-        write_manifest_file(
-            &self.manifest_path,
-            &self.config,
-            &state.active_file,
-            state.published_position(),
-            &state.gtid_executed,
-            &state.gtid_purged,
-            state.next_gno,
-            state.sequence_number,
-        )?;
-        for file in purged {
-            let _ = fs::remove_file(self.dir.join(file));
         }
         Ok(())
     }
@@ -4353,10 +4493,10 @@ impl BinlogSourceManager {
         self.flush_all_staged_writes()?;
         let mut state = self.state.lock();
         let gtid = self.next_gtid_locked(&mut state)?;
-        let encoded = vec![
+        let mut encoded = vec![
             (
                 GTID_EVENT,
-                encode_gtid_payload(&self.config, gtid.gno, gtid.sequence_number, true),
+                encode_gtid_payload(&gtid.uuid, gtid.gno, gtid.sequence_number, true),
                 false,
             ),
             (
@@ -4365,7 +4505,7 @@ impl BinlogSourceManager {
                 false,
             ),
         ];
-        let encoded_bytes = encoded_event_bytes(&self.config, &encoded)?;
+        let encoded_bytes = set_transaction_length(&self.config, &mut encoded, 0)?;
         let configured_limit = Some(
             self.rotate_bytes
                 .load(Ordering::Relaxed)
@@ -4377,7 +4517,7 @@ impl BinlogSourceManager {
         }) || state
             .active_pos
             .checked_add(encoded_bytes)
-            .is_none_or(|end| end > BINLOG_FILE_POSITION_LIMIT);
+            .is_none_or(|end| end > self.transaction_limit());
         if should_rotate {
             drop(state);
             self.rotate()?;
@@ -4386,7 +4526,7 @@ impl BinlogSourceManager {
         if state
             .active_pos
             .checked_add(encoded_bytes)
-            .is_none_or(|end| end > BINLOG_FILE_POSITION_LIMIT)
+            .is_none_or(|end| end > self.transaction_limit())
         {
             return Err(error(
                 crate::error::catalog::ER_TOO_BIG_ROWSIZE,
@@ -4407,11 +4547,14 @@ impl BinlogSourceManager {
             state.push_event(chunk);
         }
         state.trim_published_events();
-        state.gtid_executed = append_gtid(&state.gtid_executed, &gtid.to_string());
+        let id = gtid.to_string();
+        state.active_gtids.insert(&id);
+        state.gtid_executed = append_gtid(&state.gtid_executed, &id);
         let persist_result = self.persist_locked(&state);
         drop(state);
         self.commit_order.finish_publish(order);
         persist_result?;
+        crate::replication::wait::notify();
         self.notify.notify_waiters();
         Ok(target)
     }
@@ -4421,38 +4564,34 @@ impl BinlogSourceManager {
         txn_id: u64,
         commit_scn: u64,
     ) -> Result<Option<BinlogCommit>, QueryError> {
-        if let Some(message) = self.group_sync.state.lock().fatal_error.clone() {
-            return Err(io_error(std::io::Error::other(message)));
-        }
-        let pending = {
-            let mut state = self.state.lock();
-            match state.pending.remove(&txn_id) {
-                Some(pending) if !pending.ops.is_empty() => pending,
-                _ => return Ok(None),
-            }
-        };
-        let mut lease = PendingBinlogLease {
-            manager: self,
-            txn_id,
-            pending: Some(pending),
-        };
-        let staged = if let [BinlogTxnOp::Spool { spool }] =
-            lease.pending.as_ref().unwrap().ops.as_slice()
-        {
-            self.stage_spooled_txn_commit(Arc::clone(spool), commit_scn)?
-        } else {
-            let encoded = encode_pending_ops(&lease.pending.as_ref().unwrap().ops)?;
-            self.stage_encoded_txn_commit(encoded, commit_scn, current_durable_cleanup(txn_id))?
-        };
-        lease.pending.take();
-        Ok(Some(staged))
+        self.prepare_txn_commit(txn_id)?
+            .map(|txn| txn.stage(commit_scn).map(|(commit, _)| commit))
+            .transpose()
     }
 
+    #[cfg(test)]
     fn stage_encoded_txn_commit(
         &self,
         body: Vec<(u8, Vec<u8>, bool)>,
         commit_scn: u64,
         durable_cleanup: bool,
+    ) -> Result<BinlogCommit, QueryError> {
+        self.stage_prepared_txn_commit(
+            body,
+            prepare::Frames::default(),
+            commit_scn,
+            durable_cleanup,
+            None,
+        )
+    }
+
+    fn stage_prepared_txn_commit(
+        &self,
+        body: Vec<(u8, Vec<u8>, bool)>,
+        frames: prepare::Frames,
+        commit_scn: u64,
+        durable_cleanup: bool,
+        pending_id: Option<u64>,
     ) -> Result<BinlogCommit, QueryError> {
         let may_have_statement = body.iter().any(|(kind, _, _)| *kind == QUERY_EVENT);
         // Storage DDL still participates in WAL commit/publication ordering,
@@ -4475,12 +4614,13 @@ impl BinlogSourceManager {
         let gtid = self.next_gtid_locked(&mut state)?;
         let gtid_string = gtid.to_string();
         encoded[0].1 = encode_gtid_payload(
-            &self.config,
+            &gtid.uuid,
             gtid.gno,
             gtid.sequence_number,
             may_have_statement,
         );
-        let encoded_bytes = encoded_event_bytes(&self.config, &encoded)?;
+        let encoded_bytes =
+            set_transaction_length(&self.config, &mut encoded, frames.payload_bytes)?;
         let configured_limit = Some(
             self.rotate_bytes
                 .load(Ordering::Relaxed)
@@ -4493,7 +4633,7 @@ impl BinlogSourceManager {
         let would_overflow_position = state
             .active_pos
             .checked_add(encoded_bytes)
-            .is_none_or(|end| end > BINLOG_FILE_POSITION_LIMIT);
+            .is_none_or(|end| end > self.transaction_limit());
         if would_cross_configured || would_overflow_position {
             drop(state);
             self.rotate_with_policy(durable_cleanup)?;
@@ -4502,7 +4642,7 @@ impl BinlogSourceManager {
         if state
             .active_pos
             .checked_add(encoded_bytes)
-            .is_none_or(|end| end > BINLOG_FILE_POSITION_LIMIT)
+            .is_none_or(|end| end > self.transaction_limit())
         {
             return Err(error(
                 crate::error::catalog::ER_TOO_BIG_ROWSIZE,
@@ -4515,7 +4655,8 @@ impl BinlogSourceManager {
         // Arc-backed chunks. The group leader performs the physical writes and
         // optional fsync outside that gate. This avoids append(2) calls being
         // serialized behind an fsync already running on the same file.
-        let chunks = self.append_events_locked(&mut state, encoded, false, false, false)?;
+        let chunks =
+            self.append_prepared_locked(&mut state, encoded, frames, false, false, false)?;
         let order = self.commit_order.allocate(true);
         let reference = crate::wal::WalBinlogRef {
             file: start_file,
@@ -4527,7 +4668,13 @@ impl BinlogSourceManager {
             self.commit_order.abort(order);
             return Err(err);
         }
+        // A staged order now excludes RESET. Retire the placeholder
+        // without dropping and reacquiring the same state lock.
+        if let Some(id) = pending_id {
+            state.pending.remove(&id);
+        }
         Ok(BinlogCommit {
+            _staged_memory: None,
             reference,
             chunks,
             streamed: false,
@@ -4798,10 +4945,12 @@ impl BinlogSourceManager {
             state.push_event(chunk);
         }
         state.trim_published_events();
+        state.active_gtids.insert(gtid);
         state.gtid_executed = append_gtid(&state.gtid_executed, gtid);
         drop(state);
         self.commit_order.finish_publish(commit.order);
         commit.published = true;
+        crate::replication::wait::notify();
         self.notify.notify_waiters();
         Ok(())
     }
@@ -4821,6 +4970,7 @@ impl BinlogSourceManager {
         self.commit_order.wait_publish(barrier)?;
         let state = self.state.lock();
         let result = (|| {
+            self.check_history()?;
             // The durable manifest replaces WAL references as recovery's
             // authority. Closed files were synced at rotation; persist this
             // target before publishing it, even with sync_binlog disabled.
@@ -4838,6 +4988,7 @@ impl BinlogSourceManager {
                 &state.gtid_purged,
                 state.next_gno,
                 state.sequence_number,
+                &state.files[..state.files.len() - 1],
             )
         });
         drop(state);
@@ -4880,8 +5031,28 @@ impl BinlogSourceManager {
     }
 
     fn next_gtid_locked(&self, state: &mut BinlogState) -> Result<AllocatedGtid, QueryError> {
+        self.check_history()?;
+        if let Some((sid, gno)) = APPLY_ORIGIN.get().and_then(|a| a.gtid) {
+            let uuid = crate::util::uuid::format(&sid);
+            if state.sequence_number >= i64::MAX as u64 {
+                return Err(crate::error::catalog::ER_SOURCE_FATAL_ERROR_READING_BINLOG
+                    .error("binlog commit sequence exhausted"));
+            }
+            if uuid == self.config.server_uuid {
+                // A previously unseen transaction claiming our SID cannot
+                // safely race a local GNO reservation.
+                return Err(crate::error::catalog::ER_SOURCE_FATAL_ERROR_READING_BINLOG
+                    .error("unrecognized returning GTID with the local server UUID"));
+            }
+            state.sequence_number += 1;
+            return Ok(AllocatedGtid {
+                uuid,
+                gno,
+                sequence_number: state.sequence_number,
+            });
+        }
         let gno = state.next_gno.max(1);
-        if gno >= i64::MAX as u64 || state.sequence_number >= i64::MAX as u64 {
+        if gno > crate::gtid::MAX_GNO || state.sequence_number >= i64::MAX as u64 {
             return Err(error(
                 crate::error::catalog::ER_SOURCE_FATAL_ERROR_READING_BINLOG,
                 "binary log GTID or logical sequence number is exhausted",
@@ -4904,15 +5075,38 @@ impl BinlogSourceManager {
         sync_now: bool,
         write_now: bool,
     ) -> Result<Vec<BinlogEventChunk>, QueryError> {
+        self.append_prepared_locked(
+            state,
+            events,
+            prepare::Frames::default(),
+            publish,
+            sync_now,
+            write_now,
+        )
+    }
+
+    fn append_prepared_locked(
+        &self,
+        state: &mut BinlogState,
+        events: Vec<(u8, Vec<u8>, bool)>,
+        mut frames: prepare::Frames,
+        publish: bool,
+        sync_now: bool,
+        write_now: bool,
+    ) -> Result<Vec<BinlogEventChunk>, QueryError> {
         if let Some(message) = self.group_sync.state.lock().fatal_error.clone() {
             return Err(io_error(std::io::Error::other(message)));
         }
         let path = self.dir.join(&state.active_file);
         let mut position = state.active_pos;
         let mut appended = Vec::with_capacity(events.len());
-        for (event_type, payload, force_checksum) in events {
+        for (index, (event_type, payload, force_checksum)) in events.into_iter().enumerate() {
             let start_pos = position;
-            let event_size = encoded_event_size(&self.config, payload.len(), force_checksum)?;
+            let prepared = frames.take(index, &self.config, event_type, start_pos);
+            let event_size = match &prepared {
+                Some(bytes) => bytes.len() as u64,
+                None => encoded_event_size(&self.config, payload.len(), force_checksum)?,
+            };
             let end_pos = start_pos
                 .checked_add(event_size)
                 .filter(|end| *end <= BINLOG_FILE_POSITION_LIMIT)
@@ -4922,13 +5116,15 @@ impl BinlogSourceManager {
                         "binary log event exceeds the 4 GiB event/file-position range",
                     )
                 })?;
-            let bytes = encode_event(
-                &self.config,
-                event_type,
-                start_pos,
-                &payload,
-                force_checksum,
-            );
+            let bytes = prepared.unwrap_or_else(|| {
+                encode_event(
+                    &self.config,
+                    event_type,
+                    start_pos,
+                    &payload,
+                    force_checksum,
+                )
+            });
             debug_assert_eq!(event_size, bytes.len() as u64);
             let chunk = BinlogEventChunk {
                 file: state.active_file.clone(),
@@ -4986,15 +5182,20 @@ impl BinlogSourceManager {
         // rotate() drained and published earlier transactions before taking
         // this latch. Retention may now safely unlink the old file.
         self.group_sync.state.lock().writer = None;
-        let mut next_file = next_binlog_file_name(&self.config.base_name, &state.active_file)?;
-        while self.dir.join(&next_file).exists() {
-            next_file = next_binlog_file_name(&self.config.base_name, &next_file)?;
+        let next_file = next_binlog_file_name(&self.config.base_name, &state.active_file)?;
+        if self.dir.join(&next_file).try_exists().map_err(io_error)? {
+            return Err(error(crate::error::catalog::ER_SOURCE_FATAL_ERROR_READING_BINLOG,format!("unindexed binlog file '{next_file}' blocks rotation; verify the directory before restarting")));
         }
         let bootstrap = bootstrap_file_events(&self.config, 4, &state.gtid_executed);
         let next_pos = 4 + bootstrap
             .iter()
             .map(|(_, event)| event.len() as u64)
             .sum::<u64>();
+        let rotate_payload = encode_rotate_payload(4, &next_file);
+        let mut sealed = state.files.clone();
+        sealed.last_mut().unwrap().gtids = state.active_gtids.render().into();
+        sealed.last_mut().unwrap().size =
+            state.active_pos + encoded_event_size(&self.config, rotate_payload.len(), false)?;
         let staging = {
             let staging = cleanup_rotation_manifest(&self.manifest_path);
             write_manifest_file(
@@ -5006,6 +5207,7 @@ impl BinlogSourceManager {
                 &state.gtid_purged,
                 state.next_gno,
                 state.sequence_number,
+                &sealed,
             )?;
             staging
         };
@@ -5013,12 +5215,11 @@ impl BinlogSourceManager {
         // the first real event in the *new* file — always 4 (right after
         // the 4-byte magic). Writing the outgoing file's active_pos leaves
         // the replica seeding Read_Source_Log_Pos to a bogus offset.
-        let rotate_payload = encode_rotate_payload(4, &next_file);
         let outgoing = self.append_events_locked(
             state,
             vec![(ROTATE_EVENT, rotate_payload, false)],
-            /* publish */ !durable_cleanup,
-            /* sync_now */ !durable_cleanup,
+            /* publish */ false,
+            /* sync_now */ false,
             /* write_now */ true,
         )?;
         {
@@ -5038,12 +5239,10 @@ impl BinlogSourceManager {
             // already durable, and recovery can finish installing it.
             write_index_with_tail(&self.index_path, &state.files, Some(&next_file))?;
             install_cleanup_rotation_manifest(&self.dir, &staging, &self.manifest_path)?;
-            if durable_cleanup {
-                for chunk in outgoing {
-                    state.push_event(chunk);
-                }
-                state.trim_published_events();
+            for chunk in outgoing {
+                state.push_event(chunk);
             }
+            state.trim_published_events();
         }
         let mut pos = 4;
         for (event_type, bytes) in bootstrap {
@@ -5060,118 +5259,63 @@ impl BinlogSourceManager {
         }
         state.active_file = next_file.clone();
         state.active_pos = next_pos;
+        state.files.last_mut().unwrap().gtids = Arc::clone(&sealed.last().unwrap().gtids);
+        state.active_gtids = crate::gtid::GtidSet::default();
         state.files.push(BinaryLogInfo {
+            gtids: Arc::default(),
             name: next_file,
             size: next_pos,
         });
         if durable_cleanup {
             return Ok(());
         }
-        self.apply_retention_locked(state)?;
-        self.persist_locked(state)
-    }
-
-    fn append_disk_gtids(
-        &self,
-        state: &BinlogState,
-        name: &str,
-        set: &mut String,
-    ) -> Result<(), QueryError> {
-        if let Some(&end) = state.disk_prefixes.get(name) {
-            disk::visit_gtids(&self.dir.join(name), end, |_, gtid| {
-                *set = append_gtid(set, gtid);
-                true
-            })?;
-        }
-        Ok(())
+        self.apply_retention_locked(state)
     }
 
     fn maintain_retention(&self, now: SystemTime) -> Result<(), QueryError> {
-        // Serialize with commit staging and wait for publication before purge.
+        self.check_history()?;
         self.flush_all_staged_writes()?;
         let barrier = self.commit_order.state.lock().next_alloc;
         self.commit_order.wait_publish(barrier)?;
         let mut state = self.state.lock();
-        self.apply_retention_locked(&mut state)?;
-        let seconds = self.retention_seconds.load(Ordering::Acquire);
-        if seconds > 0 {
-            while state.files.len() > 1 {
-                let name = state.files[0].name.clone();
-                if self.dump_file_pins.lock().contains_key(&name) {
-                    break;
-                }
-                let modified = fs::metadata(self.dir.join(&name))
-                    .and_then(|m| m.modified())
-                    .map_err(|err| {
-                        error(
-                            crate::error::catalog::ER_GET_ERRNO,
-                            format!("stat binlog retention: {err}"),
-                        )
-                    })?;
-                if now.duration_since(modified).unwrap_or_default() < Duration::from_secs(seconds) {
-                    break;
-                }
-                let mut purged = state.gtid_purged.clone();
-                self.append_disk_gtids(&state, &name, &mut purged)?;
-                for event in &state.events {
-                    if event.file == name {
-                        if let Some(gtid) = &event.gtid {
-                            purged = append_gtid(&purged, gtid);
-                        }
-                    }
-                }
-                state.gtid_purged = purged;
-                state.files.remove(0);
-                state.events.retain(|e| e.file != name);
-                state.disk_prefixes.remove(&name);
-                state.rebuild_file_index();
-                self.persist_locked(&state)?;
-                fs::remove_file(self.dir.join(name)).map_err(|err| {
-                    error(
-                        crate::error::catalog::ER_GET_ERRNO,
-                        format!("purge expired binlog: {err}"),
-                    )
-                })?;
-            }
-        }
-        Ok(())
+        self.retire_prefix(&mut state, Some(now))
     }
 
     fn apply_retention_locked(&self, state: &mut BinlogState) -> Result<(), QueryError> {
-        if let Some(max_bytes) = self.config.retention_bytes {
-            let pins = self.dump_file_pins.lock();
-            while state.files.len() > 1
-                && state.files.iter().map(|info| info.size).sum::<u64>() > max_bytes
-            {
-                if state.files[0].name == state.active_file
-                    || pins.contains_key(&state.files[0].name)
-                {
-                    break;
-                }
-                let mut purged_gtid = state.gtid_purged.clone();
-                self.append_disk_gtids(state, &state.files[0].name, &mut purged_gtid)?;
-                let removed = state.files.remove(0);
-                if removed.name == state.active_file {
-                    state.files.insert(0, removed);
-                    break;
-                }
-                for event in state.events.iter() {
-                    if event.file == removed.name {
-                        if let Some(gtid) = &event.gtid {
-                            purged_gtid = append_gtid(&purged_gtid, gtid);
-                        }
-                    }
-                }
-                state.gtid_purged = purged_gtid;
-                state.events.retain(|event| event.file != removed.name);
-                state.disk_prefixes.remove(&removed.name);
-                state.rebuild_file_index();
-                self.persist_locked(state)?;
-                let _ = fs::remove_file(self.dir.join(removed.name));
-            }
+        self.retire_prefix(state, None)
+    }
+
+    fn retire_prefix(
+        &self,
+        state: &mut BinlogState,
+        now: Option<SystemTime>,
+    ) -> Result<(), QueryError> {
+        let seconds = self.retention_seconds.load(Ordering::Acquire);
+        let expiration = now.filter(|_| seconds != 0);
+        let limit = self.config.retention_bytes;
+        if limit.is_none() && expiration.is_none() {
+            return Ok(());
         }
-        state.rebuild_file_index();
-        Ok(())
+        let pins = self.dump_file_pins.lock();
+        let mut total = state.files.iter().map(|f| f.size).sum::<u64>();
+        let mut count = 0;
+        for info in &state.files {
+            if info.name == state.active_file || pins.contains_key(&info.name) {
+                break;
+            }
+            if !limit.is_some_and(|max| total > max) {
+                let Some(now) = expiration else { break };
+                let modified = fs::metadata(self.dir.join(&info.name))
+                    .and_then(|m| m.modified())
+                    .map_err(io_error)?;
+                if now.duration_since(modified).unwrap_or_default() < Duration::from_secs(seconds) {
+                    break;
+                }
+            }
+            count += 1;
+            total -= info.size;
+        }
+        self.purge_prefix(state, count)
     }
 
     fn sync_manifest_target(&self, active_file: &str) -> Result<(), QueryError> {
@@ -5197,6 +5341,7 @@ impl BinlogSourceManager {
             &state.gtid_purged,
             state.next_gno,
             state.sequence_number,
+            &state.files[..state.files.len() - 1],
         )
     }
 }
@@ -5263,6 +5408,7 @@ enum RowsPayload<'a> {
 fn show_master_status(session: &SessionContext) -> Result<QueryResponse, QueryError> {
     if !enabled() && session.binlog_snapshot_status.is_none() {
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: AdminCommand::MasterStatus.columns(),
             rows: Vec::new(),
         }));
@@ -5275,6 +5421,7 @@ fn show_master_status(session: &SessionContext) -> Result<QueryResponse, QueryEr
         .unwrap_or_else(current_status_snapshot)?;
     let position = snapshot.position;
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: AdminCommand::MasterStatus.columns(),
         rows: vec![vec![
             Value::String(position.file),
@@ -5289,6 +5436,7 @@ fn show_master_status(session: &SessionContext) -> Result<QueryResponse, QueryEr
 fn show_binary_logs() -> Result<QueryResponse, QueryError> {
     let logs = binary_logs()?;
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: AdminCommand::BinaryLogs.columns(),
         rows: logs
             .into_iter()
@@ -5314,6 +5462,7 @@ fn show_replicas() -> Result<QueryResponse, QueryError> {
         .map(|manager| manager.registered_replicas())
         .unwrap_or_default();
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: AdminCommand::Replicas.columns(),
         rows: entries
             .into_iter()
@@ -5340,10 +5489,61 @@ pub(crate) fn validate_binlog_identifier(name: &str) -> Result<(), QueryError> {
     Ok(())
 }
 
+// Scoped across decode, DML and commit, including DDL's catalog transaction.
+// The source SID/GNO is independent of this server's logical commit order.
+#[derive(Clone, Copy)]
+struct ApplyOrigin {
+    record: bool,
+    gtid: Option<([u8; 16], u64)>,
+}
+thread_local! {
+    static APPLY_ORIGIN: Cell<Option<ApplyOrigin>> = const {Cell::new(None)};
+}
+
+pub(crate) fn with_apply_origin<T>(
+    gtid: Option<&str>,
+    apply: impl FnOnce() -> Result<T, QueryError>,
+) -> Result<T, QueryError> {
+    if !enabled() {
+        return apply();
+    }
+    let origin = ApplyOrigin {
+        record: config_snapshot().log_replica_updates,
+        gtid: gtid
+            .map(|text| {
+                let (sid, gno) = crate::gtid::parse_single_gtid(text)
+                    .filter(|(_, n)| (1..=crate::gtid::MAX_GNO).contains(n))
+                    .ok_or_else(|| {
+                        crate::error::catalog::ER_SOURCE_FATAL_ERROR_READING_BINLOG
+                            .error("invalid source transaction GTID")
+                    })?;
+                let sid = uuid_string_to_bytes(&sid).ok_or_else(|| {
+                    crate::error::catalog::ER_SOURCE_FATAL_ERROR_READING_BINLOG
+                        .error("invalid source SID")
+                })?;
+                Ok::<_, QueryError>((sid, gno))
+            })
+            .transpose()?,
+    };
+    crate::util::scoped_cell::with_value(&APPLY_ORIGIN, Some(origin), apply)
+}
+
+pub(crate) fn published_gtids() -> String {
+    manager()
+        .map(|m| m.state.lock().gtid_executed.clone())
+        .unwrap_or_default()
+}
+
+pub(crate) fn published_gtid_contains(gtid: &str) -> bool {
+    manager().is_some_and(|m| crate::gtid::gtid_set_contains(&m.state.lock().gtid_executed, gtid))
+}
+
 fn should_skip_recording() -> bool {
     !enabled()
         || (crate::replication::replication_applier_active()
-            && !config_snapshot().log_replica_updates)
+            && !APPLY_ORIGIN
+                .get()
+                .map_or_else(|| config_snapshot().log_replica_updates, |v| v.record))
         || !current_session_sql_log_bin()
 }
 
@@ -5408,6 +5608,20 @@ pub(crate) fn prepare_auth_ddl_transaction(
                 &context.account,
                 &context.sql,
             )?;
+        }
+        Ok(())
+    })
+}
+
+/// Bind a self-contained definition before the dictionary transaction
+/// stages a LIKE whose source only exists in the issuing session.
+pub(crate) fn bind_temporary_like_target(
+    table: &crate::storage::TableSchema,
+) -> Result<(), QueryError> {
+    DDL_TXN_CONTEXT.with(|slot| {
+        if let Some(context) = slot.borrow_mut().as_mut() {
+            context.sql = crate::engine::show::create_table_sql(table)?;
+            context.database.clone_from(&table.database);
         }
         Ok(())
     })
@@ -5505,10 +5719,16 @@ pub(crate) fn budget_low_space_ddl() -> Result<Option<LowSpaceDdlBinlog>, QueryE
     manager.commit_order.wait_publish(barrier)?;
     let state = manager.state.lock();
     let config = &manager.config;
-    let gtid = encode_gtid_payload(config, state.next_gno, state.sequence_number, true);
-    let transaction = encoded_event_bytes(
+    let gtid = encode_gtid_payload(
+        &config.server_uuid,
+        state.next_gno,
+        state.sequence_number,
+        true,
+    );
+    let transaction = set_transaction_length(
         config,
-        &[(GTID_EVENT, gtid, false), (QUERY_EVENT, query, false)],
+        &mut [(GTID_EVENT, gtid, false), (QUERY_EVENT, query, false)],
+        0,
     )?;
     // Count a possible rotation even if the current file appears to have
     // room. Include the outgoing event, new file's GTID prefix, and the
@@ -5531,6 +5751,8 @@ pub(crate) fn budget_low_space_ddl() -> Result<Option<LowSpaceDdlBinlog>, QueryE
         &state.gtid_executed,
         &format!("{}:{}", config.server_uuid, state.next_gno.max(1)),
     );
+    let mut sealed = state.files.clone();
+    sealed.last_mut().unwrap().gtids = state.active_gtids.render().into();
     let manifest = encode_manifest(
         config,
         &next_file,
@@ -5543,6 +5765,7 @@ pub(crate) fn budget_low_space_ddl() -> Result<Option<LowSpaceDdlBinlog>, QueryE
         &state.gtid_purged,
         u64::MAX,
         u64::MAX,
+        &sealed,
     )?;
     Ok(Some(LowSpaceDdlBinlog {
         directory: manager.dir.clone(),
@@ -5987,6 +6210,22 @@ fn mark_dump_event_artificial(event: &mut [u8], has_checksum: bool) {
 /// Lower-level variant of [`encode_event`] that takes an explicit timestamp
 /// — used to synthesize a *fake* `ROTATE_EVENT` at dump-stream start
 /// (timestamp 0 → "this is artificial, ignore my header position").
+fn event_header(
+    config: &BinlogConfig,
+    kind: u8,
+    timestamp: u32,
+    start: u64,
+    size: usize,
+) -> [u8; EVENT_HEADER_LEN as usize] {
+    let mut header = [0; EVENT_HEADER_LEN as usize];
+    header[..4].copy_from_slice(&timestamp.to_le_bytes());
+    header[4] = kind;
+    header[5..9].copy_from_slice(&config.server_id.to_le_bytes());
+    header[9..13].copy_from_slice(&(size as u32).to_le_bytes());
+    header[13..17].copy_from_slice(&(start.saturating_add(size as u64) as u32).to_le_bytes());
+    header
+}
+
 fn encode_event_with_timestamp(
     config: &BinlogConfig,
     event_type: u8,
@@ -5997,14 +6236,10 @@ fn encode_event_with_timestamp(
 ) -> Vec<u8> {
     let has_checksum = force_checksum || config.checksum == BinlogChecksum::Crc32;
     let event_size = EVENT_HEADER_LEN as usize + payload.len() + usize::from(has_checksum) * 4;
-    let next_pos = start_pos.saturating_add(event_size as u64);
     let mut out = Vec::with_capacity(event_size);
-    out.extend_from_slice(&timestamp.to_le_bytes());
-    out.push(event_type);
-    out.extend_from_slice(&config.server_id.to_le_bytes());
-    out.extend_from_slice(&(event_size as u32).to_le_bytes());
-    out.extend_from_slice(&(next_pos as u32).to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&event_header(
+        config, event_type, timestamp, start_pos, event_size,
+    ));
     out.extend_from_slice(payload);
     if has_checksum {
         let mut hasher = Hasher::new();
@@ -6122,12 +6357,12 @@ fn encode_query_payload_bytes(database: &str, sql: &[u8], ctx: &BinlogQueryConte
 }
 
 fn encode_gtid_payload(
-    config: &BinlogConfig,
+    uuid: &str,
     gno: u64,
     sequence_number: u64,
     may_have_statement: bool,
 ) -> Vec<u8> {
-    let sid = uuid_string_to_bytes(&config.server_uuid).unwrap_or([0u8; 16]);
+    let sid = uuid_string_to_bytes(uuid).expect("validated GTID SID");
     let mut payload = Vec::with_capacity(64);
     // MAY_HAVE_SBR is required for DDL even in a ROW-format binary log.
     // Clearing it promises MySQL that BEGIN/COMMIT are the only Query events.
@@ -6135,16 +6370,14 @@ fn encode_gtid_payload(
     payload.extend_from_slice(&sid);
     payload.extend_from_slice(&gno.to_le_bytes());
     payload.push(2); // LOGICAL_TIMESTAMP_TYPECODE
-                     // last_committed = seq - 1 keeps the layout compatible but forces
-                     // replicas to serialise MTS apply. A dedicated fix (group-commit
-                     // parent) is tracked in M2-9.
+                     // Group sync is not proof of independence. Preserve commit order on MTS.
     payload.extend_from_slice(&sequence_number.saturating_sub(1).to_le_bytes());
     payload.extend_from_slice(&sequence_number.to_le_bytes());
 
     // 8.0.1+: immediate_commit_timestamp (7 bytes, low 56 bits micros).
     // Setting the MSB (bit 55) means original_commit_timestamp differs and
-    // follows; clearing it means "originated on this server, no original
-    // follows". We always clear it (wodenbase is the origin) — 7 bytes total.
+    // follows. The relay currently retains the source GTID but only emits
+    // the local commit timestamp, so the optional timestamp is absent.
     let now_micros = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_micros() as u64)
@@ -6153,8 +6386,7 @@ fn encode_gtid_payload(
     let ts_le = now_micros.to_le_bytes();
     payload.extend_from_slice(&ts_le[..7]);
 
-    // 8.0.2+: transaction_length (lenenc). 0 = "unknown"; replicas that
-    // want it for skip-optimisation gracefully fall back to per-event walk.
+    // Finalized by set_transaction_length once the complete body is known.
     payload.push(0);
 
     // 8.0.14+: immediate_server_version (4 bytes LE). MSB set signals
@@ -6165,12 +6397,41 @@ fn encode_gtid_payload(
     payload
 }
 
+// transaction_length includes the GTID event itself, all checksums, and
+// the length-encoded integer. Growing the integer may cross another boundary.
+fn set_transaction_length(
+    config: &BinlogConfig,
+    events: &mut [(u8, Vec<u8>, bool)],
+    body: u64,
+) -> Result<u64, QueryError> {
+    let base = encoded_event_bytes(config, events)?
+        .checked_add(body)
+        .ok_or_else(|| {
+            crate::error::catalog::ER_TOO_BIG_ROWSIZE.error("binlog transaction length overflow")
+        })?;
+    let (kind, payload, _) = &mut events[0];
+    debug_assert_eq!(*kind, GTID_EVENT);
+    let offset = payload.len() - 5;
+    let mut total = base;
+    loop {
+        payload.truncate(offset);
+        write_lenenc_int(payload, total);
+        let actual = base + (payload.len() - offset - 1) as u64;
+        if actual == total {
+            break;
+        }
+        total = actual;
+    }
+    payload.extend_from_slice(&crate::server_version::MYSQL_COMPAT_VERSION_ID.to_le_bytes());
+    Ok(total)
+}
+
 fn encode_previous_gtids_payload(gtid_set: &str) -> Vec<u8> {
     let map = parse_gtid_interval_map(gtid_set);
     let mut payload = Vec::new();
     payload.extend_from_slice(&(map.len() as u64).to_le_bytes());
     for (uuid, intervals) in map {
-        let sid = uuid_string_to_bytes(&uuid).unwrap_or([0u8; 16]);
+        let sid = uuid_string_to_bytes(&uuid).expect("validated previous GTID SID");
         payload.extend_from_slice(&sid);
         payload.extend_from_slice(&(intervals.len() as u64).to_le_bytes());
         for (lo, hi) in intervals {
@@ -6435,23 +6696,11 @@ fn encode_rows_payloads(
     let max_payload_bytes = max_payload_bytes.max(prefix.len().saturating_add(1));
     let mut chunks = Vec::new();
     let mut current = prefix.clone();
+    let mut encoded_row = Vec::new();
     match rows {
-        RowsPayload::Write(rows) => {
+        RowsPayload::Write(rows) | RowsPayload::Delete(rows) => {
             for row in rows {
-                let mut encoded_row = Vec::new();
-                encode_row_values(table, &row, &mut encoded_row)?;
-                append_encoded_row_chunk(
-                    &mut chunks,
-                    &prefix,
-                    &mut current,
-                    &encoded_row,
-                    max_payload_bytes,
-                );
-            }
-        }
-        RowsPayload::Delete(rows) => {
-            for row in rows {
-                let mut encoded_row = Vec::new();
+                encoded_row.clear();
                 encode_row_values(table, &row, &mut encoded_row)?;
                 append_encoded_row_chunk(
                     &mut chunks,
@@ -6464,7 +6713,7 @@ fn encode_rows_payloads(
         }
         RowsPayload::Update(rows) => {
             for (before, after) in rows {
-                let mut encoded_row = Vec::new();
+                encoded_row.clear();
                 encode_row_values(table, &before, &mut encoded_row)?;
                 encode_row_values(table, &after, &mut encoded_row)?;
                 append_encoded_row_chunk(
@@ -7415,54 +7664,22 @@ fn write_u48_le(out: &mut Vec<u8>, value: u64) {
 }
 
 fn read_reset_marker(path: &Path) -> Result<Option<u64>, QueryError> {
-    match fs::read(path) {
-        Ok(bytes) => {
-            let bytes: [u8; 8] = bytes.try_into().map_err(|_| {
-                error(
-                    crate::error::catalog::ER_GET_ERRNO,
-                    "invalid binlog reset marker",
-                )
-            })?;
-            Ok(Some(u64::from_le_bytes(bytes)))
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(io_error(err)),
-    }
-}
-
-fn write_reset_marker(dir: &Path, name: &str, cutoff: u64) -> Result<(), QueryError> {
-    let path = dir.join(name);
-    crate::repl::durable::atomic_write_sync(
-        &path,
-        &path.with_extension("tmp"),
-        &cutoff.to_le_bytes(),
-    )
-    .map_err(io_error)?;
-    crate::platform::fs::sync_path(dir).map_err(io_error)
+    Ok(history::ResetIntent::read(path)?.map(|intent| intent.cutoff))
 }
 
 fn finish_interrupted_reset(dir: &Path, config: &BinlogConfig) -> Result<(), QueryError> {
-    let Some(cutoff) = read_reset_marker(&dir.join("reset-pending"))? else {
+    let Some(intent) = history::ResetIntent::read(&dir.join("reset-pending"))? else {
         return Ok(());
     };
-    // Only remove this binlog's numbered files and metadata, never database WAL.
-    let prefix = format!("{}.", config.base_name);
-    for entry in fs::read_dir(dir).map_err(io_error)? {
-        let entry = entry.map_err(io_error)?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name == "manifest.json"
-            || name == format!("{}.index", config.base_name)
-            || name.strip_prefix(&prefix).is_some_and(|suffix| {
-                !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
-            })
-        {
-            fs::remove_file(entry.path()).map_err(io_error)?;
-        }
+    if intent.config.server_uuid != config.server_uuid
+        || intent.config.base_name != config.base_name
+        || intent.config.checksum != config.checksum
+    {
+        return Err(crate::error::catalog::ER_GET_ERRNO
+            .error("pending binlog reset does not match the source identity or checksum"));
     }
-    write_reset_marker(dir, "reset-cutoff", cutoff)?;
-    fs::remove_file(dir.join("reset-pending")).map_err(io_error)?;
-    crate::platform::fs::sync_path(dir).map_err(io_error)
+    intent.install(dir)?;
+    Ok(())
 }
 
 fn cleanup_rotation_manifest(manifest: &Path) -> PathBuf {
@@ -7507,6 +7724,7 @@ fn finish_interrupted_cleanup_rotation(
     }
     match files.as_slice() {
         [.., old, new] if old == &live.active_file && new == next_file => {
+            next.verify_index(dir, &files)?;
             let path = dir.join(new);
             let size = disk::validated_file_size(&path)?;
             if size != next.active_position || size == 4 {
@@ -7554,15 +7772,17 @@ fn reconcile_binlog_tail(
     durable_refs: &[crate::wal::WalBinlogRef],
     files: &mut [BinaryLogInfo],
     events: &mut Vec<BinlogEventChunk>,
-) -> Result<u64, QueryError> {
+) -> Result<(u64, u64), QueryError> {
+    let mut sequence = 0;
     let Some(active_idx) = files.iter().position(|info| info.name == active_file) else {
-        return Ok(4);
+        return Ok((4, 0));
     };
     let active_path = dir.join(active_file);
     let current_len = fs::metadata(&active_path).map_err(io_error)?.len();
     let mut durable_pos = manifest_active_pos.unwrap_or(current_len).max(4);
+    let by_name: HashMap<_, _> = files.iter().map(|f| (f.name.as_str(), f)).collect();
     for reference in durable_refs {
-        let Some(info) = files.iter().find(|info| info.name == reference.file) else {
+        let Some(info) = by_name.get(reference.file.as_str()) else {
             if files
                 .first()
                 .is_some_and(|first| !binlog_pos_ge((&reference.file, 0), (&first.name, 0)))
@@ -7595,7 +7815,11 @@ fn reconcile_binlog_tail(
             reference.start_pos
         };
         if start < reference.end_pos {
-            disk::validate_range(&dir.join(&reference.file), start, reference.end_pos)?;
+            sequence = sequence.max(disk::validate_range(
+                &dir.join(&reference.file),
+                start,
+                reference.end_pos,
+            )?);
         }
         if reference.file == active_file {
             durable_pos = durable_pos.max(reference.end_pos);
@@ -7618,7 +7842,7 @@ fn reconcile_binlog_tail(
     }
     files[active_idx].size = durable_pos;
     events.retain(|event| event.file != active_file || event.end_pos <= durable_pos);
-    Ok(durable_pos)
+    Ok((durable_pos, sequence))
 }
 
 fn ensure_binlog_file(path: &Path) -> Result<(), QueryError> {
@@ -7760,14 +7984,18 @@ struct BinlogManifest {
     #[serde(default)]
     sequence_number: u64,
     config: BinlogConfig,
+    #[serde(default)]
+    sealed: Vec<BinaryLogInfo>,
+    #[serde(default)]
+    checksum: u32,
 }
 
 fn read_manifest_file(path: &Path) -> Result<Option<BinlogManifest>, QueryError> {
-    if !path.exists() {
+    if !path.try_exists().map_err(io_error)? {
         return Ok(None);
     }
     let bytes = fs::read(path).map_err(io_error)?;
-    let manifest: BinlogManifest = serde_json::from_slice(&bytes).map_err(|err| {
+    let mut manifest: BinlogManifest = serde_json::from_slice(&bytes).map_err(|err| {
         error(
             crate::error::catalog::ER_UNKNOWN_ERROR,
             format!(
@@ -7782,6 +8010,15 @@ fn read_manifest_file(path: &Path) -> Result<Option<BinlogManifest>, QueryError>
             format!("unsupported binlog manifest version {}", manifest.version),
         ));
     }
+    let expected = std::mem::take(&mut manifest.checksum);
+    let canonical =
+        serde_json::to_vec(&manifest).map_err(|err| io_error(std::io::Error::other(err)))?;
+    if crc32fast::hash(&canonical) != expected {
+        return Err(crate::error::catalog::ER_SOURCE_FATAL_ERROR_READING_BINLOG
+            .error("binlog manifest checksum mismatch"));
+    }
+    manifest.checksum = expected;
+    manifest.verify()?;
     Ok(Some(manifest))
 }
 
@@ -7801,6 +8038,7 @@ fn write_manifest_file(
     gtid_purged: &str,
     next_gno: u64,
     sequence_number: u64,
+    sealed: &[BinaryLogInfo],
 ) -> Result<(), QueryError> {
     let bytes = encode_manifest(
         config,
@@ -7810,6 +8048,7 @@ fn write_manifest_file(
         gtid_purged,
         next_gno,
         sequence_number,
+        sealed,
     )?;
     let tmp = path.with_extension("json.tmp");
     let result = crate::repl::durable::atomic_write_sync(path, &tmp, &bytes).map_err(io_error);
@@ -7827,34 +8066,25 @@ fn encode_manifest(
     gtid_purged: &str,
     next_gno: u64,
     sequence_number: u64,
+    sealed: &[BinaryLogInfo],
 ) -> Result<Vec<u8>, QueryError> {
-    #[derive(Serialize)]
-    struct Manifest<'a> {
-        version: u32,
-        active_file: &'a str,
-        active_position: u64,
-        gtid_executed: &'a str,
-        gtid_purged: &'a str,
-        next_gno: u64,
-        sequence_number: u64,
-        config: &'a BinlogConfig,
-    }
-    let manifest = Manifest {
+    let mut manifest = BinlogManifest {
         version: crate::storage::format_versions::BINLOG_MANIFEST_VERSION,
-        active_file,
+        active_file: active_file.into(),
         active_position: active_pos,
-        gtid_executed,
-        gtid_purged,
+        gtid_executed: gtid_executed.into(),
+        gtid_purged: gtid_purged.into(),
         next_gno,
         sequence_number,
-        config,
+        config: config.clone(),
+        sealed: sealed.to_owned(),
+        checksum: 0,
     };
-    serde_json::to_vec_pretty(&manifest).map_err(|err| {
-        error(
-            crate::error::catalog::ER_UNKNOWN_ERROR,
-            format!("failed to encode binlog manifest: {err}"),
-        )
-    })
+    let encode = |m: &BinlogManifest| {
+        serde_json::to_vec(m).map_err(|err| io_error(std::io::Error::other(err)))
+    };
+    manifest.checksum = crc32fast::hash(&encode(&manifest)?);
+    encode(&manifest)
 }
 
 fn io_error(err: std::io::Error) -> QueryError {
@@ -8070,6 +8300,7 @@ mod tests {
             "",
             1,
             1,
+            &[],
         )
         .unwrap();
         let mut value: serde_json::Value =
@@ -10410,7 +10641,9 @@ mod tests {
         manager.rotate().unwrap();
         let dir = tmp.path().join("binlog");
         let cutoff = test_reset_wal_boundary(&manager).unwrap();
-        write_reset_marker(&dir, "reset-pending", cutoff).unwrap();
+        history::ResetIntent::new(&manager.config, &manager.state.lock(), cutoff)
+            .write(&dir, "reset-pending")
+            .unwrap();
         drop(manager);
         let reopened = BinlogSourceManager::open(tmp.path().to_path_buf(), config).unwrap();
         assert_eq!(reopened.binary_logs().unwrap().len(), 1);

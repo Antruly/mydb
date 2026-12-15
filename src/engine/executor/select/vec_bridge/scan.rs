@@ -17,6 +17,7 @@ pub(super) struct StorageBatchStream {
     pub(super) txn: TxnView,
     pub(super) table: crate::planner::PlanTable,
     pub(super) schema_cols: Vec<usize>,
+    _task_charge: Option<Arc<mem_budget::ScopedCharge>>,
     pub(super) tasks:
         std::collections::VecDeque<crate::engine::executor::select::parallel::ScanTask>,
     pub(super) morsel_pages: u64,
@@ -148,7 +149,7 @@ pub(super) fn build_batch_scan_tasks(
     filter: Option<&Expr>,
     use_zone_map: bool,
     parallel_degree: Option<u32>,
-) -> Result<Vec<crate::engine::executor::select::parallel::ScanTask>, QueryError> {
+) -> Result<crate::engine::executor::select::parallel::ScanTasks, QueryError> {
     if let Some(degree) = parallel_degree.filter(|degree| *degree > 1) {
         return Ok(crate::engine::executor::select::parallel::scan_morsels(
             db,
@@ -160,15 +161,22 @@ pub(super) fn build_batch_scan_tasks(
         )?
         .0);
     }
+    if use_zone_map {
+        // Serial sources already split ranges lazily in pop_bounded_scan_task.
+        // Keep one task per contiguous interval until the consumer asks.
+        return crate::engine::executor::select::parallel::scan_tasks(db, txn, table, filter, true);
+    }
     let morsel_pages = scan_morsel_pages(false);
-    Ok(
-        crate::engine::executor::select::parallel::scan_tasks(
+    Ok(crate::engine::executor::select::parallel::ScanTasks {
+        charge: None,
+        items: crate::engine::executor::select::parallel::scan_tasks(
             db,
             txn,
             table,
             filter,
             use_zone_map,
         )?
+        .items
         .into_iter()
         .flat_map(|task| {
             (task.page_lo..task.page_hi)
@@ -182,7 +190,7 @@ pub(super) fn build_batch_scan_tasks(
                 )
         })
         .collect(),
-    )
+    })
 }
 
 pub(crate) fn scan_batch_rows() -> usize {
@@ -246,6 +254,7 @@ impl StorageBatchStream {
             txn,
             table: table.clone(),
             schema_cols,
+            _task_charge: None,
             tasks: tasks.into(),
             morsel_pages: morsel_pages.max(1),
             pending: std::collections::VecDeque::new(),
@@ -457,6 +466,7 @@ pub(super) struct FilteredStorageBatchStream {
     pub(super) decoded: Option<crate::engine::executor::select::plan::DecodedPredicateProgram>,
     pub(super) runtime_probes:
         Vec<Option<crate::engine::executor::select::plan::CompiledRuntimeFilterProbe>>,
+    _task_charge: Option<Arc<mem_budget::ScopedCharge>>,
     pub(super) tasks:
         std::collections::VecDeque<crate::engine::executor::select::parallel::ScanTask>,
     pub(super) morsel_pages: u64,
@@ -474,7 +484,7 @@ pub(crate) static RUNTIME_RANGE_ZONE_PRUNE_HITS: std::sync::atomic::AtomicU64 =
 pub(crate) static NATIVE_TEMPORAL_RANGE_DECODE_HITS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// Compare native microseconds directly. Matching rows can also materialize
+/// Compare native epoch days or microseconds directly. Matching rows can also materialize
 /// the same lane for output reuse; rejecting rows allocate no value scratch.
 pub(super) struct NativeTemporalRangeDecodeSink {
     pub(super) range: crate::engine::executor::select::plan::NativeTemporalRange,
@@ -513,6 +523,7 @@ impl NativeTemporalRangeDecodeSink {
         }
         let micros = self.micros?;
         Some(match self.range.kind {
+            NativeTemporalKind::Date => PredicateValue::Date(i32::try_from(micros).ok()?),
             NativeTemporalKind::Timestamp => PredicateValue::Timestamp(micros),
             NativeTemporalKind::DateTime => PredicateValue::DateTime(micros),
             NativeTemporalKind::Time => PredicateValue::Time(micros),
@@ -531,6 +542,11 @@ impl NativeTemporalRangeDecodeSink {
         }
         if kind == crate::engine::executor::select::plan::NativeTemporalKind::DateTime
             && crate::types::decode_tagged_datetime(micros).is_some()
+        {
+            return self.reject_other();
+        }
+        if kind == crate::engine::executor::select::plan::NativeTemporalKind::Date
+            && crate::types::decode_tagged_date(micros as i32).is_some()
         {
             return self.reject_other();
         }
@@ -559,6 +575,13 @@ impl crate::storage::RowDecodeSink for NativeTemporalRangeDecodeSink {
             micros,
         );
     }
+    fn put_date(&mut self, col: usize, days: i32) {
+        self.put_native(
+            col,
+            crate::engine::executor::select::plan::NativeTemporalKind::Date,
+            i64::from(days),
+        );
+    }
     fn put_datetime(&mut self, col: usize, micros: i64) {
         self.put_native(
             col,
@@ -574,7 +597,7 @@ impl crate::storage::RowDecodeSink for NativeTemporalRangeDecodeSink {
         );
     }
 
-    reject_decode_lanes!(reject_other; put_i64, put_u64, put_f32, put_f64, put_decimal_compact, put_decimal_wide, put_date, put_year, put_bytes, put_string, put_json, put_geometry, put_vector, put_value);
+    reject_decode_lanes!(reject_other; put_i64, put_u64, put_f32, put_f64, put_decimal_compact, put_decimal_wide, put_year, put_bytes, put_string, put_json, put_geometry, put_vector, put_value);
 }
 
 #[cfg(test)]
@@ -587,6 +610,7 @@ mod native_temporal_range_tests {
     #[test]
     fn native_temporal_range_output_cache_keeps_the_exact_lane() {
         for kind in [
+            NativeTemporalKind::Date,
             NativeTemporalKind::Timestamp,
             NativeTemporalKind::DateTime,
             NativeTemporalKind::Time,
@@ -606,13 +630,16 @@ mod native_temporal_range_tests {
             assert_eq!(sink.finish(), Some(true));
             assert!(matches!(
                 (kind, sink.materialized_value()),
-                (
-                    NativeTemporalKind::Timestamp,
-                    Some(PredicateValue::Timestamp(150))
-                ) | (
-                    NativeTemporalKind::DateTime,
-                    Some(PredicateValue::DateTime(150))
-                ) | (NativeTemporalKind::Time, Some(PredicateValue::Time(150)))
+                (NativeTemporalKind::Date, Some(PredicateValue::Date(150)))
+                    | (
+                        NativeTemporalKind::Timestamp,
+                        Some(PredicateValue::Timestamp(150))
+                    )
+                    | (
+                        NativeTemporalKind::DateTime,
+                        Some(PredicateValue::DateTime(150))
+                    )
+                    | (NativeTemporalKind::Time, Some(PredicateValue::Time(150)))
             ));
             sink.put_null(0);
             assert_eq!(sink.finish(), Some(false));
@@ -685,6 +712,7 @@ impl FilteredStorageBatchStream {
             compiled: Some(compiled),
             decoded,
             runtime_probes: Vec::new(),
+            _task_charge: None,
             tasks: tasks.iter().copied().collect(),
             morsel_pages: morsel_pages.max(1),
             pending: std::collections::VecDeque::new(),
@@ -719,6 +747,7 @@ impl FilteredStorageBatchStream {
             compiled: None,
             decoded: None,
             runtime_probes: Vec::new(),
+            _task_charge: None,
             tasks: tasks.iter().copied().collect(),
             morsel_pages: morsel_pages.max(1),
             pending: std::collections::VecDeque::new(),
@@ -769,8 +798,8 @@ impl BatchOperator for FilteredStorageBatchStream {
             return false;
         };
         self.runtime_probes.push(Some(compiled));
-        if let Some(ranges) =
-            super::super::plan::runtime_filter_zone_ranges(&self.db, self.txn, &self.table, &filter)
+        if let Some(probe) =
+            super::super::plan::runtime_filter_zone_probe(&self.db, self.txn, &self.table, &filter)
         {
             #[cfg(test)]
             let before = self
@@ -778,7 +807,20 @@ impl BatchOperator for FilteredStorageBatchStream {
                 .iter()
                 .map(|task| task.page_hi - task.page_lo)
                 .sum::<u64>();
+            // Tasks normally arrive grouped by heap. Retain only one charged
+            // range set even if work stealing has interleaved partitions.
+            let mut current = None;
+            let mut ranges = None;
             self.tasks.retain_mut(|task| {
+                if current != Some(task.storage_id) {
+                    current = Some(task.storage_id);
+                    ranges = self
+                        .db
+                        .zone_map_ranges_for_probe(self.txn, &probe, task.storage_id);
+                }
+                let Some(ranges) = &ranges else {
+                    return true;
+                };
                 let first = ranges.partition_point(|(_, hi)| *hi <= task.page_lo);
                 let end = ranges.partition_point(|(lo, _)| *lo < task.page_hi);
                 if first >= end {
@@ -928,42 +970,6 @@ impl BatchOperator for FilteredStorageBatchStream {
                         predicate_cache_typed.set(false);
                         match hit {
                             crate::storage::PayloadStreamHit::Payload(payload) => {
-                                if let Some(range) = temporal_range {
-                                    let mut sink = NativeTemporalRangeDecodeSink::new(range);
-                                    let fast = crate::storage::decode_row_into_sink_fast(
-                                        payload.payload,
-                                        payload.codec,
-                                        payload.layout_id,
-                                        payload.plan,
-                                        &mut sink,
-                                        payload.has_external,
-                                    )?;
-                                    if fast {
-                                        if let Some(keep) = sink.finish() {
-                                            let cache_ready = if keep && reuse_predicate_output {
-                                                if let Some(value) = sink.materialized_value() {
-                                                    typed_values.borrow_mut()[0] = value;
-                                                    predicate_cache_typed.set(true);
-                                                    true
-                                                } else {
-                                                    // Retain the complete decoder if a future lane
-                                                    // cannot satisfy the output cache contract.
-                                                    false
-                                                }
-                                            } else {
-                                                true
-                                            };
-                                            if cache_ready {
-                                                #[cfg(test)]
-                                                NATIVE_TEMPORAL_RANGE_DECODE_HITS.fetch_add(
-                                                    1,
-                                                    std::sync::atomic::Ordering::Relaxed,
-                                                );
-                                                return Ok(keep);
-                                            }
-                                        }
-                                    }
-                                }
                                 if !reuse_predicate_output && self.runtime_probes.is_empty() {
                                     if let Some(decoded) = &self.decoded {
                                         let mut sink = crate::engine::executor::select::parallel::DecodedPredicateSink::new(
@@ -1134,20 +1140,76 @@ impl BatchOperator for FilteredStorageBatchStream {
                         output.finish_row()?;
                         Ok(())
                     };
-                self.db
-                    .scan_rows_payloads_predicate_first_storage_streaming_range(
-                        &self.table.schema,
-                        task.storage_id,
-                        self.txn,
-                        &self.predicate_columns,
-                        &self.all_cols,
-                        payload_output_columns,
-                        task.page_lo,
-                        task.page_hi,
-                        &mut self.direct_scratch,
-                        &mut on_predicate,
-                        &mut on_output,
-                    )?;
+                // Keep the common fixed temporal lane separate from the
+                // general expression callback so the storage row loop can
+                // inline it without carrying every scalar/runtime-filter path.
+                let mut native_rows = 0u64;
+                if let Some(range) = temporal_range {
+                    let mut native_predicate =
+                        |hit: crate::storage::PayloadStreamHit<'_>| -> Result<bool, QueryError> {
+                            if let crate::storage::PayloadStreamHit::Payload(payload) = &hit {
+                                let mut sink = NativeTemporalRangeDecodeSink::new(range);
+                                let fast = payload.plan.decode_single_temporal_into_sink(
+                                    payload.payload,
+                                    payload.layout_id,
+                                    &mut sink,
+                                    payload.has_external,
+                                )?;
+                                if fast {
+                                    if let Some(keep) = sink.finish() {
+                                        let value = if keep && reuse_predicate_output {
+                                            sink.materialized_value()
+                                        } else {
+                                            None
+                                        };
+                                        if !keep || !reuse_predicate_output || value.is_some() {
+                                            predicate_cache_typed.set(false);
+                                            if let Some(value) = value {
+                                                typed_values.borrow_mut()[0] = value;
+                                                predicate_cache_typed.set(true);
+                                            }
+                                            native_rows = native_rows.saturating_add(1);
+                                            #[cfg(test)]
+                                            NATIVE_TEMPORAL_RANGE_DECODE_HITS
+                                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                            return Ok(keep);
+                                        }
+                                    }
+                                }
+                            }
+                            on_predicate(hit)
+                        };
+                    self.db
+                        .scan_rows_payloads_predicate_first_storage_streaming_range(
+                            &self.table.schema,
+                            task.storage_id,
+                            self.txn,
+                            &self.predicate_columns,
+                            &self.all_cols,
+                            payload_output_columns,
+                            task.page_lo,
+                            task.page_hi,
+                            &mut self.direct_scratch,
+                            &mut native_predicate,
+                            &mut on_output,
+                        )?;
+                } else {
+                    self.db
+                        .scan_rows_payloads_predicate_first_storage_streaming_range(
+                            &self.table.schema,
+                            task.storage_id,
+                            self.txn,
+                            &self.predicate_columns,
+                            &self.all_cols,
+                            payload_output_columns,
+                            task.page_lo,
+                            task.page_hi,
+                            &mut self.direct_scratch,
+                            &mut on_predicate,
+                            &mut on_output,
+                        )?;
+                }
+                evaluated_rows = evaluated_rows.saturating_add(native_rows);
             }
             crate::engine::executor::select::plan::flush_runtime_filter_rejections(
                 &self.runtime_probes,
@@ -2184,7 +2246,8 @@ pub(super) fn try_build_direct_batch_scan<'a>(
                     use_zone_map,
                     parallel_degree.map(|degree| degree as u32),
                 )?;
-                stream.tasks = scan_tasks.into();
+                stream._task_charge = scan_tasks.charge.map(Arc::new);
+                stream.tasks = scan_tasks.items.into();
                 if use_zone_map {
                     ZONE_MAP_BATCH_SCAN_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -2252,6 +2315,7 @@ pub(super) fn try_build_direct_batch_scan<'a>(
             use_zone_map,
             parallel_degree.map(|degree| degree as u32),
         )?;
+        let copy_charge = scan_tasks.reserve_copy()?;
         if runtime_filtered_candidate.is_none() {
             runtime_filtered_candidate =
                 Some(FilteredStorageBatchStream::runtime_filter_candidate(
@@ -2264,14 +2328,16 @@ pub(super) fn try_build_direct_batch_scan<'a>(
                 )?);
         }
         if let Some(candidate) = runtime_filtered_candidate.as_mut() {
+            candidate._task_charge = copy_charge;
             for runtime_filter in runtime_filters {
                 if !candidate.install_runtime_filter(runtime_filter.clone()) {
                     return Ok(None);
                 }
             }
         }
-        let source =
-            StorageBatchStream::new(db, txn, table, proj, scan_tasks.clone(), morsel_pages)?;
+        let mut source =
+            StorageBatchStream::new(db, txn, table, proj, scan_tasks.items, morsel_pages)?;
+        source._task_charge = scan_tasks.charge.map(Arc::new);
         let upstream: Box<dyn BatchOperator + 'a> =
             match (parallel_degree, runtime_filtered_candidate) {
                 (Some(degree), Some(filtered)) if degree > 1 && !runtime_filters.is_empty() => {
@@ -2345,8 +2411,10 @@ pub(super) fn try_build_direct_batch_scan<'a>(
         use_zone_map,
         parallel_degree.map(|degree| degree as u32),
     )?;
+    let copy_charge = scan_tasks.reserve_copy()?;
     let mut stream =
-        StorageBatchStream::new(db, txn, table, proj, scan_tasks.clone(), morsel_pages)?;
+        StorageBatchStream::new(db, txn, table, proj, scan_tasks.to_vec(), morsel_pages)?;
+    stream._task_charge = copy_charge;
     if !use_zone_map && runtime_filters.is_empty() {
         stream.track_full_heap_scans(&scan_tasks)?;
     }
@@ -2358,6 +2426,7 @@ pub(super) fn try_build_direct_batch_scan<'a>(
         &scan_tasks,
         morsel_pages,
     )?;
+    runtime_filtered_candidate._task_charge = scan_tasks.charge.map(Arc::new);
     for runtime_filter in runtime_filters {
         if !runtime_filtered_candidate.install_runtime_filter(runtime_filter.clone()) {
             return Ok(None);
@@ -2642,8 +2711,12 @@ pub(super) fn try_build_direct_index_batch_scan<'a>(
             // Small ordered pages often finish in their first candidate window.
             // Delay the relation-wide zone-map probe until a window is rejected;
             // sparse scans retain pruning without charging every first page for it.
-            let defer_zone_map = scan_row_goal().is_some_and(|rows| rows <= 256);
-            let candidate_heap_ranges = if defer_zone_map {
+            let allow_zone_map = table.zone_map_hint != Some(false)
+                && table.system_time.is_none()
+                && !txn.dirty_read
+                && crate::storage::schema::zone_map_optimizer_enabled();
+            let defer_zone_map = allow_zone_map && scan_row_goal().is_some_and(|rows| rows <= 256);
+            let candidate_heap_ranges = if !allow_zone_map || defer_zone_map {
                 None
             } else {
                 db.zone_map_candidate_ranges_for_read(txn, &table.schema, predicate)

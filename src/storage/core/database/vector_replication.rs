@@ -66,17 +66,17 @@ impl Database {
                 .any(|txn| txn.completing && txn.tables.contains(&table))
         {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero()
-                || self
-                    .replica_vector_signal
-                    .wait_for(&mut state, remaining)
-                    .timed_out()
-            {
+            crate::engine::cancel::check_cancelled()?;
+            if remaining.is_zero() {
                 return Err(error(
                     crate::error::catalog::ER_LOCK_WAIT_TIMEOUT,
                     "vector index is waiting for its durable source maintenance completion",
                 ));
             }
+            self.replica_vector_signal.wait_for(
+                &mut state,
+                remaining.min(std::time::Duration::from_millis(100)),
+            );
         }
         *state.readers.entry(table).or_default() += 1;
         Ok(Some(VectorReadLease { db: self, table }))

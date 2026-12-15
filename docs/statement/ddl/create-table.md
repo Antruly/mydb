@@ -55,6 +55,10 @@ Creates a persistent table or a session temporary table, defining columns, const
 
 See [index keys and options](create-index.md#index-keys-and-options) for inline INDEX/KEY definitions and [Data Types](../../data-types.md) for legal type/default/generated-expression combinations. Generated/CHECK expressions cannot allocate sequence values or invoke external side effects. Character set can also be specified without COLLATE; each collation must match its charset.
 
+Declare referential constraints as table-level FOREIGN KEY clauses.
+The server rejects a column-level REFERENCES clause because it would not
+create an enforced constraint.
+
 ## Table Options
 
 | Option group | Current effect |

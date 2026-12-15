@@ -39,7 +39,10 @@ struct OnlineIndexBuildLogState {
     charge: crate::engine::executor::mem_budget::ControlledMemoryCharge,
     failed: bool,
     failure: Option<QueryError>,
+    // Resident threshold (also overridable by spill tests). Logical
+    // capture is bounded separately, including already spooled entries.
     limit_bytes: usize,
+    capture_limit_bytes: usize,
     count: usize,
     bytes: usize,
     spool: Option<OnlineIndexLogSpool>,
@@ -278,7 +281,8 @@ impl OnlineIndexBuildLogState {
                 .expect("zero byte charge"),
             failed: false,
             failure: None,
-            limit_bytes: 64 * 1024 * 1024,
+            limit_bytes: ONLINE_INDEX_LOG_MEMORY_BYTES,
+            capture_limit_bytes: 64 * 1024 * 1024,
             count: 0,
             bytes: 0,
             spool: None,
@@ -308,6 +312,10 @@ impl OnlineIndexBuildLogState {
         }
         let payload = online_index_entry_payload_bytes(&entry);
         let logical_bytes = payload.saturating_add(std::mem::size_of::<IndexBatchEntry>());
+        if logical_bytes > self.capture_limit_bytes.saturating_sub(self.bytes) {
+            return Err(error(crate::error::catalog::ER_OUT_OF_RESOURCES,
+                "online index change log exceeded the logical capture limit"));
+        }
         if self.spool.is_none() {
             let growth = if self.entries.len() == self.entries.capacity() {
                 self.entries.capacity().max(64) * std::mem::size_of::<IndexBatchEntry>()
@@ -418,6 +426,7 @@ impl OnlineIndexBuildLog {
         }
         let mut empty = OnlineIndexBuildLogState::new();
         empty.limit_bytes = state.limit_bytes;
+        empty.capture_limit_bytes = state.capture_limit_bytes;
         Ok(std::mem::replace(&mut *state, empty))
     }
 }
@@ -557,6 +566,25 @@ mod online_index_log_spill_tests {
     }
 
     #[test]
+    fn online_index_log_capture_limit_applies_after_spill_and_rotation() {
+        let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        let log = OnlineIndexBuildLog::new(dir.path());
+        let bytes = online_index_entry_payload_bytes(&entry(0)) + std::mem::size_of::<IndexBatchEntry>();
+        log.state.lock().limit_bytes = 1;
+        log.state.lock().capture_limit_bytes = bytes;
+        log.record([entry(0)]);
+        let first = log.take().unwrap();
+        assert!(first.spool.is_some());
+        assert_eq!(first.bytes, bytes);
+        log.record([entry(0), entry(0)]);
+        assert!(log.take().is_err());
+        assert_eq!(log.state.lock().count, 1);
+        drop(first);
+        drop(log);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
     fn online_index_log_spill_reports_io_failure_and_truncated_frames() {
         let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
         let absent = OnlineIndexBuildLog::new(&dir.path().join("absent"));
@@ -577,6 +605,21 @@ mod online_index_log_spill_tests {
 /// How long a non-exclusive online-index barrier waits without queueing ahead
 /// of new DML before it fences new writers to let in-flight statements drain.
 const ONLINE_INDEX_BARRIER_UNFENCED_GRACE: Duration = Duration::from_millis(50);
+
+fn candidate_unlink_needs_retry(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    // Rust does not classify ERROR_SHARING_VIOLATION as PermissionDenied.
+    // A reader that omits FILE_SHARE_DELETE must not quarantine the database.
+    #[cfg(windows)]
+    if err.raw_os_error()
+        == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32)
+    {
+        return true;
+    }
+    false
+}
 
 struct OnlineIndexTarget {
     table: TableSchema,
@@ -904,7 +947,7 @@ impl Database {
         owner: u64,
         allow_dml: bool,
     ) -> Result<(), QueryError> {
-        self.build_indexes_online(table_name, indexes, options, owner, allow_dml, None)
+        self.build_indexes_online(self.table(table_name)?, indexes, options, owner, allow_dml, None)
     }
 
     pub(crate) fn replace_index_scope_online(
@@ -940,7 +983,7 @@ impl Database {
                 return Err(error(crate::error::catalog::ER_WRONG_AUTO_KEY, "AUTO_INCREMENT column must remain indexed"));
             }
         }
-        self.build_indexes_online(table_name, vec![index.clone()], options, owner, allow_dml,
+        self.build_indexes_online(source.clone(), vec![index.clone()], options, owner, allow_dml,
             Some((old.clone(), index.name)))
     }
 
@@ -960,16 +1003,31 @@ impl Database {
             self.ensure_table_id_highwater(self.current_next_table_id()?)?;
             replacement.global.as_mut().unwrap().file_generation = generation;
             self.build_indexes_online(
-                table_name, vec![replacement], options, owner, true,
+                self.table(table_name)?, vec![replacement], options, owner, true,
                 Some((old.clone(), old.name.clone())),
             )?;
         }
         Ok(())
     }
 
+    pub(crate) fn add_graph_range_index(
+        &self,
+        table: &TableSchema,
+        index: IndexSchema,
+        owner: u64,
+    ) -> Result<(), QueryError> {
+        let source = self.graph_descriptor(&table.qualified_name())?;
+        if source.id != table.id || !index.name.starts_with("g_range_") {
+            return Err(crate::error::catalog::ER_CHECKREAD.error("Invalid graph range target"));
+        }
+        self.build_indexes_online(source, vec![index], IndexBuildOptions::from_environment(), owner, true, None)
+    }
+
+    // Resolve the allowed object at each entry point before touching any
+    // storage. SQL callers cannot resolve a graph through Database::table.
     fn build_indexes_online(
         &self,
-        table_name: &str,
+        source: Arc<TableSchema>,
         mut indexes: Vec<IndexSchema>,
         options: IndexBuildOptions,
         owner: u64,
@@ -990,7 +1048,7 @@ impl Database {
         }
         let has_global_indexes = indexes.iter().any(IndexSchema::is_global);
         let _capture = self.guard_global_index_publication(has_global_indexes)?;
-        let source = self.table(table_name)?;
+        let table_name = &*source.qualified_name();
         if !allow_dml {
             // Retain both DDL ownership (SU) and writer exclusion (SNW) for
             // LOCK=SHARED builds. A table S lock alone lets SQL writers hold
@@ -1147,7 +1205,7 @@ impl Database {
                 snapshot_registered: statistics_snapshot.is_some() || ddl_txn.snapshot_registered,
                 ..ddl_txn
             };
-            let prepared_schema = self.table(table_name)?;
+            let prepared_schema = self.table_descriptor(table_name)?;
             for index in prepared_schema
                 .indexes
                 .iter()
@@ -1184,6 +1242,8 @@ impl Database {
             }
             self.notify_non_row_lock_waiters();
             self.release_mdl_duration(owner, MdlDuration::Transaction);
+            job.progress.lock().unwrap_or_else(|p| p.into_inner()).prepare_us =
+                prepare_timer.1.elapsed().as_micros().min(u64::MAX as u128) as u64;
             drop(prepare_timer);
             #[cfg(test)]
             self.pause_ddl_backfill_for_test();
@@ -1317,6 +1377,7 @@ impl Database {
                 self.notify_non_row_lock_waiters();
                 self.release_mdl_duration(owner, MdlDuration::Transaction);
                 cutover_budget.reopened();
+                job.progress.lock().unwrap_or_else(|p| p.into_inner()).cutover_retries += 1;
                 if attempt == 63 {
                     return Err(error(
                         crate::error::catalog::ER_LOCK_WAIT_TIMEOUT,
@@ -1376,7 +1437,7 @@ impl Database {
                 cutover_budget.check()?;
                 Self::enter_alter_copy_finalizing(&job)?;
                 {
-                    let current = self.table(table_name)?;
+                    let current = self.table_descriptor(table_name)?;
                     if current.schema_version != prepared_version
                         || current.active_generation != source.active_generation
                     {
@@ -1547,6 +1608,8 @@ impl Database {
                 }
                 Ok(())
             })();
+            job.progress.lock().unwrap_or_else(|p| p.into_inner()).publish_us =
+                publish_timer.1.elapsed().as_micros().min(u64::MAX as u128) as u64;
             drop(publish_timer);
             published?;
             Ok(())
@@ -1581,7 +1644,13 @@ impl Database {
             }
         }
         if result.is_err() && !publication_started {
-            if let Ok(current) = self.table(table_name) {
+            if let Err(err) = &result {
+                crate::util::logging::log_message(format_args!(
+                    "online index build failed before cleanup: {}",
+                    err.message()
+                ));
+            }
+            if let Ok(current) = self.table_descriptor(table_name) {
                 for index in &current.indexes {
                     if index.state == IndexState::Building
                         && !source
@@ -1601,9 +1670,9 @@ impl Database {
             self.table_locks_sharded.release_txn(ddl_txn.txn_id);
             self.release_mdl_duration(owner, MdlDuration::Transaction);
             self.notify_non_row_lock_waiters();
-            for target in &mut targets {
-                target.file.take();
-            }
+            // Capture handles own file descriptions too, independently of
+            // the runtime cache. Close all candidates before physical cleanup.
+            targets.clear();
             vector_builds.clear();
             let _cancel =
                 crate::engine::cancel::enter(crate::engine::cancel::QueryCancelToken::noop());
@@ -1657,18 +1726,25 @@ impl Database {
         result
     }
 
-    /// The intent remains durable until private files have been unlinked.
-    /// Thus a crash anywhere in cleanup repeats the operation safely.
+    #[cfg(test)]
+    pub(crate) fn fail_next_candidate_discard_for_test(&self, path: PathBuf) {
+        *self.buffer_pool.discard_path_failure_for_test.lock().unwrap() = Some(path);
+    }
+
+    /// Retire inaccessible private files in the same DD commit that removes
+    /// their Building entries. The existing retirement worker retries them;
+    /// startup recovery uses the same persisted identities after a crash.
     fn discard_online_index_candidates(
         &self,
         table_name: &str,
         names: &[String],
     ) -> Result<(), QueryError> {
-        let schema = self.table(table_name)?;
+        let schema = self.table_descriptor(table_name)?;
         let mut storage_ids = schema.storage_ids();
         storage_ids.push(schema.id);
         storage_ids.sort_unstable();
         storage_ids.dedup();
+        let mut deferred = Vec::new();
         for index in schema
             .indexes
             .iter()
@@ -1680,71 +1756,75 @@ impl Database {
                     "refusing to discard a published index",
                 ));
             }
+            let owners = if index.is_global() { vec![schema.id] } else { storage_ids.clone() };
+            let mut retirement = self.index_retirement_intent(&schema, index, &owners)?;
+            if index.is_global() {
+                let path = self.index_path_for_table_schema(&schema, schema.id, &index.name);
+                retirement.files.push(self.relative_path(&path.with_extension("idx.incoming")));
+            }
             if index.is_vector() {
                 self.evict_vector_graphs(schema.storage_ids().into_iter().map(|id| (
                     schema.id, id, schema.active_generation.max(1), normalize_name(&index.name)
                 )).collect());
-                for id in schema.storage_ids() {
-                    for path in self.owned_vector_files(&schema, index, id)? {
-                        self.buffer_pool.discard_pages_for_path(&path)?;
-                        self.delete_logged_file(txn_id_for_ddl(), path)?;
-                    }
-                }
             }
-            for id in &storage_ids {
-                if index.is_global() && *id != schema.id {
-                    continue;
-                }
-                let path = if index.is_global() {
-                    self.index_path_for_table_schema(&schema, *id, &index.name)
-                } else {
-                    self.index_path(*id, &index.name)
-                };
+            for id in &owners {
                 self.remove_index_cache_entry(*id, &index.name)?;
-                if index.is_global() {
-                    self.remove_private_global_files(&[self.relative_path(&path)])?;
-                } else {
-                    self.delete_logged_file(txn_id_for_ddl(), path.clone())?;
-                }
-                match fs::remove_file(path) {
+            }
+            let mut retry = false;
+            for relative in retirement.files.iter().chain(&retirement.vector_files) {
+                let path = self.data_dir.join(relative);
+                // An eviction failure is a storage invariant failure, not a
+                // transient OS sharing violation. Never hide it as an orphan.
+                self.buffer_pool.discard_pages_for_path(&path)?;
+                self.delete_logged_file(txn_id_for_ddl(), path.clone())?;
+                match fs::remove_file(&path) {
                     Ok(()) => {}
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) if candidate_unlink_needs_retry(&err) => {
+                        retry = true;
+                        crate::util::logging::log_message(format_args!(
+                            "online index cleanup: deferring {} to catalog retirement: {}",
+                            path.display(), err,
+                        ));
+                    }
                     Err(err) => return Err(io_err(err)),
                 }
+            }
+            if retry {
+                deferred.push(retirement);
             }
         }
         {
             let mut catalog = self.catalog_write()?;
             let table = Arc::make_mut(
-                catalog
-                    .tables
-                    .get_mut(&table_key(&schema.database, &schema.name))
-                    .ok_or_else(|| {
-                        error(
-                            crate::error::catalog::ER_NO_SUCH_TABLE,
-                            "online index source disappeared",
-                        )
-                    })?,
+                catalog.tables.get_mut(&table_key(&schema.database, &schema.name))
+                    .ok_or_else(|| error(
+                        crate::error::catalog::ER_NO_SUCH_TABLE,
+                        "online index source disappeared",
+                    ))?,
             );
-            table
-                .indexes
-                .retain(|i| !names.iter().any(|n| n.eq_ignore_ascii_case(&i.name)));
-            if table
-                .pending_primary_key
-                .as_ref()
-                .is_some_and(|p| names.contains(&p.capture_name))
-            {
+            table.indexes.retain(|i| !names.iter().any(|n| n.eq_ignore_ascii_case(&i.name)));
+            if table.pending_primary_key.as_ref().is_some_and(|p| names.contains(&p.capture_name)) {
                 table.pending_primary_key = None;
             }
             table.bump_schema_version();
             for id in &storage_ids {
-                self.table_locks_sharded
-                    .set_schema_floor(*id, table.schema_version);
+                self.table_locks_sharded.set_schema_floor(*id, table.schema_version);
             }
         }
         self.sync_online_index_descriptor(schema.id)?;
         self.note_catalog_table(schema.id);
-        self.commit_catalog_txn()
+        if let Some(first) = deferred.first() {
+            let mut txn = self.prepare_index_retirement(first)?;
+            for retirement in deferred.iter().skip(1) {
+                self.add_index_retirement(&mut txn, retirement)?;
+            }
+            txn.commit()?;
+            self.request_catalog_retirement_cleanup();
+            Ok(())
+        } else {
+            self.commit_catalog_txn()
+        }
     }
 
     fn recover_pending_primary_keys(&self) -> Result<(), QueryError> {

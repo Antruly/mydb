@@ -457,6 +457,157 @@ pub(super) fn try_execute_parallel_compact_topwindow(
     Ok(Some(rows))
 }
 
+/// One direction change can be implemented by enumerating distinct
+/// prefixes in the first direction and scanning each prefix in the other
+/// direction. Both cursors use the same snapshot and repair machinery.
+/// Keep this path for small covering windows over dense prefix groups.
+pub(in crate::engine::executor::select) fn try_mixed_index_topk(
+    db: &Arc<Database>,
+    txn: TxnView,
+    input: &PhysicalPlan,
+    order_by: &[OrderBy],
+    k: usize,
+) -> Result<Option<Vec<PlanRow>>, QueryError> {
+    use super::super::analyze_stats;
+    use crate::engine::executor::memory_footprint::AllocatedBytes;
+    use crate::storage::DataTypeKind;
+    if k == 0 || k > 4096 || order_by.len() < 2 {
+        return Ok(None);
+    }
+    let (table, index, projected_columns) = match input {
+        PhysicalPlan::IndexFastScan {
+            table,
+            index,
+            low: None,
+            high: None,
+            filter: None,
+            projected_columns,
+            ..
+        }
+        | PhysicalPlan::IndexRangeScan {
+            table,
+            index,
+            low: None,
+            high: None,
+            filter: None,
+            covering: true,
+            projected_columns,
+            ..
+        } => (table, index, projected_columns),
+        _ => return Ok(None),
+    };
+    let asc = order_by[0].asc;
+    let Some(prefix) = order_by.iter().position(|item| item.asc != asc) else {
+        return Ok(None);
+    };
+    if order_by[prefix..].iter().any(|item| item.asc == asc)
+        || order_by.len() > index.columns.len()
+        || table.schema.is_partitioned()
+        || table.schema.row_security.enabled
+        || !index.supports_scalar_access()
+        || index.has_prefix_columns()
+        || index.has_expression_parts()
+        || index.predicate.is_some()
+        || index.is_global()
+        || table
+            .schema
+            .index_prefix_cardinality(&index.name, prefix)
+            .is_none_or(|groups| {
+                groups == 0 || groups.saturating_mul(8) > table.schema.stats.row_count
+            })
+        || table.schema.stats.row_count < (k as u64).saturating_mul(4)
+    {
+        return Ok(None);
+    }
+    for (pos, item) in order_by.iter().enumerate() {
+        let Some(name) = simple_order_column_name(&item.expr) else {
+            return Ok(None);
+        };
+        if item.has_custom_nulls() || !name.eq_ignore_ascii_case(&index.columns[pos]) {
+            return Ok(None);
+        }
+        let column = &table.schema.columns[table.schema.column_index(name)?];
+        // A direction change requires SQL ties to coincide with a stored
+        // prefix. Exclude approximate values, collations and wall times.
+        if !matches!(
+            column.data_type,
+            DataTypeKind::TinyInt
+                | DataTypeKind::SmallInt
+                | DataTypeKind::MediumInt
+                | DataTypeKind::Int
+                | DataTypeKind::BigInt
+                | DataTypeKind::Year
+                | DataTypeKind::Decimal { .. }
+                | DataTypeKind::Bool
+        ) {
+            return Ok(None);
+        }
+    }
+    let txn = crate::engine::executor::temporal::txn_for_table(txn, table);
+    if txn.historical || db.has_pending_index_repairs_for(table.schema.id, &index.name) {
+        return Ok(None);
+    }
+    let projection = projected_columns.as_deref().map(Vec::as_slice);
+    let started = analyze_stats::is_recording().then(std::time::Instant::now);
+    let io = started.map(|_| db.buffer_stats_counts());
+    let mut charge = mem_budget::ScopedCharge::new(0);
+    let mut rows = Vec::new();
+    mem_budget::try_reserve_vec_hard(&mut rows, k, &mut charge, "mixed index TopK")?;
+    analyze_stats::with_range_scan_plan(input, || -> Result<(), QueryError> {
+        let mut next = None;
+        while rows.len() < k {
+            crate::engine::cancel::check_cancelled()?;
+            let (low, high) = if asc {
+                (next.take(), None)
+            } else {
+                (None, next.take())
+            };
+            let mut cursor = AnyRangeCursor::open(db, txn, &table.schema, index, low, high, !asc)?;
+            let Some((mut key, _)) = cursor.next_chunk(1)?.pop() else {
+                break;
+            };
+            drop(cursor);
+            analyze_stats::add_range_scan_work(1, 0, 0);
+            key.0.truncate(prefix);
+            let bound = IndexBound {
+                key,
+                inclusive: true,
+            };
+            let group = read_plan_table_entries_windowed(
+                db,
+                txn,
+                table,
+                index,
+                Some(bound.clone()),
+                Some(bound.clone()),
+                asc,
+                &None,
+                projection,
+                0,
+                k - rows.len(),
+            )?;
+            charge.add(group.iter().map(AllocatedBytes::allocated_bytes).sum())?;
+            rows.extend(group);
+            next = Some(IndexBound {
+                inclusive: false,
+                ..bound
+            });
+        }
+        Ok(())
+    })?;
+    if let (Some(started), Some(io)) = (started, io) {
+        analyze_stats::record_with_io_snapshot(
+            db,
+            input,
+            started.elapsed().as_nanos(),
+            rows.len() as u64,
+            io,
+        );
+    }
+    commit_transient_materialization_charge(charge);
+    Ok(Some(rows))
+}
+
 /// Phase B: bounded-memory ORDER BY + LIMIT operator. Maintains a
 /// max-heap of size at most `k` so peak memory is O(k) rather than
 /// O(input_row_count). The result is sorted ascending per `order_by`.
@@ -477,6 +628,10 @@ pub(in crate::engine::executor::select) fn execute_topk(
         // Drain the input for any side effects, return empty.
         let _ = execute_plan_rows(db, txn, input)?;
         return Ok(Vec::new());
+    }
+
+    if let Some(rows) = try_mixed_index_topk(db, txn, input, order_by, k)? {
+        return Ok(rows);
     }
 
     if let Some(rows) = try_execute_compact_topk_simple_scan(db, txn, input, order_by, k)? {
@@ -502,7 +657,8 @@ pub(in crate::engine::executor::select) fn execute_topk(
 
     let fields = crate::engine::executor::sort::fields_from_order_by(order_by);
     let mut topk = crate::engine::executor::sort::BoundedTopK::new(&fields, k)?;
-    let mut stream = execute_plan_stream(db, txn, input)?;
+    let rank = fulltext_stream::Rank::for_order(input, order_by, k);
+    let mut stream = execute_plan_stream_ranked(db, txn, input, rank)?;
     let mut bound_collations = false;
     // Scratch buffer for the candidate's sort keys. We reuse it across
     // rows so a stream of N rows allocates O(K) key buffers instead of
@@ -1181,6 +1337,12 @@ pub(in crate::engine::executor::select) fn execute_topwindow(
         return Ok(rows);
     }
 
+    if let Some(k) = limit.checked_add(offset).filter(|_| limit > 0) {
+        if fulltext_stream::Rank::for_order(input, order_by, k).is_some() {
+            let winners = execute_topk(db, txn, input, order_by, k)?;
+            return Ok(winners.into_iter().skip(offset).take(limit).collect());
+        }
+    }
     // TopWindow is blocking in both traced and untraced execution.  Keep the
     // direct materialising child path identical; tracing is observational.
     let rows = execute_plan_rows_inner(db, txn, input)?;
@@ -1368,96 +1530,181 @@ pub(in crate::engine::executor::select) fn execute_streaming_aggregate(
     Ok(out)
 }
 
-pub(in crate::engine::executor::select) fn execute_streaming_rollup_aggregate(
+/// Ordered grouping keeps one accumulator per requested prefix, including
+/// duplicate sets. Completed groups are pulled before reading the next key.
+struct PrefixGroups {
+    input: Box<dyn PlanStream>,
+    group_by: Vec<Expr>,
+    slots: Vec<super::super::aggregate::AggregateSlot>,
+    having: Option<Expr>,
+    levels: Vec<(usize, Option<RollupGroupState>)>,
+    previous: Option<Vec<Value>>,
+    collations: Vec<Option<u16>>,
+    pending: Vec<PlanRow>,
+    done: bool,
+    explicit_sets: bool,
+    charge: crate::engine::executor::mem_budget::ScopedCharge,
+}
+
+pub(in crate::engine::executor::select) fn ordered_group_stream(
     db: &Arc<Database>,
     txn: TxnView,
-    input: &PhysicalPlan,
-    group_by: &[Expr],
-    having: Option<&Expr>,
-    aggregates: &[Expr],
-) -> Result<Vec<PlanRow>, QueryError> {
-    use crate::engine::executor::select::aggregate::{collect_aggregate_slots, AggregateSlot};
-    let mut slot_exprs: Vec<&Expr> = aggregates.iter().collect();
-    if let Some(h) = having {
-        slot_exprs.push(h);
-    }
-    let mut slots: Vec<AggregateSlot> = collect_aggregate_slots(&slot_exprs);
-    super::aggregate::bind_slot_comparisons(&mut slots, input);
-    let group_by_len = group_by.len();
-    let mut out = Vec::new();
-    let mut active: Vec<Option<RollupGroupState>> = (0..=group_by_len).map(|_| None).collect();
-    let mut prev_keys: Option<Vec<Value>> = None;
-
-    let common_prefix_len =
-        |left: &[Value], right: &[Value], collations: &[Option<u16>]| -> usize {
-            let mut len = 0usize;
-            while len < left.len()
-                && len < right.len()
-                && values_equal_for_grouping(
-                    &left[len..=len],
-                    &right[len..=len],
-                    &collations[len..=len],
-                )
-            {
-                len += 1;
-            }
-            len
-        };
-
-    let mut stream = execute_plan_stream(db, txn, input)?;
-    while let Some(row) = stream.next()? {
-        crate::engine::cancel::check_cancelled()?;
-        let keys = group_by
+    plan: &PhysicalPlan,
+) -> Result<Box<dyn PlanStream>, QueryError> {
+    use super::super::aggregate::{bind_slot_comparisons, collect_aggregate_slots};
+    let (input, group_by, sets, having, aggregates) = match plan {
+        PhysicalPlan::StreamingRollupAggregate {
+            input,
+            group_by,
+            having,
+            aggregates,
+            ..
+        } => (input, group_by, None, having, aggregates),
+        PhysicalPlan::StreamingGroupingSetsAggregate {
+            input,
+            group_by,
+            grouping_sets,
+            having,
+            aggregates,
+            ..
+        } => (input, group_by, Some(grouping_sets), having, aggregates),
+        _ => unreachable!("ordered grouping plan"),
+    };
+    let exprs = aggregates.iter().chain(having.iter()).collect::<Vec<_>>();
+    let mut slots = collect_aggregate_slots(&exprs);
+    bind_slot_comparisons(&mut slots, input);
+    let mut levels = if let Some(sets) = sets {
+        if sets
             .iter()
-            .map(|expr| eval_plan_expr(expr, &row))
-            .collect::<Result<Vec<_>, _>>()?;
-        let common = prev_keys
-            .as_ref()
-            .map(|prev| {
-                let collations = group_by
+            .any(|set| set.len() > group_by.len() || set.iter().copied().ne(0..set.len()))
+        {
+            return Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
+                .error("ordered grouping requires prefix sets"));
+        }
+        sets.iter().map(|set| (set.len(), None)).collect::<Vec<_>>()
+    } else {
+        (0..=group_by.len()).map(|n| (n, None)).collect()
+    };
+    levels.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+    Ok(Box::new(PrefixGroups {
+        input: execute_plan_stream(db, txn, input)?,
+        group_by: group_by.clone(),
+        slots,
+        having: having.clone(),
+        levels,
+        previous: None,
+        collations: Vec::new(),
+        pending: Vec::new(),
+        done: false,
+        explicit_sets: sets.is_some(),
+        charge: crate::engine::executor::mem_budget::ScopedCharge::new(0),
+    }))
+}
+
+impl PlanStream for PrefixGroups {
+    fn next(&mut self) -> Result<Option<PlanRow>, QueryError> {
+        loop {
+            if let Some(row) = self.pending.pop() {
+                return Ok(Some(row));
+            }
+            if self.done {
+                return Ok(None);
+            }
+            crate::engine::cancel::check_cancelled()?;
+            let row = self.input.next()?;
+            let keys = if let Some(row) = &row {
+                if self.previous.is_none() {
+                    self.collations = self
+                        .group_by
+                        .iter()
+                        .map(|e| {
+                            super::super::eval::plan_expr_collation(e, row).map(|info| info.id)
+                        })
+                        .collect();
+                }
+                self.group_by
                     .iter()
-                    .map(|expr| {
-                        super::super::eval::plan_expr_collation(expr, &row).map(|info| info.id)
+                    .map(|expr| eval_plan_expr(expr, row))
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                self.done = true;
+                Vec::new()
+            };
+            let common = self.previous.as_ref().map_or(0, |prev| {
+                (0..keys.len())
+                    .take_while(|&i| {
+                        values_equal_for_grouping(
+                            &prev[i..=i],
+                            &keys[i..=i],
+                            &self.collations[i..=i],
+                        )
                     })
-                    .collect::<Vec<_>>();
-                common_prefix_len(prev, &keys, &collations)
-            })
-            .unwrap_or(0);
-        if prev_keys.is_none() {
-            active[0] = Some(RollupGroupState {
-                prefix_len: 0,
-                key_values: Vec::new(),
-                sample_fields: row.fields.clone(),
-                accumulators: slots.iter().map(|slot| slot.make_accumulator()).collect(),
+                    .count()
             });
-        } else {
-            for prefix_len in ((common + 1)..=group_by_len).rev() {
-                if let Some(state) = active[prefix_len].take() {
-                    emit_rollup_group_state(&mut out, &slots, group_by_len, state, having)?;
+            for (n, active) in &mut self.levels {
+                if self.done && self.previous.is_none() && self.explicit_sets && *n == 0 {
+                    // GROUPING SETS(()) produces a global group on empty input.
+                    *active = Some(RollupGroupState {
+                        prefix_len: 0,
+                        key_values: Vec::new(),
+                        sample_fields: Vec::new(),
+                        accumulators: self.slots.iter().map(|s| s.make_accumulator()).collect(),
+                    });
+                }
+                if self.done || *n > common {
+                    if let Some(state) = active.take() {
+                        emit_rollup_group_state(
+                            &mut self.pending,
+                            &self.slots,
+                            self.group_by.len(),
+                            state,
+                            self.having.as_ref(),
+                        )?;
+                    }
                 }
             }
+            self.pending.reverse();
+            if let Some(row) = row {
+                let inputs = rollup_slot_inputs(&self.slots, &row)?;
+                for (n, active) in &mut self.levels {
+                    let state = active.get_or_insert_with(|| RollupGroupState {
+                        prefix_len: *n,
+                        key_values: keys[..*n].to_vec(),
+                        sample_fields: row.fields.clone(),
+                        accumulators: self
+                            .slots
+                            .iter()
+                            .map(|slot| slot.make_accumulator())
+                            .collect(),
+                    });
+                    update_rollup_accumulators_ordered(state, &self.slots, &inputs, &row)?;
+                }
+                self.previous = Some(keys);
+            }
+            // DISTINCT, ordered accumulators and representative rows can be
+            // much larger than the fixed number of active prefix levels.
+            use crate::engine::executor::memory_footprint::AllocatedBytes;
+            let mut bytes = self.pending.allocated_bytes();
+            for state in self.levels.iter().filter_map(|(_, state)| state.as_ref()) {
+                bytes = bytes
+                    .saturating_add(state.key_values.allocated_bytes())
+                    .saturating_add(std::mem::size_of_val(state.sample_fields.as_slice()))
+                    .saturating_add(std::mem::size_of_val(state.accumulators.as_slice()));
+                for field in &state.sample_fields {
+                    bytes = bytes.saturating_add(field.value.allocated_bytes());
+                }
+                for acc in &state.accumulators {
+                    bytes = bytes.saturating_add(acc.resident_bytes());
+                }
+            }
+            let held = self.charge.charged();
+            if held < bytes {
+                self.charge.add_non_spillable(bytes - held)?;
+            } else if held > bytes {
+                self.charge.release_bytes(held - bytes);
+            }
         }
-        for prefix_len in (common + 1)..=group_by_len {
-            active[prefix_len] = Some(RollupGroupState {
-                prefix_len,
-                key_values: keys[..prefix_len].to_vec(),
-                sample_fields: row.fields.clone(),
-                accumulators: slots.iter().map(|slot| slot.make_accumulator()).collect(),
-            });
-        }
-        let slot_inputs = rollup_slot_inputs(&slots, &row)?;
-        for state in active.iter_mut().filter_map(Option::as_mut) {
-            update_rollup_accumulators_ordered(state, &slots, &slot_inputs, &row)?;
-        }
-        prev_keys = Some(keys);
     }
-    // Empty input has no group to roll up, so nothing is emitted (MySQL).
-    for prefix_len in (0..=group_by_len).rev() {
-        if let Some(state) = active[prefix_len].take() {
-            emit_rollup_group_state(&mut out, &slots, group_by_len, state, having)?;
-        }
-    }
-    Ok(out)
 }
 
 pub(super) fn emit_streaming_accum_group(

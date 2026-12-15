@@ -6,11 +6,17 @@ use serde::{Deserialize, Serialize};
 mod binding;
 pub(crate) mod layout;
 mod syntax;
-pub(crate) use syntax::{parse, parse_table};
+pub(crate) use syntax::{parse, parse_table, valid_seed_select};
 
 pub(crate) const TABLE_PREFIX: &str = "__wb_graph_";
 pub(crate) const STORAGE_TYPE: &str = "GRAPH STORAGE";
 pub(crate) const MAX_HOPS: u8 = 16;
+pub(crate) const GRAPH_NAME_ERROR: &str =
+    "Graph names must be ASCII identifiers of at most 51 bytes";
+
+pub(crate) fn valid_name(name: &str) -> bool {
+    (1..=51).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
 
 pub(crate) fn is_storage_table(name: &str) -> bool {
     name.get(..TABLE_PREFIX.len())
@@ -48,6 +54,19 @@ pub enum Command {
         name: String,
     },
     Program(Program),
+    ShowGraphs,
+    ShowIndexes(String),
+    ShowEdgeIndexes(String),
+    ShowRetirements(String),
+    ShowProjections(String),
+    Analyze(String),
+    RangeIndex {
+        graph: String,
+        incoming: bool,
+        property: String,
+        create: bool,
+    },
+    ShowRanges(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -58,17 +77,78 @@ pub struct ReadProjection {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "StoredPropertyIndex")]
 pub struct PropertyIndex {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edge: bool,
     pub label: String,
     pub property: String,
     pub kind: IndexType,
     pub unique: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<(String, IndexType)>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredPropertyIndex {
+    #[serde(default)]
+    edge: bool,
+    label: String,
+    property: String,
+    kind: IndexType,
+    unique: bool,
+    #[serde(default)]
+    parts: Vec<(String, IndexType)>,
+}
+
+impl TryFrom<StoredPropertyIndex> for PropertyIndex {
+    type Error = String;
+
+    fn try_from(raw: StoredPropertyIndex) -> std::result::Result<Self, String> {
+        let StoredPropertyIndex {
+            label,
+            property,
+            kind,
+            unique,
+            edge,
+            parts,
+        } = raw;
+        let valid = if kind == IndexType::Composite {
+            property.is_empty()
+                && (2..=8).contains(&parts.len())
+                && parts.iter().enumerate().all(|(i, (key, kind))| {
+                    !key.is_empty()
+                        && *kind != IndexType::Composite
+                        && !parts[..i].iter().any(|(previous, _)| previous == key)
+                })
+        } else {
+            !property.is_empty() && parts.is_empty()
+        };
+        if edge && !unique {
+            return Err("Edge indexes must be UNIQUE".into());
+        }
+        if !valid || label.is_empty() {
+            return Err(
+                "Invalid graph index definition (expected 1 to 8 distinct typed properties)".into(),
+            );
+        }
+        Ok(Self {
+            label,
+            property,
+            kind,
+            unique,
+            edge,
+            parts,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum IndexType {
     String,
     Int64,
+    Composite,
 }
 
 pub use crate::engine::executor::graph::import_database;
@@ -121,6 +201,16 @@ pub enum Clause {
         detach: bool,
         variables: Vec<String>,
     },
+    ForJson(String, Expression),
+    // Index of a SELECT expression in the SQL visitor's ordinary atom list.
+    ForTable(String, usize),
+    Merge(Element),
+    MergeEdge {
+        from: String,
+        to: String,
+        direction: Direction,
+        edge: Element,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -153,11 +243,16 @@ pub struct Pattern {
     pub steps: Vec<Step>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum PathMode {
     Walk,
     Trail,
     Acyclic,
+    Ranked {
+        constraint: Box<PathMode>,
+        count: u8,
+        weight: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -202,6 +297,11 @@ pub enum Expression {
     IsNull(Box<Expression>, bool),
     In(Box<Expression>, Vec<Expression>),
     Binary(Box<Expression>, Operator, Box<Expression>),
+    Reduce(Reduction, Box<Expression>),
+    PathCost(String),
+    PathElementId(String, Box<Expression>, bool),
+    Coalesce(Vec<Expression>),
+    PerInputLimit(Box<Expression>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -224,7 +324,75 @@ pub enum Operator {
     Ge,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Reduction {
+    Min,
+    Max,
+    Sum,
+    Avg,
+}
+
+impl Expression {
+    pub(crate) fn is_aggregate(&self) -> bool {
+        matches!(
+            self,
+            Self::Count(_) | Self::CountDistinct(_) | Self::Reduce(..)
+        )
+    }
+}
+
 impl Program {
+    pub(crate) fn explain_shape(&self) -> String {
+        let mut parts = Vec::new();
+        for clause in &self.clauses {
+            match clause {
+                Clause::For(_, values) => parts.push(format!("FOR({})", values.len())),
+                Clause::ForJson(..) => parts.push("FOR(JSON)".into()),
+                Clause::ForTable(..) => parts.push("FOR(TABLE)".into()),
+                Clause::Match {
+                    optional, patterns, ..
+                } => {
+                    for p in patterns {
+                        let kind = if *optional { "OPTIONAL" } else { "MATCH" };
+                        let start = if !p.start.properties.is_empty() {
+                            "property"
+                        } else if p.start.labels.is_empty() {
+                            "node"
+                        } else {
+                            "label"
+                        };
+                        parts.push(format!("{kind}({start})"));
+                        for s in &p.steps {
+                            let shortest = if p.shortest { "SHORTEST " } else { "" };
+                            parts.push(format!(
+                                "{shortest}{:?} {:?} {}..{}",
+                                p.mode, s.direction, s.lower, s.upper
+                            ));
+                        }
+                    }
+                }
+                _ => (),
+            }
+        }
+        if let Some(p) = &self.result {
+            if p.items.iter().any(|(e, _)| e.is_aggregate()) {
+                parts.push("GROUP".into());
+            }
+            if p.distinct {
+                parts.push("DISTINCT".into());
+            }
+            if !p.order.is_empty() {
+                parts.push("ORDER".into());
+            }
+            if matches!(p.limit, Some(Expression::PerInputLimit(_))) {
+                parts.push("LIMIT PER INPUT".into());
+            } else if p.limit.is_some() {
+                parts.push("LIMIT".into());
+            }
+        }
+        parts.join(" -> ")
+    }
+
     // The executor also requires a visible unique anchor and caps traversal
     // before attempting a read on a shared connection reactor.
     pub(crate) fn may_inline_read(&self) -> bool {
@@ -283,9 +451,12 @@ impl Program {
     }
 
     pub(crate) fn writes(&self) -> bool {
-        self.clauses
-            .iter()
-            .any(|clause| !matches!(clause, Clause::For(..) | Clause::Match { .. }))
+        self.clauses.iter().any(|clause| {
+            !matches!(
+                clause,
+                Clause::For(..) | Clause::ForJson(..) | Clause::ForTable(..) | Clause::Match { .. }
+            )
+        })
     }
 }
 
@@ -299,6 +470,7 @@ impl Command {
                 | Self::DropIndex { .. }
                 | Self::CreateProjection { .. }
                 | Self::DropProjection { .. }
+                | Self::RangeIndex { .. }
         )
     }
     pub(crate) fn writes(&self) -> bool {

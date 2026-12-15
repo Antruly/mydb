@@ -215,6 +215,7 @@ impl Database {
         index: &IndexSchema,
         storage_ids: &[u64],
         txn: TxnView,
+        allow_repairs: bool,
     ) -> Result<(), QueryError> {
         let members = Self::global_index_members(table)?;
         let part = table
@@ -244,58 +245,31 @@ impl Database {
                 }
             }
         }
-        let mut expected: Box<dyn Iterator<Item = Result<IndexEntry, QueryError>>> =
-            match expected.finish(self.data_dir())? {
-                SortedIndexEntries::Memory(entries) => Box::new(entries.into_iter().map(Ok)),
-                SortedIndexEntries::Spilled(runs) => Box::new(runs.into_merger()?),
-            };
-        let mismatch = || {
-            QueryError::internal_control(
-                crate::error::InternalErrorKind::PartitionIntegrity,
-                crate::error::catalog::ER_GET_ERRNO,
-                format!(
-                    "global index '{}' differs from active partition heaps",
-                    index.name
-                ),
-            )
-        };
+        let mut check = IndexContentCheck::new(
+            self,
+            table,
+            index,
+            table.id,
+            allow_repairs.then_some(txn),
+            expected.finish(self.data_dir())?,
+        )?;
         let mut cursor =
             IndexRangeCursor::new(self.index_handle(table.id, &index.name)?, true, None, None)?;
-        let mut previous_unique = None;
         let key_parts = index.columns.len() + index.included_columns.len();
         cursor.visit_entries(|entries| {
             crate::engine::cancel::check_cancelled()?;
             for (key, row_id) in entries {
-                let (logical, member) = split_global_index_key((*key).clone(), key_parts)?;
+                let (_, member) = split_global_index_key((*key).clone(), key_parts)?;
                 let Some(binding) = members.member(member) else {
                     continue;
                 };
-                if !ids.contains(&binding.storage_id) {
-                    continue;
-                }
-                let expect = expected.next().transpose()?.ok_or_else(&mismatch)?;
-                if *key != &expect.key || *row_id != expect.row_id {
-                    return Err(mismatch());
-                }
-                if index.enforces_uniqueness() {
-                    if logical.contains_null() {
-                        if index.primary {
-                            return Err(mismatch());
-                        }
-                    } else {
-                        if previous_unique.as_ref() == Some(&logical) {
-                            return Err(duplicate_entry_error(table, index, &logical));
-                        }
-                        previous_unique = Some(logical);
-                    }
+                if ids.contains(&binding.storage_id) {
+                    check.visit(key, *row_id)?;
                 }
             }
             Ok(())
         })?;
-        if expected.next().transpose()?.is_some() {
-            return Err(mismatch());
-        }
-        Ok(())
+        check.finish()
     }
 
     fn check_global_index_online(
@@ -312,8 +286,13 @@ impl Database {
             let snapshot = StorageReadSnapshot::new(self);
             let stamp = self.table_write_epoch(table.id);
             drop(alignment);
-            let checked =
-                self.validate_global_index_contents(table, index, &storage_ids, snapshot.txn);
+            let checked = self.validate_global_index_contents(
+                table,
+                index,
+                &storage_ids,
+                snapshot.txn,
+                false,
+            );
             let Some(_validated) = AnalyzePopulationBarrier::try_new(self, table) else {
                 continue;
             };

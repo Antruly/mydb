@@ -6,6 +6,7 @@ databases, dynamically allocated loopback ports and owned server processes.
 All logs and complete row comparisons are retained below /tmp/mydb.
 """
 import argparse
+from contextlib import ExitStack
 from decimal import Decimal
 import json
 import os
@@ -20,10 +21,17 @@ import mysql.connector
 import pymysql
 
 
+def free_ports(count):
+    # Keep all sockets bound until the OS has assigned distinct endpoints.
+    with ExitStack() as stack:
+        sockets = [stack.enter_context(socket.socket()) for _ in range(count)]
+        for sock in sockets:
+            sock.bind(("127.0.0.1", 0))
+        return [sock.getsockname()[1] for sock in sockets]
+
+
 def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    return free_ports(1)[0]
 
 
 def query(connection, sql):
@@ -108,18 +116,20 @@ def catch_up(master, replica):
 
 def replica_case(binary, root, buffered, commit):
     servers = Servers(binary, root)
-    ports = [free_port() for _ in range(4)]
     result = {"buffered": buffered, "commit": commit}
     try:
         wal = {} if buffered else {"WB_WAL_TXN_BUFFER": "0"}
-        _, master = servers.start("master", ports[0], dict(wal, WB_ROLE="master", WB_REPL_PORT=str(ports[2])))
+        master_port, master_repl = free_ports(2)
+        _, master = servers.start("master", master_port, dict(wal, WB_ROLE="master", WB_REPL_PORT=str(master_repl)))
         query(master, "CREATE TABLE t(id INT PRIMARY KEY,v INT,d DECIMAL(20,4),b VARBINARY(16),dt DATETIME(6),KEY kv(v),KEY kd(d))")
         query(master, "INSERT INTO t VALUES(1,10,7.2500,X'FF00','2026-10-13 12:34:56.123456'),(2,20,9.5000,X'8001',NULL),(3,30,NULL,NULL,NULL),(4,40,NULL,NULL,NULL)")
         query(master, "CREATE TABLE filler(id INT PRIMARY KEY,pad VARCHAR(900))")
-        replica_env = dict(wal, WB_ROLE="replica", WB_REPL_PORT=str(ports[3]),
-                           WB_REPL_MASTER_HOST="127.0.0.1", WB_REPL_MASTER_PORT=str(ports[2]))
-        process, replica = servers.start("replica", ports[1], replica_env)
-        writer = servers.connect(ports[0])
+        # Allocate the replica pair only after the master has bound its listeners.
+        replica_port, replica_repl = free_ports(2)
+        replica_env = dict(wal, WB_ROLE="replica", WB_REPL_PORT=str(replica_repl),
+                           WB_REPL_MASTER_HOST="127.0.0.1", WB_REPL_MASTER_PORT=str(master_repl))
+        process, replica = servers.start("replica", replica_port, replica_env)
+        writer = servers.connect(master_port)
         before = query(master, "SELECT * FROM t ORDER BY id")
         query(writer, "BEGIN")
         query(writer, "UPDATE t SET v=111,d=55.1250,b=X'0011FF' WHERE id=1")
@@ -127,7 +137,7 @@ def replica_case(binary, root, buffered, commit):
         query(writer, "UPDATE t SET v=222,d=99.0000 WHERE id=1")
         query(writer, "ROLLBACK TO SAVEPOINT stable")
         query(writer, "DELETE FROM t WHERE id=2")
-        second_writer = servers.connect(ports[0])
+        second_writer = servers.connect(master_port)
         query(second_writer, "BEGIN")
         query(second_writer, "UPDATE t SET v=333 WHERE id=3")
         # The committed full-row write can publish a page image containing
@@ -150,7 +160,7 @@ def replica_case(binary, root, buffered, commit):
             replica.close()
             process.kill()
             process.wait()
-            process, replica = servers.start("replica", ports[1], dict(replica_env, WB_ROLE="auto"))
+            process, replica = servers.start("replica", replica_port, dict(replica_env, WB_ROLE="auto"))
             result[f"restart_status_{restart}"] = status(replica, "SHOW WB REPLICA STATUS")
             rows = query(replica, "SELECT * FROM t ORDER BY id")
             result[f"after_restart_{restart}"] = rows

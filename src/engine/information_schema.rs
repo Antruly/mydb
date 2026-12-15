@@ -1604,11 +1604,13 @@ const WB_DDL_JOBS_COLUMNS: &[SystemColumn] = &[
     i64c!("CAN_CANCEL").comment("Whether the DDL job can currently be cancelled."),
     i64c!("CAPTURED_ENTRIES")
         .comment("Captured change-log entries, including deferred transaction retries."),
-    i64c!("REPLAYED_ROWS").comment("Source elements replayed by an online graph build."),
+    i64c!("REPLAYED_ROWS")
+        .comment("Source elements replayed by an online graph or table copy job."),
     i64c!("CAPTURE_PEAK_BYTES").comment("Peak logical bytes retained in the change log."),
-    i64c!("CUTOVER_RETRIES").comment("Graph publication attempts that reopened writes."),
-    i64c!("PREPARE_US").comment("Graph preparation writer barrier duration in microseconds."),
-    i64c!("PUBLISH_US").comment("Graph publication writer barrier duration in microseconds."),
+    i64c!("CUTOVER_RETRIES")
+        .comment("Publication attempts that reopened writes for graph, index or table copy jobs."),
+    i64c!("PREPARE_US").comment("Graph or index preparation barrier duration in microseconds."),
+    i64c!("PUBLISH_US").comment("Graph or index publication barrier duration in microseconds."),
 ];
 
 const WB_INDEXES_COLUMNS: &[SystemColumn] = &[
@@ -1625,6 +1627,10 @@ const WB_INDEXES_COLUMNS: &[SystemColumn] = &[
         .comment("Number of retired member identifiers retained in the catalog."),
     SystemColumn::unsigned_bigint("PENDING_CLEANUP_JOBS", false)
         .comment("Number of partition cleanup jobs yet to finish scanning this index."),
+    SystemColumn::longtext("PREDICATE_SQL", true)
+        .comment("Canonical membership predicate of a partial index."),
+    SystemColumn::text("INCLUDED_COLUMNS_JSON", false)
+        .comment("Ordered covering columns as a JSON array, excluding key parts."),
 ];
 
 const WB_PREPARED_XA_TRANSACTIONS_COLUMNS: &[SystemColumn] = &[
@@ -1763,12 +1769,13 @@ const WB_VECTOR_INDEXES_COLUMNS: &[SystemColumn] = &[
     // cold (never-queried) IVF indexes.
     v!("ALGORITHM").comment("Vector index algorithm, HNSW or IVF."),
     i64c!("REQUESTED_NLIST").comment("Requested number of IVF lists."),
-    i64c!("NLIST").comment("Number of trained IVF lists."),
-    i64c!("LIST_AVG_ENTRIES").comment("List avg entries."),
-    i64c!("LIST_MAX_ENTRIES").comment("List max entries."),
-    i64c!("LIST_P95_ENTRIES").comment("List p95 entries."),
+    i64c!("NLIST").comment("Maximum number of lists on a loaded IVF partition."),
+    i64c!("LIST_AVG_ENTRIES").comment("Mean live entries per loaded IVF list, rounded down."),
+    i64c!("LIST_MAX_ENTRIES").comment("Largest live population of a loaded IVF list."),
+    i64c!("LIST_P95_ENTRIES").comment("Nearest-rank 95th percentile across loaded IVF lists."),
     vn!("BUILD_STATE").comment("Build state."),
-    i64c!("INSERTS_SINCE_TRAINING").comment("Number of inserts since the latest IVF training."),
+    i64c!("INSERTS_SINCE_TRAINING")
+        .comment("Postings appended since the last coarse IVF build, including updates."),
     i64c!("PAGED_FILE_SIZE_BYTES").comment("Paged file size size in bytes."),
     i64c!("NAVIGATION_PAGES").comment("Number of vector navigation pages."),
     i64c!("SQ8_EXACT_FALLBACK_NODES").comment("Sq8 exact fallback nodes."),
@@ -1786,6 +1793,12 @@ const WB_VECTOR_INDEXES_COLUMNS: &[SystemColumn] = &[
     i64c!("CANDIDATES_RETURNED").comment("Candidates returned."),
     i64c!("HEAP_RERANKS").comment("Heap reranks."),
     i64c!("EXACT_FALLBACKS").comment("Exact fallbacks."),
+    i64c!("PARTITIONS_TOTAL").comment("Logical index leaf count, including cold leaves."),
+    i64c!("LISTS_LOADED").comment("Total lists across loaded IVF partitions."),
+    i64c!("NONEMPTY_LISTS").comment("Loaded IVF lists with live postings."),
+    i64c!("INCREMENTAL_EXCEPTIONS")
+        .comment("Out-of-range postings appended since calibration, including retired rows."),
+    i64c!("RETRAIN_REQUESTED").comment("Any loaded partition requests retraining or recoding."),
 ];
 
 /// Per-table statistics freshness. Lets a DBA see, at a glance, which
@@ -1832,6 +1845,9 @@ const ZONE_MAPS_COLUMNS: &[SystemColumn] = &[
     i32c!("MEMBERSHIP_HASH_VERSION").comment("Membership hash version."),
     i32c!("MEMBERSHIP_LAYOUT_VERSION").comment("Membership layout version."),
     i32c!("IS_MEMBERSHIP_SATURATED").comment("Whether the zone membership filter is saturated."),
+    i32c!("MEMBERSHIP_SELECTED").comment("Current target membership layout for this heap column."),
+    i64c!("MEMBERSHIP_PROBE_SCANS")
+        .comment("Decayed count of in-range membership probe scans for this heap column."),
 ];
 
 const ZONE_MAP_STORAGE_COLUMNS: &[SystemColumn] = &[
@@ -1841,7 +1857,7 @@ const ZONE_MAP_STORAGE_COLUMNS: &[SystemColumn] = &[
     i64c!("STORAGE_ID").comment("Physical storage identity, including partition leaf storage."),
     i32c!("FORMAT_VERSION").comment("Format version."),
     i64c!("GENERATION").comment("Generation."),
-    i64c!("TRUSTED_LSN").comment("Trusted WAL log sequence number."),
+    i64c!("TRUSTED_LSN").comment("Whole-tree WAL watermark, NULL when unavailable."),
     i64c!("FILE_BYTES").comment("File size in bytes."),
     i64c!("LIVE_BYTES").comment("Live size in bytes."),
     i64c!("OBSOLETE_BYTES").comment("Obsolete size in bytes."),
@@ -2400,6 +2416,11 @@ pub(crate) fn hidden_system_table_error(table_name: &str) -> Option<QueryError> 
             format!("information_schema.{table} is not supported"),
         ));
     }
+    if schema.eq_ignore_ascii_case("information_schema")
+        && find_information_schema_registration(&table).is_none()
+    {
+        return Some(table_not_found(table_name));
+    }
     if crate::engine::mysql_schema::is_hidden_dd_table(&schema, &table) {
         Some(crate::engine::mysql_schema::inaccessible_table_error(
             &table,
@@ -2497,12 +2518,19 @@ pub(crate) fn rows_for_table_name_with_request(
     table_name: &str,
     registry: &SessionRegistry,
     request: &SystemScanRequest,
+    charge: &mut crate::engine::executor::mem_budget::ControlledMemoryCharge,
+    limit: Option<usize>,
 ) -> Result<Vec<Vec<Value>>, QueryError> {
     let (schema, table) = split_table_name(DEFAULT_DATABASE, table_name);
     if crate::engine::mysql_schema::is_hidden_dd_table(&schema, &table) {
         return Err(crate::engine::mysql_schema::inaccessible_table_error(
             &table,
         ));
+    }
+    if schema.eq_ignore_ascii_case("information_schema")
+        && table.eq_ignore_ascii_case("wb_zone_maps")
+    {
+        return zone_map_rows(db, request, Some(charge), limit);
     }
     rows(db, &schema, &table, registry, request)
 }
@@ -2740,22 +2768,13 @@ fn rows(
             Ok(wb_temporal_history_rows(db))
         }
         ("information_schema", "wb_stats_health") => Ok(wb_stats_health_rows(db)),
-        ("information_schema", "wb_zone_maps") => Ok(filter_visible_value_rows(
-            db,
-            db.zone_map_diagnostic_rows_filtered(
-                request.table_schema.as_deref(),
-                request.table_name.as_deref(),
-                request.storage_id,
-                request.column_name.as_deref(),
-            ),
-            0,
-            1,
-        )),
+        ("information_schema", "wb_zone_maps") => zone_map_rows(db,request,None,None),
         ("information_schema", "wb_zone_map_storage") => Ok(filter_visible_object_rows(
-            db,
-            db.zone_map_storage_rows(),
-            0,
-            1,
+            db, db.zone_map_storage_rows_filtered(
+                zone_text_constraint(request,"table_schema",request.table_schema.as_deref()),
+                zone_text_constraint(request,"table_name",request.table_name.as_deref()),
+                request.storage_id,
+            )?, 0, 1,
         )),
         ("mysql", table) if find_system_table("mysql", table).is_some() => {
             crate::engine::mysql_schema::rows(db, table)
@@ -2792,6 +2811,13 @@ fn information_schema_requires_process(table: &str) -> bool {
 }
 
 fn table_not_found(table_name: &str) -> QueryError {
+    let (schema, table) = split_table_name(DEFAULT_DATABASE, table_name);
+    if schema.eq_ignore_ascii_case("information_schema") {
+        return error(
+            crate::error::catalog::ER_UNKNOWN_TABLE,
+            format!("Unknown table '{table}' in information_schema"),
+        );
+    }
     error(
         crate::error::catalog::ER_NO_SUCH_TABLE,
         format!("Table '{table_name}' doesn't exist"),
@@ -5235,6 +5261,7 @@ fn applicable_roles_rows(db: &Database, administrable_only: bool) -> Vec<Vec<Val
         return Vec::new();
     };
     let mandatory = auth.mandatory_role_keys();
+    let defaults = auth.active_default_roles(&ctx.authenticated_as);
     auth.applicable_roles(&ctx.authenticated_as)
         .into_iter()
         .filter_map(|role| {
@@ -5242,10 +5269,7 @@ fn applicable_roles_rows(db: &Database, administrable_only: bool) -> Vec<Vec<Val
             if administrable_only && !admin {
                 return None;
             }
-            let is_default = auth
-                .default_roles
-                .iter()
-                .any(|edge| edge.to_account == ctx.authenticated_as && edge.from_role == role);
+            let is_default = defaults.contains(&role);
             vec![
                 s(&ctx.authenticated_as.user),
                 s(&ctx.authenticated_as.host),
@@ -5268,17 +5292,14 @@ fn enabled_roles_rows(db: &Database) -> Vec<Vec<Value>> {
         return Vec::new();
     };
     let mandatory = auth.mandatory_role_keys();
+    let defaults = auth.active_default_roles(&ctx.authenticated_as);
     auth.role_closure(&ctx.active_roles)
         .into_iter()
         .map(|role| {
             vec![
                 s(&role.user),
                 s(&role.host),
-                yes_no(
-                    auth.default_roles.iter().any(|edge| {
-                        edge.to_account == ctx.authenticated_as && edge.from_role == role
-                    }),
-                ),
+                yes_no(defaults.contains(&role)),
                 yes_no(mandatory.contains(&role)),
             ]
         })
@@ -5388,32 +5409,87 @@ fn role_routine_grants_rows(db: &Database) -> Vec<Vec<Value>> {
         .collect()
 }
 
-fn filter_visible_value_rows(
+// A numeric comparison against a name uses SQL numeric conversion. Its
+// display text cannot serve as an object identity.
+fn zone_text_constraint<'a>(
+    request: &SystemScanRequest,
+    key: &str,
+    text: Option<&'a str>,
+) -> Option<&'a str> {
+    if request.equalities.iter().any(|(name, value)| {
+        name == key && !matches!(value, Value::String(_) | Value::SmallString(_))
+    }) {
+        return None;
+    }
+    text
+}
+
+fn zone_map_rows(
     db: &Database,
-    rows: Vec<Vec<Value>>,
-    schema_idx: usize,
-    table_idx: usize,
-) -> Vec<Vec<Value>> {
+    request: &SystemScanRequest,
+    mut charge: Option<&mut crate::engine::executor::mem_budget::ControlledMemoryCharge>,
+    limit: Option<usize>,
+) -> Result<Vec<Vec<Value>>, QueryError> {
+    if limit == Some(0) {
+        return Ok(Vec::new());
+    }
     let visibility = Visibility::compute(db);
-    rows.into_iter()
-        .filter(|row| {
-            let schema = row[schema_idx].to_display_string();
-            let name = row[table_idx].to_display_string();
-            let Ok(table) = db.table(&format!("{schema}.{name}")) else {
-                return false;
-            };
-            let column = row[7].to_display_string();
-            visibility.rls_values_visible(db, &table)
+    let zone_id = request.equalities.iter().find_map(|(name, value)| {
+        if name != "zone_id" {
+            return None;
+        }
+        match value {
+            Value::UInt(id) => Some(*id),
+            Value::Int(id) => u64::try_from(*id).ok(),
+            _ => None,
+        }
+    });
+    let mut rows = Vec::new();
+    let mut payload = 0usize;
+    db.visit_zone_map_diagnostics(
+        zone_text_constraint(request, "table_schema", request.table_schema.as_deref()),
+        zone_text_constraint(request, "table_name", request.table_name.as_deref()),
+        request.storage_id,
+        zone_text_constraint(request, "column_name", request.column_name.as_deref()),
+        zone_id,
+        |table, column| {
+            visibility.rls_values_visible(db, table)
                 && visibility.has_privilege(
                     Privilege::Select,
                     PrivilegeScope::Column {
-                        database: schema,
-                        table: name,
-                        column,
+                        database: table.database.clone(),
+                        table: table.name.clone(),
+                        column: column.name.clone(),
                     },
                 )
-        })
-        .collect()
+        },
+        |row| {
+            // At most one transient row exists before admission. Grow the
+            // retained vector only after its payload and capacity are covered.
+            if let Some(charge) = charge.as_deref_mut() {
+                payload = payload
+                    .saturating_add(row.capacity().saturating_mul(std::mem::size_of::<Value>()));
+                for value in &row {
+                    if let Value::String(text) = value {
+                        payload = payload.saturating_add(text.capacity());
+                    }
+                }
+                let capacity = if rows.len() == rows.capacity() {
+                    rows.capacity().max(2).saturating_mul(2)
+                } else {
+                    rows.capacity()
+                };
+                let bytes = payload
+                    .saturating_add(capacity.saturating_mul(std::mem::size_of::<Vec<Value>>()));
+                if bytes > charge.bytes() {
+                    charge.try_grow(bytes - charge.bytes())?;
+                }
+            }
+            rows.push(row);
+            Ok(limit.is_none_or(|n| rows.len() < n))
+        },
+    )?;
+    Ok(rows)
 }
 
 fn column_statistics_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {
@@ -7193,6 +7269,18 @@ fn innodb_ft_index_table_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryErr
     for index in indexes {
         postings.extend(db.fulltext_diagnostic_postings(&table, &index)?);
     }
+    // A table-wide diagnostic may visit multiple indexes over the same
+    // columns. Merge duplicate document identities and position offsets.
+    postings.sort_unstable_by(|a, b| a.word.cmp(&b.word).then(a.doc_id.cmp(&b.doc_id)));
+    postings.dedup_by(|next, previous| {
+        if next.word != previous.word || next.doc_id != previous.doc_id {
+            return false;
+        }
+        previous.positions.append(&mut next.positions);
+        previous.positions.sort_unstable();
+        previous.positions.dedup();
+        true
+    });
     let mut summaries = std::collections::BTreeMap::<String, (u64, u64, u64)>::new();
     for posting in &postings {
         let summary =
@@ -7373,7 +7461,7 @@ fn wb_plan_cache_entries_rows(db: &Database) -> Vec<Vec<Value>> {
     rows
 }
 
-/// One row per HNSW vector index in the catalog, joining static catalog
+/// One row per vector index in the catalog, joining static catalog
 /// metadata against any warm runtime graph. See `WB_VECTOR_INDEXES_COLUMNS`.
 fn wb_vector_indexes_rows(db: &Database, request: &SystemScanRequest) -> Vec<Vec<Value>> {
     use crate::storage::naming::normalize_name;
@@ -7436,9 +7524,21 @@ fn wb_vector_indexes_rows(db: &Database, request: &SystemScanRequest) -> Vec<Vec
                     .unwrap_or(Value::Null),
                 // NLIST / INSERTS_SINCE_TRAINING: IVF-only, NULL for HNSW and cold.
                 opt_i64(stats.filter(|st| st.nlist > 0).map(|st| st.nlist as i64)),
-                opt_i64(stats.map(|st| st.list_avg_entries as i64)),
-                opt_i64(stats.map(|st| st.list_max_entries as i64)),
-                opt_i64(stats.map(|st| st.list_p95_entries as i64)),
+                opt_i64(
+                    stats
+                        .filter(|st| st.nlist > 0)
+                        .map(|st| st.list_avg_entries as i64),
+                ),
+                opt_i64(
+                    stats
+                        .filter(|st| st.nlist > 0)
+                        .map(|st| st.list_max_entries as i64),
+                ),
+                opt_i64(
+                    stats
+                        .filter(|st| st.nlist > 0)
+                        .map(|st| st.list_p95_entries as i64),
+                ),
                 match index.vector_algo() {
                     crate::storage::schema::VectorAlgo::Ivf => stats
                         .map(|st| {
@@ -7491,6 +7591,19 @@ fn wb_vector_indexes_rows(db: &Database, request: &SystemScanRequest) -> Vec<Vec
                 opt_i64(stats.map(|st| st.candidates_returned as i64)),
                 opt_i64(stats.map(|st| st.heap_reranks as i64)),
                 opt_i64(stats.map(|st| st.exact_fallbacks as i64)),
+                Value::Int(table.storage_ids().len() as i64),
+                opt_i64(
+                    stats
+                        .filter(|st| st.nlist > 0)
+                        .map(|st| st.loaded_lists as i64),
+                ),
+                opt_i64(
+                    stats
+                        .filter(|st| st.nlist > 0)
+                        .map(|st| st.nonempty_lists as i64),
+                ),
+                opt_i64(stats.map(|st| st.incremental_exceptions as i64)),
+                opt_i64(stats.map(|st| i64::from(st.retrain_requested))),
             ]);
         }
     });
@@ -7597,7 +7710,7 @@ fn wb_memory_advisor_rows(db: &Database) -> Vec<Vec<Value>> {
     let clamp = |v: u64| v.min(i64::MAX as u64) as i64;
     let target = mem_budget::memory_target_bytes().min(i64::MAX as usize) as i64;
     let exec_target = mem_budget::executor_memory_target_bytes().min(i64::MAX as usize) as i64;
-    let bp_pages = crate::storage::resolve_buffer_pool_pages() as i64;
+    let bp_pages = clamp(db.buffer_pool_pages());
     let alloc = snap.allocated_bytes.min(i64::MAX as usize) as i64;
     let hw = snap.high_water_bytes.min(i64::MAX as usize) as i64;
     let used = snap.used_bytes.min(i64::MAX as usize) as i64;
@@ -7608,6 +7721,25 @@ fn wb_memory_advisor_rows(db: &Database) -> Vec<Vec<Value>> {
         0
     };
     let mut rows: Vec<Vec<Value>> = Vec::new();
+    if let Some(failure) = mem_budget::last_admission_failure() {
+        let reason = format!(
+            "{:?} / {} / {}",
+            failure.category,
+            failure.boundary,
+            if failure.critical {
+                "critical"
+            } else {
+                "ordinary"
+            }
+        );
+        for (name, value) in [
+            ("last_rejection_requested_bytes", failure.requested),
+            ("last_rejection_used_bytes", failure.used),
+            ("last_rejection_limit_bytes", failure.limit),
+        ] {
+            rows.push(row(name, clamp(value as u64), "bytes", &reason));
+        }
+    }
     let (controlled_current, controlled_peak, controlled_categories, controlled_rejections) =
         mem_budget::controlled_memory_snapshot();
     rows.push(row(
@@ -7710,7 +7842,25 @@ fn wb_memory_advisor_rows(db: &Database) -> Vec<Vec<Value>> {
         "controlled_memory_rejections",
         controlled_rejections.min(i64::MAX as u64) as i64,
         "count",
-        "allocations rejected at WB_MEMORY_TARGET",
+        "final controlled-memory admission rejections",
+    ));
+    rows.push(row(
+        "session_result_limit_bytes",
+        clamp(crate::engine::api::session_result_limit()),
+        "bytes",
+        "per-connection materialized response limit (zero disables this additional cap)",
+    ));
+    rows.push(row(
+        "memory_target_explicit",
+        i64::from(mem_budget::configured_memory_target_bytes().is_some()),
+        "boolean",
+        "one for an explicit memory target, zero for automatic sizing",
+    ));
+    rows.push(row(
+        "memory_config_version",
+        clamp(mem_budget::budget_version()),
+        "count",
+        "runtime memory configuration and detected capacity changes",
     ));
     rows.push(row(
         "buffer_pool_pages",
@@ -8194,7 +8344,8 @@ fn wb_ddl_jobs_rows(db: &Database) -> Vec<Vec<Value>> {
         .into_iter()
         .filter(|job| visibility.table_visible(&job.database, &job.table))
     {
-        if let Some(live) = copy_jobs.iter().find(|live| live.job_id == job.job_id) {
+        let metrics = copy_jobs.iter().find(|live| live.job_id == job.job_id);
+        if let Some(live) = metrics {
             if !matches!(live.state.as_str(), "COMMITTED" | "FAILED" | "CANCELLED") {
                 job.state = live.state.clone();
                 job.cancel_allowed = live.cancel_allowed;
@@ -8223,6 +8374,19 @@ fn wb_ddl_jobs_rows(db: &Database) -> Vec<Vec<Value>> {
             job.error_message.map(Value::String).unwrap_or(Value::Null),
             Value::Int(i64::from(job.cancel_allowed)),
         ]);
+        if let Some(live) = metrics {
+            rows.last_mut().unwrap().extend(
+                [
+                    live.captured_entries,
+                    live.replayed_rows,
+                    live.capture_peak_bytes,
+                    live.cutover_retries,
+                    live.prepare_us,
+                    live.publish_us,
+                ]
+                .map(|v| Value::Int(v.min(i64::MAX as u64) as i64)),
+            );
+        }
     }
     for table in db.catalog().tables.values() {
         if !visibility.table_visible(&table.database, &table.name) {
@@ -8321,6 +8485,15 @@ fn wb_indexes_rows(db: &Database, request: &SystemScanRequest) -> Vec<Vec<Value>
                 Value::UInt(members.map_or(0, |members| members.active_count() as u64)),
                 Value::UInt(members.map_or(0, |members| members.retired_count() as u64)),
                 Value::UInt(pending_cleanup as u64),
+                index
+                    .predicate
+                    .as_ref()
+                    .map(|p| s(&p.expr_sql))
+                    .unwrap_or(Value::Null),
+                Value::String(
+                    serde_json::to_string(&index.included_columns)
+                        .expect("string array serializes"),
+                ),
             ]);
         }
     });

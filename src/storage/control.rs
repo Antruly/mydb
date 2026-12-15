@@ -244,73 +244,73 @@ mod tests {
         crate::storage::format_golden::golden!("control", &bytes);
     }
 
-    #[test]
-    fn graph_v1_directory_is_rejected_before_recovery_writes() {
-        let path = std::path::Path::new("/tmp/mydb/graph-online-ddl/tests");
-        fs::create_dir_all(path).unwrap();
-        let directory = tempfile::tempdir_in(path).unwrap();
+    fn assert_rejected_before_recovery(bytes: &[u8; SIZE], expected: &str) {
+        let directory = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
         let root = directory.path();
-        let old = include_bytes!("../../tests/fixtures/storage-format-v1/graph-v1-control.bin");
         fs::create_dir(root.join("system")).unwrap();
-        fs::write(root.join(PATH), old).unwrap();
+        fs::write(root.join(PATH), bytes).unwrap();
         fs::write(root.join("system/wal-proof"), b"must remain untouched").unwrap();
         let error = crate::storage::Database::open(root).err().unwrap();
-        assert!(error
-            .message()
-            .contains("incompatible data-directory format fingerprint"));
-        assert_eq!(fs::read(root.join(PATH)).unwrap(), old);
+        assert!(error.message().contains(expected), "{error}");
+        assert_eq!(fs::read(root.join(PATH)).unwrap(), bytes);
         assert_eq!(
             fs::read(root.join("system/wal-proof")).unwrap(),
             b"must remain untouched"
         );
         assert_eq!(fs::read_dir(root.join("system")).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn fulltext_catalog_v77_directory_is_rejected_before_recovery_writes() {
+        let old = include_bytes!("../../tests/fixtures/storage-format-v1/catalog-v77-control.bin");
+        assert_rejected_before_recovery(old, "unsupported catalog/view format 77/3");
+    }
+
+    #[test]
+    fn fulltext_catalog_v78_directory_is_rejected_before_recovery_writes() {
+        let old = include_bytes!("../../tests/fixtures/storage-format-v1/catalog-v78-control.bin");
+        assert_rejected_before_recovery(old, "unsupported catalog/view format 78/3");
+    }
+
+    #[test]
+    fn functional_index_catalog_v79_directory_is_rejected_before_recovery_writes() {
+        let old = include_bytes!("../../tests/fixtures/storage-format-v1/catalog-v79-control.bin");
+        assert_rejected_before_recovery(old, "unsupported catalog/view format 79/3");
+    }
+
+    fn assert_legacy_fingerprint_rejected(old: &[u8; SIZE]) {
+        // Check the unmodified sample first. The catalog gate now precedes
+        // the fingerprint gate. Isolate the latter in a test-only copy.
+        assert_rejected_before_recovery(old, "unsupported catalog/view format 77/3");
+        let mut isolated = *old;
+        isolated[88..92].copy_from_slice(&versions::CATALOG_VERSION.to_le_bytes());
+        let checksum = crc32fast::hash(&isolated[..124]);
+        isolated[124..].copy_from_slice(&checksum.to_le_bytes());
+        assert_rejected_before_recovery(
+            &isolated,
+            "incompatible data-directory format fingerprint",
+        );
+    }
+
+    #[test]
+    fn graph_v1_directory_is_rejected_before_recovery_writes() {
+        let old = include_bytes!("../../tests/fixtures/storage-format-v1/graph-v1-control.bin");
+        assert_legacy_fingerprint_rejected(old);
     }
 
     #[test]
     fn json_unquote_collation_v4_directory_is_rejected_before_recovery_writes() {
-        let path = std::path::Path::new("/tmp/mydb/json-unquote-collation/format-tests");
-        fs::create_dir_all(path).unwrap();
-        let directory = tempfile::tempdir_in(path).unwrap();
-        let root = directory.path();
         let old = include_bytes!("../../tests/fixtures/storage-format-v1/collation-v4-control.bin");
-        fs::create_dir(root.join("system")).unwrap();
-        fs::write(root.join(PATH), old).unwrap();
-        fs::write(root.join("system/wal-proof"), b"must remain untouched").unwrap();
-        let error = crate::storage::Database::open(root).err().unwrap();
-        assert!(error
-            .message()
-            .contains("incompatible data-directory format fingerprint"));
-        assert_eq!(fs::read(root.join(PATH)).unwrap(), old);
-        assert_eq!(
-            fs::read(root.join("system/wal-proof")).unwrap(),
-            b"must remain untouched"
-        );
-        assert_eq!(fs::read_dir(root.join("system")).unwrap().count(), 2);
+        assert_legacy_fingerprint_rejected(old);
     }
 
     #[test]
     fn mainstream_collation_directories_are_rejected_before_recovery_writes() {
-        let path = std::path::Path::new("/tmp/mydb/charset-audit/format-tests");
-        fs::create_dir_all(path).unwrap();
         for old in [
             include_bytes!("../../tests/fixtures/storage-format-v1/collation-v5-control.bin"),
             include_bytes!("../../tests/fixtures/storage-format-v1/collation-v6-control.bin"),
         ] {
-            let directory = tempfile::tempdir_in(path).unwrap();
-            let root = directory.path();
-            fs::create_dir(root.join("system")).unwrap();
-            fs::write(root.join(PATH), old).unwrap();
-            fs::write(root.join("system/wal-proof"), b"must remain untouched").unwrap();
-            let error = crate::storage::Database::open(root).err().unwrap();
-            assert!(error
-                .message()
-                .contains("incompatible data-directory format fingerprint"));
-            assert_eq!(fs::read(root.join(PATH)).unwrap(), old);
-            assert_eq!(
-                fs::read(root.join("system/wal-proof")).unwrap(),
-                b"must remain untouched"
-            );
-            assert_eq!(fs::read_dir(root.join("system")).unwrap().count(), 2);
+            assert_legacy_fingerprint_rejected(old);
         }
     }
 

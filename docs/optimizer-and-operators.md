@@ -28,10 +28,12 @@ with `SHOW VARIABLES LIKE 'cbo_%'`; global changes can invalidate cached plans
 and should be evaluated against representative application queries.
 
 The [RRF fusion operator](hybrid-search.md) plans each ordered branch
-independently under one statement snapshot and memory budget. EXPLAIN keeps
-branch access paths visible; ANALYZE reports candidate counts, overlap, timing,
-and reserved memory. An outer retrieval window does not shorten branch windows
-or bypass relational filters, joins, aggregation, or windows.
+independently under one statement snapshot and memory budget. EXPLAIN shows
+the planned branch access paths. ANALYZE reports branch status, candidate
+counts, overlap, timing, and reserved memory. A proven outer window caps the
+estimated fusion output at `LIMIT + OFFSET`. The map still accounts for all
+active input lists. Branch limits and relational filters, joins, aggregation,
+and windows retain their original semantics.
 
 ## Scan and Access Path Optimization
 
@@ -169,6 +171,20 @@ single fixed width.
 
 Row-based and vectorized aggregation preserve the same overflow, scale, NULL,
 and grouping semantics. Streaming aggregation requires a compatible key order.
+For ordered prefix grouping sets, the executor closes each affected group
+at the first changed key. Duplicate grouping sets retain separate states.
+Empty grouping sets produce a row even for an empty input. The finest
+preaggregation stage respects the physical parallel degree, including
+serial plans.
+
+For ROLLUP and grouping sets, JSON plans report the grouping strategy,
+the worker limit and whether the grouping stage is blocking. A worker
+limit is an upper bound. It does not measure actual parallel activity.
+TREE and JSON plans identify the index aggregate access method with
+`aggregate_access` set to `boundary` or `covering`. Mixed covering aggregates can deduplicate
+a complete CHAR or VARCHAR key for `COUNT(DISTINCT column)` with the
+column's collation. Prefix indexes and unsupported expressions retain
+the general path.
 
 DISTINCT uses `StreamingDistinct` when the input is already sorted by the
 projection keys; otherwise `Projection { distinct: true }` uses spillable
@@ -240,7 +256,7 @@ usually collected by an `Exchange`:
 | `ParallelHashAggregate` | Hash partitioning by group key |
 | `ParallelRollupAggregate` / `ParallelGroupingSetsAggregate` | Executed per partition, then merged per the corresponding aggregation semantics |
 | `ParallelSort` / `ParallelTopK` | Local sort or local Top-K over input chunks |
-| `Exchange` | Unordered concatenation, or a sorted k-way merge over locally ordered input |
+| `Exchange` | Unordered concatenation, reuse of an exact global sort order, or an explicit sort and merge with spill support |
 
 Automatic parallelism considers input size, page count, and the expected
 benefit after worker setup costs.
@@ -342,6 +358,17 @@ Sort, Hash Join build, Hash Aggregate, DISTINCT, window partitioning, and
 materialized set operations or CTEs may retain intermediate state before
 returning results. Supported operators spill to disk when memory is limited;
 blocking execution does not require the entire input to stay resident.
+
+A chained row hash aggregate with non-repeatable input evaluates its keys
+and arguments once and spills them before grouping. Optional subquery
+memoization shares a retention allowance of one quarter of the query
+budget. A statement-constant table-function argument must keep its value
+and uses a mandatory reservation.
+
+JSON_TABLE walks nested paths on demand and retains document-relative
+match ranges. Large unordered GRAPH_TABLE projections without DISTINCT
+can spill their SQL output. Graph traversal, ordering and deduplication
+can still require blocking work before the first row.
 
 Sort evaluates ORDER BY expressions before comparing keys. Hash Join may
 partition its build input for disk replay. If an oversized partition cannot

@@ -90,6 +90,7 @@ impl ReturningCollector {
     pub(super) fn finish(self, fallback: QueryResponse) -> QueryResponse {
         match self.projector {
             Some(projector) => QueryResponse::ResultSet(ResultSet {
+                memory: crate::engine::api::ResultMemory::precharged(self.charge),
                 columns: projector.columns,
                 rows: self.rows,
             }),

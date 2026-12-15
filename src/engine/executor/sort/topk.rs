@@ -447,6 +447,7 @@ impl<T: AllocatedBytes, P: TiePolicy<T>> BoundedTopK<T, P> {
     }
 
     pub(crate) fn drain_sorted(self) -> TopKCandidates<T, P> {
+        crate::engine::perf_events::record_physical_sort(self.heap.len());
         TopKCandidates {
             entries: self.heap.into_sorted_vec().into_iter(),
             charge: self.charge,
@@ -615,6 +616,7 @@ impl<T: AllocatedBytes, P: TiePolicy<T>> BoundedTopK<T, P> {
             )?;
         }
         let mut out = mem_budget::try_vec_with_capacity(self.heap.len(), "TopK output")?;
+        crate::engine::perf_events::record_physical_sort(self.heap.len());
         for entry in self.heap.into_sorted_vec() {
             out.push(entry.item);
         }
@@ -755,6 +757,7 @@ impl<T: AllocatedBytes, P: TiePolicy<T>> BoundedTopK<T, P> {
             .saturating_mul(std::mem::size_of::<HeapEntry<T, P>>());
         worker.charge.release_bytes(worker.credit);
         self.charge.absorb(&mut worker.charge);
+        crate::engine::perf_events::record_physical_sort(worker.heap.len());
         for entry in worker.heap.into_sorted_vec() {
             if self.heap.len() < self.k {
                 self.reserve_slot()?;

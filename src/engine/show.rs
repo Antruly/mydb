@@ -1,3 +1,4 @@
+pub(crate) mod auth_admin;
 use crate::parser::{Expr, RoutineKind, ShowEngineKind, ShowFilter};
 use crate::storage::sequence::{SeqType, SequenceSchema};
 use crate::storage::{
@@ -188,7 +189,7 @@ pub(crate) fn show_columns(
             .collect();
         let columns = show_columns_columns(full);
         apply_show_filter(&mut rows, &columns, filter, "Field")?;
-        return Ok(QueryResponse::ResultSet(ResultSet { columns, rows }));
+        return Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)));
     }
     if let Ok(table) = db.table(&qualified) {
         // SHOW COLUMNS / SHOW FULL COLUMNS must hide tombstones left
@@ -226,7 +227,7 @@ pub(crate) fn show_columns(
             .collect();
         let columns = show_columns_columns(full);
         apply_show_filter(&mut rows, &columns, filter, "Field")?;
-        return Ok(QueryResponse::ResultSet(ResultSet { columns, rows }));
+        return Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)));
     }
     if let Some(view) = db.view_definition(&session.current_database, table_name) {
         if view.invalid {
@@ -299,7 +300,7 @@ pub(crate) fn show_columns(
             .collect();
         let columns = show_columns_columns(full);
         apply_show_filter(&mut rows, &columns, filter, "Field")?;
-        return Ok(QueryResponse::ResultSet(ResultSet { columns, rows }));
+        return Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)));
     }
     // Falls through to surface the standard 1146 error from `db.table`.
     db.table(&qualified)?;
@@ -404,7 +405,7 @@ pub(crate) fn show_databases(
         .collect();
     apply_show_filter(&mut rows, &columns, filter, "Database")?;
     append_show_like_heading(&mut columns, filter);
-    Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
 fn require_show_database(db: &Database, database: &str) -> Result<(), QueryError> {
@@ -446,7 +447,7 @@ pub(crate) fn show_tables(
         });
         apply_show_filter(&mut rows, &columns, filter, &columns[0].name)?;
         append_show_like_heading(&mut columns, filter);
-        return Ok(QueryResponse::ResultSet(ResultSet { columns, rows }));
+        return Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)));
     }
     // Tables and views appear in a single sorted listing — MySQL clients
     // and tooling (`mysqldump`, `mycli`) expect a unified result. The
@@ -501,7 +502,7 @@ pub(crate) fn show_tables(
     rows.sort_by(|a, b| a[0].to_display_string().cmp(&b[0].to_display_string()));
     apply_show_filter(&mut rows, &columns, filter, &columns[0].name)?;
     append_show_like_heading(&mut columns, filter);
-    Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
 // The extra metadata columns of SHOW FULL TABLES are an intentional wodenbase enhancement:
@@ -582,7 +583,7 @@ pub(crate) fn show_table_status(
 
     rows.sort_by(|a, b| a[0].to_display_string().cmp(&b[0].to_display_string()));
     apply_show_filter(&mut rows, &columns, filter, "Name")?;
-    Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
 pub(crate) fn show_table_status_columns() -> Vec<Column> {
@@ -739,13 +740,14 @@ pub(crate) fn show_index(
         let columns = show_index_columns();
         let mut rows = system_show_index_rows(def);
         apply_show_filter(&mut rows, &columns, filter, "Key_name")?;
-        return Ok(QueryResponse::ResultSet(ResultSet { columns, rows }));
+        return Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)));
     }
     if db
         .view_definition(&session.current_database, &table_name)
         .is_some()
     {
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: show_index_columns(),
             rows: Vec::new(),
         }));
@@ -838,7 +840,7 @@ pub(crate) fn show_index(
     }
     let columns = show_index_columns();
     apply_show_filter(&mut rows, &columns, filter, "Key_name")?;
-    Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
 pub(crate) fn describe_show_index(
@@ -934,6 +936,7 @@ pub(crate) fn show_create_database(
     create_sql.push_str(&schema.collation);
     create_sql.push_str(" */");
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: vec![
             col("Database", ColumnType::VarString),
             col("Create Database", ColumnType::VarString),
@@ -969,6 +972,7 @@ pub(crate) fn show_create_table(
     {
         if sys_schema.eq_ignore_ascii_case("sys") && def.table_type.eq_ignore_ascii_case("VIEW") {
             return Ok(QueryResponse::ResultSet(ResultSet {
+                memory: Default::default(),
                 columns: show_create_view_columns(),
                 rows: vec![vec![
                     Value::String(def.name.to_string()),
@@ -982,6 +986,7 @@ pub(crate) fn show_create_table(
             }));
         }
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: show_create_table_columns(),
             rows: vec![vec![
                 Value::String(def.name.to_string()),
@@ -1002,8 +1007,19 @@ pub(crate) fn show_create_table(
         )?;
         if is_temporary {
             create_sql = create_sql.replacen("CREATE TABLE", "CREATE TEMPORARY TABLE", 1);
+            if let Some(temp) = session
+                .temp_tables
+                .get(&session.temp_visible_key(table_name))
+            {
+                create_sql.push_str(match temp.on_commit {
+                    crate::parser::TempTableOnCommit::DeleteRows => " ON COMMIT DELETE ROWS",
+                    crate::parser::TempTableOnCommit::Drop => " ON COMMIT DROP",
+                    crate::parser::TempTableOnCommit::PreserveRows => "",
+                });
+            }
         }
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: show_create_table_columns(),
             rows: vec![vec![
                 Value::String(table.name.clone()),
@@ -1032,6 +1048,7 @@ pub(crate) fn show_create_table(
             ));
         }
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: show_create_view_columns(),
             rows: vec![vec![
                 Value::String(view.name.clone()),
@@ -1133,6 +1150,7 @@ pub(crate) fn show_create_routine(
         Value::Null
     };
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns,
         rows: vec![vec![
             Value::String(routine.name.clone()),
@@ -1188,7 +1206,7 @@ pub(crate) fn show_routine_status(
             .cmp(&(b[0].to_display_string(), b[1].to_display_string()))
     });
     apply_show_filter(&mut rows, &columns, filter, "Name")?;
-    Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
 pub(crate) fn show_create_trigger(
@@ -1218,6 +1236,7 @@ pub(crate) fn show_create_trigger(
     // TRIGGER-privilege gate for SHOW CREATE TRIGGER lives in the central
     // `authorize_statement` path (`trigger_name_for_table_privilege`).
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: show_create_trigger_columns(),
         rows: vec![vec![
             Value::String(trigger.name.clone()),
@@ -1268,7 +1287,7 @@ pub(crate) fn show_triggers(
         })
         .collect::<Vec<_>>();
     apply_show_filter(&mut rows, &columns, filter, "Table")?;
-    Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
 fn show_create_trigger_columns() -> Vec<Column> {
@@ -1373,6 +1392,7 @@ pub(crate) fn show_create_event(
             )
         })?;
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: show_create_event_columns(),
         rows: vec![vec![
             Value::String(event.name.clone()),
@@ -1408,7 +1428,7 @@ pub(crate) fn show_events(
         Vec::new()
     };
     apply_show_filter(&mut rows, &columns, filter, "Name")?;
-    Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
 fn event_show_row(event: EventSchema) -> Vec<Value> {
@@ -1787,6 +1807,7 @@ pub(crate) fn show_create_sequence(
 ) -> Result<QueryResponse, QueryError> {
     let def = db.resolve_sequence(&session.current_database, name)?;
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: show_create_sequence_columns(),
         rows: vec![vec![
             Value::String(def.name.clone()),
@@ -1822,7 +1843,7 @@ pub(crate) fn show_sequences(
         .collect();
     rows.sort_by(|a, b| a[0].to_display_string().cmp(&b[0].to_display_string()));
     apply_show_filter(&mut rows, &columns, filter, &label)?;
-    Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
 pub(crate) fn show_create_view_columns() -> Vec<Column> {
@@ -2450,11 +2471,43 @@ pub(crate) fn create_table_sql_with_auto_increment(
                 .as_ref()
                 .map(|m| m.parser.as_str())
                 .unwrap_or("");
-            let suffix = if parser.is_empty() {
+            let mut suffix = if parser.is_empty() {
                 String::new()
             } else {
                 format!(" WITH PARSER {}", quoted_identifier(parser))
             };
+            if let Some(meta) = &index.fulltext {
+                let width = if parser == "mixed" {
+                    format!(
+                        "ngram_size={}, min_token_size={}, max_token_size={}",
+                        meta.ngram_size.unwrap_or_default(),
+                        meta.min_token_size.unwrap_or_default(),
+                        meta.max_token_size.unwrap_or_default()
+                    )
+                } else if parser == "ngram" {
+                    format!("ngram_size={}", meta.ngram_size.unwrap_or_default())
+                } else {
+                    format!(
+                        "min_token_size={}, max_token_size={}",
+                        meta.min_token_size.unwrap_or_default(),
+                        meta.max_token_size.unwrap_or_default()
+                    )
+                };
+                // Dictionary entries contain only word characters and the
+                // output separator is a single ASCII space.
+                let list = meta
+                    .stopword_list
+                    .as_ref()
+                    .map_or_else(String::new, |words| {
+                        format!(", stopword_list='{}'", words.join(" "))
+                    });
+                suffix.push_str(&format!(
+                    " WITH ({width}, positions={}, position_gap={}, stopwords={}{list})",
+                    u8::from(meta.positions.unwrap_or_default()),
+                    meta.position_gap.unwrap_or_default(),
+                    u8::from(meta.use_stopwords.unwrap_or_default())
+                ));
+            }
             ("FULLTEXT ", suffix)
         } else if index.index_type.eq_ignore_ascii_case("SPATIAL") {
             // S6 — a SPATIAL index must round-trip as `SPATIAL KEY`;
@@ -2937,11 +2990,12 @@ pub(crate) fn show_charset_result(
         })
         .collect();
     apply_show_filter(&mut rows, &columns, filter, "Charset")?;
-    Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
 pub(crate) fn show_engines_result() -> QueryResponse {
     QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: vec![
             col("Engine", ColumnType::VarString),
             col("Support", ColumnType::VarString),
@@ -3051,7 +3105,7 @@ pub(crate) fn show_plugins_result() -> QueryResponse {
             ]
         })
         .collect();
-    QueryResponse::ResultSet(ResultSet { columns, rows })
+    QueryResponse::ResultSet(ResultSet::new(columns, rows))
 }
 
 pub(crate) fn show_open_tables(
@@ -3099,7 +3153,7 @@ pub(crate) fn show_open_tables(
         })
         .collect();
     apply_show_filter(&mut rows, &columns, filter, "Table")?;
-    Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
 pub(crate) fn show_engine_result(
@@ -3128,6 +3182,7 @@ pub(crate) fn show_engine_result(
         // InnoDB's MUTEX monitor does; emit the correct 3-column shape with
         // no rows rather than fabricate statistics.
         ShowEngineKind::Mutex => Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: show_engine_wb_status_columns(),
             rows: Vec::new(),
         })),
@@ -3364,7 +3419,7 @@ pub(crate) fn processlist_result(
             row
         })
         .collect();
-    QueryResponse::ResultSet(ResultSet { columns, rows })
+    QueryResponse::ResultSet(ResultSet::new(columns, rows))
 }
 
 pub(crate) fn show_grants_result(
@@ -3435,30 +3490,7 @@ pub(crate) fn show_grants_result(
             principals.contains(&g.grantee) && !matches!(g.scope, PrivilegeScope::Proxy { .. })
         })
     {
-        if let PrivilegeScope::Column {
-            database,
-            table,
-            column,
-        } = &grant.scope
-        {
-            let entry = by_scope
-                .entry(PrivilegeScope::Table {
-                    database: database.clone(),
-                    table: table.clone(),
-                })
-                .or_default();
-            entry.any_grant_option |= grant.grant_option;
-            entry
-                .columns
-                .entry(grant.privilege.sql_name())
-                .or_default()
-                .insert(column.clone());
-        } else {
-            by_scope
-                .entry(grant.scope.clone())
-                .or_default()
-                .add(&grant.privilege, grant.grant_option);
-        }
+        ScopeBucket::insert(&mut by_scope, grant);
     }
 
     // MySQL row order:
@@ -3510,11 +3542,14 @@ pub(crate) fn show_grants_result(
         by_kind.entry(kind).or_default().push(scope);
     }
 
-    for grant in auth.grants.iter().filter(|grant| {
-        principals.contains(&grant.grantee)
-            && matches!(&grant.privilege, Privilege::Dynamic(name) if name == "PROXY")
-            && matches!(grant.scope, PrivilegeScope::Proxy { .. })
-    }) {
+    for grant in principals
+        .iter()
+        .flat_map(|p| auth.grants_for(p))
+        .filter(|grant| {
+            matches!(&grant.privilege, Privilege::Dynamic(name) if name == "PROXY")
+                && matches!(grant.scope, PrivilegeScope::Proxy { .. })
+        })
+    {
         let suffix = if grant.grant_option {
             " WITH GRANT OPTION"
         } else {
@@ -3562,7 +3597,7 @@ pub(crate) fn show_grants_result(
             rows.push(vec![Value::String(format!(
                 "REVOKE {} ON {}.* FROM {}",
                 phrase.join(", "),
-                db,
+                sql_identifier(&db),
                 account.role_sql_name()
             ))]);
         }
@@ -3570,11 +3605,7 @@ pub(crate) fn show_grants_result(
 
     // Roles granted to the account (and to any of its USING-listed roles,
     // so `SHOW GRANTS FOR x USING r` surfaces r's role chain too).
-    for edge in auth
-        .role_edges
-        .iter()
-        .filter(|e| principals.contains(&e.to_account))
-    {
+    for edge in principals.iter().flat_map(|p| auth.role_edges_for(p)) {
         let admin = if edge.admin_option {
             " WITH ADMIN OPTION"
         } else {
@@ -3644,6 +3675,7 @@ pub(crate) fn show_grants_result(
         }
     }
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: vec![col(
             &format!("Grants for {}", account.current_user_value()),
             ColumnType::VarString,
@@ -3667,6 +3699,36 @@ struct ScopeBucket {
 }
 
 impl ScopeBucket {
+    fn insert(
+        by_scope: &mut std::collections::BTreeMap<PrivilegeScope, Self>,
+        grant: &crate::engine::auth::GrantEntry,
+    ) {
+        if let PrivilegeScope::Column {
+            database,
+            table,
+            column,
+        } = &grant.scope
+        {
+            let entry = by_scope
+                .entry(PrivilegeScope::Table {
+                    database: database.clone(),
+                    table: table.clone(),
+                })
+                .or_default();
+            entry.any_grant_option |= grant.grant_option;
+            entry
+                .columns
+                .entry(grant.privilege.sql_name())
+                .or_default()
+                .insert(column.clone());
+        } else {
+            by_scope
+                .entry(grant.scope.clone())
+                .or_default()
+                .add(&grant.privilege, grant.grant_option);
+        }
+    }
+
     fn add(&mut self, privilege: &Privilege, grant_option: bool) {
         if grant_option && !matches!(privilege, Privilege::Dynamic(_)) {
             self.any_grant_option = true;
@@ -3983,6 +4045,7 @@ fn render_create_user(
         sql.push_str(&format!(" ATTRIBUTE '{}'", sql_quote(attrs)));
     }
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: vec![col(
             &format!("CREATE USER for {}", account.current_user_value()),
             ColumnType::VarString,
@@ -4008,7 +4071,7 @@ pub(crate) fn show_privileges_result() -> QueryResponse {
             Value::String(comment.to_string()),
         ]
     };
-    let rows = vec![
+    let mut rows = vec![
         row("Alter", "Tables", "To alter the table"),
         row(
             "Alter routine",
@@ -4118,109 +4181,14 @@ pub(crate) fn show_privileges_result() -> QueryResponse {
             "Server Admin",
             "No privileges - allow connect only",
         ),
-        // Dynamic privileges wodenbase recognises.  These mirror the MySQL 8.0
-        // dynamic-privilege catalogue and stay in lock-step with what
-        // Privilege::parse() accepts.
-        row(
-            "APPLICATION_PASSWORD_ADMIN",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row("AUDIT_ABORT_EXEMPT", "Server Admin", "Dynamic privilege"),
-        row("AUDIT_ADMIN", "Server Admin", "Dynamic privilege"),
-        row(
-            "AUTHENTICATION_POLICY_ADMIN",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row("BACKUP_ADMIN", "Server Admin", "Dynamic privilege"),
-        row("BINLOG_ADMIN", "Server Admin", "Dynamic privilege"),
-        row(
-            "BINLOG_ENCRYPTION_ADMIN",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row("CLONE_ADMIN", "Server Admin", "Dynamic privilege"),
-        row("CONNECTION_ADMIN", "Server Admin", "Dynamic privilege"),
-        row("ENCRYPTION_KEY_ADMIN", "Server Admin", "Dynamic privilege"),
-        row("FIREWALL_ADMIN", "Server Admin", "Dynamic privilege"),
-        row("FIREWALL_EXEMPT", "Server Admin", "Dynamic privilege"),
-        row("FIREWALL_USER", "Server Admin", "Dynamic privilege"),
-        row("FLUSH_OPTIMIZER_COSTS", "Server Admin", "Dynamic privilege"),
-        row("FLUSH_STATUS", "Server Admin", "Dynamic privilege"),
-        row("FLUSH_TABLES", "Server Admin", "Dynamic privilege"),
-        row("FLUSH_USER_RESOURCES", "Server Admin", "Dynamic privilege"),
-        row(
-            "GROUP_REPLICATION_ADMIN",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row(
-            "GROUP_REPLICATION_STREAM",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row(
-            "INNODB_REDO_LOG_ARCHIVE",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row(
-            "INNODB_REDO_LOG_ENABLE",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row(
-            "PASSWORDLESS_USER_ADMIN",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row(
-            "PERSIST_RO_VARIABLES_ADMIN",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row("REPLICATION_APPLIER", "Server Admin", "Dynamic privilege"),
-        row(
-            "REPLICATION_SLAVE_ADMIN",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row("RESOURCE_GROUP_ADMIN", "Server Admin", "Dynamic privilege"),
-        row("RESOURCE_GROUP_USER", "Server Admin", "Dynamic privilege"),
-        row("ROLE_ADMIN", "Server Admin", "Dynamic privilege"),
-        row(
-            "SENSITIVE_VARIABLES_OBSERVER",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row(
-            "SERVICE_CONNECTION_ADMIN",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row(
-            "SESSION_VARIABLES_ADMIN",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row("SET_USER_ID", "Server Admin", "Dynamic privilege"),
-        row("SHOW_ROUTINE", "Server Admin", "Dynamic privilege"),
-        row("SYSTEM_USER", "Server Admin", "Dynamic privilege"),
-        row(
-            "SYSTEM_VARIABLES_ADMIN",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row(
-            "TABLE_ENCRYPTION_ADMIN",
-            "Server Admin",
-            "Dynamic privilege",
-        ),
-        row("TELEMETRY_LOG_ADMIN", "Server Admin", "Dynamic privilege"),
-        row("XA_RECOVER_ADMIN", "Server Admin", "Dynamic privilege"),
     ];
+    rows.extend(
+        crate::engine::auth::default_dynamic_privileges()
+            .iter()
+            .map(|p| row(&p.sql_name(), "Server Admin", "Dynamic privilege")),
+    );
     QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: vec![
             col("Privilege", ColumnType::VarString),
             col("Context", ColumnType::VarString),

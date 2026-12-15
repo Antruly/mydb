@@ -95,7 +95,7 @@ pub(crate) use core::{
 pub(crate) use core::{
     encode_visible_row_payload, is_temp_table_id, parse_date_to_days_bytes,
     parse_datetime_to_micros, parse_time_to_micros, quantize_datetime_text_micros,
-    CompiledDirectRowEncoder, ZoneMapWorkerBatch,
+    CompiledDirectRowEncoder, ZoneMapProbe, ZoneMapWorkerBatch,
 };
 pub(crate) use core::{expand_changed_columns_for_generated, index_may_be_affected_by_columns};
 #[cfg(test)]
@@ -104,8 +104,8 @@ pub(crate) use core::{
 };
 pub use core::{resolve_buffer_pool_pages, ZoneMapRangeIter, ZoneMapRanges};
 pub(crate) use core::{
-    ZONE_MAP_METADATA_DECODE_NS, ZONE_MAP_RUNTIME_CANDIDATE_NS, ZONE_MAP_RUNTIME_PAGES,
-    ZONE_MAP_RUNTIME_PAGES_SKIPPED, ZONE_MAP_RUNTIME_TASKS,
+    ZONE_MAP_RUNTIME_CANDIDATE_NS, ZONE_MAP_RUNTIME_PAGES, ZONE_MAP_RUNTIME_PAGES_SKIPPED,
+    ZONE_MAP_RUNTIME_TASKS, ZONE_SAMPLE_CAP,
 };
 pub(crate) use txn::{lock_waits_nonblocking, lock_would_block_error};
 // ENUM/SET on-disk width helpers — single source of truth (see the

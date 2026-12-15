@@ -16,6 +16,7 @@ use smallvec::SmallVec;
 
 use crate::engine::api::{PreparedDmlPlan, SessionContext};
 use crate::engine::auth::RequiredPrivilege;
+use crate::engine::executor::mem_budget::{ControlledMemoryCategory, ControlledMemoryCharge};
 use crate::parser::{Expr, Select, SelectItem, Statement};
 use crate::planner::PhysicalPlan;
 use crate::storage::{
@@ -196,7 +197,35 @@ pub fn clear_global_caches() {
 /// parsed statement ASTs. Active users retain their Arc-owned payload and its
 /// governor charge until the last owner exits; clearing only removes optional
 /// cache ownership and never changes statement semantics.
-pub(crate) fn reclaim_global_caches() {
+pub(crate) fn reclaim_global_caches(target: usize) {
+    fn trim<K: Hash + Eq, V>(
+        shards: &[Mutex<LruCache<K, V, AhashState>>],
+        count: &AtomicU64,
+        target: usize,
+        mut budget: usize,
+    ) {
+        // Do not chase concurrent inserts indefinitely or drop a payload
+        // under a shard lock. Stop as soon as the original gap is covered.
+        while budget != 0 {
+            let before = budget;
+            for shard in shards {
+                if budget == 0 || crate::engine::executor::mem_budget::controlled_bytes() <= target
+                {
+                    return;
+                }
+                let old = shard.lock().pop_lru();
+                if old.is_some() {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    budget -= 1;
+                    drop(old);
+                }
+            }
+            if budget == before {
+                break;
+            }
+        }
+    }
+    reap_retired_charges();
     let (statement, plan, prepared_dml, prepared_dml_batch) = {
         let slots = global_slots().lock();
         (
@@ -207,16 +236,36 @@ pub(crate) fn reclaim_global_caches() {
         )
     };
     if let Some(cache) = statement {
-        cache.clear();
+        trim(
+            &cache.entries.shards,
+            &cache.counters.lru_evictions,
+            target,
+            cache.entries.capacity,
+        );
     }
     if let Some(cache) = plan {
-        cache.clear();
+        trim(
+            &cache.entries.shards,
+            &cache.counters.lru_evictions,
+            target,
+            cache.entries.capacity,
+        );
     }
     if let Some(cache) = prepared_dml {
-        cache.clear();
+        trim(
+            &cache.inner.shards,
+            &cache.inner.counters.lru_evictions,
+            target,
+            cache.inner.capacity,
+        );
     }
     if let Some(cache) = prepared_dml_batch {
-        cache.clear();
+        trim(
+            &cache.inner.shards,
+            &cache.inner.counters.lru_evictions,
+            target,
+            cache.inner.capacity,
+        );
     }
 }
 
@@ -526,6 +575,41 @@ struct CacheByteQuota {
 struct CacheByteLease {
     quota: Arc<CacheByteQuota>,
     bytes: u64,
+    charge: Option<ControlledMemoryCharge>,
+    shared: Option<Weak<dyn Send + Sync>>,
+}
+
+// Parsed statements and prepared DML leave the cache as bare Arcs. On
+// eviction retain their charges, but never the objects themselves. Reap on
+// pressure, observation and subsequent cache admissions. The common path
+// where the cache holds the last reference never enters this list.
+type RetiredCharges = Vec<(Weak<dyn Send + Sync>, ControlledMemoryCharge)>;
+static RETIRED: Mutex<RetiredCharges> = Mutex::new(Vec::new());
+static RETIRED_COUNT: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn reap_retired_charges() {
+    if RETIRED_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut charges = RETIRED.lock();
+    charges.retain(|(weak, _)| weak.strong_count() != 0);
+    RETIRED_COUNT.store(charges.len() as u64, Ordering::Release);
+}
+
+impl CacheByteLease {
+    fn govern(mut self) -> Option<Self> {
+        reap_retired_charges();
+        self.charge = Some(ControlledMemoryCharge::try_new_optional(
+            ControlledMemoryCategory::DerivedCache,
+            usize::try_from(self.bytes).ok()?,
+        )?);
+        Some(self)
+    }
+
+    fn track<T: Send + Sync + 'static>(&mut self, owner: &Arc<T>) {
+        let weak = Arc::downgrade(owner);
+        self.shared = Some(weak);
+    }
 }
 impl CacheByteQuota {
     fn new(limit: u64) -> Arc<Self> {
@@ -543,12 +627,21 @@ impl CacheByteQuota {
         Some(CacheByteLease {
             quota: self.clone(),
             bytes,
+            charge: None,
+            shared: None,
         })
     }
 }
 impl Drop for CacheByteLease {
     fn drop(&mut self) {
         self.quota.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        if let (Some(owner), Some(charge)) = (self.shared.take(), self.charge.take()) {
+            if owner.strong_count() != 0 {
+                let mut charges = RETIRED.lock();
+                charges.push((owner, charge));
+                RETIRED_COUNT.store(charges.len() as u64, Ordering::Release);
+            }
+        }
     }
 }
 fn cache_byte_limit() -> u64 {
@@ -806,12 +899,14 @@ impl ParsedStatementCache {
         let bytes = parsed_key_bytes(&key)
             .saturating_add(estimate.0)
             .saturating_add(STMT_ENTRY_OVERHEAD);
-        let Some(lease) = self
+        let Some(mut lease) = self
             .entries
             .admit(&self.byte_quota, bytes, &self.counters.lru_evictions)
+            .and_then(CacheByteLease::govern)
         else {
             return ast;
         };
+        lease.track(&ast);
         let entry = Arc::new(CachedStatement {
             ast: Arc::clone(&ast),
             epoch: self.epoch.current(),
@@ -835,8 +930,7 @@ impl ParsedStatementCache {
     /// together (both need the shard locks), so `stats()` locks each shard
     /// once instead of twice.
     fn size_and_bytes(&self) -> (u64, u64) {
-        self.entries
-            .size_and_bytes(|key, _| parsed_key_bytes(key) + STMT_ENTRY_OVERHEAD)
+        self.entries.size_and_bytes(|_, entry| entry._bytes.bytes)
     }
 
     pub fn stats(&self) -> CacheStats {
@@ -1088,6 +1182,9 @@ pub struct ProjectedPointLookupOperator {
 #[derive(Debug)]
 pub enum CompiledOperator {
     ProjectedUniquePointLookup(Arc<ProjectedPointLookupOperator>),
+    ProjectedPointJoin(
+        Arc<crate::engine::executor::select::simple::point_join::ProjectedPointJoin>,
+    ),
     StreamingIndexPrefixSum,
     ProjectedIndexRangeOrMultiLookup,
     FusedScanFilterProjectLimit,
@@ -1105,6 +1202,12 @@ impl CompiledOperator {
             )
         {
             return Self::ProjectedUniquePointLookup(Arc::new(operator));
+        }
+
+        if let Some(join) =
+            crate::engine::executor::select::simple::point_join::compile(select, plan)
+        {
+            return Self::ProjectedPointJoin(Arc::new(join));
         }
 
         // Prefix cardinality estimates can be wrong. This kernel streams
@@ -1728,7 +1831,8 @@ impl PlanCache {
             );
         let lease = self
             .entries
-            .admit(&self.byte_quota, bytes, &self.counters.lru_evictions);
+            .admit(&self.byte_quota, bytes, &self.counters.lru_evictions)
+            .and_then(CacheByteLease::govern);
         if lease.is_none() {
             return Arc::new(entry);
         }
@@ -1867,15 +1971,21 @@ impl PreparedDmlCacheEntry for PreparedDmlBatch {
     }
 }
 
+struct CachedDml<T> {
+    plan: Arc<T>,
+    _lease: CacheByteLease,
+}
+
 struct EpochDmlCache<T> {
-    shards: Box<[Mutex<LruCache<StatementKey, Arc<T>, AhashState>>]>,
+    quota: Arc<CacheByteQuota>,
+    shards: Box<[Mutex<LruCache<StatementKey, CachedDml<T>, AhashState>>]>,
     router: AhashState,
     capacity: usize,
     epoch: Arc<CacheEpoch>,
     counters: PlanCounters,
 }
 
-impl<T: PreparedDmlCacheEntry> EpochDmlCache<T> {
+impl<T: PreparedDmlCacheEntry + Send + Sync + 'static> EpochDmlCache<T> {
     pub fn with_epoch(capacity: usize, epoch: Arc<CacheEpoch>) -> Self {
         let capacity = capacity.max(1);
         let shard_count = cache_shard_count(capacity);
@@ -1888,6 +1998,7 @@ impl<T: PreparedDmlCacheEntry> EpochDmlCache<T> {
             .into_boxed_slice();
         Self {
             shards,
+            quota: CacheByteQuota::new(cache_byte_limit()),
             router: AhashState::new(),
             capacity,
             epoch,
@@ -1895,7 +2006,10 @@ impl<T: PreparedDmlCacheEntry> EpochDmlCache<T> {
         }
     }
 
-    fn shard_for(&self, key: &StatementKey) -> &Mutex<LruCache<StatementKey, Arc<T>, AhashState>> {
+    fn shard_for(
+        &self,
+        key: &StatementKey,
+    ) -> &Mutex<LruCache<StatementKey, CachedDml<T>, AhashState>> {
         let h = self.router.hash_one(key) as usize;
         &self.shards[h % self.shards.len()]
     }
@@ -1912,7 +2026,7 @@ impl<T: PreparedDmlCacheEntry> EpochDmlCache<T> {
         let shard = self.shard_for(key);
         let entry = {
             let mut guard = shard.lock();
-            guard.get(key).cloned()
+            guard.get(key).map(|entry| Arc::clone(&entry.plan))
         };
         match entry {
             Some(plan) if plan.epoch() != now => {
@@ -1944,11 +2058,22 @@ impl<T: PreparedDmlCacheEntry> EpochDmlCache<T> {
     }
 
     fn insert_entry(&self, key: StatementKey, plan: Arc<T>) -> Arc<T> {
+        let bytes = key_bytes(&key).saturating_add(plan.approx_bytes());
+        let Some(mut lease) = self.quota.reserve(bytes).and_then(CacheByteLease::govern) else {
+            return plan;
+        };
+        lease.track(&plan);
         let mut guard = self.shard_for(&key).lock();
         if guard.len() == guard.cap().get() && guard.peek(&key).is_none() {
             self.counters.lru_evictions.fetch_add(1, Ordering::Relaxed);
         }
-        guard.put(key, Arc::clone(&plan));
+        guard.put(
+            key,
+            CachedDml {
+                plan: Arc::clone(&plan),
+                _lease: lease,
+            },
+        );
         plan
     }
 
@@ -1965,7 +2090,7 @@ impl<T: PreparedDmlCacheEntry> EpochDmlCache<T> {
             let guard = shard.lock();
             size += guard.len() as u64;
             for (key, entry) in guard.iter() {
-                bytes += key_bytes(key) + entry.approx_bytes();
+                bytes += key_bytes(key) + entry.plan.approx_bytes();
             }
         }
         (size, bytes)
@@ -2110,7 +2235,7 @@ mod tests {
         let statement = crate::parser::parse_statement(sql).unwrap();
         cache.insert(ParsedStatementKey::new(sql, 0), Arc::new(statement));
         assert_eq!(cache.stats().size, 1);
-        reclaim_global_caches();
+        reclaim_global_caches(0);
         assert_eq!(cache.stats().size, 0);
     }
     use crate::parser::parse_statement;
@@ -2479,4 +2604,32 @@ mod audit1106_byte_tests {
         cache.clear();
         assert_eq!(cache.byte_quota.used.load(Ordering::Acquire), 0);
     }
+}
+
+#[test]
+fn memory_review_1213_ast_cache_admission() {
+    use crate::engine::executor::mem_budget::controlled_memory_snapshot;
+    let cache = Arc::new(ParsedStatementCache::new(8));
+    let sql = format!("SELECT '{}'", "a".repeat(256 * 1024));
+    let statement = crate::parser::parse_statement(&sql).unwrap();
+    let start = controlled_memory_snapshot().0;
+    let owner = cache.insert(ParsedStatementKey::new(&sql, 0), Arc::new(statement));
+    let held = controlled_memory_snapshot().0;
+    let quota = cache.byte_quota.used.load(Ordering::Acquire);
+    assert_eq!(cache.stats().size, 1);
+    cache.clear();
+    let post = cache.byte_quota.used.load(Ordering::Acquire);
+    eprintln!(
+        "before={} held={} quota={} lease_after_clear={} live_ast_owners={}",
+        start,
+        held,
+        quota,
+        post,
+        Arc::strong_count(&owner)
+    );
+    assert!(held.saturating_sub(start) >= 256 * 1024);
+    assert_eq!(post, 0);
+    assert_eq!(controlled_memory_snapshot().0, held);
+    drop(owner);
+    assert_eq!(controlled_memory_snapshot().0, start);
 }

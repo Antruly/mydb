@@ -422,6 +422,7 @@ pub(super) fn execute_call(
             row.push(value);
         }
         responses.push(QueryResponse::ResultSet(crate::engine::api::ResultSet {
+            memory: Default::default(),
             columns,
             rows: vec![row],
         }));
@@ -2325,7 +2326,79 @@ fn execute_function_value(
     execute_function_schema(db, session, &routine, args, registry)
 }
 
-pub(super) fn validate_prepared_function_names(
+/// Resolve the public namespace independently of result type and cost. Some
+/// stateful or context-sensitive functions have no compiled scalar kernel.
+fn expression_function_exists(name: &str) -> bool {
+    let normalized = crate::engine::sys_schema::NormalizedFuncName::new(name);
+    let upper = normalized.as_str();
+    crate::engine::builtin_catalog::is_declared_builtin(upper)
+        || crate::planner::is_aggregate_function(upper)
+        || crate::engine::geo::sql::is_geo_function(upper)
+        || crate::engine::vector::sql::is_vec_function(upper)
+        || crate::parser::IntrinsicFunction::from_name(upper).is_some()
+        || matches!(
+            upper,
+            "DIV"
+                | "GET_FORMAT"
+                | "NEXTVAL"
+                | "CURRVAL"
+                | "LASTVAL"
+                | "SETVAL"
+                | "MASK_INNER"
+                | "MASK_OUTER"
+                | "MASK_PAN"
+                | "MASK_PAN_RELAXED"
+                | "MASK_SSN"
+                | "KEYRING_KEY_TYPE"
+                | "KEYRING_KEY_TYPE_FETCH"
+                | "GTID_SUBTRACT"
+                | "FORMAT_TIME"
+                | "FORMAT_STATEMENT"
+                | "FORMAT_PATH"
+                | "QUOTE_IDENTIFIER"
+                | "LIST_ADD"
+                | "LIST_DROP"
+                | "EXTRACT_SCHEMA_FROM_FILE_NAME"
+                | "EXTRACT_TABLE_FROM_FILE_NAME"
+                | "SYS_GET_CONFIG"
+                | "VERSION_MAJOR"
+                | "VERSION_MINOR"
+                | "VERSION_PATCH"
+                | "PS_IS_ACCOUNT_ENABLED"
+                | "PS_IS_THREAD_INSTRUMENTED"
+                | "PS_IS_CONSUMER_ENABLED"
+                | "MYSQL_QUERY_ATTRIBUTE_STRING"
+                | "PS_IS_INSTRUMENT_DEFAULT_ENABLED"
+                | "PS_IS_INSTRUMENT_DEFAULT_TIMED"
+                | "PS_CURRENT_THREAD_ID"
+                | "PS_THREAD_ID"
+                | "PS_THREAD_ACCOUNT"
+                | "PS_THREAD_STACK"
+                | "PS_THREAD_TRX_INFO"
+                | "__UNSUPPORTED_EXPR"
+        )
+}
+
+pub(super) fn validates_expression_calls(statement: &crate::parser::Statement) -> bool {
+    use crate::parser::Statement;
+    if let Statement::Explain { target, .. } = statement {
+        return validates_expression_calls(target);
+    }
+    matches!(
+        statement,
+        Statement::Select(_)
+            | Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete(_)
+            | Statement::WithCte(_)
+            | Statement::SetOperation(_)
+            | Statement::Do(_)
+            | Statement::SelectIntoVars { .. }
+            | Statement::SelectIntoFile { .. }
+    )
+}
+
+pub(super) fn validate_expression_function_names(
     db: &Database,
     session: &SessionContext,
     statement: &crate::parser::Statement,
@@ -2333,13 +2406,44 @@ pub(super) fn validate_prepared_function_names(
     struct Validate<'a> {
         db: &'a Database,
         database: &'a str,
+        validate_calls: bool,
+        insert_values: bool,
         error: Option<QueryError>,
     }
     impl crate::parser::visit::AstVisitor for Validate<'_> {
+        fn enter_statement(&mut self, statement: &crate::parser::Statement) {
+            if let crate::parser::Statement::Insert(insert) = statement {
+                self.insert_values = insert.on_duplicate_key_update.is_some();
+            }
+        }
+
+        fn exit_statement(&mut self, statement: &crate::parser::Statement) {
+            if matches!(statement, crate::parser::Statement::Insert(_)) {
+                self.insert_values = false;
+            }
+        }
+
         fn enter_expr(&mut self, expr: &Expr) {
             if let Expr::Function { name, .. } = expr {
-                if self.error.is_none()
-                    && crate::parser::stored_only_function(name).is_some()
+                if self.error.is_some()
+                    || (!self.validate_calls && crate::parser::stored_only_function(name).is_none())
+                {
+                    return;
+                }
+                // The INSERT binder owns the incoming-row reference in
+                // ON DUPLICATE KEY UPDATE (including EXPLAIN INSERT).
+                if (self.insert_values && name.eq_ignore_ascii_case("VALUES"))
+                    || expression_function_exists(name)
+                {
+                    return;
+                }
+                if crate::engine::expr::is_known_unsupported_function(
+                    crate::engine::sys_schema::NormalizedFuncName::new(name).as_str(),
+                ) {
+                    self.error = Some(crate::engine::expr::unsupported_function(name));
+                    return;
+                }
+                if crate::engine::expr::resolved_view_stored_function(name).is_none()
                     && self
                         .db
                         .routine_definition(self.database, RoutineKindSchema::Function, name)
@@ -2353,6 +2457,10 @@ pub(super) fn validate_prepared_function_names(
     let mut validator = Validate {
         db,
         database: &session.current_database,
+        // DDL has context-specific rules for defaults, checks and generated
+        // columns. Their validators own the error identity and precedence.
+        validate_calls: validates_expression_calls(statement),
+        insert_values: false,
         error: None,
     };
     crate::parser::visit::visit_statement(&mut validator, statement);
@@ -2973,6 +3081,7 @@ fn execute_trigger_body_inner(
     new_writable: bool,
     registry: &SessionRegistry,
 ) -> Result<Option<Vec<Value>>, QueryError> {
+    let _ignore_scope = crate::storage::DmlIgnoreCoercionGuard::suspend();
     let _partition_scope = super::partition_router::suspend_pruned_partitions();
     let program = compile_trigger(trigger, table)?;
     let mut frame = RoutineFrame {
@@ -4075,9 +4184,9 @@ fn exec_stmt(
                 _ => 0,
             };
             let result_cursor: Box<dyn crate::engine::api::ResultCursor> = match response {
-                QueryResponse::ResultSet(result) => {
-                    Box::new(crate::engine::api::VecResultCursor::new(result.rows))
-                }
+                QueryResponse::ResultSet(result) => Box::new(
+                    crate::engine::api::VecResultCursor::with_memory(result.rows, result.memory),
+                ),
                 QueryResponse::StreamingResultSet(result) => result.cursor,
                 _ => {
                     return Err(error(
@@ -4457,6 +4566,7 @@ fn exec_stmt(
                             session,
                             frame,
                             QueryResponse::ResultSet(crate::engine::api::ResultSet {
+                                memory: Default::default(),
                                 columns,
                                 rows: Vec::new(),
                             }),

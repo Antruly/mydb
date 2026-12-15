@@ -117,6 +117,7 @@ fn sort_rows(
     fields: &[crate::engine::executor::sort::SortField],
     payload_ties: bool,
 ) -> Result<(), QueryError> {
+    crate::engine::perf_events::record_physical_sort(rows.len());
     if payload_ties {
         rows.sort_unstable_by(|left, right| compare_rows(left, right, fields, true));
         return Ok(());

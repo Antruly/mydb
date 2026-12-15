@@ -49,6 +49,8 @@ pub struct TokenizerConfig {
     /// Whether default stopword filtering is enabled.
     pub use_stopwords: bool,
     pub preserve_case: bool,
+    stopword_weights: Option<(u16, std::sync::Arc<HashSet<Vec<u8>>>)>,
+    custom_stopwords: bool,
 }
 
 impl TokenizerConfig {
@@ -60,6 +62,8 @@ impl TokenizerConfig {
             ngram_size: parse_env_usize("WB_FT_NGRAM_SIZE", 2).max(1),
             use_stopwords: parse_env_bool("WB_FT_STOPWORDS", true),
             preserve_case: false,
+            stopword_weights: None,
+            custom_stopwords: false,
         }
     }
 }
@@ -70,10 +74,35 @@ pub fn global_config() -> &'static TokenizerConfig {
     CFG.get_or_init(TokenizerConfig::from_env)
 }
 
+/// Validate the persisted widths before opening any database, including
+/// embedded engines that bypass the server configuration parser.
+pub(crate) fn validate_defaults() -> Result<(), QueryError> {
+    let get = |key: &str, default: u32| match std::env::var(key) {
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        raw => raw
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(|| {
+                crate::error::catalog::ER_WRONG_VALUE_FOR_VAR
+                    .error(format!("{key} must be an integer in 1..=4294967295"))
+            }),
+    };
+    let min = get("WB_FT_MIN_TOKEN_SIZE", 3)?;
+    let max = get("WB_FT_MAX_TOKEN_SIZE", 84)?;
+    get("WB_FT_NGRAM_SIZE", 2)?;
+    get("WB_FT_POSITION_GAP", 100)?;
+    if min > max {
+        return Err(crate::error::catalog::ER_WRONG_VALUE_FOR_VAR
+            .error("WB_FT_MIN_TOKEN_SIZE must not exceed WB_FT_MAX_TOKEN_SIZE"));
+    }
+    Ok(())
+}
+
 fn parse_env_usize(key: &str, default: usize) -> usize {
     std::env::var(key)
         .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
+        .and_then(|v| v.trim().parse::<u32>().ok().map(|n| n as usize))
         .unwrap_or(default)
 }
 
@@ -207,6 +236,15 @@ fn next_token_offset(offset: &mut u64) -> Result<u64, QueryError> {
 pub fn build_tokenizer(parser_name: &str, ngram_size: Option<usize>) -> Box<dyn Tokenizer> {
     let cfg = global_config().clone();
     match parser_name {
+        "mixed" => {
+            let n = ngram_size.unwrap_or(cfg.ngram_size).max(1);
+            Box::new(MixedTokenizer {
+                cfg: TokenizerConfig {
+                    ngram_size: n,
+                    ..cfg
+                },
+            })
+        }
         "ngram" => {
             let n = ngram_size.unwrap_or(cfg.ngram_size).max(1);
             Box::new(NgramTokenizer { n, cfg })
@@ -221,27 +259,9 @@ pub fn build_tokenizer(parser_name: &str, ngram_size: Option<usize>) -> Box<dyn 
 pub fn build_tokenizer_from_meta(
     meta: &crate::storage::schema::FulltextMeta,
 ) -> Box<dyn Tokenizer> {
-    let global = global_config();
-    let cfg = TokenizerConfig {
-        min_token_size: meta
-            .min_token_size
-            .map(|n| (n as usize).max(1))
-            .unwrap_or(global.min_token_size),
-        max_token_size: meta
-            .max_token_size
-            .map(|n| (n as usize).max(1))
-            .unwrap_or(global.max_token_size),
-        ngram_size: meta
-            .ngram_size
-            .map(|n| (n as usize).max(1))
-            .unwrap_or(global.ngram_size),
-        use_stopwords: meta.use_stopwords.unwrap_or(global.use_stopwords),
-        preserve_case: meta
-            .collation_id
-            .and_then(crate::charset::resolve_collation_id)
-            .is_some_and(|collation| collation.case_sensitive || collation.binary),
-    };
+    let cfg = config_for_meta(meta);
     let tokenizer: Box<dyn Tokenizer> = match meta.parser.as_str() {
+        "mixed" => Box::new(MixedTokenizer { cfg }),
         "ngram" => Box::new(NgramTokenizer {
             n: cfg.ngram_size,
             cfg,
@@ -258,19 +278,62 @@ pub fn build_tokenizer_from_meta(
     }
 }
 
+fn config_for_meta(meta: &crate::storage::schema::FulltextMeta) -> TokenizerConfig {
+    let global = global_config();
+    TokenizerConfig {
+        min_token_size: meta
+            .min_token_size
+            .map(|n| (n as usize).max(1))
+            .unwrap_or(global.min_token_size),
+        max_token_size: meta
+            .max_token_size
+            .map(|n| (n as usize).max(1))
+            .unwrap_or(global.max_token_size),
+        ngram_size: meta
+            .ngram_size
+            .map(|n| (n as usize).max(1))
+            .unwrap_or(global.ngram_size),
+        use_stopwords: meta.use_stopwords.unwrap_or(global.use_stopwords),
+        custom_stopwords: meta.stopword_list.is_some(),
+        stopword_weights: meta.collation_id.and_then(|id| {
+            if let Some(words) = &meta.stopword_list {
+                let weights = words
+                    .iter()
+                    .map(|term| {
+                        let mut key = Vec::new();
+                        crate::charset::collation_search_key_by_id_into(id, term, &mut key);
+                        key
+                    })
+                    .collect();
+                Some((id, std::sync::Arc::new(weights)))
+            } else if crate::charset::resolve_collation_id(id).is_some_and(|c| !c.binary) {
+                Some((id, ascii_weight_alphabet(id).stopwords.clone()))
+            } else {
+                None
+            }
+        }),
+        preserve_case: meta
+            .collation_id
+            .and_then(crate::charset::resolve_collation_id)
+            .is_some_and(|collation| collation.case_sensitive || collation.binary),
+    }
+}
+
 /// Fill unset tokenizer and posting-format settings at DDL time. Persisting
 /// both keeps query tokenization and exact DML key reconstruction stable when
 /// process defaults change. Explicit index settings and `parser` are preserved.
 pub fn snapshot_tokenizer_config_into(meta: &mut crate::storage::schema::FulltextMeta) {
     let g = global_config();
     if meta.ngram_size.is_none() {
-        meta.ngram_size = Some(g.ngram_size as u32);
+        meta.ngram_size = Some(u32::try_from(g.ngram_size).expect("validated FULLTEXT size"));
     }
     if meta.min_token_size.is_none() {
-        meta.min_token_size = Some(g.min_token_size as u32);
+        meta.min_token_size =
+            Some(u32::try_from(g.min_token_size).expect("validated FULLTEXT size"));
     }
     if meta.max_token_size.is_none() {
-        meta.max_token_size = Some(g.max_token_size as u32);
+        meta.max_token_size =
+            Some(u32::try_from(g.max_token_size).expect("validated FULLTEXT size"));
     }
     if meta.use_stopwords.is_none() {
         meta.use_stopwords = Some(g.use_stopwords);
@@ -284,8 +347,29 @@ pub fn snapshot_tokenizer_config_into(meta: &mut crate::storage::schema::Fulltex
     }
 }
 
+pub(crate) fn valid_stopword_list(words: &[String]) -> bool {
+    !words.is_empty()
+        && words.len() <= 128
+        && words.windows(2).all(|pair| pair[0] < pair[1])
+        && words
+            .iter()
+            .all(|word| !word.is_empty() && word.chars().all(|c| c.is_alphanumeric() || c == '_'))
+        && words.iter().map(String::len).sum::<usize>() + words.len() - 1 <= 2048
+}
+
 fn is_stopword(cfg: &TokenizerConfig, token: &str) -> bool {
-    cfg.use_stopwords && stopword_set().contains(token)
+    if !cfg.use_stopwords {
+        return false;
+    }
+    // ASCII words are already case-folded where the collation requires it.
+    if cfg.custom_stopwords || !token.is_ascii() {
+        if let Some((id, weights)) = &cfg.stopword_weights {
+            let mut key = Vec::new();
+            crate::charset::collation_search_key_by_id_into(*id, token, &mut key);
+            return weights.contains(&key);
+        }
+    }
+    stopword_set().contains(token)
 }
 
 /// Default (whitespace/punctuation) tokenizer.
@@ -448,6 +532,7 @@ impl Tokenizer for DefaultTokenizer {
 /// Keep ordinary ASCII terms readable and compact while encoding other
 /// comparison weights injectively. Prefixes end at complete weight units.
 struct AsciiWeightAlphabet {
+    stopwords: std::sync::Arc<HashSet<Vec<u8>>>,
     single: [Option<char>; 256],
     pairs: std::collections::HashMap<[u8; 2], char>,
     triples: std::collections::HashMap<[u8; 3], char>,
@@ -459,6 +544,16 @@ fn ascii_weight_alphabet(id: u16) -> std::sync::Arc<AsciiWeightAlphabet> {
     let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
     Arc::clone(cache.entry(id).or_insert_with(|| {
         let mut alphabet = AsciiWeightAlphabet {
+            stopwords: Arc::new(
+                DEFAULT_STOPWORDS
+                    .iter()
+                    .map(|word| {
+                        let mut key = Vec::new();
+                        crate::charset::collation_search_key_by_id_into(id, word, &mut key);
+                        key
+                    })
+                    .collect(),
+            ),
             single: [None; 256],
             pairs: HashMap::new(),
             triples: HashMap::new(),
@@ -500,48 +595,52 @@ struct CollatedTokenizer {
 }
 impl CollatedTokenizer {
     fn normalize(&self, token: &str) -> String {
-        if crate::charset::resolve_collation_id(self.collation_id).is_some_and(|info| info.binary) {
-            return token.to_string();
-        }
-        let mut bytes = Vec::new();
-        crate::charset::collation_search_key_by_id_into(self.collation_id, token, &mut bytes);
-        let mut output = String::with_capacity(token.len());
-        if !self.ascii.pairs.is_empty() && self.ascii.single.iter().all(Option::is_none) {
-            for unit in bytes.chunks_exact(2) {
-                if let Some(ch) = self.ascii.pairs.get(&[unit[0], unit[1]]) {
-                    output.push(*ch);
-                } else {
-                    for byte in unit {
-                        output.push(char::from_u32(0xe000 + u32::from(*byte)).unwrap());
-                    }
+        normalize_key(token, self.collation_id, &self.ascii)
+    }
+}
+
+fn normalize_key(token: &str, collation_id: u16, ascii: &AsciiWeightAlphabet) -> String {
+    if crate::charset::resolve_collation_id(collation_id).is_some_and(|info| info.binary) {
+        return token.to_string();
+    }
+    let mut bytes = Vec::new();
+    crate::charset::collation_search_key_by_id_into(collation_id, token, &mut bytes);
+    let mut output = String::with_capacity(token.len());
+    if !ascii.pairs.is_empty() && ascii.single.iter().all(Option::is_none) {
+        for unit in bytes.chunks_exact(2) {
+            if let Some(ch) = ascii.pairs.get(&[unit[0], unit[1]]) {
+                output.push(*ch);
+            } else {
+                for byte in unit {
+                    output.push(char::from_u32(0xe000 + u32::from(*byte)).unwrap());
                 }
             }
-            return output;
         }
-        let mut offset = 0;
-        while offset < bytes.len() {
-            if let Some(ch) = self.ascii.single[usize::from(bytes[offset])] {
-                output.push(ch);
-                offset += 1;
-            } else if let Some(ch) = bytes
-                .get(offset..offset + 2)
-                .and_then(|pair| self.ascii.pairs.get(&[pair[0], pair[1]]))
-            {
-                output.push(*ch);
-                offset += 2;
-            } else if let Some(ch) = bytes
-                .get(offset..offset + 3)
-                .and_then(|triple| self.ascii.triples.get(&[triple[0], triple[1], triple[2]]))
-            {
-                output.push(*ch);
-                offset += 3;
-            } else {
-                output.push(char::from_u32(0xe000 + u32::from(bytes[offset])).unwrap());
-                offset += 1;
-            }
-        }
-        output
+        return output;
     }
+    let mut offset = 0;
+    while offset < bytes.len() {
+        if let Some(ch) = ascii.single[usize::from(bytes[offset])] {
+            output.push(ch);
+            offset += 1;
+        } else if let Some(ch) = bytes
+            .get(offset..offset + 2)
+            .and_then(|pair| ascii.pairs.get(&[pair[0], pair[1]]))
+        {
+            output.push(*ch);
+            offset += 2;
+        } else if let Some(ch) = bytes
+            .get(offset..offset + 3)
+            .and_then(|triple| ascii.triples.get(&[triple[0], triple[1], triple[2]]))
+        {
+            output.push(*ch);
+            offset += 3;
+        } else {
+            output.push(char::from_u32(0xe000 + u32::from(bytes[offset])).unwrap());
+            offset += 1;
+        }
+    }
+    output
 }
 impl Tokenizer for CollatedTokenizer {
     fn visit_indexed_chunks(
@@ -600,7 +699,246 @@ impl Tokenizer for CollatedTokenizer {
     }
 }
 
-/// ngram tokenizer (CJK).
+/// Scripts handled by the sliding window in mixed text.
+pub(crate) fn cjk(ch: char) -> bool {
+    matches!(ch as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff |
+        0x20000..=0x2fa1f | 0x30000..=0x323af | 0x3040..=0x30ff | 0x31f0..=0x31ff |
+        0xff66..=0xff9f | 0xac00..=0xd7a3 | 0x1100..=0x11ff)
+}
+
+struct MixedTokenizer {
+    cfg: TokenizerConfig,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ScanMode {
+    Index,
+    Raw,
+    Trace,
+}
+
+// Offsets address original Unicode scalars. Each lowercase unit remembers
+// the source span even if normalization expands one character into several.
+fn scan_spans(
+    cfg: &TokenizerConfig,
+    parser: &str,
+    input: &mut ChunkSource<'_>,
+    mode: ScanMode,
+    mut visit: impl FnMut(
+        &str,
+        u64,
+        usize,
+        usize,
+        Option<&'static str>,
+    ) -> Result<ControlFlow<()>, QueryError>,
+) -> Result<(u64, ControlFlow<()>), QueryError> {
+    let mut word = String::new();
+    let mut term = String::new();
+    let mut window = std::collections::VecDeque::<(char, usize)>::new();
+    let mut word_len = 0usize;
+    let mut emitted_gram = false;
+    let mut start = 0usize;
+    let mut at = 0usize;
+    let mut extent = 0u64;
+    let mut process = |ch: char| {
+        let gram = ch.is_alphanumeric() && (parser == "ngram" || parser == "mixed" && cjk(ch));
+        let mark = parser == "mixed"
+            && word_len != 0
+            && unicode_normalization::char::is_combining_mark(ch);
+        let ordinary = !gram && parser != "ngram" && (ch.is_alphanumeric() || ch == '_' || mark);
+        if !ordinary && word_len != 0 {
+            let pos = next_token_offset(&mut extent)?;
+            let reason = if word_len < cfg.min_token_size {
+                Some("short_word")
+            } else if word_len > cfg.max_token_size {
+                Some("long_word")
+            } else if is_stopword(cfg, &word) {
+                Some("stopword")
+            } else {
+                None
+            };
+            if (mode != ScanMode::Index || reason.is_none())
+                && visit(&word, pos, start, at, reason)?.is_break()
+            {
+                return Ok(ControlFlow::Break(()));
+            }
+            word.clear();
+            word_len = 0;
+        }
+        if !gram {
+            if mode == ScanMode::Trace && !emitted_gram {
+                if let Some(&(_, from)) = window.front() {
+                    let _ = visit("", extent, from, at, Some("short_ngram"))?;
+                }
+            }
+            window.clear();
+            emitted_gram = false;
+        }
+        if ordinary && word_len == 0 {
+            start = at;
+        }
+        if gram || ordinary {
+            let mut push = |unit: char| -> Result<ControlFlow<()>, QueryError> {
+                if gram {
+                    window.push_back((unit, at));
+                    if window.len() == cfg.ngram_size {
+                        emitted_gram = true;
+                        term.clear();
+                        term.extend(window.iter().map(|p| p.0));
+                        let from = window.pop_front().unwrap().1;
+                        if !is_stopword(cfg, &term) {
+                            return visit(
+                                &term,
+                                next_token_offset(&mut extent)?,
+                                from,
+                                at + 1,
+                                None,
+                            );
+                        } else if mode == ScanMode::Trace {
+                            return visit(&term, extent, from, at + 1, Some("stopword"));
+                        }
+                    }
+                } else {
+                    word_len += 1;
+                    if mode == ScanMode::Raw || word_len <= cfg.max_token_size {
+                        word.push(unit);
+                    }
+                }
+                Ok(ControlFlow::Continue(()))
+            };
+            if cfg.preserve_case {
+                if push(ch)?.is_break() {
+                    return Ok(ControlFlow::Break(()));
+                }
+            } else {
+                for unit in ch.to_lowercase() {
+                    if push(unit)?.is_break() {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                }
+            }
+        }
+        at += 1;
+        Ok::<_, QueryError>(ControlFlow::Continue(()))
+    };
+    let mut flow = ControlFlow::Continue(());
+    visit_utf8_chunks(input, |text| {
+        for ch in text.chars() {
+            flow = process(ch)?;
+            if flow.is_break() {
+                break;
+            }
+        }
+        Ok(())
+    })?;
+    if flow.is_continue() {
+        flow = process('\0')?;
+    }
+    Ok((extent, flow))
+}
+
+pub(crate) fn visit_token_spans(
+    meta: &crate::storage::schema::FulltextMeta,
+    text: &str,
+    trace: bool,
+    mut visit: impl FnMut(&str, u64, usize, usize, Option<&'static str>) -> Result<(), QueryError>,
+) -> Result<(), QueryError> {
+    let cfg = config_for_meta(meta);
+    let collator = meta.collation_id.map(|id| (id, ascii_weight_alphabet(id)));
+    let _ = scan_spans(
+        &cfg,
+        &meta.parser,
+        &mut |sink| sink(text.as_bytes()),
+        if trace {
+            ScanMode::Trace
+        } else {
+            ScanMode::Index
+        },
+        |word, pos, start, end, reason| {
+            if reason.is_some() {
+                visit("", pos, start, end, reason)?;
+            } else if let Some((id, alphabet)) = &collator {
+                visit(&normalize_key(word, *id, alphabet), pos, start, end, None)?;
+            } else {
+                visit(word, pos, start, end, None)?;
+            }
+            Ok(ControlFlow::Continue(()))
+        },
+    )?;
+    Ok(())
+}
+
+impl Tokenizer for MixedTokenizer {
+    fn parser_name(&self) -> &'static str {
+        "mixed"
+    }
+    fn normalize_word(&self, word: &str) -> String {
+        if self.cfg.preserve_case {
+            word.to_owned()
+        } else {
+            word.chars().flat_map(char::to_lowercase).collect()
+        }
+    }
+    fn tokenize(&self, text: &str) -> Vec<String> {
+        self.positioned_tokens(text)
+            .0
+            .into_iter()
+            .map(|x| x.0)
+            .collect()
+    }
+    fn positioned_tokens(&self, text: &str) -> (Vec<(String, u64)>, u64) {
+        let mut words = Vec::new();
+        let n = self
+            .visit_indexed_chunks(&mut |sink| sink(text.as_bytes()), &mut |word, pos| {
+                words.push((word.to_owned(), pos));
+                Ok(())
+            })
+            .expect("valid UTF-8");
+        (words, n)
+    }
+    fn visit_raw_tokens(
+        &self,
+        text: &str,
+        visit: &mut dyn FnMut(&str) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        scan_spans(
+            &self.cfg,
+            "mixed",
+            &mut |sink| sink(text.as_bytes()),
+            ScanMode::Raw,
+            |word, _, _, _, _| Ok(visit(word)),
+        )
+        .expect("valid UTF-8")
+        .1
+    }
+    fn visit_positioned_tokens<'a>(
+        &self,
+        text: &'a str,
+        visit: &mut dyn FnMut(std::borrow::Cow<'a, str>, u64) -> Result<(), QueryError>,
+    ) -> Result<u64, QueryError> {
+        self.visit_indexed_chunks(&mut |sink| sink(text.as_bytes()), &mut |word, pos| {
+            visit(std::borrow::Cow::Owned(word.to_owned()), pos)
+        })
+    }
+    fn visit_indexed_chunks(
+        &self,
+        input: &mut ChunkSource<'_>,
+        visit: &mut TermVisitor<'_>,
+    ) -> Result<u64, QueryError> {
+        Ok(scan_spans(
+            &self.cfg,
+            "mixed",
+            input,
+            ScanMode::Index,
+            |word, pos, _, _, _| {
+                visit(word, pos)?;
+                Ok(ControlFlow::Continue(()))
+            },
+        )?
+        .0)
+    }
+}
+
 pub struct NgramTokenizer {
     n: usize,
     cfg: TokenizerConfig,
@@ -735,7 +1073,7 @@ mod tests {
 
     #[test]
     fn positioned_visitors_abort_on_the_first_error() {
-        for parser in ["", "ngram"] {
+        for parser in ["", "ngram", "mixed"] {
             for collation_id in [None, Some(255)] {
                 let meta = crate::storage::schema::FulltextMeta {
                     parser: parser.to_owned(),
@@ -758,7 +1096,7 @@ mod tests {
     #[test]
     fn fulltext_stream_chunks_preserve_tokens_and_offsets() {
         let input = "a AND naïve İSTANBUL alphabet alpha_beta 中文词 北京 ΑΒΓ𐐀";
-        for parser in ["", "ngram"] {
+        for parser in ["", "ngram", "mixed"] {
             for collation_id in [None, Some(45), Some(255)] {
                 let meta = crate::storage::schema::FulltextMeta {
                     parser: parser.into(),
@@ -794,6 +1132,54 @@ mod tests {
             .is_err());
     }
 
+    #[test]
+    fn fulltext_mixed_streamed_offsets_agree_with_original_and_filtered_tokens() {
+        let sample = "cafe\u{301}数据库 Rust42系统 a the X 检 査日本語 ABC9";
+        for parser in ["", "ngram", "mixed"] {
+            for id in [None, Some(255), Some(46)] {
+                let meta = crate::storage::FulltextMeta {
+                    parser: parser.into(),
+                    collation_id: id,
+                    ngram_size: Some(2),
+                    ..Default::default()
+                };
+                let tokenizer = build_tokenizer_from_meta(&meta);
+                let expected = tokenizer.positioned_tokens(sample);
+                let mut terms = Vec::new();
+                let extent = tokenizer
+                    .visit_indexed_chunks(
+                        &mut |push| {
+                            for bytes in sample.as_bytes().chunks(1) {
+                                push(bytes)?;
+                            }
+                            Ok(())
+                        },
+                        &mut |term, pos| {
+                            terms.push((term.to_owned(), pos));
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                assert_eq!((terms, extent), expected);
+                let mut spans = Vec::new();
+                visit_token_spans(&meta, sample, true, |term, pos, start, end, reason| {
+                    assert!(start < end && end <= sample.chars().count());
+                    if reason.is_none() {
+                        spans.push((term.to_owned(), pos));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(spans, expected.0);
+                if parser == "mixed" {
+                    assert!(tokenizer
+                        .tokenize(sample)
+                        .contains(&tokenizer.normalize_word("cafe\u{301}")));
+                }
+            }
+        }
+    }
+
     fn default_tok() -> DefaultTokenizer {
         DefaultTokenizer {
             cfg: TokenizerConfig {
@@ -802,6 +1188,8 @@ mod tests {
                 ngram_size: 2,
                 use_stopwords: true,
                 preserve_case: false,
+                stopword_weights: None,
+                custom_stopwords: false,
             },
         }
     }
@@ -815,6 +1203,8 @@ mod tests {
                 ngram_size: n,
                 use_stopwords: false,
                 preserve_case: false,
+                stopword_weights: None,
+                custom_stopwords: false,
             },
         }
     }

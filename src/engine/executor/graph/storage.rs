@@ -1,9 +1,13 @@
 pub(super) mod bulk;
-mod edge_range;
+pub(super) mod edge_range;
+mod limited;
 mod online;
 mod ordered;
 mod packed;
 mod property;
+mod retirement;
+pub(in crate::engine::executor) use retirement::purge_retired;
+pub(super) mod statistics;
 use super::super::mem_budget::{ControlledMemoryCategory, ControlledMemoryCharge};
 use super::*;
 use crate::graph::layout::*;
@@ -11,14 +15,14 @@ use crate::graph::{Direction, IndexType, PropertyIndex};
 use crate::storage::{IndexState, KeyPart, StoredRow};
 use crate::util::fast_hash::{ah_hash_map, ah_hash_set, AhHashMap, AhHashSet};
 pub(super) use online::build_online;
-use online::{decode_property_descriptor, ObjectState, PropertyDescriptor};
+use online::{decode_property_descriptor, PropertyDescriptor};
 use serde_json::{Map, Value as Json};
 use smallvec::{smallvec, SmallVec};
 
 const ADJ_OUT: &str = "g_adj_out";
 const ADJ_IN: &str = "g_adj_in";
 const PROJECTION_BLOCK: &str = "g_projection_block";
-const MAX_KEY_BYTES: usize = 512;
+pub(super) const MAX_KEY_BYTES: usize = 512;
 pub(super) const MAX_EDGES: usize = 1_000_000;
 const MAX_INLINE_EDGES: usize = 128;
 const MAX_ORDERED_ROOTS: usize = 1024;
@@ -128,6 +132,7 @@ struct LocatorEntry {
 }
 
 struct GraphReadCache {
+    statistics: parking_lot::RwLock<Option<Arc<statistics::Statistics>>>,
     packed: parking_lot::RwLock<packed::BlockCache>,
     locations: parking_lot::RwLock<NodeLocations>,
     projected: [parking_lot::RwLock<Option<ProjectedPropertySnapshot>>; READ_CACHE_SHARDS],
@@ -602,6 +607,7 @@ impl NodeLocatorCache {
         let charge =
             ControlledMemoryCharge::try_new_optional(ControlledMemoryCategory::DerivedCache, 0)?;
         let directory = Arc::new(GraphReadCache {
+            statistics: Default::default(),
             packed: Default::default(),
             locations: parking_lot::RwLock::new(NodeLocations {
                 blocks: ah_hash_map(),
@@ -631,13 +637,17 @@ impl NodeLocatorCache {
 pub(super) const ADJACENCY_BATCH_SIZE: usize = 512;
 pub(super) const ADJACENCY_WINDOW_SIZE: usize = ADJACENCY_BATCH_SIZE * 4;
 
-pub(super) fn adjacency_batch_size(txn: TxnView) -> usize {
+pub(super) fn adjacency_batch_size(store: &GraphStore<'_>) -> usize {
+    let txn = store.txn;
+    // Reserve room for four batches and their bindings. High fanout still
+    // pays the actual per-neighbor charges and can exhaust the query budget.
+    let capacity = (store.charge.remaining() / 4096).max(1);
     // Route one wider frontier together while storage has spare parallel
     // I/O capacity. Under load, retain the smaller per-command working set.
     if txn.txn_id == 0 && crate::engine::memory_reclaimer::active_statement_count() == 1 {
-        ADJACENCY_BATCH_SIZE * 2
+        capacity.min(ADJACENCY_BATCH_SIZE * 2)
     } else {
-        ADJACENCY_BATCH_SIZE
+        capacity.min(ADJACENCY_BATCH_SIZE)
     }
 }
 
@@ -777,7 +787,8 @@ struct TraversalCounters {
 
 struct TraversalProfile {
     connection: u64,
-    counters: Option<Box<TraversalCounters>>,
+    counters: Option<Arc<TraversalCounters>>,
+    log: bool,
 }
 
 impl TraversalProfile {
@@ -788,17 +799,26 @@ impl TraversalProfile {
         });
         Self {
             connection,
-            counters: enabled.then(Box::default),
+            counters: enabled.then(Arc::default),
+            log: enabled,
         }
     }
 }
 
 impl Drop for TraversalProfile {
     fn drop(&mut self) {
+        if !self.log {
+            return;
+        }
         if let Some(value) = &self.counters {
             eprintln!("[graph-profile] connection={} {:?}", self.connection, value);
         }
     }
+}
+
+pub(super) struct WorkerUsage {
+    charge: super::super::mem_budget::ScopedCharge,
+    trace: Option<Box<metrics::GraphRuntime>>,
 }
 
 pub(super) struct GraphStore<'a> {
@@ -811,13 +831,17 @@ pub(super) struct GraphStore<'a> {
     nodes: AhHashMap<u64, Option<ElementRef>>,
     packed: packed::StatementProjection,
     profile: TraversalProfile,
+    pub(super) trace: Option<Box<metrics::GraphRuntime>>,
     projection_payloads: AhHashMap<RowId, Value>,
     projected_property: Option<String>,
     projected_values: AhHashMap<RowId, Json>,
     projection_charge: super::super::mem_budget::ScopedCharge,
     read_definitions: Option<Arc<[Definition]>>,
+    write_definitions: Option<Arc<[Definition]>>,
+    write_projections: Option<Arc<[(u64, crate::graph::ReadProjection)]>>,
     edge_label_codes: parking_lot::RwLock<AhHashMap<String, u64>>,
     edges_examined: usize,
+    shared_edges: Option<Arc<std::sync::atomic::AtomicUsize>>,
     charge: super::super::mem_budget::ScopedCharge,
 }
 
@@ -968,6 +992,7 @@ fn edge_label_codes(
 
 fn property_token(kind: IndexType, value: &Json) -> Result<Vec<u8>, QueryError> {
     match kind {
+        IndexType::Composite => Err(invalid("Expected a scalar graph index")),
         IndexType::String => token(
             value
                 .as_str()
@@ -993,7 +1018,10 @@ impl<'a> GraphStore<'a> {
             ));
         }
         let name = table.qualified_name();
-        let share_read_snapshot = !txn.historical
+        // The current-read sentinel is not a snapshot identity. Reusing it
+        // across statements can pair stale keys/adjacency with new heap rows.
+        let share_read_snapshot = txn.snapshot_scn != u64::MAX
+            && !txn.historical
             && !txn.dirty_read
             && (txn.txn_id == 0 || (txn.read_only && db.transaction_is_read_only(txn.txn_id)));
         Ok(Self {
@@ -1005,6 +1033,7 @@ impl<'a> GraphStore<'a> {
             read_cache: std::sync::OnceLock::new(),
             nodes: ah_hash_map(),
             packed: Default::default(),
+            trace: None,
             profile: TraversalProfile::new(txn.connection_id as u64),
             projection_payloads: ah_hash_map(),
             projected_property: None,
@@ -1013,8 +1042,11 @@ impl<'a> GraphStore<'a> {
                 super::super::mem_budget::current_budget(),
             ),
             read_definitions: None,
+            write_definitions: None,
+            write_projections: None,
             edge_label_codes: Default::default(),
             edges_examined: 0,
+            shared_edges: None,
             charge: super::super::mem_budget::ScopedCharge::for_budget(
                 super::super::mem_budget::current_budget(),
             ),
@@ -1038,6 +1070,121 @@ impl<'a> GraphStore<'a> {
         (self.db, self.table.clone())
     }
 
+    pub(super) fn enable_trace(
+        &mut self,
+        program: &Program,
+        filtered: bool,
+        seek: bool,
+    ) -> Result<(), QueryError> {
+        self.charge(8192)?;
+        self.profile.counters.get_or_insert_with(Arc::default);
+        let mut trace = Box::new(metrics::GraphRuntime::default());
+        trace.scans = 1;
+        trace.sql_filter_seeks = u64::from(seek);
+        trace.sql_filter_fallbacks = u64::from(filtered && !seek);
+        for clause in &program.clauses {
+            if let Clause::Match { patterns, .. } = clause {
+                for step in patterns.iter().flat_map(|p| &p.steps) {
+                    if trace.steps.len() == 64 {
+                        trace.truncated = true;
+                        break;
+                    }
+                    trace.steps.push(std::ptr::from_ref(step) as usize);
+                }
+            }
+        }
+        self.trace = Some(trace);
+        Ok(())
+    }
+
+    pub(super) fn finish_trace(&mut self, rows: usize) -> Option<Box<metrics::GraphRuntime>> {
+        let mut trace = self.trace.take()?;
+        trace.source_rows = rows as u64;
+        trace.edges_examined = self.edges_examined as u64;
+        trace.graph_reserved_bytes = self
+            .charge
+            .charged()
+            .saturating_add(self.projection_charge.charged());
+        trace.query_peak_bytes =
+            super::super::mem_budget::current_budget().map_or(0, |b| b.peak_used());
+        if let Some(c) = &self.profile.counters {
+            trace.projection_hits = c.projection_hits.load(AtomicOrdering::Relaxed);
+            trace.heap_page_visits = c.heap_page_visits.load(AtomicOrdering::Relaxed);
+        }
+        Some(trace)
+    }
+
+    pub(super) fn hop(
+        &mut self,
+        step: &crate::graph::Step,
+        depth: u8,
+        input: usize,
+        output: usize,
+        before: usize,
+    ) {
+        if let Some(trace) = &mut self.trace {
+            trace.hop(
+                step,
+                depth,
+                input,
+                output,
+                self.edges_examined.saturating_sub(before),
+            );
+        }
+    }
+
+    pub(super) fn algorithm(&mut self, name: &'static str) {
+        if let Some(t) = &mut self.trace {
+            t.algorithm(name);
+        }
+    }
+
+    pub(super) fn share_edge_budget(&mut self) {
+        self.shared_edges = Some(Arc::new(std::sync::atomic::AtomicUsize::new(
+            MAX_EDGES.saturating_sub(self.edges_examined),
+        )));
+    }
+
+    pub(super) fn finish_parallel_step(&mut self) {
+        self.shared_edges = None;
+    }
+
+    // Reserve a batch before expanding it. Parent accounting on join is
+    // cumulative and does not debit the same candidates a second time.
+    fn claim_edges(&self, n: usize) -> Result<(), QueryError> {
+        if let Some(remaining) = &self.shared_edges {
+            remaining
+                .fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |left| {
+                    left.checked_sub(n)
+                })
+                .map_err(|_| {
+                    // The entire traversal is going to fail. Stop sibling
+                    // readers on their next nonempty batch as well.
+                    remaining.store(0, AtomicOrdering::Relaxed);
+                    invalid("GQL adjacency examination limit exceeded")
+                })?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn worker_profile(
+        &self,
+    ) -> impl FnOnce(&mut GraphStore<'_>) -> Result<(), QueryError> + Send + use<> {
+        let counters = self.profile.counters.clone();
+        let tracing = self.trace.is_some();
+        let shared_edges = self.shared_edges.clone();
+        move |worker| {
+            worker.shared_edges = shared_edges;
+            worker.profile.counters = counters;
+            worker.profile.log = false;
+            if tracing {
+                worker.charge(8192)?;
+                worker.trace = Some(Box::default());
+            }
+            Ok(())
+        }
+    }
+
     pub(super) fn examined(&self) -> usize {
         self.edges_examined
     }
@@ -1054,8 +1201,20 @@ impl<'a> GraphStore<'a> {
         self.charge
     }
 
-    pub fn retain_worker_charge(&mut self, mut charge: super::super::mem_budget::ScopedCharge) {
-        self.charge.absorb(&mut charge);
+    pub fn into_worker_usage(self) -> WorkerUsage {
+        WorkerUsage {
+            charge: self.charge,
+            trace: self.trace,
+        }
+    }
+
+    pub fn retain_worker_usage(&mut self, mut usage: WorkerUsage) {
+        self.charge.absorb(&mut usage.charge);
+        // Shared heap/projection counters are read once at finish_trace.
+        // Only the coordinator records source rows and the full step frontier.
+        if let (Some(total), Some(local)) = (&mut self.trace, usage.trace) {
+            total.merge(*local);
+        }
     }
 
     pub fn charge(&mut self, bytes: usize) -> Result<(), QueryError> {
@@ -2018,6 +2177,105 @@ impl<'a> GraphStore<'a> {
         }
     }
 
+    pub(super) fn seek_rank(
+        &mut self,
+        labels: &[String],
+        property: &str,
+        value: &Json,
+    ) -> Result<u8, QueryError> {
+        if labels.is_empty() {
+            return Ok(0);
+        }
+        if self.read_definitions.is_none() {
+            self.read_definitions = Some(self.read_index_definitions()?);
+        }
+        Ok(self
+            .read_definitions
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|d| {
+                d.spec.property == property
+                    && labels.contains(&d.spec.label)
+                    && (value.is_null()
+                        || match d.spec.kind {
+                            IndexType::Composite => false,
+                            IndexType::Int64 => value.as_i64().is_some(),
+                            IndexType::String => {
+                                value.as_str().is_some_and(|s| s.len() <= MAX_KEY_BYTES)
+                            }
+                        })
+            })
+            .map(|d| if d.spec.unique { 2 } else { 1 })
+            .max()
+            .unwrap_or(0))
+    }
+
+    pub(super) fn has_composite(&self, labels: &[String], key: &str) -> bool {
+        self.read_definitions
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|d| {
+                !d.spec.parts.is_empty()
+                    && labels.contains(&d.spec.label)
+                    && d.spec.parts.iter().any(|(field, _)| field == key)
+            })
+    }
+
+    pub(super) fn composite_candidates(
+        &mut self,
+        labels: &[String],
+        values: &Map<String, Json>,
+    ) -> Result<Option<Vec<ElementRef>>, QueryError> {
+        let candidate = self
+            .read_definitions
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|d| !d.spec.parts.is_empty() && labels.contains(&d.spec.label))
+            .filter_map(|d| {
+                // A non-representable literal must use ordinary comparison.
+                let key = property::index_key(&d.spec, values).ok()??;
+                Some((d.element, d.spec.unique, key))
+            })
+            .max_by_key(|(_, unique, _)| *unique);
+        let Some((element, unique, key)) = candidate else {
+            return Ok(None);
+        };
+        self.trace_probe(element)?;
+        if unique {
+            return self
+                .unique_indexed_node(element.id, IndexType::Composite, key)
+                .map(Some);
+        }
+        if crate::storage::lock_waits_nonblocking() {
+            return Err(crate::storage::lock_would_block_error());
+        }
+        self.property_nodes(element.id, &key, self.txn).map(Some)
+    }
+
+    fn trace_probe(&mut self, element: ElementRef) -> Result<(), QueryError> {
+        if let Some(trace) = &mut self.trace {
+            trace.index_probes += 1;
+            if trace.owners.contains(&element.id) {
+                return Ok(());
+            }
+            if trace.owners.len() >= 8 {
+                trace.truncated = true;
+                return Ok(());
+            }
+            trace.owners.push(element.id);
+            let record = self.read_at(element.row, self.txn)?;
+            if let Some(trace) = &mut self.trace {
+                if let Some(Value::Bytes(name)) = record.as_ref().map(|r| &r.values[TOKEN]) {
+                    trace.index(&String::from_utf8_lossy(name));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn node_candidates(
         &mut self,
         labels: &[String],
@@ -2032,7 +2290,17 @@ impl<'a> GraphStore<'a> {
                 .as_deref()
                 .unwrap_or_default()
                 .iter()
-                .find(|def| def.spec.property == property && labels.contains(&def.spec.label))
+                .filter(|def| {
+                    def.spec.property == property
+                        && labels.contains(&def.spec.label)
+                        && (value.is_null()
+                            || match def.spec.kind {
+                                IndexType::Composite => false,
+                                IndexType::String => value.is_string(),
+                                IndexType::Int64 => value.as_i64().is_some(),
+                            })
+                })
+                .max_by_key(|def| def.spec.unique)
             {
                 if value.is_null() {
                     return Ok((Vec::new(), None, false));
@@ -2041,7 +2309,9 @@ impl<'a> GraphStore<'a> {
                     let label = labels.iter().position(|label| label == &def.spec.label);
                     let owner = def.element.id;
                     let kind = def.spec.kind;
-                    if def.spec.unique {
+                    let unique = def.spec.unique;
+                    self.trace_probe(def.element)?;
+                    if unique {
                         return Ok((self.unique_indexed_node(owner, kind, key)?, label, true));
                     }
                     if crate::storage::lock_waits_nonblocking() {
@@ -2058,8 +2328,17 @@ impl<'a> GraphStore<'a> {
             return Err(crate::storage::lock_would_block_error());
         }
         if let Some(label) = labels.first() {
+            if self.share_read_snapshot {
+                return Ok((self.labeled_nodes(label, usize::MAX)?, Some(0), false));
+            }
+            if let Some(t) = &mut self.trace {
+                t.label_scans += 1;
+            }
             let entries = self.rows_for_key(NODE_LABEL, 0, token(label)?, self.txn)?;
             return Ok((self.resolve_node_rows(entries)?, Some(0), false));
+        }
+        if let Some(t) = &mut self.trace {
+            t.node_scans += 1;
         }
         let ids = self.prefix("g_out", IndexKey(smallvec![KeyPart::UInt(NODE)]), self.txn)?;
         let mut nodes = Vec::new();
@@ -2089,6 +2368,9 @@ impl<'a> GraphStore<'a> {
             cache.by_index.get(&owner)?.get(token.as_slice()).copied()
         });
         if let Some(node) = cached {
+            if let Some(t) = &mut self.trace {
+                t.index_cache_hits += 1;
+            }
             self.charge(std::mem::size_of::<ElementRef>())?;
             return Ok(vec![node]);
         }
@@ -2362,6 +2644,7 @@ impl<'a> GraphStore<'a> {
                            found: &mut AhHashMap<u64, (usize, Vec<LabeledNeighbor>)>,
                            examined: &mut usize|
              -> Result<(), QueryError> {
+                self.claim_edges(entries.len())?;
                 *examined += entries.len();
                 if *examined > remaining {
                     return Err(too_many());
@@ -2462,11 +2745,15 @@ impl<'a> GraphStore<'a> {
                 }
             }
         }
+        let physical = examined;
         let examined: usize = anchors
             .iter()
             .filter_map(|id| found.get(id))
             .map(|(count, _)| *count)
             .sum();
+        if examined > physical {
+            self.claim_edges(examined - physical)?;
+        }
         if examined > remaining {
             return Err(too_many());
         }
@@ -2554,6 +2841,7 @@ impl<'a> GraphStore<'a> {
     }
 
     pub fn account_adjacency_batch(&mut self, batch: &AdjacentBatch) -> Result<(), QueryError> {
+        self.claim_edges(batch.examined)?;
         if batch.examined > MAX_EDGES - self.edges_examined {
             return Err(invalid("GQL adjacency examination limit exceeded"));
         }
@@ -2669,6 +2957,7 @@ impl<'a> GraphStore<'a> {
                 c.edge_candidates
                     .fetch_add(entries.len() as u64, std::sync::atomic::Ordering::Relaxed);
             }
+            self.claim_edges(entries.len())?;
             self.edges_examined += entries.len();
             if self.edges_examined > MAX_EDGES {
                 return Err(invalid("GQL adjacency examination limit exceeded"));
@@ -2737,12 +3026,22 @@ impl<'a> GraphStore<'a> {
 
     pub fn insert_edge(
         &mut self,
-        mut src: ElementRef,
-        mut dst: ElementRef,
+        src: ElementRef,
+        dst: ElementRef,
         direction: Direction,
         labels: &[String],
         props: Map<String, Json>,
     ) -> Result<ElementRef, QueryError> {
+        let (role, src, dst) = self.lock_endpoints(src, dst, direction)?;
+        self.insert_locked_edge(role, src, dst, labels, props)
+    }
+
+    fn lock_endpoints(
+        &mut self,
+        mut src: ElementRef,
+        mut dst: ElementRef,
+        direction: Direction,
+    ) -> Result<(u64, u64, u64), QueryError> {
         if !src.node() || !dst.node() {
             return Err(invalid("An edge endpoint must be a node"));
         }
@@ -2765,6 +3064,17 @@ impl<'a> GraphStore<'a> {
         } else {
             DIRECTED
         };
+        Ok((role, src.id, dst.id))
+    }
+
+    fn insert_locked_edge(
+        &mut self,
+        role: u64,
+        src: u64,
+        dst: u64,
+        labels: &[String],
+        props: Map<String, Json>,
+    ) -> Result<ElementRef, QueryError> {
         let mut names: SmallVec<[&str; 4]> = labels.iter().map(String::as_str).collect();
         names.sort_unstable();
         names.dedup();
@@ -2776,8 +3086,8 @@ impl<'a> GraphStore<'a> {
         let entry = self.insert_row(vec![
             Value::Null,
             Value::UInt(role),
-            Value::UInt(src.id),
-            Value::UInt(dst.id),
+            Value::UInt(src),
+            Value::UInt(dst),
             Value::Null,
             if props.is_empty() {
                 Value::Null
@@ -2786,6 +3096,7 @@ impl<'a> GraphStore<'a> {
             },
             encode_edge_label_codes(&codes),
         ])?;
+        self.sync_public_properties(entry, false)?;
         self.sync_public_projections(entry, false)?;
         self.capture_element(entry);
         Ok(entry)
@@ -2823,21 +3134,73 @@ impl<'a> GraphStore<'a> {
         Ok(())
     }
 
-    pub fn change(
+    /// Protect mutation targets in a stable order. The statement guard pins
+    /// the older view while we compare it with the version after the wait.
+    pub(super) fn lock_targets(
+        &mut self,
+        entries: &[ElementRef],
+        can_recheck: bool,
+    ) -> Result<bool, QueryError> {
+        if entries.is_empty() {
+            return Ok(false);
+        }
+        self.db
+            .acquire_table_write_binding(self.txn.txn_id, &self.table)?;
+        for entry in entries {
+            crate::engine::cancel::check_cancelled()?;
+            self.db.acquire_row_lock_blocking(
+                self.txn.txn_id,
+                self.table.id,
+                entry.row,
+                crate::storage::LockMode::Exclusive,
+            )?;
+        }
+        let current = self.current();
+        if self.txn.snapshot_scn == current.snapshot_scn {
+            return Ok(false);
+        }
+        if can_recheck {
+            // The old snapshot guard remains alive until statement completion.
+            // Drop every cache keyed by that view, retaining cumulative work.
+            let mut fresh = Self::new(
+                self.db,
+                self.table.clone(),
+                TxnView {
+                    snapshot_scn: current.snapshot_scn,
+                    ..self.txn
+                },
+            )?;
+            fresh.edges_examined = self.edges_examined;
+            fresh.charge.absorb(&mut self.charge);
+            std::mem::swap(&mut fresh.profile, &mut self.profile);
+            fresh.profile.counters = None;
+            *self = fresh;
+            return Ok(true);
+        }
+        for &entry in entries {
+            crate::engine::cancel::check_cancelled()?;
+            let before = self.read_at(entry.row, self.txn)?;
+            let now = self.read_at(entry.row, current)?;
+            if !matches!((before,now), (Some(a), Some(b)) if a.values == b.values)
+                || (entry.node()
+                    && self.node_labels(entry, self.txn)? != self.node_labels(entry, current)?)
+            {
+                return Err(crate::error::catalog::ER_CHECKREAD
+                    .error("Graph mutation target changed during MATCH. Retry the statement"));
+            }
+        }
+        Ok(false)
+    }
+
+    /// The matching executor has already locked and revalidated all
+    /// targets for this clause with lock_targets.
+    pub(super) fn change_locked(
         &mut self,
         entry: ElementRef,
         key: &str,
         value: Option<Json>,
         label: bool,
     ) -> Result<(), QueryError> {
-        self.db
-            .acquire_table_write_binding(self.txn.txn_id, &self.table)?;
-        self.db.acquire_row_lock_blocking(
-            self.txn.txn_id,
-            self.table.id,
-            entry.row,
-            crate::storage::LockMode::Exclusive,
-        )?;
         let Some(current) = self.read_at(entry.row, self.current())? else {
             return Err(invalid("Graph element is no longer available"));
         };
@@ -2871,21 +3234,17 @@ impl<'a> GraphStore<'a> {
                     updated[LABELS] = encoded.clone();
                     Ok(updated)
                 })?;
+            self.sync_property_change(entry, false, Some((key, label)))?;
             self.sync_changed_projections(entry, key, label)?;
             self.capture_element(entry);
             return Ok(());
         }
         let mut props = payload(&current.values[PAYLOAD])?;
-        let mut labels = if entry.node() {
-            self.node_labels(entry, self.current())?
-        } else {
-            Vec::new()
-        };
         if label {
+            let mut labels = self.node_labels(entry, self.current())?;
             let old = labels.iter().position(|(_, old_label)| old_label == key);
             if value.is_some() && old.is_none() {
                 self.insert_node_labels(entry, &[key.to_owned()])?;
-                labels.push((entry.row, key.into()));
             } else if let Some(old) = old.filter(|_| value.is_none()) {
                 self.delete_row(labels.remove(old).0)?;
             }
@@ -2912,7 +3271,7 @@ impl<'a> GraphStore<'a> {
                 updated[PROPERTY_KEYS] = Value::Null;
                 Ok(updated)
             })?;
-        self.sync_public_properties(entry, false)?;
+        self.sync_property_change(entry, false, Some((key, label)))?;
         self.sync_changed_projections(entry, key, label)?;
         self.capture_element(entry);
         Ok(())
@@ -2933,15 +3292,14 @@ impl<'a> GraphStore<'a> {
             .delete_row_by_id_at(self.txn, &self.table, self.table.id, row)
     }
 
-    pub fn delete(&mut self, entry: ElementRef, detach: bool) -> Result<bool, QueryError> {
-        self.db
-            .acquire_table_write_binding(self.txn.txn_id, &self.table)?;
-        self.db.acquire_row_lock_blocking(
-            self.txn.txn_id,
-            self.table.id,
-            entry.row,
-            crate::storage::LockMode::Exclusive,
-        )?;
+    /// The matching executor has already locked and revalidated all
+    /// targets for this clause with lock_targets.
+    pub(super) fn delete_locked(
+        &mut self,
+        entry: ElementRef,
+        detach: bool,
+        removed: &mut HashSet<u64>,
+    ) -> Result<bool, QueryError> {
         let current = self.current();
         let Some(record) = self.read_at(entry.row, current)? else {
             return Ok(false);
@@ -2949,8 +3307,8 @@ impl<'a> GraphStore<'a> {
         if element(&record)? != entry {
             return Ok(false);
         }
+        self.sync_public_properties(entry, true)?;
         if entry.node() {
-            self.sync_public_properties(entry, true)?;
             let mut edges = HashSet::new();
             for (index, field) in [(ADJ_OUT, A), (ADJ_IN, B)] {
                 for role in [DIRECTED, UNDIRECTED] {
@@ -2969,7 +3327,11 @@ impl<'a> GraphStore<'a> {
                             if uint(&row.values[ROLE])? == role
                                 && uint(&row.values[field])? == entry.id
                             {
-                                edges.insert(element(&row)?);
+                                let edge = element(&row)?;
+                                if !edges.contains(&edge) {
+                                    self.charge(96)?;
+                                    edges.insert(edge);
+                                }
                             }
                         }
                     }
@@ -2984,6 +3346,7 @@ impl<'a> GraphStore<'a> {
             edges.sort_unstable();
             for edge in edges {
                 self.delete_edge(edge)?;
+                removed.insert(edge.id);
             }
             self.nodes.remove(&entry.id);
         }
@@ -3007,6 +3370,7 @@ impl<'a> GraphStore<'a> {
             edge.row,
             crate::storage::LockMode::Exclusive,
         )?;
+        self.sync_public_properties(edge, true)?;
         self.sync_public_projections(edge, true)?;
         self.delete_row(edge.row)?;
         self.capture_element(edge);
@@ -3027,11 +3391,23 @@ impl<'a> GraphStore<'a> {
         if crate::storage::lock_waits_nonblocking() {
             return Err(crate::storage::lock_would_block_error());
         }
-        let definitions = Arc::<[Definition]>::from(self.definitions_at(self.txn)?);
+        let mut definitions = self.definitions_at(self.txn)?;
+        definitions.retain(|d| !d.spec.edge);
+        let definitions = Arc::<[Definition]>::from(definitions);
         let bytes = std::mem::size_of_val(definitions.as_ref())
             + definitions
                 .iter()
-                .map(|def| def.spec.property.capacity() + def.spec.label.capacity())
+                .map(|def| {
+                    def.spec.property.capacity()
+                        + def.spec.label.capacity()
+                        + def.spec.parts.capacity() * std::mem::size_of::<(String, IndexType)>()
+                        + def
+                            .spec
+                            .parts
+                            .iter()
+                            .map(|(name, _)| name.capacity())
+                            .sum::<usize>()
+                })
                 .sum::<usize>();
         if bytes <= 16 * 1024 {
             if let Some(mut slot) = directory
@@ -3103,24 +3479,142 @@ impl<'a> GraphStore<'a> {
         )
     }
 
-    pub fn drop_index(&mut self, name: &str) -> Result<(), QueryError> {
-        self.db
-            .acquire_table_exclusive(self.txn.txn_id, self.table.id)?;
-        self.txn = self.current();
-        let record = self
-            .rows_for_key(INDEX, 0, token(name)?, self.txn)?
-            .pop()
-            .ok_or_else(|| invalid("Graph property index does not exist"))?;
-        let owner = uint(&record.values[ID])?;
-        while self.cleanup_object_rows(owner, true, 256)? != 0 {}
-        self.delete_row(record.row_id)?;
-        Ok(())
+    pub(super) fn published_objects(
+        &mut self,
+        indexes: bool,
+        edges: bool,
+    ) -> Result<Vec<Vec<Value>>, QueryError> {
+        let role = if indexes { INDEX } else { DEFINITION };
+        let mut rows = Vec::new();
+        for id in self.prefix("g_out", IndexKey(smallvec![KeyPart::UInt(role)]), self.txn)? {
+            crate::engine::cancel::check_cancelled()?;
+            let Some(row) = self.read_at(id, self.txn)? else {
+                continue;
+            };
+            if uint(&row.values[ROLE])? != role {
+                continue;
+            }
+            let name = || -> Result<Value, QueryError> {
+                Ok(Value::String(
+                    std::str::from_utf8(bytes(&row.values[TOKEN])?)
+                        .map_err(|_| invalid("Invalid graph object name"))?
+                        .to_owned(),
+                ))
+            };
+            let fields = if indexes {
+                let d =
+                    decode_property_descriptor(&row.values[PAYLOAD], self.table.active_generation)?;
+                if d.state != ObjectState::Public || d.spec.edge != edges {
+                    continue;
+                }
+                let type_name = |kind| match kind {
+                    IndexType::String => "STRING",
+                    IndexType::Int64 => "INT64",
+                    IndexType::Composite => unreachable!(),
+                };
+                let (field, kind) = if d.spec.parts.is_empty() {
+                    (d.spec.property, type_name(d.spec.kind).to_owned())
+                } else {
+                    let (fields, types): (Vec<_>, Vec<_>) = d
+                        .spec
+                        .parts
+                        .iter()
+                        .map(|(name, kind)| (name, type_name(*kind)))
+                        .unzip();
+                    (
+                        serde_json::json!(fields).to_string(),
+                        Json::from(types).to_string(),
+                    )
+                };
+                vec![
+                    name()?,
+                    Value::String(d.spec.label),
+                    Value::String(field),
+                    Value::String(kind),
+                    Value::Int(i64::from(d.spec.unique)),
+                ]
+            } else {
+                let d =
+                    packed::decode_descriptor(&row.values[PAYLOAD], self.table.active_generation)?;
+                if d.state != ObjectState::Public {
+                    continue;
+                }
+                vec![
+                    name()?,
+                    Value::String(if d.spec.node { "NODE" } else { "EDGE" }.into()),
+                    Value::String(d.spec.label),
+                    json(Json::Array(
+                        d.spec.fields.into_iter().map(Json::String).collect(),
+                    )),
+                ]
+            };
+            self.charge(super::super::mem_budget::estimate_row_bytes(&fields))?;
+            rows.push(fields);
+        }
+        Ok(rows)
     }
 }
 
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
+
+    #[test]
+    fn graph_recovery_rejects_malformed_access_descriptors() {
+        for (ddl, role) in [
+            (
+                "CREATE GRAPH INDEX key_idx ON kg NODE LABEL N(k INT64)",
+                INDEX,
+            ),
+            (
+                "CREATE GRAPH PROJECTION fields ON kg NODE LABEL N(k)",
+                DEFINITION,
+            ),
+        ] {
+            let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+            let engine = StorageQueryEngine::open(dir.path()).unwrap();
+            engine
+                .execute("CREATE GRAPH kg ANY PROPERTY GRAPH")
+                .unwrap();
+            engine.execute(ddl).unwrap();
+            let db = engine.db_handle();
+            let table = db.graph_descriptor("test.__wb_graph_kg").unwrap();
+            let txn = db.begin_txn().unwrap();
+            let store = GraphStore::new(db, table.clone(), txn).unwrap();
+            let rid = store
+                .prefix("g_out", IndexKey(smallvec![KeyPart::UInt(role)]), txn)
+                .unwrap()[0];
+            let descriptor = store.read_at(rid, txn).unwrap().unwrap();
+            let original = payload(&descriptor.values[PAYLOAD]).unwrap();
+            drop(store);
+            db.rollback_txn(txn.txn_id).unwrap();
+            for (field, value) in [
+                ("generation", Json::from(table.active_generation + 1)),
+                ("version", Json::from(0)),
+                ("spec", Json::Null),
+                ("state", Json::from("Unknown")),
+            ] {
+                let mut bad = original.clone();
+                bad.insert(field.into(), value);
+                let txn = db.begin_txn().unwrap();
+                db.update_row_by_id(txn, &table, rid, |row| {
+                    let mut row = row.to_vec();
+                    row[PAYLOAD] = json(Json::Object(bad.clone()));
+                    Ok(row)
+                })
+                .unwrap();
+                db.commit_txn(txn.txn_id).unwrap();
+                let err = db.recover_graph_candidates().unwrap_err();
+                assert!(
+                    err.message()
+                        .to_ascii_lowercase()
+                        .contains("graph access-path"),
+                    "{field}: {err}"
+                );
+            }
+            engine.shutdown().unwrap();
+        }
+    }
 
     #[test]
     fn graph_projection_overlays_cover_changed_new_and_old_snapshot_members() {

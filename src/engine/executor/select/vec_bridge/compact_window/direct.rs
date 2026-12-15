@@ -289,6 +289,7 @@ mod tests {
                             frame: spec.frame.clone(),
                             output_alias: "w".into(),
                             output_type: kind,
+                            output_source: Default::default(),
                             top_k: None,
                         };
                         let plan = Plan::bind(&window, &template).unwrap();

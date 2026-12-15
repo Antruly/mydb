@@ -152,33 +152,29 @@ impl Database {
                     let Some(row) = self.read_row_at(&table, table.id, rid, snapshot.txn)? else {
                         continue;
                     };
+                    use crate::graph::layout::{AccessDescriptor, ObjectState};
                     let Value::Json(bytes) = &row.values[PAYLOAD] else {
-                        continue;
+                        return Err(error(
+                            crate::error::catalog::ER_GET_ERRNO,
+                            "Missing graph access-path descriptor",
+                        ));
                     };
                     let mut descriptor = crate::engine::json::to_serde(bytes)?;
-                    if descriptor.get("version").and_then(|value| value.as_u64())
-                        != Some(u64::from(
-                            crate::storage::format_versions::GRAPH_STORAGE_VERSION,
-                        ))
-                    {
-                        return Err(error(
-                            crate::error::catalog::ER_GET_ERRNO,
-                            "unsupported graph access-path descriptor version",
-                        ));
+                    let state = if role == crate::graph::layout::INDEX {
+                        AccessDescriptor::<crate::graph::PropertyIndex>::decode(
+                            descriptor.clone(),
+                            table.active_generation,
+                        )
+                        .map(|d| d.state)
+                    } else {
+                        AccessDescriptor::<crate::graph::ReadProjection>::decode(
+                            descriptor.clone(),
+                            table.active_generation,
+                        )
+                        .map(|d| d.state)
                     }
-                    if !matches!(
-                        descriptor.get("state").and_then(|value| value.as_str()),
-                        Some("Building" | "Public" | "Failed")
-                    ) {
-                        return Err(error(
-                            crate::error::catalog::ER_GET_ERRNO,
-                            "invalid graph access-path publication state",
-                        ));
-                    }
-                    if !matches!(
-                        descriptor.get("state").and_then(|v| v.as_str()),
-                        Some("Building" | "Failed")
-                    ) {
+                    .map_err(|msg| error(crate::error::catalog::ER_GET_ERRNO, msg))?;
+                    if state == ObjectState::Public {
                         continue;
                     }
                     let Value::UInt(owner) = row.values[ID] else {
@@ -200,12 +196,18 @@ impl Database {
                         Ok(updated)
                     })?;
                     self.commit_txn(txn.txn_id)?;
-                    let indexes: &[&str] = if role == crate::graph::layout::INDEX {
-                        &["g_property_node"]
-                    } else {
-                        &["g_projection_block", "g_projection_delta"]
+                    use crate::graph::layout::{
+                        B, FRAGMENT, PROJECTION_DELTA, PROPERTY_ENTRY, ROLE,
                     };
-                    for name in indexes {
+                    let indexes: &[(&str, u64)] = if role == crate::graph::layout::INDEX {
+                        &[("g_property_node", PROPERTY_ENTRY)]
+                    } else {
+                        &[
+                            ("g_projection_block", FRAGMENT),
+                            ("g_projection_delta", PROJECTION_DELTA),
+                        ]
+                    };
+                    for (name, derived_role) in indexes {
                         let index =
                             table
                                 .indexes
@@ -240,7 +242,12 @@ impl Database {
                                     break;
                                 }
                                 for (_, record) in entries {
-                                    if self.read_row_at(&table, table.id, record, txn)?.is_some()
+                                    if self
+                                        .read_row_at(&table, table.id, record, txn)?
+                                        .is_some_and(|row| {
+                                            row.values[B] == Value::UInt(owner)
+                                                && row.values[ROLE] == Value::UInt(*derived_role)
+                                        })
                                         && self
                                             .delete_row_by_id_at(txn, &table, table.id, record)?
                                     {

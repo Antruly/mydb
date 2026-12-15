@@ -133,7 +133,116 @@ pub(super) struct PartitionInput<'a> {
     pub(super) columns: &'a [Column],
     pub(super) rows: &'a [Vec<Value>],
 }
+// Only expressions with no side effects, string conversion, floating
+// arithmetic or division can be evaluated once per participating row.
+fn exact_argument(expr: &Expr, columns: &[Column]) -> bool {
+    use crate::parser::{BinaryOp, Literal};
+    use crate::types::ColumnType;
+    match expr {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => expr_column_position(expr, columns)
+            .and_then(|i| columns.get(i))
+            .is_some_and(|col| {
+                matches!(
+                    col.column_type,
+                    ColumnType::Tiny
+                        | ColumnType::Short
+                        | ColumnType::MediumInt
+                        | ColumnType::Long
+                        | ColumnType::LongLong
+                        | ColumnType::Decimal { .. }
+                )
+            }),
+        Expr::Literal(Literal::Null | Literal::Int(_) | Literal::UInt(_)) => true,
+        Expr::Placeholder(i) => crate::engine::params::with_current_param(*i, |v| {
+            matches!(v, Some(Value::Null | Value::Int(_) | Value::UInt(_)))
+        }),
+        Expr::Binary {
+            left,
+            op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul,
+            right,
+        } => exact_argument(left, columns) && exact_argument(right, columns),
+        _ => false,
+    }
+}
+
 impl PartitionInput<'_> {
+    pub(super) fn try_sliding(
+        &self,
+        name: &str,
+        arg: &Expr,
+        ranges: &[WindowFrameRange],
+        result: &mut [Value],
+    ) -> Result<bool, QueryError> {
+        use crate::engine::executor::select::aggregate::exact_decimal_parts;
+        use crate::engine::executor::{mem_budget, vec::window};
+        let Some(func) = super::map_window_name_to_vec(name) else {
+            return Ok(false);
+        };
+        if !exact_argument(arg, self.columns) {
+            return Ok(false);
+        }
+        let mut previous = (0, 0);
+        for frame in ranges {
+            if frame.start > frame.end {
+                continue;
+            }
+            if frame.start < previous.0
+                || frame.end < previous.1
+                || !matches!(frame.exclusion, super::WindowFrameExclusion::NoOthers)
+            {
+                return Ok(false);
+            }
+            previous = (frame.start, frame.end);
+        }
+        let mut charge = mem_budget::ScopedCharge::new(0);
+        let bytes = self
+            .partition
+            .len()
+            .saturating_mul(2 * std::mem::size_of::<Value>() + 2 * std::mem::size_of::<usize>());
+        if !charge.add_within(bytes, charge.remaining()) {
+            return Ok(false);
+        }
+        let mut values = vec![Value::Null; self.partition.len()];
+        let argument = Argument::new(arg, self.columns);
+        let mut scale = None;
+        let mut next = 0;
+        // Visit the union of the frames in first-use order. Rows skipped by
+        // both bounds must not produce e.g. an arithmetic overflow.
+        for frame in ranges {
+            if frame.start > frame.end {
+                continue;
+            }
+            next = next.max(frame.start);
+            while next <= frame.end {
+                if next % 256 == 0 {
+                    crate::engine::cancel::check_cancelled()?;
+                }
+                let value = argument.value(&self.rows[self.partition[next]])?;
+                if !matches!(value, Value::Null) {
+                    if !matches!(
+                        value,
+                        Value::Int(_) | Value::UInt(_) | Value::DecimalCompact(..)
+                    ) {
+                        return Ok(false);
+                    }
+                    let Some((_, s)) = exact_decimal_parts(&value) else {
+                        return Ok(false);
+                    };
+                    if *scale.get_or_insert(s) != s {
+                        return Ok(false);
+                    }
+                }
+                values[next] = value;
+                next += 1;
+            }
+        }
+        let out = window::sliding_aggregate(func, &values, |i| (ranges[i].start, ranges[i].end))?;
+        for (&index, value) in self.partition.iter().zip(out) {
+            result[index] = value;
+        }
+        Ok(true)
+    }
+
     pub(super) fn whole<A: WindowAggregate>(&self, arg: &Expr) -> Result<Value, QueryError> {
         let mut state = A::default();
         let argument = Argument::new(arg, self.columns);

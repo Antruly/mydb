@@ -68,7 +68,7 @@ pub(super) fn bound_tail<'p>(
     if right.is_empty() {
         return Ok(Some(rows));
     }
-    for batch in starts.chunks(adjacency_batch_size(store.txn)) {
+    for batch in starts.chunks(adjacency_batch_size(store)) {
         let ids = batch.iter().map(|(id, _)| *id).collect::<Vec<_>>();
         let neighbors = store.labeled_adjacency(
             &ids,

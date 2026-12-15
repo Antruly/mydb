@@ -3,36 +3,13 @@
 use super::*;
 use crate::storage::GraphDdlStep;
 
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(super) enum ObjectState {
-    Building,
-    Public,
-    Failed,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct PropertyDescriptor {
-    pub version: u16,
-    pub generation: u64,
-    pub state: ObjectState,
-    pub spec: PropertyIndex,
-}
+pub(super) type PropertyDescriptor = AccessDescriptor<PropertyIndex>;
 
 pub(super) fn decode_property_descriptor(
     value: &Value,
     generation: u64,
 ) -> Result<PropertyDescriptor, QueryError> {
-    let descriptor: PropertyDescriptor = serde_json::from_value(Json::Object(payload(value)?))
-        .map_err(|_| invalid("Invalid graph property index descriptor"))?;
-    if descriptor.version != crate::storage::format_versions::GRAPH_STORAGE_VERSION
-        || descriptor.generation != generation
-    {
-        return Err(invalid(
-            "Unsupported graph property index format or generation",
-        ));
-    }
-    Ok(descriptor)
+    PropertyDescriptor::decode(Json::Object(payload(value)?), generation).map_err(invalid)
 }
 
 pub(in crate::engine::executor::graph) fn build_online(
@@ -71,7 +48,8 @@ pub(in crate::engine::executor::graph) fn build_online(
             "GRAPH_PROJECTION"
         },
         name.clone(),
-        index.is_some() || projection.as_ref().is_some_and(|spec| spec.node),
+        index.as_ref().is_some_and(|s| !s.edge)
+            || projection.as_ref().is_some_and(|spec| spec.node),
         |txn, step| {
             let store = GraphStore::new_internal(db, table.clone(), txn)?;
             match step {
@@ -125,12 +103,16 @@ pub(in crate::engine::executor::graph) fn build_online(
                 } => {
                     let reader = GraphStore::new_internal(db, table.clone(), source)?;
                     let owner = owner.unwrap();
-                    let label = index.as_ref().map(|spec| spec.label.as_str()).or_else(|| {
-                        projection
-                            .as_ref()
-                            .filter(|spec| spec.node)
-                            .map(|spec| spec.label.as_str())
-                    });
+                    let label = index
+                        .as_ref()
+                        .filter(|s| !s.edge)
+                        .map(|spec| spec.label.as_str())
+                        .or_else(|| {
+                            projection
+                                .as_ref()
+                                .filter(|spec| spec.node)
+                                .map(|spec| spec.label.as_str())
+                        });
                     if members.is_none() {
                         if let Some(label) = label {
                             members = Some(reader.snapshot_label_members(label)?);
@@ -156,25 +138,34 @@ pub(in crate::engine::executor::graph) fn build_online(
                         &table,
                         table.id,
                         source,
-                        &[ID, ROLE, PAYLOAD],
+                        if spec.edge {
+                            &[ID, ROLE, PAYLOAD, LABELS, A, B]
+                        } else {
+                            &[ID, ROLE, PAYLOAD]
+                        },
                         first,
                         last,
                         |rid, values| {
-                            if uint(&values[1])? != NODE {
+                            let role = uint(&values[1])?;
+                            if (spec.edge && !matches!(role, DIRECTED | UNDIRECTED))
+                                || (!spec.edge && role != NODE)
+                            {
                                 return Ok(());
                             }
                             count += 1;
                             let node = ElementRef {
                                 id: uint(&values[0])?,
-                                role: NODE,
+                                role,
                                 row: rid,
                             };
-                            if !members.as_ref().unwrap().contains(node.id) {
-                                return Ok(());
-                            }
-                            if let Some((key, location)) =
+                            let value = if spec.edge {
+                                reader.edge_property_value(node, spec, &values[2..])?
+                            } else if members.as_ref().unwrap().contains(node.id) {
                                 property::property_entry_value(node, spec, &values[2])?
-                            {
+                            } else {
+                                None
+                            };
+                            if let Some((key, location)) = value {
                                 let row = vec![
                                     Value::Null,
                                     Value::UInt(PROPERTY_ENTRY),

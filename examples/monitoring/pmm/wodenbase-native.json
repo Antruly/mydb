@@ -1,0 +1,466 @@
+{
+  "id": null,
+  "uid": "wodenbase-native-monitoring",
+  "title": "Wodenbase Native Monitoring",
+  "tags": [
+    "wodenbase",
+    "native"
+  ],
+  "schemaVersion": 39,
+  "version": 1,
+  "timezone": "browser",
+  "refresh": "10s",
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "service_name",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_METRICS}"
+        },
+        "query": "label_values(mysql_global_variables_wb_replica_read_only, service_name)",
+        "refresh": 1,
+        "includeAll": true,
+        "multi": true,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Native replica local-write guard",
+      "type": "timeseries",
+      "description": "wb_replica_read_only rejects local DDL/DML on a native MySQL replica. Independent of MySQL read_only and super_read_only; 1 means enabled. SQL applier writes remain permitted.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_METRICS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mysql_global_variables_wb_replica_read_only{service_name=~\"$service_name\"}",
+          "legendFormat": "{{service_name}} {{user_name}} {{__name__}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Performance Schema observation losses",
+      "type": "timeseries",
+      "description": "Budget-admission losses in optional native I/O, statement-work and replication-worker observation. A nonzero value means the corresponding observations can be incomplete.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_METRICS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{__name__=~\"mysql_global_status_wb_performance_schema_.*_lost\",service_name=~\"$service_name\"}",
+          "legendFormat": "{{service_name}} {{user_name}} {{__name__}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Native workload active tasks",
+      "type": "timeseries",
+      "description": "Native wodenbase observations.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_METRICS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{__name__=~\"mysql_global_status_wb_workload_(high|normal|low)_active\",service_name=~\"$service_name\"}",
+          "legendFormat": "{{service_name}} {{user_name}} {{__name__}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Native workload queued tasks",
+      "type": "timeseries",
+      "description": "Native wodenbase observations.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_METRICS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{__name__=~\"mysql_global_status_wb_workload_(high|normal|low)_queued\",service_name=~\"$service_name\"}",
+          "legendFormat": "{{service_name}} {{user_name}} {{__name__}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Native WAL bytes written",
+      "type": "timeseries",
+      "description": "Native WAL byte counter; this is not InnoDB redo.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_METRICS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(mysql_global_status_wb_wal_bytes{service_name=~\"$service_name\"}[1m])",
+          "legendFormat": "{{service_name}} {{user_name}} {{__name__}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Native WAL synchronizations",
+      "type": "timeseries",
+      "description": "Native wodenbase observations.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_METRICS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 16
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(mysql_global_status_wb_wal_syncs{service_name=~\"$service_name\"}[1m])",
+          "legendFormat": "{{service_name}} {{user_name}} {{__name__}}"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Native buffer-pool evictions",
+      "type": "timeseries",
+      "description": "Native wodenbase observations.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_METRICS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 24
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(mysql_global_status_wb_buffer_pool_evictions{service_name=~\"$service_name\"}[1m])",
+          "legendFormat": "{{service_name}} {{user_name}} {{__name__}}"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Native receiver channels running",
+      "type": "timeseries",
+      "description": "Native wodenbase observations.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_METRICS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 24
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mysql_global_status_wb_replica_channels_running{service_name=~\"$service_name\"}",
+          "legendFormat": "{{service_name}} {{user_name}} {{__name__}}"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Foreground statements by account",
+      "type": "timeseries",
+      "description": "Derived from sys.x$user_summary, not Percona USER_STATISTICS. Counts share the native statement-summary lifetime and reset boundary.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_METRICS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 32
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(mysql_wodenbase_users_statements{service_name=~\"$service_name\"}[1m])",
+          "legendFormat": "{{service_name}} {{user_name}} {{__name__}}"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Foreground latency by account",
+      "type": "timeseries",
+      "description": "Completed statement latency per second from sys.x$user_summary; includes wait time and is not CPU time.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_METRICS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 32
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(mysql_wodenbase_users_statement_seconds{service_name=~\"$service_name\"}[1m])",
+          "legendFormat": "{{service_name}} {{user_name}} {{__name__}}"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "Foreground connections by account",
+      "type": "timeseries",
+      "description": "Native wodenbase observations.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_METRICS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 40
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mysql_wodenbase_users_current_connections{service_name=~\"$service_name\"}",
+          "legendFormat": "{{service_name}} {{user_name}} {{__name__}}"
+        }
+      ]
+    }
+  ],
+  "__inputs": [
+    {
+      "name": "DS_METRICS",
+      "label": "PMM Metrics",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ]
+}

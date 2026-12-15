@@ -396,6 +396,7 @@ impl BoundAccessRecipe {
 }
 impl<'a> Binder<'a> {
     fn new(db: &'a Database, session: &'a SessionContext) -> Self {
+        crate::engine::auth::stats::Event::ColumnBind.add(1);
         Self {
             db,
             database: &session.current_database,

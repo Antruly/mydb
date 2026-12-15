@@ -706,6 +706,10 @@ pub(in crate::engine::executor::select) fn build_bounds_from_plan(
     let mut high: Option<IndexBound> = None;
 
     if let Some(range_spec) = &plan.range {
+        crate::engine::perf_events::record_work(
+            crate::engine::perf_events::WorkField::SelectRangeCheck,
+            1,
+        );
         for (bound, destination) in [(&range_spec.low, &mut low), (&range_spec.high, &mut high)] {
             if let Some((expr, inclusive)) = bound {
                 let value = eval_plan_expr(expr, left_row)?;
@@ -776,6 +780,12 @@ pub(in crate::engine::executor::select) fn execute_index_nested_loop_join(
         );
     };
     let plan = compile_index_lookup_plan(condition, right_table, right_index)?;
+    if plan.range.is_some() {
+        crate::engine::perf_events::record_work(
+            crate::engine::perf_events::WorkField::SelectFullRangeJoin,
+            1,
+        );
+    }
     // Plan-shape fusion: when this SEMI/ANTI INLJ stacks directly on top
     // of another SEMI/ANTI INLJ against the *same* right table + index
     // + equality prefix, both subqueries probe the same secondary index

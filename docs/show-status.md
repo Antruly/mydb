@@ -82,4 +82,33 @@ An invalid `WHERE` expression returns an error rather than silently excluding
 rows. Results have the fixed columns `Variable_name` and `Value`, including
 when the statement is prepared.
 
+Ordinary comments and active versioned comments in SHOW commands preserve the
+same live storage context as the uncommented form. Text-protocol requests such
+as `SHOW /*!50000 GLOBAL*/ STATUS` expose runtime counters, just as prepared
+requests do; version gates still determine whether a commented scope is active.
+
 Use [operations troubleshooting](operations-troubleshooting.md) for symptom-based queries, counter interpretation and next actions.
+
+## Native operator and monitoring aliases
+
+`Com_prepare_sql`, `Com_execute_sql`, and `Com_dealloc_sql` count SQL-level prepared
+commands independently of binary `Com_stmt_*` commands. Sort, selection and handler
+read families use actual operator/storage activity. Parallel scan morsels, spill
+runs and native batch cursor requests can contribute multiple operations per SQL
+statement; these counters are not guaranteed to equal InnoDB's per-row handler
+counts. See [Performance Schema](performance-schema.md) for the measurement scope
+and loss indicators.
+
+`Innodb_page_size` reports the native data-page byte size, consistent with
+`@@innodb_page_size`. `Open_tables` counts native cached heap handles, including
+opened partition heaps.
+The advisory `table_open_cache` compatibility variable is not a hard capacity for
+these handles and must not be used as a native cache-utilization denominator.
+
+`SHOW ENGINE INNODB STATUS` includes exporter-compatible text for native admitted
+active tasks, queued tasks and pinned MVCC snapshots. `SHOW ENGINE WB STATUS`
+retains the native monitor without those legacy text aliases. MyISAM key-cache,
+TokuDB, RocksDB and Group Replication metrics have no native subsystem behind them;
+third-party tools must disable those collectors/sections. For example,
+`pt-mysql-summary` may warn in its unconditional MyISAM section even when the
+supported database diagnostics complete successfully.

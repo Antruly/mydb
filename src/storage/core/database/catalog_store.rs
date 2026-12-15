@@ -493,7 +493,9 @@ impl CatalogManager {
         // previous DD row outside the catalog latch. That reader may retain
         // its old immutable descriptor, but must never reinstall it over a
         // newer capture/public definition (which would lose index maintenance).
-        if current.is_some_and(|current| {
+        // A descriptor cache fill can only hydrate a live binding. A retired
+        // owner may still be pinned for the last online COPY reader.
+        if current.is_none_or(|current| {
             current.id != table.id || current.schema_version > table.schema_version
         }) {
             return;
@@ -544,8 +546,12 @@ impl CatalogManager {
             if victim.weak.upgrade().is_some() {
                 cache.retired.push((victim.weak, victim.charge));
             }
-            if let Some(header) = headers.get(&victim_key).cloned() {
-                catalog.tables.insert(victim_key, header);
+            if let Some(header) = headers.get(&victim_key) {
+                if let Some(live) = catalog.tables.get_mut(&victim_key) {
+                    if live.id == header.id && live.schema_version == header.schema_version {
+                        *live = header.clone();
+                    }
+                }
             }
         }
         if let Some(entry) = pending_victim {
@@ -2866,6 +2872,7 @@ impl Database {
                 &table,
                 &replacement.rows,
                 &inserted,
+                &mut FulltextWriteBatch::default(),
             )
         })() {
             log_message(&format!(
@@ -3049,9 +3056,21 @@ impl Drop for DdlTableLease<'_> {
 }
 impl Database {
     pub(crate) fn pin_ddl_table(&self, name: &str) -> Result<DdlTableLease<'_>, QueryError> {
+        self.pin_index_ddl_target(name, None)
+    }
+
+    fn pin_index_ddl_target(&self, name: &str, graph: Option<u64>) -> Result<DdlTableLease<'_>, QueryError> {
         check_table_ddl_writable(&split_table_name(DEFAULT_DATABASE, name).0)?;
         loop {
-            let table = self.table(name)?;
+            let table = if let Some(id) = graph {
+                let table = self.graph_descriptor(name)?;
+                if table.id != id {
+                    return Err(crate::error::catalog::ER_CHECKREAD.error("Graph definition changed"));
+                }
+                table
+            } else {
+                self.table(name)?
+            };
             if table.columns.is_empty() {
                 return Err(error(
                     crate::error::catalog::ER_GET_ERRNO,

@@ -2,7 +2,7 @@
 
 ## Description
 
-Shows per-connection executing and retained cache memory.
+Shows per-connection execution, retained cache and in-flight response memory.
 
 ## Syntax
 
@@ -18,7 +18,7 @@ Shows per-connection executing and retained cache memory.
 
 ## Result and Visibility Details
 
-Byte quantities are accounted observations, not independently summable process RSS. EXEC_CURRENT_BYTES and RETAINED_CACHE_BYTES distinguish running work and retained session caches; TOTAL_CURRENT_BYTES is their combined reported amount. NULL means the corresponding measurement is unavailable. QUERY_ID/state can change concurrently.
+Byte quantities are accounted observations, not independently summable process RSS. EXEC_CURRENT_BYTES tracks active execution and RETAINED_CACHE_BYTES tracks session caches. TOTAL_CURRENT_BYTES also includes retained materialized read responses attributed to the connection. The excess over the two named components can remain visible while the client reads. This estimate excludes socket buffers and independently charged protocol encoding scratch. NULL means the corresponding measurement is unavailable. QUERY_ID/state can change concurrently.
 
 See [ordered columns and wire types](result-columns.md#show-wb-memory-sessions). Reading this metadata does not itself commit user DML.
 

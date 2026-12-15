@@ -32,6 +32,12 @@ Result: 6
 
 ## Notes
 
+For an empty substring, the returned position is the one-based byte
+offset corresponding to the requested character position. For example,
+`LOCATE('', '中文', 2)` returns 4 in utf8mb4. Nonempty searches follow the
+resolved collation, including accent folding and expansions. This can
+match more text than MySQL 8.0.46 when the byte lengths differ.
+
 - See [text and binary semantics](README.md#text-and-binary-semantics) for encoding, indexing and result-size limits.
 
 ## Related Functions
