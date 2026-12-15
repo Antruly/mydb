@@ -562,8 +562,10 @@ pub(crate) fn build_exact_int_runtime_filter_for_probes(
         crate::engine::executor::select::bloom::ExactIntKeySetBuilder::with_capacity(values.len())
             .ok()?;
     let mut inserted = 0usize;
+    let mut has_null = false;
     for row in 0..values.len() {
         if values.is_null(row) {
+            has_null = true;
             continue;
         }
         let crate::engine::expr::ValueKey::Int(value) =
@@ -577,7 +579,9 @@ pub(crate) fn build_exact_int_runtime_filter_for_probes(
     if inserted == 0 {
         return None;
     }
-    builder.finish_for_probe_rows(probe_rows).ok().map(Arc::new)
+    let mut result = builder.finish_for_probe_rows(probe_rows).ok()?;
+    result.build_has_null = Some(has_null);
+    Some(Arc::new(result))
 }
 
 fn build_i64_index(

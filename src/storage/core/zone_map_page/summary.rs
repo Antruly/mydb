@@ -25,6 +25,11 @@ pub(in crate::storage::core) fn key(column: u32, kind: Kind, zone: u64) -> Key {
 pub(in crate::storage::core) fn encode_bounds(
     summary: &ZoneColumnSummary,
 ) -> Result<Vec<u8>, QueryError> {
+    validate_bounds(summary)?;
+    encode_bounds_fields(summary)
+}
+
+fn encode_bounds_fields(summary: &ZoneColumnSummary) -> Result<Vec<u8>, QueryError> {
     let flags = u8::from(summary.has_null)
         | (u8::from(summary.has_non_null) << 1)
         | (u8::from(summary.truncated) << 2)
@@ -60,16 +65,37 @@ pub(in crate::storage::core) fn decode_bounds(
         max: read_zone_scalar_v2(&mut reader).ok_or_else(|| corrupt("invalid maximum"))?,
         membership: None,
     };
-    if summary.order_unsupported && summary.state != ZoneMapState::Unknown {
-        return Err(corrupt("unsupported order on a usable bounds record"));
-    }
+    validate_bounds(&summary)?;
     // Scalar readers validate fixed tags, canonical varints and Boolean
     // flags directly. Only Decimal has a normalized representation requiring
     // a round trip; integer/range probes avoid an encoding allocation.
     let decimal = matches!(summary.min, Some(ZoneScalar::Decimal(_)))
         || matches!(summary.max, Some(ZoneScalar::Decimal(_)));
-    if !reader.done() || (decimal && encode_bounds(&summary)? != bytes) {
+    if !reader.done() || (decimal && encode_bounds_fields(&summary)? != bytes) {
         return Err(corrupt("noncanonical or trailing bounds data"));
+    }
+    Ok(summary)
+}
+
+fn validate_bounds(summary: &ZoneColumnSummary) -> Result<(), QueryError> {
+    if summary.order_unsupported && summary.state != ZoneMapState::Unknown {
+        return Err(corrupt("unsupported order on a usable bounds record"));
+    }
+    for value in summary.min.iter().chain(summary.max.iter()) {
+        let oversized = match value {
+            ZoneScalar::Text { weight, .. } => weight.len() > ZONE_TEXT_PREFIX_BYTES,
+            ZoneScalar::Binary { prefix, .. } => prefix.len() > ZONE_STRING_PREFIX_CHARS,
+            _ => false,
+        };
+        if oversized || (value.was_truncated() && !summary.truncated) {
+            return Err(corrupt("inconsistent bounds prefix"));
+        }
+    }
+    if summary.state == ZoneMapState::Ready
+        && (summary.has_non_null != summary.min.is_some()
+            || (!summary.has_non_null && (!summary.has_null || summary.truncated)))
+    {
+        return Err(corrupt("inconsistent non-null bounds"));
     }
     match (&summary.min, &summary.max) {
         (Some(min), Some(max))
@@ -81,11 +107,11 @@ pub(in crate::storage::core) fn decode_bounds(
         _ => return Err(corrupt("inconsistent bounds")),
     }
     if summary.state == ZoneMapState::Empty
-        && (summary.has_null || summary.has_non_null || summary.min.is_some())
+        && (summary.has_null || summary.has_non_null || summary.min.is_some() || summary.truncated)
     {
         return Err(corrupt("nonempty Empty summary"));
     }
-    Ok(summary)
+    Ok(())
 }
 
 mod membership;
@@ -575,12 +601,13 @@ impl<'a> Reader<'a> {
                     bytes[index] += value.len() as u64;
                     read_bytes += value.len() as u64;
                     let view = MembershipView::open(value)?;
-                    if !predicate.column_may_match(
+                    let mut block = None;
+                    if !predicate.after_bounds(
                         bounds[index]
                             .as_ref()
                             .expect("membership requested for decoded bounds"),
                         |hash| {
-                            let result = view.probe(hash);
+                            let result = view.probe_cached(hash, &mut block);
                             if result.is_some() {
                                 verified |= bit;
                             }
@@ -677,8 +704,9 @@ impl<'a> Reader<'a> {
                             .set(inspected_bytes.get().saturating_add(bytes.len() as u64));
                         let view = MembershipView::open(bytes)?;
                         read_bytes = bytes.len() as u64;
-                        Ok(leaf.column_may_match(&summary, |hash| {
-                            let result = view.probe(hash);
+                        let mut block = None;
+                        Ok(leaf.after_bounds(&summary, |hash| {
+                            let result = view.probe_cached(hash, &mut block);
                             verified |= result.is_some();
                             result
                         }))
@@ -763,6 +791,47 @@ mod tests {
         let mut invalid_flag = encode_bounds(&bounds).unwrap();
         invalid_flag[5] = 2;
         assert!(decode_bounds(&invalid_flag).is_err());
+    }
+
+    #[test]
+    fn zone_map_bounds_reject_contradictory_flags_and_oversized_prefixes() {
+        let mut bounds = ZoneColumnSummary::default();
+        bounds.merge_value(ZoneScalar::Signed(1));
+        let mut encoded = encode_bounds(&bounds).unwrap();
+        encoded[2] &= !2;
+        assert!(decode_bounds(&encoded).is_err());
+        bounds.has_non_null = false;
+        assert!(encode_bounds(&bounds).is_err());
+        let mut nulls = ZoneColumnSummary::default();
+        nulls.merge_null();
+        assert!(
+            decode_bounds(&encode_bounds(&nulls).unwrap())
+                .unwrap()
+                .has_null
+        );
+        nulls.has_null = false;
+        assert!(encode_bounds(&nulls).is_err());
+        assert!(decode_bounds(&encode_bounds_fields(&nulls).unwrap()).is_err());
+        for value in [
+            ZoneScalar::Binary {
+                prefix: vec![1; 17],
+                truncated: false,
+            },
+            ZoneScalar::Text {
+                weight: vec![1; 65],
+                truncated: false,
+            },
+            ZoneScalar::Binary {
+                prefix: vec![1; 16],
+                truncated: true,
+            },
+        ] {
+            let mut bounds = ZoneColumnSummary::default();
+            bounds.merge_value(value);
+            bounds.truncated = false;
+            assert!(encode_bounds(&bounds).is_err());
+            assert!(decode_bounds(&encode_bounds_fields(&bounds).unwrap()).is_err());
+        }
     }
 
     #[test]

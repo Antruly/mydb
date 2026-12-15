@@ -611,6 +611,14 @@ impl<'a> MembershipView<'a> {
     }
 
     pub(super) fn probe(&self, hash: u64) -> Option<bool> {
+        self.probe_cached(hash, &mut None)
+    }
+
+    pub(super) fn probe_cached(
+        &self,
+        hash: u64,
+        cache: &mut Option<(usize, [u64; BLOCK_WORDS])>,
+    ) -> Option<bool> {
         match self.kind {
             0 => None,
             1 => {
@@ -632,8 +640,17 @@ impl<'a> MembershipView<'a> {
             RICE_KIND => {
                 let mut positions = ZoneMembership::bloom_positions(hash, self.count, self.hashes);
                 let first = positions.next()?;
-                let block = match self.block(first / BLOCK_BITS) {
-                    Ok(block) => block,
+                let index = first / BLOCK_BITS;
+                let block = match cache
+                    .as_ref()
+                    .filter(|(i, _)| *i == index)
+                    .map(|(_, words)| Ok(*words))
+                    .unwrap_or_else(|| self.block(index))
+                {
+                    Ok(block) => {
+                        *cache = Some((index, block));
+                        block
+                    }
                     Err(_) => {
                         ZONE_MAP_FALLBACK_CORRUPT.fetch_add(1, Ordering::Relaxed);
                         return None;
@@ -647,7 +664,15 @@ impl<'a> MembershipView<'a> {
             }
             DELTA_KIND => {
                 let (base, delta) = self.delta_parts()?;
-                if MembershipView::open(base).ok()?.probe(hash)? {
+                // open() already validated the immutable baseline, including
+                // its layout, offsets and identity against the delta header.
+                let baseline = Self {
+                    bytes: &base[MEMBERSHIP_HEADER..],
+                    kind: base[1],
+                    hashes: self.hashes,
+                    count: self.count,
+                };
+                if baseline.probe_cached(hash, cache)? {
                     return Some(true);
                 }
                 let (mut low, mut high) = (0, delta.len() / 8);

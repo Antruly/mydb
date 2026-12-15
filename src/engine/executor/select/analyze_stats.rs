@@ -1743,6 +1743,12 @@ pub(super) fn add_partitions_key(key: PlanNodeId, partitions: u64) {
 /// exclusions count physical zones, and fallbacks count physical heaps.
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct ZoneEvidence {
+    pub dynamic_input_pages: u64,
+    pub dynamic_output_pages: u64,
+    pub dynamic_output_tasks: u64,
+    pub dynamic_candidate_pages: u64,
+    pub dispatched_pages: u64,
+
     pub bounds_rejects: u64,
     pub null_rejects: u64,
     pub member_rejects: u64,
@@ -1756,6 +1762,19 @@ pub(super) struct ZoneEvidence {
 
 impl ZoneEvidence {
     fn merge(&mut self, other: Self) {
+        self.dynamic_input_pages = self
+            .dynamic_input_pages
+            .saturating_add(other.dynamic_input_pages);
+        self.dynamic_output_pages = self
+            .dynamic_output_pages
+            .saturating_add(other.dynamic_output_pages);
+        self.dynamic_output_tasks = self
+            .dynamic_output_tasks
+            .saturating_add(other.dynamic_output_tasks);
+        self.dynamic_candidate_pages = self
+            .dynamic_candidate_pages
+            .saturating_add(other.dynamic_candidate_pages);
+        self.dispatched_pages = self.dispatched_pages.saturating_add(other.dispatched_pages);
         self.bounds_rejects = self.bounds_rejects.saturating_add(other.bounds_rejects);
         self.null_rejects = self.null_rejects.saturating_add(other.null_rejects);
         self.member_rejects = self.member_rejects.saturating_add(other.member_rejects);
@@ -1771,8 +1790,13 @@ impl ZoneEvidence {
         self.read_fallbacks = self.read_fallbacks.saturating_add(other.read_fallbacks);
     }
 
-    pub(super) fn metrics(&self) -> [(&'static str, u64); 9] {
+    pub(super) fn metrics(&self) -> [(&'static str, u64); 14] {
         [
+            ("zone_dynamic_input_pages", self.dynamic_input_pages),
+            ("zone_dynamic_output_pages", self.dynamic_output_pages),
+            ("zone_dynamic_output_tasks", self.dynamic_output_tasks),
+            ("zone_dynamic_candidate_pages", self.dynamic_candidate_pages),
+            ("zone_dispatched_pages", self.dispatched_pages),
             ("zone_bounds_rejects", self.bounds_rejects),
             ("zone_null_rejects", self.null_rejects),
             ("zone_member_rejects", self.member_rejects),

@@ -8,6 +8,8 @@ mod dense;
 /// binary-search it. The builder reserves query memory before allocating and
 /// the reservation follows this object until the last `Arc` owner drops it.
 pub struct ExactIntKeySet {
+    // None means the producer did not track build-side NULLs.
+    pub(crate) build_has_null: Option<bool>,
     storage: ExactIntKeyStorage,
     _charge: crate::engine::executor::mem_budget::ScopedCharge,
 }
@@ -167,6 +169,7 @@ impl ExactIntKeySetBuilder {
             drop(self.keys);
             self.charge.release_bytes(self.charge.charged());
             return Ok(ExactIntKeySet {
+                build_has_null: None,
                 storage: ExactIntKeyStorage::Range { min, max },
                 _charge: self.charge,
             });
@@ -208,6 +211,7 @@ impl ExactIntKeySetBuilder {
                 self.charge
                     .release_bytes(self.charge.charged().saturating_sub(retained));
                 return Ok(ExactIntKeySet {
+                    build_has_null: None,
                     storage: ExactIntKeyStorage::Dense { min, words },
                     _charge: self.charge,
                 });
@@ -222,6 +226,7 @@ impl ExactIntKeySetBuilder {
         self.charge
             .release_bytes(self.charge.charged().saturating_sub(retained));
         ExactIntKeySet {
+            build_has_null: None,
             storage: ExactIntKeyStorage::Sorted(keys),
             _charge: self.charge,
         }
@@ -238,6 +243,7 @@ impl ExactIntKeySetBuilder {
 ///   while also taking `&IndexKey` or byte slices (`&[u8]`) directly, avoiding extra type conversions on INLJ paths
 #[derive(Clone)]
 pub struct BloomFilter {
+    zone_values: Option<std::sync::Arc<ZoneJoinValues>>,
     bits: Vec<u64>,
     bit_count: u64,
     k: u32,
@@ -266,7 +272,50 @@ impl std::fmt::Debug for BloomFilter {
     }
 }
 
+struct ZoneJoinValues {
+    rows: Vec<Vec<crate::types::Value>>,
+    _charge: crate::engine::executor::mem_budget::ScopedCharge,
+}
+
 impl BloomFilter {
+    pub(crate) fn zone_values(&self) -> Option<&[Vec<crate::types::Value>]> {
+        self.zone_values.as_ref().map(|v| v.rows.as_slice())
+    }
+
+    // Preserve a small complete build projection independently of the
+    // probabilistic bitmap. Never infer an exact domain from Bloom bits.
+    pub(crate) fn retain_zone_values(
+        &mut self,
+        rows: usize,
+        arity: usize,
+        mut value: impl FnMut(usize, usize) -> Option<crate::types::Value>,
+    ) {
+        self.zone_values = None;
+        if !(1..=32).contains(&rows) || !(1..=8).contains(&arity) {
+            return;
+        }
+        let bytes = 128 + rows * (48 + arity * std::mem::size_of::<crate::types::Value>());
+        let mut charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+        if !charge.add_within(bytes, charge.remaining()) {
+            return;
+        }
+        let mut values = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let mut tuple = Vec::with_capacity(arity);
+            for col in 0..arity {
+                let Some(item) = value(r, col) else {
+                    return;
+                };
+                tuple.push(item);
+            }
+            values.push(tuple);
+        }
+        self.zone_values = Some(std::sync::Arc::new(ZoneJoinValues {
+            rows: values,
+            _charge: charge,
+        }));
+    }
+
     /// Bitmap layout: `>=10 bits/key` (floor 64 bits), rounded up to a power of two.
     ///
     /// Bloom probes sit in scan hot loops; a power-of-two layout lets every bit probe
@@ -309,6 +358,7 @@ impl BloomFilter {
             ),
             int_key_arity: 0,
             dense_int: None,
+            zone_values: None,
             _charge: None,
         }
     }
@@ -376,23 +426,7 @@ impl BloomFilter {
 
     pub(crate) fn insert<K: Hash + ?Sized>(&mut self, key: &K) {
         let (h1, h2) = hash_pair(key, self.legacy_double_hash);
-        let mask = self.bit_count - 1;
-        let power_of_two = self.bit_count.is_power_of_two();
-        let bits = self.bits.as_mut_slice();
-        let mut probe = h1;
-        for _ in 0..self.k {
-            let idx = if power_of_two {
-                probe & mask
-            } else {
-                probe % self.bit_count
-            };
-            // SAFETY: idx < bit_count = bits.len() * 64.
-            unsafe {
-                let word = bits.get_unchecked_mut((idx / 64) as usize);
-                *word |= 1u64 << (idx % 64);
-            }
-            probe = probe.wrapping_add(h2);
-        }
+        self.insert_hash_pair(h1, h2);
     }
 
     pub(crate) fn contains<K: Hash + ?Sized>(&self, key: &K) -> bool {
@@ -473,6 +507,9 @@ impl BloomFilter {
 
     #[inline]
     fn insert_hash_pair(&mut self, h1: u64, h2: u64) {
+        if self.zone_values.is_some() {
+            self.zone_values = None;
+        }
         let mask = self.bit_count - 1;
         let power_of_two = self.bit_count.is_power_of_two();
         let bits = self.bits.as_mut_slice();

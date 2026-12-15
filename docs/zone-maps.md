@@ -35,24 +35,44 @@ A bound must have a comparison order compatible with the stored summary.
 For example, a string bound in a numeric `BETWEEN` can force floating-point
 comparison, and a decimal number compared with `TIME` can use numeric order.
 These cases retain the ordinary row comparison. An expression such as
-`RAND(1)` varies across rows and cannot supply a single bound. An independent
-safe conjunct can still prune pages. With `OR`, both branches need safe bounds.
+`RAND(1)` varies across rows and cannot supply a single bound. A safe leading
+conjunct can prune pages only when it proves FALSE before a residual.
+An UNKNOWN result can still require residual evaluation. Once an expression cannot be proved safe, later
+conjuncts cannot suppress its warnings or errors. Both branches of an
+`OR` must be supported. INSTANT DROP removes a column from new summaries
+and diagnostics. Adding the name again uses only the new physical ID.
 
-For integer and DECIMAL columns, exact `NOT BETWEEN` bounds can exclude a
-zone contained within the interval. `NOT IN` can exclude a zone whose
-complete bounds prove a single non-NULL value equal to a listed constant.
-Lists over 1,024 entries skip this optional optimization. Single-key runtime
-join filters can also use exact integer domains, including unsigned keys,
-and small sets of exact DECIMAL values. A filtered batch scan probes each
-physical partition independently. A missing summary keeps that partition's
-tasks. A row ID without a physical storage ID cannot use a partition's page
-ranges. NULL-safe and composite join keys skip this optional optimization.
+Exact DECIMAL bounds include values wider than 128 bits. For integer and
+DECIMAL columns, exact `NOT BETWEEN` bounds can exclude a zone contained
+within the interval. A complete singleton bound can prove `NOT IN` false.
+Integer bounds also support complete discrete coverage. For example,
+`NOT IN (12,10,11)` excludes [10,12] while `NOT IN (10,12)` keeps it.
+Lists over 1,024 entries skip this optimization. An unrepresentable or NULL
+exclusion retains ordinary SQL evaluation. Large object columns have no
+persisted bounds. A declared non-nullable large object can disprove
+`IS NULL` without loading its payload.
+
+Runtime join pruning accepts exact integer domains and small exact DECIMAL
+sets. Eligible composite filters can use up to eight independent key
+projections. For native integer tuples a vector hash build can retain up
+to 32 rows under its memory budget. A NULL-safe projection includes NULL
+when the build contains it or its absence is uncertain. A bitmap alone
+provides no such evidence. The join still checks complete tuples.
+Each partition is probed independently. A bare row ID has no partition
+identity. A filtered batch source can split disjoint ranges within a task
+under a separate memory reservation. It retains an enclosing range if
+the extra tasks exceed the budget.
 
 The optimizer prices statically selected partitions and explicit
-`PARTITION(...)` lists. It inspects at most 4,096 zones per heap. Larger
-heaps use staggered windows of four adjacent zones to estimate selectivity
-and fragmentation. A cost sample never authorizes skipping a page. Execution
-recomputes candidates from the current bindings and visible snapshot.
+`PARTITION(...)` lists. One estimate shares 4,096 zone observations across
+the selected heaps. Sparse samples use groups of four. Dense samples use
+up to 32 adjacent zones per window and stagger offsets across heaps.
+More than 1,024 heaps exceed the
+optional cost sample. The planner estimates evaluation and logical byte
+costs over each whole heap and accounts for observed cold page misses
+separately. Cached costs can track the combined mutation epochs of up to
+256 resident leaves. Execution always recomputes candidates from the
+current bindings and visible snapshot.
 
 ## Transactions and fallback
 
@@ -90,7 +110,11 @@ locking and resource boundaries. For a partitioned table, use
 `ALTER TABLE events ANALYZE PARTITION p0` to refresh statistics and enabled
 summaries on the selected leaves. Unselected leaves keep their existing
 summaries. A failed or interrupted rebuild can leave partial progress.
-Review the storage view before retrying.
+A full refresh retains trusted bounds while publishing replacement batches
+when the membership layout is unchanged. An untrusted root or a changed
+layout requires a conservative reset. Background rounds revisit unfinished
+heaps first after their initial complete pass. Review the storage view
+before retrying.
 
 The node switch `wb_zone_map_enabled` defaults to ON and supports GLOBAL and
 persistence operations. `wb_zone_map_maintenance` controls automatic
@@ -172,6 +196,30 @@ omits all forms of `REPAIR ZONE MAP` because zone IDs and cursors depend
 on the local heap. Published summaries use the existing WAL, recovery
 and native replication paths.
 
+### Preview and batch repair
+
+The optional [Python helper](../scripts/zone_map_repair.py) needs PyMySQL.
+It prompts for a password or reads `WB_ZONE_REPAIR_PASSWORD`. Use exact
+schema and table names. For a local server on port 4837, run
+
+```sh
+python3 scripts/zone_map_repair.py test events --user operator --max-zones 64
+python3 scripts/zone_map_repair.py test events --user operator --storage 123 --first 10 --max-zones 32 --batch 4 --zones-per-second 8 --apply
+```
+
+The default preview reads only metadata visible to the caller. It interleaves
+leaves, counts visible reasons per column and reports nominal heap pages
+for the inspected targets. Use `--first` to advance each leaf's starting
+zone and repeat `--storage` to select leaves. Page estimates exclude undo,
+concurrent changes and repeated reads. Restricted visibility may hide work.
+
+`--apply` prioritizes leaves with the most targets in the sample and starts
+fresh contiguous ranges for missing, unknown, untrusted or withdrawn
+summaries. It skips busy leaves and paces batch starts. Each command still
+uses the server's privilege, snapshot, cancellation and memory checks.
+Inspect partial repairs before starting another run. The helper does not
+resume old cursors or truncate files.
+
 ## Verify and diagnose
 
 ```sql
@@ -205,8 +253,37 @@ include nonzero diagnostic counters where available.
 | `zone_unknown_zones`, `zone_snapshot_zones` | Zones retained because zone metadata is missing or unusable, or because a rebuild is newer than the read horizon. |
 | `zone_memory_fallbacks`, `zone_untrusted_fallbacks`, `zone_unsupported_fallbacks`, `zone_read_fallbacks` | Heap probes that fell back due to a budget refusal, loss of trust, unsupported predicate or read mode, or metadata access error. |
 
-The engine status counters
-remain process-wide. Use an isolated workload for their before/after deltas.
+The `COVERAGE_REASON` column of `WB_ZONE_MAPS` distinguishes missing
+or unknown evidence, unsupported types or order, snapshot waits, truncated
+prefixes, saturation and missing targeted membership. A membership limitation
+can coexist with usable bounds. Aggregate by storage ID and column within
+the inspected scope.
+
+`WB_ZONE_MAP_STORAGE` exposes `HEAP_PAGES`, `ZONE_PAGES`, a separate
+`REPAIR_STATE`, `REPAIR_STOP_REASON`, first, exclusive end and next zone,
+replacements, attempts and deferrals. A paused cursor can coexist with an idle builder.
+`MAINTENANCE_NEXT_ZONE` and `MAINTENANCE_RETRY_UNIX_MS` describe background
+work. `LAST_ERROR` reports an active failure. `ERROR_HISTORY` retains the
+most recent failure for the lifetime of the handle. Its time is given by
+`LAST_ERROR_UNIX_MS` (zero before the first failure). Record cache bytes
+include backing allocations retained after removal. Cache hits, misses
+and evictions are local to the handle.
+
+The engine status counters remain process-wide. Legacy membership check
+and rejection counters include planning. Use `zone_map_plan_membership_checks`,
+`zone_map_execution_membership_checks` and the corresponding `_rejections`
+counters to separate them. `zone_map_aux_membership_checks` and
+`zone_map_aux_membership_rejections` cover auxiliary range probes. `zone_map_dynamic_candidate_pages` counts pages
+proposed before task intersection. `zone_map_dynamic_input_pages`,
+`zone_map_dynamic_output_pages` and `zone_map_dynamic_output_tasks` describe
+each vector filtering step before dispatch. Multiple filters can process
+the same task. In vector scan plans, `zone_dispatched_pages` counts pages
+handed to bounded scan calls, which can differ from candidates after LIMIT.
+These counts do not measure physical reads.
+`zone_map_maintenance_lag_ms` samples the age of the last observed mutation
+on a heap selected for maintenance. A zero value can also mean its
+in-memory handle has no recorded mutation time. Use an isolated workload
+for before/after deltas.
 `TRUSTED_LSN` is NULL because the mutable tree has no single durable watermark.
 `zone_map_zones_skipped` and `zone_map_scan_pages_skipped` have different units.
 Buffer-pool read counters measure database page reads, which can hit the OS

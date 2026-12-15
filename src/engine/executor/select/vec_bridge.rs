@@ -2713,7 +2713,13 @@ impl AnalyzedBatchOperator<'_> {
         if matches!(
             self.plan,
             PhysicalPlan::ZoneMapScan { .. } | PhysicalPlan::ParallelZoneMapScan { .. }
-        ) {
+        ) || self
+            .operator_io
+            .zone
+            .dynamic_input_pages
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
+        {
             if let Some(key) = analyze_stats::plan_key(self.plan) {
                 super::plan::record_zone_operator(key, &self.operator_io, self.active_ns);
             }

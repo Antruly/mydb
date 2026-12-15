@@ -1853,6 +1853,8 @@ const ZONE_MAPS_COLUMNS: &[SystemColumn] = &[
     i32c!("MEMBERSHIP_SELECTED").comment("Current target membership layout for this heap column."),
     i64c!("MEMBERSHIP_PROBE_SCANS")
         .comment("Decayed count of in-range membership probe scans for this heap column."),
+    v!("COVERAGE_REASON")
+        .comment("Current bounds or membership limitation for this physical zone and column."),
 ];
 
 const ZONE_MAP_STORAGE_COLUMNS: &[SystemColumn] = &[
@@ -1879,6 +1881,24 @@ const ZONE_MAP_STORAGE_COLUMNS: &[SystemColumn] = &[
     i64c!("REBUILD_FINISHED_UNIX_MS").comment("Rebuild finished time in milliseconds since the Unix epoch."),
     i64c!("GOVERNOR_CHARGED_BYTES").comment("Governor charged size in bytes."),
     i64c!("MEMORY_FALLBACKS_GLOBAL").comment("Process-wide cumulative memory fallbacks, repeated per storage row; do not sum across rows."),
+    v!("REPAIR_STATE").comment("Independent local range repair cursor state."),
+    i64c!("REPAIR_FIRST_ZONE").comment("First requested zone."),
+    i64c!("REPAIR_END_ZONE").comment("Exclusive zone limit."),
+    i64c!("REPAIR_NEXT_ZONE").comment("Next zone to process."),
+    i64c!("REPAIR_REPLACED").comment("Zones replaced by this repair."),
+    i64c!("RECORD_CACHE_BYTES").comment("Charged record cache bytes including backing storage."),
+    i64c!("RECORD_CACHE_HITS").comment("Record hits since handle creation."),
+    i64c!("RECORD_CACHE_MISSES").comment("Record misses since handle creation."),
+    i64c!("RECORD_CACHE_EVICTIONS").comment("Records evicted by shard clears."),
+    i64c!("MAINTENANCE_NEXT_ZONE").comment("Next background inspection window."),
+    i64c!("MAINTENANCE_RETRY_UNIX_MS").comment("Earliest background retry after failure, zero otherwise."),
+    i64c!("ZONE_PAGES").comment("Heap pages per zone."),
+    i64c!("HEAP_PAGES").comment("Current heap page count."),
+    vn!("ERROR_HISTORY").comment("Latest failure on this handle including recovered failures."),
+    v!("REPAIR_STOP_REASON").comment("Cause of the last repair stop, or NONE."),
+    i64c!("REPAIR_ATTEMPTED").comment("Zones visited by the current repair."),
+    i64c!("REPAIR_DEFERRED").comment("Attempted zones without a full replacement."),
+    i64c!("LAST_ERROR_UNIX_MS").comment("Most recent failure on this handle, zero if none."),
 ];
 
 const AI_MODELS_COLUMNS: &[SystemColumn] = &[
