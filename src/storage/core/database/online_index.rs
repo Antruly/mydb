@@ -636,6 +636,45 @@ struct OnlineIndexTarget {
     duplicate_key_groups: u64,
 }
 
+#[derive(Default)]
+struct OnlineIndexTail {
+    entries: usize,
+    bytes: usize,
+    vector_entries: usize,
+    vector_bytes: usize,
+}
+
+impl OnlineIndexTail {
+    // Before writer admission closes these are hints only. The same test
+    // runs again with the MDL and storage barriers held before publication.
+    fn measure(
+        targets: &[OnlineIndexTarget],
+        vectors: &[PrivateVectorIndexBuild<'_>],
+    ) -> Result<Self, QueryError> {
+        let mut tail = Self::default();
+        for target in targets {
+            let log = target.log.state.lock();
+            tail.entries = tail.entries.saturating_add(log.count);
+            tail.bytes = tail.bytes.saturating_add(log.bytes);
+        }
+        for candidate in vectors {
+            let (entries, bytes) = candidate.pending()?;
+            tail.vector_entries = tail.vector_entries.saturating_add(entries);
+            tail.vector_bytes = tail.vector_bytes.saturating_add(bytes);
+        }
+        tail.entries = tail.entries.saturating_add(tail.vector_entries);
+        tail.bytes = tail.bytes.saturating_add(tail.vector_bytes);
+        Ok(tail)
+    }
+
+    fn fits_cutover(&self) -> bool {
+        self.entries <= 4096
+            && self.bytes <= 1024 * 1024
+            && self.vector_entries <= 64
+            && self.vector_bytes <= 256 * 1024
+    }
+}
+
 #[derive(Debug)]
 struct PinnedOnlineIndexDescriptor {
     schema: Arc<TableSchema>,
@@ -1322,15 +1361,18 @@ impl Database {
                 // Bound speculative passes. The authoritative check remains
                 // under the original barrier with the original time limit.
                 if attempt < 3 {
-                    let (rows, bytes) = targets.iter().fold((0usize, 0usize), |(r, b), t| {
-                        let log = t.log.state.lock();
-                        (r.saturating_add(log.count), b.saturating_add(log.bytes))
-                    });
-                    if rows > 4096 || bytes > 1024 * 1024 {
+                    let tail = OnlineIndexTail::measure(&targets, &vector_builds)?;
+                    if !tail.fits_cutover() {
                         // Count the tail retry, but not a cutover retry: no
                         // writer admission was closed or reopened here.
                         #[cfg(test)]
                         ONLINE_INDEX_TAIL_RETRIES.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    // After a large replay, even one late ANN update may
+                    // relink neighbours and force another graph flush. Give
+                    // it a bounded chance to drain while writers can run.
+                    if attempt > 0 && tail.vector_entries != 0 {
                         continue;
                     }
                 }
@@ -1345,36 +1387,10 @@ impl Database {
                 // the outside replay/training between barrier attempts.
                 let _admission_timer = OnlineIndexTimer(&ONLINE_INDEX_PUBLISH_US, Instant::now());
                 self.try_online_index_data_barrier_mode(ddl_txn.txn_id, &lock_ids, read_compatible)?;
-                let pending: usize = targets
-                    .iter()
-                    .map(|t| t.log.state.lock().count)
-                    .sum();
-                let pending_bytes: usize = targets
-                    .iter()
-                    .map(|t| t.log.state.lock().bytes)
-                    .sum();
-                let vector_pending =
-                    vector_builds
-                        .iter()
-                        .try_fold((0usize, 0usize), |(rows, bytes), c| {
-                            let (r, b) = c.pending()?;
-                            Ok::<_, QueryError>((rows.saturating_add(r), bytes.saturating_add(b)))
-                        })?;
-                // ANN replacements can relink neighbours and train a pending
-                // model. Give them a smaller final budget than scalar keys.
-                if pending.saturating_add(vector_pending.0) <= 4096
-                    && pending_bytes.saturating_add(vector_pending.1) <= 1024 * 1024
-                    && vector_pending.0 <= 64
-                    && vector_pending.1 <= 256 * 1024
-                {
-                    ONLINE_INDEX_TAIL_ENTRIES_PEAK.fetch_max(
-                        pending.saturating_add(vector_pending.0) as u64,
-                        Ordering::Relaxed,
-                    );
-                    ONLINE_INDEX_TAIL_BYTES_PEAK.fetch_max(
-                        pending_bytes.saturating_add(vector_pending.1) as u64,
-                        Ordering::Relaxed,
-                    );
+                let tail = OnlineIndexTail::measure(&targets, &vector_builds)?;
+                if tail.fits_cutover() {
+                    ONLINE_INDEX_TAIL_ENTRIES_PEAK.fetch_max(tail.entries as u64, Ordering::Relaxed);
+                    ONLINE_INDEX_TAIL_BYTES_PEAK.fetch_max(tail.bytes as u64, Ordering::Relaxed);
                     // First-model training may revisit the whole raw graph.
                     // Release the source barrier and train in the next outside
                     // catch-up iteration, even when this tail itself is small.
