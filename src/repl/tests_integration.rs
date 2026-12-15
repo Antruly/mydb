@@ -1036,6 +1036,46 @@ mod online_apply {
     }
 
     #[tokio::test]
+    async fn base_backup_restores_online_index_visibility_without_later_writes() {
+        // No background writer may accidentally advance the replica's snapshot.
+        let (source, _source_dir, service) =
+            build_master_engine_with_background_workers(false).await;
+        let writer = source.clone();
+        tokio::task::spawn_blocking(move || {
+            for sql in [
+                "CREATE TABLE seeded(id INT PRIMARY KEY,k INT)",
+                "INSERT INTO seeded VALUES(1,110),(2,220)",
+                "CREATE INDEX online_k ON seeded(k) ALGORITHM=INPLACE LOCK=NONE",
+            ] {
+                writer.execute(sql).unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let db = source.database_for_replication();
+        let visible = db.visible_scn();
+        assert!(visible > 0);
+        let (replica, _replica_dir, mut lifecycle, status) =
+            spawn_replica(service.bind_addr()).await;
+        let target = db.wal_log().lock().durable_lsn();
+        wait_for_replica_lsn(&replica, target, &status, Duration::from_secs(10))
+            .await
+            .unwrap();
+        let applied = replica.database_for_replication().visible_scn();
+        let result = replica.execute("SELECT id FROM seeded FORCE INDEX(online_k) WHERE k=220");
+        lifecycle.stop_and_wait().await;
+        service.shutdown().await;
+        assert!(
+            applied >= visible,
+            "replica snapshot {applied} < source {visible}: {result:?}"
+        );
+        let QueryResponse::ResultSet(rows) = result.unwrap() else {
+            panic!("expected a result set");
+        };
+        assert_eq!(rows.rows, vec![vec![Value::Int(2)]]);
+    }
+
+    #[tokio::test]
     async fn audit_native_parallel_load_preserves_rows_and_following_updates() {
         use crate::engine::api::QueryEngine;
         let (source, _source_dir, service) = build_master_engine().await;

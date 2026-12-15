@@ -28,12 +28,22 @@ where
     let nextest_env = env::var_os("NEXTEST_ENV").ok_or("NEXTEST_ENV is not set")?;
     let run_id = env::var("NEXTEST_RUN_ID").unwrap_or_else(|_| "manual".to_string());
     let root = seed_store_root()?;
-    let seed_dir = root.join(run_id).join("seed");
-
-    if let Some(run_dir) = seed_dir.parent() {
-        let _ = fs::remove_dir_all(run_dir);
+    let run_dir = root.join(run_id);
+    let seed_dir = run_dir.join("seed");
+    if run_dir.try_exists()? {
+        fs::remove_dir_all(&run_dir)?;
     }
     fs::create_dir_all(&seed_dir)?;
+
+    // The process-wide SQL logger outlives the engine. Open its files outside
+    // both fixtures so a Windows delete-pending log cannot enter a clone.
+    for (key, name) in [
+        ("WB_LOG_ERROR", "bootstrap.err"),
+        ("WB_GENERAL_LOG_FILE", "bootstrap.log"),
+        ("WB_SLOW_QUERY_LOG_FILE", "bootstrap-slow.log"),
+    ] {
+        env::set_var(key, run_dir.join(name));
+    }
 
     // The reserve is a runtime file. Keep it out of cloned fixtures and opt
     // ordinary nextest fixtures out unless the test run explicitly enables it.
@@ -84,8 +94,14 @@ where
 
     // Logs and the advisory-lock inode are runtime artifacts. Recreated on
     // open, they do not belong in each test's private clone.
-    let _ = fs::remove_dir_all(seed_dir.join("system/logs"));
-    let _ = fs::remove_file(seed_dir.join("system/wodenbase.lock"));
+    let logs = seed_dir.join("system/logs");
+    if logs.try_exists()? {
+        fs::remove_dir_all(logs)?;
+    }
+    let lock = seed_dir.join("system/wodenbase.lock");
+    if lock.try_exists()? {
+        fs::remove_file(lock)?;
+    }
 
     // Keep populated dictionary files in the cloned seed. Empty indexes are
     // initialized on first use; empty heap allocation metadata is copied

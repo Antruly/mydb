@@ -276,6 +276,12 @@ or reclaiming dependent WAL. A committed WAL decision followed by failed index
 maintenance is reported as a committed decision with a fail-stopped database,
 not as an ordinary successful commit or a successful rollback.
 
+On Windows, close external readers before a checkpoint when possible. If
+Windows blocks replacement of an open vector manifest, wodenbase can retry
+the replacement using a transactional move on NTFS. This requires the reader
+to allow delete sharing and the volume to support transactions. If publication
+fails, the checkpoint reports an error. Close the reader and retry the checkpoint.
+
 Physical replicas retain committed MVCC decisions. While a vector graph is
 being updated or awaits the source maintenance completion record, affected
 queries use an exact scan of visible rows. This allows catalog replay to

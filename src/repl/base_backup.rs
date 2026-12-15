@@ -541,6 +541,11 @@ where
             .capture_floor
             .store(backup_lsn.max(1), Ordering::Release);
         check_capture()?;
+        // The seed contains the catalog and pages, but not the pre-boundary
+        // WAL that established their snapshot frontier. Log the published
+        // prefix in the retained tail while writers are still fenced. An idle
+        // source may never send another BeginTxn to advance the replica.
+        db.log_replication_visibility()?;
         db.checkpoint()?;
         check_capture()?;
 

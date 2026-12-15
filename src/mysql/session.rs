@@ -13019,6 +13019,9 @@ fn expr_is_blocking_function(expr: &Expr) -> bool {
         Expr::Function { name, .. } => {
             crate::engine::ai::is_function(name)
                 || crate::engine::http::is_function(name)
+                // The SQL BENCHMARK function can run a user-specified number
+                // of expression evaluations without yielding to the reactor.
+                || name.eq_ignore_ascii_case("BENCHMARK")
                 || name.eq_ignore_ascii_case("SLEEP")
                 || name.eq_ignore_ascii_case("WAIT_FOR_EXECUTED_GTID_SET")
                 || name.eq_ignore_ascii_case("SOURCE_POS_WAIT")
@@ -15858,6 +15861,8 @@ mod tests {
             "SELECT id FROM t WHERE id = 1 FOR UPDATE",
             "SELECT id FROM t WHERE id = 1 FOR SHARE",
             "SELECT SLEEP(1)",
+            "SELECT BENCHMARK(1000000000,SHA2('abc',256))",
+            "SELECT IF(id>1,benchmark(id,id+1),0) FROM t",
             "SELECT COUNT(*) OVER (ORDER BY id) FROM t",
             "SELECT SUM(id) OVER (ORDER BY id RANGE BETWEEN 100 PRECEDING AND 100 FOLLOWING) FROM t",
             "SELECT * FROM (SELECT ROW_NUMBER() OVER () AS rn FROM t) AS x",
