@@ -329,9 +329,6 @@ pub(super) fn convert_statement(sql: &str, stmt: SqlStatement) -> Result<Stateme
                     "INCLUDE columns are only supported on BTREE indexes",
                 ));
             }
-            if unique && !included_columns.is_empty() {
-                return unsupported("UNIQUE INDEX cannot declare INCLUDE columns");
-            }
             if name.0.len() != 1 {
                 return Err(parse_error_at_zero(
                     "index name must not be schema-qualified",
@@ -4120,12 +4117,6 @@ fn convert_column_parts(
         nullable = false;
         auto_increment = true;
         unique = true;
-    }
-    if invisible && primary_key {
-        return Err(parse_error_with_spec_at_zero(
-            crate::error::catalog::ER_PK_INDEX_CANT_BE_INVISIBLE,
-            "A primary key index cannot be invisible",
-        ));
     }
     if explicit_null
         && nullable
@@ -8559,13 +8550,15 @@ pub(super) fn accept_generic_table_option(
             }
             parsed
         }
-        "STATS_SAMPLE_PAGES" | "MAX_ROWS" | "MIN_ROWS" | "AVG_ROW_LENGTH" | "AUTOEXTEND_SIZE" => {
-            if key == "STATS_SAMPLE_PAGES" && upper_value == "DEFAULT" {
-                "DEFAULT".to_string()
-            } else {
-                uint_value()?
+        "STATS_SAMPLE_PAGES" if upper_value == "DEFAULT" => "DEFAULT".to_string(),
+        "STATS_SAMPLE_PAGES" => {
+            let parsed = uint_value()?;
+            if !parsed.parse::<u16>().is_ok_and(|pages| pages > 0) {
+                return Err("STATS_SAMPLE_PAGES must be between 1 and 65535".to_string());
             }
+            parsed
         }
+        "MAX_ROWS" | "MIN_ROWS" | "AVG_ROW_LENGTH" | "AUTOEXTEND_SIZE" => uint_value()?,
         "STATS_PERSISTENT" | "STATS_AUTO_RECALC" | "PACK_KEYS" | "CHECKSUM" | "TABLE_CHECKSUM"
         | "DELAY_KEY_WRITE" => enum_value(&["0", "1", "DEFAULT"])?,
         "INSERT_METHOD" => enum_value(&["NO", "FIRST", "LAST"])?,

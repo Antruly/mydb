@@ -802,16 +802,12 @@ impl Database {
                 };
             let mut out: Vec<(u64, RowId)> = Vec::new();
             for sid in candidate_sids {
-                let ids = self.with_index_read(sid, &index.name, |index_file| {
-                    index_file.get(&key, !index.unique)
-                })?;
+                let ids = self.with_index_read(sid, &index.name, |index_file| index_file.logical_lookup(index, &key))?;
                 out.extend(ids.into_iter().map(|rid| (sid, rid)));
             }
             return Ok(out);
         }
-        let ids = self.with_index_read(table.id, &index.name, |index_file| {
-            index_file.get(&key, !index.unique)
-        })?;
+        let ids = self.with_index_read(table.id, &index.name, |index_file| index_file.logical_lookup(index, &key))?;
         Ok(ids.into_iter().map(|rid| (table.id, rid)).collect())
     }
 
@@ -853,17 +849,13 @@ impl Database {
                 };
             let mut out: Vec<RowId> = Vec::new();
             for sid in candidate_sids {
-                let ids = self.with_index_read(sid, &index.name, |index_file| {
-                    index_file.get(key, !index.unique)
-                })?;
+                let ids = self.with_index_read(sid, &index.name, |index_file| index_file.logical_lookup(index, key))?;
                 out.extend(ids);
             }
             _io.rows(out.len() as u64);
             return Ok(out);
         }
-        let rows=self.with_index_read(table.id, &index.name, |index_file| {
-            index_file.get(key, !index.unique)
-        })?;
+        let rows=self.with_index_read(table.id, &index.name, |index_file| index_file.logical_lookup(index, key))?;
         _io.rows(rows.len() as u64);
         Ok(rows)
     }
@@ -901,7 +893,7 @@ impl Database {
             for id in ids {
                 if let Some(row) = self.read_row(table, id, txn)? {
                     if table.index_contains_row(index, &row.values)?
-                        && table.stored_index_key(index, &row.values)? == key
+                        && table.stored_key_matches(index, &row.values, &key)?
                     {
                         visible.push(id);
                     }
@@ -970,7 +962,7 @@ impl Database {
         }
         let (candidate, repairs, recheck) =
             self.probe_unique_index_candidate(table, index, &key, txn, || {
-                self.with_index_read(table.id, &index.name, |file| file.get_unique_one(&key))
+                self.with_index_read(table.id, &index.name, |file| file.unique_lookup(index, &key))
             })?;
         _io.rows(u64::from(candidate.is_some()).saturating_add(repairs.len() as u64));
         if !recheck {
@@ -993,7 +985,7 @@ impl Database {
         for id in ids {
             if let Some(row) = self.read_row(table, id, txn)? {
                 if table.index_contains_row(index, &row.values)?
-                    && table.stored_index_key(index, &row.values)? == key
+                    && table.stored_key_matches(index, &row.values, &key)?
                 {
                     return Ok(Some(id));
                 }
@@ -1026,7 +1018,7 @@ impl Database {
         }
         let (candidate, repairs, recheck) =
             self.probe_unique_index_candidate(table, index, &key, txn, || {
-                self.with_index_read(table.id, &index.name, |file| file.get_unique_one(&key))
+                self.with_index_read(table.id, &index.name, |file| file.unique_lookup(index, &key))
             })?;
         _io.rows(u64::from(candidate.is_some()).saturating_add(repairs.len() as u64));
         if txn.historical {
@@ -1231,14 +1223,14 @@ impl Database {
             }
         }
         let candidate = self.with_index_read(table.id, &index.name, |index_file| {
-            index_file.get_unique_one(&key)
+            index_file.unique_lookup(index, &key)
         })?;
         if !index.unique || candidate.is_some() {
             return Ok(candidate);
         }
         self.recheck_unique_index_miss(txn.txn_id, table.id, &index.name, &key, || {
             self.with_index_read(table.id, &index.name, |index_file| {
-                index_file.get_unique_one(&key)
+                index_file.unique_lookup(index, &key)
             })
         })
     }
@@ -1273,7 +1265,7 @@ impl Database {
         let mut candidate = if !table.is_partitioned() && txn.txn_id != 0 {
             self.check_unique_key_lock_blocking(txn.txn_id, table.id, &index.name, &key)?;
             let (candidate, locked) = self.with_index_read(table.id, &index.name, |file| {
-                let candidate = file.get_unique_one(&key)?;
+                let candidate = file.unique_lookup(index, &key)?;
                 // Never wait under the index latch. A successful try-lock
                 // makes the probed physical key stable before releasing it,
                 // preserving the single-probe uncontended point-write path.
@@ -1296,7 +1288,7 @@ impl Database {
             }
             if candidate.is_none() {
                 self.recheck_unique_index_miss(txn.txn_id, table.id, &index.name, &key, || {
-                    self.with_index_read(table.id, &index.name, |file| file.get_unique_one(&key))
+                    self.with_index_read(table.id, &index.name, |file| file.unique_lookup(index, &key))
                 })?
             } else {
                 candidate
@@ -2561,10 +2553,7 @@ impl Database {
             .columns
             .first()
             .and_then(|name| {
-                table
-                    .columns
-                    .iter()
-                    .find(|column| column.name.eq_ignore_ascii_case(name))
+                table.live_column(name)
             })
             .is_some_and(|column| {
                 use crate::types::ColumnType;
@@ -3064,7 +3053,7 @@ impl Database {
                         return Ok(false);
                     };
                     Ok(table.index_contains_row(index, &row.values)?
-                        && table.stored_index_key(index, &row.values)? == *key)
+                        && table.stored_key_matches(index, &row.values, key)?)
                 },
                 choose.take().unwrap(),
             )
@@ -4744,5 +4733,39 @@ mod keyed_snapshot_tests {
             current_entries.iter().map(|&(i, _)| i).collect::<Vec<_>>(),
             vec![1]
         );
+    }
+}
+
+
+impl IndexFile {
+    fn logical_lookup(
+        &self,
+        index: &IndexSchema,
+        key: &IndexKey,
+    ) -> Result<Vec<RowId>, QueryError> {
+        if index.unique && !index.included_columns.is_empty() && key.0.len() == index.columns.len()
+        {
+            self.prefix(key, false)
+        } else {
+            self.get(key, !index.unique || index.has_multi_valued_parts())
+        }
+    }
+
+    fn unique_lookup(
+        &self,
+        index: &IndexSchema,
+        key: &IndexKey,
+    ) -> Result<Option<RowId>, QueryError> {
+        if index.included_columns.is_empty() || key.0.len() != index.columns.len() {
+            return self.get_unique_one(key);
+        }
+        let bound = IndexBound {
+            key: key.clone(),
+            inclusive: true,
+        };
+        Ok(self
+            .range_entries_chunk(Some(&bound), Some(&bound), None, 1)?
+            .first()
+            .map(|(_, row)| *row))
     }
 }

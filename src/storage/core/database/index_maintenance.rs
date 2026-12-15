@@ -389,6 +389,7 @@ struct UniqueCheckedIndexEntries<I> {
     previous: Option<IndexKey>,
     diagnostic_name: String,
     primary: bool,
+    key_parts: usize,
 }
 
 impl<I> UniqueCheckedIndexEntries<I> {
@@ -398,6 +399,7 @@ impl<I> UniqueCheckedIndexEntries<I> {
             previous: None,
             diagnostic_name,
             primary: index.primary,
+            key_parts: index.columns.len(),
         }
     }
 }
@@ -413,7 +415,9 @@ where
             Ok(entry) => entry,
             Err(err) => return Some(Err(err)),
         };
-        let has_null = entry.key.0.iter().any(|part| matches!(part, KeyPart::Null));
+        let mut logical = entry.key.clone();
+        logical.0.truncate(self.key_parts);
+        let has_null = logical.contains_null();
         if self.primary && has_null {
             return Some(Err(error(
                 crate::error::catalog::ER_INVALID_USE_OF_NULL,
@@ -421,13 +425,13 @@ where
             )));
         }
         let nullable_unique = !self.primary && has_null;
-        if !nullable_unique && self.previous.as_ref() == Some(&entry.key) {
+        if !nullable_unique && self.previous.as_ref() == Some(&logical) {
             return Some(Err(duplicate_entry_error_for_index(
                 &self.diagnostic_name,
-                &entry.key,
+                &logical,
             )));
         }
-        self.previous = (!nullable_unique).then(|| entry.key.clone());
+        self.previous = (!nullable_unique).then_some(logical);
         Some(Ok(entry))
     }
 }
@@ -440,9 +444,10 @@ fn validate_unique_memory_entries(
     if !index.unique {
         return Ok(());
     }
-    let mut previous: Option<&IndexKey> = None;
+    let mut previous: Option<&[KeyPart]> = None;
     for entry in entries {
-        let has_null = entry.key.0.iter().any(|part| matches!(part, KeyPart::Null));
+        let parts = &entry.key.0[..index.columns.len()];
+        let has_null = parts.iter().any(|part| matches!(part, KeyPart::Null));
         if has_null {
             if index.primary {
                 return Err(error(
@@ -453,10 +458,12 @@ fn validate_unique_memory_entries(
             previous = None;
             continue;
         }
-        if previous == Some(&entry.key) {
-            return Err(duplicate_entry_error(table, index, &entry.key));
+        if previous == Some(parts) {
+            let mut logical = entry.key.clone();
+            logical.0.truncate(index.columns.len());
+            return Err(duplicate_entry_error(table, index, &logical));
         }
-        previous = Some(&entry.key);
+        previous = Some(parts);
     }
     Ok(())
 }
@@ -1011,7 +1018,7 @@ impl Database {
             let empty_at_start = !index.is_spatial()
                 && index.state == IndexState::Public
                 && self.with_index_read(table.id, &index.name, |file| file.is_empty())?;
-            let sorter = if encoded_btree_build_eligible(index) {
+            let sorter = if index.encoded_btree_build_eligible() {
                 let program = Arc::new(CompiledIndexKeyProgram::compile(table, index)?);
                 LoadDataIndexSorter::Encoded {
                     program: program.clone(),
@@ -1300,10 +1307,11 @@ impl LoadDataIndexBuilders {
             txn_id,
             entries
                 .iter()
-                .filter(|entry| {
-                    index.primary || !entry.key.0.iter().any(|part| matches!(part, KeyPart::Null))
+                .filter_map(|entry| {
+                    let mut logical = entry.key.clone();
+                    logical.0.truncate(index.columns.len());
+                    (index.primary || !logical.contains_null()).then_some((table_id, index.name.as_str(), logical))
                 })
-                .map(|entry| (table_id, index.name.as_str(), entry.key.clone()))
                 .collect(),
         )?;
         Ok(())
@@ -1719,7 +1727,9 @@ impl LoadDataIndexBuilders {
         if !index.unique {
             return Ok(());
         }
-        let has_null = entry.key.0.iter().any(|part| matches!(part, KeyPart::Null));
+        let mut logical = entry.key.clone();
+        logical.0.truncate(index.columns.len());
+        let has_null = logical.contains_null();
         if has_null {
             if index.primary {
                 return Err(error(
@@ -1730,10 +1740,10 @@ impl LoadDataIndexBuilders {
             *previous = None;
             return Ok(());
         }
-        if previous.as_ref() == Some(&entry.key) || file.get_unique_one(&entry.key)?.is_some() {
-            return Err(duplicate_entry_error_for_index(diagnostic_name, &entry.key));
+        if previous.as_ref() == Some(&logical) || file.unique_lookup(index, &logical)?.is_some() {
+            return Err(duplicate_entry_error_for_index(diagnostic_name, &logical));
         }
-        *previous = Some(entry.key.clone());
+        *previous = Some(logical);
         Ok(())
     }
 
@@ -1887,7 +1897,7 @@ impl ScalarInsertKeys {
             || (rows.len() >= 64 && table.indexes.len() > 1)
             || table.indexes.iter().any(|index| {
                 index.predicate.is_some() || index.is_fulltext()
-                    || index.has_multi_valued_parts()
+                    || index.expanded_unique() || index.has_multi_valued_parts()
                     || index.is_spatial()
                     || index.is_vector()
                     || index.has_expression_parts()
@@ -2475,7 +2485,7 @@ impl DdlCopyIndexBuilders {
             .iter()
             .cloned()
             .map(|index| {
-                let buffer = if encoded_btree_build_eligible(&index) {
+                let buffer = if index.encoded_btree_build_eligible() {
                     let program = Arc::new(CompiledIndexKeyProgram::compile(table, &index)?);
                     DdlCopyIndexBuffer::Encoded {
                         program: program.clone(),
@@ -4245,16 +4255,9 @@ impl Database {
             .iter()
             .filter(|index| index.enforces_uniqueness())
         {
-            if !table.index_contains_row(index, values)? { continue; }
-            let key = if STORED {
-                table.stored_index_key(index, values)?
-            } else {
-                table.index_key(index, values)?
-            };
-            if key.0.iter().any(|part| matches!(part, KeyPart::Null)) && !index.primary {
-                continue;
+            for key in table.constraint_keys(index, values, STORED)? {
+                locks.push((table.id, index.name.as_str(), key));
             }
-            locks.push((table.id, index.name.as_str(), key));
         }
         self.lock_unique_keys_nonblocking(txn_id, locks)?;
         Ok(())
@@ -4330,12 +4333,9 @@ impl Database {
                 .iter()
                 .filter(|index| index.enforces_uniqueness())
             {
-                if !table.index_contains_row(index, values)? { continue; }
-            let key = table.index_key(index, values)?;
-                if key.0.iter().any(|part| matches!(part, KeyPart::Null)) && !index.primary {
-                    continue;
+                for key in table.constraint_keys(index, values, false)? {
+                    locks.push((table.id, index.name.as_str(), key));
                 }
-                locks.push((table.id, index.name.as_str(), key));
             }
         }
         self.lock_unique_keys_nonblocking(txn_id, locks)?;
@@ -4361,12 +4361,13 @@ impl Database {
             {
                 continue;
             }
-            if index.predicate.is_some() {
-                for values in [old_values, new_values] {
-                    if !table.index_contains_row(index, values)? { continue; }
-                    let key = table.stored_index_key(index, values)?;
-                    if !index.primary && key.0.iter().any(|p| matches!(p, KeyPart::Null)) { continue; }
-                    locks.push((table.id, index.name.as_str(), key));
+            if index.expanded_unique() || index.predicate.is_some() {
+                let old = table.constraint_keys(index, old_values, true)?;
+                let new = table.constraint_keys(index, new_values, false)?;
+                if old != new {
+                    for key in old.into_iter().chain(new) {
+                        locks.push((table.id, index.name.as_str(), key));
+                    }
                 }
                 continue;
             }
@@ -4443,12 +4444,9 @@ impl Database {
             .iter()
             .filter(|index| index.enforces_uniqueness())
         {
-            if !table.index_contains_row(index, values)? { continue; }
-            let key = table.index_key(index, values)?;
-            if key.0.iter().any(|part| matches!(part, KeyPart::Null)) && !index.primary {
-                continue;
+            for key in table.constraint_keys(index, values, true)? {
+                locks.push((table.id, index.name.as_str(), key));
             }
-            locks.push((table.id, index.name.as_str(), key));
         }
         Ok(())
     }
@@ -4469,12 +4467,13 @@ impl Database {
             if !index_may_be_affected_by_columns(table, index, changed_columns) {
                 continue;
             }
-            if index.predicate.is_some() {
-                for values in [old_values, new_values] {
-                    if !table.index_contains_row(index, values)? { continue; }
-                    let key = table.stored_index_key(index, values)?;
-                    if !index.primary && key.0.iter().any(|p| matches!(p, KeyPart::Null)) { continue; }
-                    locks.push((table.id, index.name.as_str(), key));
+            if index.expanded_unique() || index.predicate.is_some() {
+                let old = table.constraint_keys(index, old_values, true)?;
+                let new = table.constraint_keys(index, new_values, false)?;
+                if old != new {
+                    for key in old.into_iter().chain(new) {
+                        locks.push((table.id, index.name.as_str(), key));
+                    }
                 }
                 continue;
             }
@@ -4770,40 +4769,10 @@ impl Database {
         // explicit flush is required to match the durability that
         // ADD INDEX advertised before this refactor.
         self.with_index_exclusive(table.id, &index.name, |index_file| index_file.flush())?;
-        // For UNIQUE indexes, run a finalize-time scan of the
-        // backfilled tree to catch a corner case the pre-Phase-1
-        // `validate_existing_unique_index_values` pre-check cannot
-        // see: a concurrent DML INSERT that landed during Phase 2/3
-        // with a key that conflicts with a heap row backfill was
-        // about to insert. DML's own UNIQUE check looks up the
-        // (still-being-built) index; if backfill hadn't yet
-        // populated the conflicting heap row's entry, the lookup
-        // misses and the INSERT slips through. Walking the finished
-        // tree once at the end closes the window. NULL keys repeat
-        // freely in non-PRIMARY UNIQUE indexes per the same rule the
-        // DML path applies.
+        // Validate the finished tree, including writes that raced backfill.
+        // A private temporary index needs no separate heap-wide key set.
         if index.unique {
-            let entries = self.with_index_read(table.id, &index.name, |idx| idx.entries())?;
-            let mut prev_key: Option<IndexKey> = None;
-            for (key, _row_id) in entries {
-                let is_null = key.0.iter().any(|p| matches!(p, KeyPart::Null));
-                if is_null && index.primary {
-                    return Err(error(
-                        crate::error::catalog::ER_INVALID_USE_OF_NULL,
-                        "invalid use of NULL value for primary key",
-                    ));
-                }
-                if is_null && !index.primary {
-                    prev_key = None;
-                    continue;
-                }
-                if let Some(prev) = &prev_key {
-                    if prev == &key {
-                        return Err(duplicate_entry_error(table, index, &key));
-                    }
-                }
-                prev_key = Some(key);
-            }
+            self.validate_sorted_unique_tree(table, table.id, index)?;
         }
         Ok(())
     }
@@ -4871,7 +4840,7 @@ impl Database {
         if index.is_fulltext() {
             return self.rebuild_fulltext_index_parallel(table, index, options);
         }
-        if encoded_btree_build_eligible(index) {
+        if index.encoded_btree_build_eligible() {
             return self.rebuild_indexes_offline_encoded_batch(
                 table,
                 std::slice::from_ref(&index.name),
@@ -5326,7 +5295,7 @@ impl Database {
                         format!("batched ADD INDEX missing index '{name}' in cloned schema"),
                     )
                 })?;
-            if encoded_btree_build_eligible(index) {
+            if index.encoded_btree_build_eligible() {
                 btree_names.push(name.clone());
             } else {
                 self.rebuild_index_offline_bulk_with_options(table, index, options)?;

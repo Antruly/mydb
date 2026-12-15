@@ -575,14 +575,23 @@ fn json_multi_valued_index_supports_composite_and_rejects_invalid_shapes() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open_test_engine(dir.path());
 
-    let err = engine
+    engine
         .execute(
             "CREATE TABLE jmu (id INT PRIMARY KEY, doc JSON, \
              UNIQUE INDEX ux_tags ((CAST(doc->'$.tags' AS UNSIGNED ARRAY))))",
         )
-        .unwrap_err();
-    assert_eq!(err.code(), 1235);
+        .unwrap();
 
+    engine
+        .execute(r#"INSERT INTO jmu VALUES(1,'{"tags":[1,2,2]}')"#)
+        .unwrap();
+    assert_eq!(
+        engine
+            .execute(r#"INSERT INTO jmu VALUES(2,'{"tags":[3,2]}')"#)
+            .unwrap_err()
+            .code(),
+        1062
+    );
     engine
         .execute(
             "CREATE TABLE jmc (id INT PRIMARY KEY, doc JSON, \

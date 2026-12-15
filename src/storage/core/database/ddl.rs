@@ -443,7 +443,7 @@ fn resolve_vector_config(
     if let Some(column) = index
         .columns
         .first()
-        .and_then(|name| columns.iter().find(|c| c.name.eq_ignore_ascii_case(name)))
+        .and_then(|name| columns.iter().find(|c| c.matches_live_name(name)))
     {
         if let DataTypeKind::Vector {
             datatype,
@@ -481,10 +481,7 @@ fn validate_vector_index_column(
                 "a vector index requires a single non-unique VECTOR column",
             ));
         }
-        match table
-            .columns
-            .iter()
-            .find(|c| c.name.eq_ignore_ascii_case(&index.columns[0]))
+        match table.live_column(&index.columns[0])
         {
             Some(c) if matches!(c.data_type, crate::storage::DataTypeKind::Vector { .. }) => {
                 let crate::storage::DataTypeKind::Vector { dim, datatype } = c.data_type else {
@@ -1055,7 +1052,7 @@ struct AlterCopyIntent {
     shadow_to_live: Vec<(String, String)>,
 }
 
-const MYSQL_MAX_IDENTIFIER_CHARS: usize = 64;
+use crate::storage::naming::MYSQL_MAX_IDENTIFIER_CHARS;
 const MYSQL_MAX_COLUMNS_PER_TABLE: usize = 1017;
 
 fn validate_mysql_identifier(name: &str) -> Result<(), QueryError> {
@@ -1239,6 +1236,8 @@ fn prepare_create_table_schema(
         });
     }
 
+    let mut reserved_names = indexes.iter().filter_map(|i| i.name.as_deref())
+        .map(str::to_ascii_lowercase).collect::<HashSet<_>>();
     for mut index in indexes {
         let global = (index.scope == crate::parser::IndexScope::Global).then_some(
             crate::storage::global_index::GlobalIndexMeta {
@@ -1502,10 +1501,10 @@ fn prepare_create_table_schema(
             .iter()
             .any(|value| *value)
         {
-            if primary || index.unique {
+            if primary {
                 return Err(error(
                     crate::error::catalog::ER_NOT_SUPPORTED_YET,
-                    "UNIQUE or PRIMARY multi-valued indexes are not supported",
+                    "PRIMARY multi-valued indexes are not supported",
                 ));
             }
             if !index.index_type.eq_ignore_ascii_case("BTREE") {
@@ -1547,7 +1546,6 @@ fn prepare_create_table_schema(
         let included_columns = validate_inline_included_columns(
             &index.included_columns,
             &index.index_type,
-            index.unique,
             primary,
             &column_only_parts,
             &column_schemas,
@@ -1562,17 +1560,7 @@ fn prepare_create_table_schema(
                 })
                 .map(|column| column.name.clone())
                 .unwrap_or_else(|| "functional_index".to_string());
-            let mut name = base.clone();
-            let mut suffix = 2;
-            while name.eq_ignore_ascii_case("PRIMARY")
-                || index_schemas
-                    .iter()
-                    .any(|i| i.name.eq_ignore_ascii_case(&name))
-            {
-                name = format!("{base}_{suffix}");
-                suffix += 1;
-            }
-            name
+            crate::storage::naming::automatic_index_name(&base, &mut reserved_names)
         });
         validate_mysql_identifier(&resolved_name)?;
         check_comment_len(CommentTarget::Index, &resolved_name, &index.comment)?;
@@ -2270,6 +2258,10 @@ impl Database {
             .find(|index| index.primary)
             .map(|index| index.columns.clone())
             .unwrap_or_default();
+        enforce_key_columns_not_null(&primary_key, &mut columns)?;
+        for index in &indexes {
+            validate_mysql_identifier(&index.name)?;
+        }
         let mut check_constraints = source
             .check_constraints
             .iter()
@@ -2910,7 +2902,7 @@ impl Database {
         &self,
         snapshot: TempTableSnapshot,
     ) -> Result<(), QueryError> {
-        if let Some(current) = self
+        let current = self
             .temp_tables
             .read()
             .map_err(|_| {
@@ -2920,9 +2912,21 @@ impl Database {
                 )
             })?
             .get(&snapshot.internal_key)
-            .cloned()
-        {
-            self.remove_temp_table_runtime_files(&current)?;
+            .cloned();
+        // Detaching a newer generation needs the write lock.
+        if let Some(current) = current {
+            if current.id != snapshot.table.id {
+                // A preceding action in the same ALTER published a private
+                // generation. Restore the slot before restoring snapshot files.
+                let registration = crate::storage::temp_quota::register_auxiliary(
+                    &self.data_dir, snapshot.table.id, current.id,
+                )?;
+                crate::storage::temp_quota::transfer_slot(&self.data_dir, current.id, snapshot.table.id)?;
+                registration.commit();
+                self.drop_temp_table(&snapshot.internal_key)?;
+            } else {
+                self.remove_temp_table_runtime_files(&current)?;
+            }
         }
         self.remove_temp_table_runtime_files(&snapshot.table)?;
         let auxiliary_key = fulltext_temp_counter_key(snapshot.table.id);
@@ -3054,6 +3058,7 @@ impl Database {
         internal_key: &str,
         mut index: IndexSchema,
     ) -> Result<(), QueryError> {
+        validate_mysql_identifier(&index.name)?;
         if index.is_vector() {
             return Err(error(
                 crate::error::catalog::ER_NOT_SUPPORTED_YET,
@@ -3080,6 +3085,12 @@ impl Database {
             .get(internal_key)
             .cloned()
             .ok_or_else(|| ddl_table_not_found(&internal_key))?;
+        if index.primary && table.indexes.iter().any(|existing| existing.primary) {
+            return Err(error(
+                crate::error::catalog::ER_MULTIPLE_PRI_KEY,
+                "multiple primary key defined",
+            ));
+        }
         if table
             .indexes
             .iter()
@@ -3105,29 +3116,12 @@ impl Database {
         index.validate_multi_valued_definition()?;
         resolve_vector_config(&table.columns, &mut index)?;
         validate_vector_index_column(&table, &index)?;
-        if index.primary && table.indexes.iter().any(|existing| existing.primary) {
-            return Err(error(
-                crate::error::catalog::ER_MULTIPLE_PRI_KEY,
-                "multiple primary key defined",
-            ));
-        }
         if index.primary {
             self.enforce_temp_primary_key_not_null(internal_key, &table, &index.columns)?;
         }
-        if index.unique {
-            self.validate_temp_unique_index_values(internal_key, &table, &index)?;
-        }
         let mut next = table.as_ref().clone();
         if index.primary {
-            for column_name in &index.columns {
-                if let Some(column) = next
-                    .columns
-                    .iter_mut()
-                    .find(|column| column.name.eq_ignore_ascii_case(column_name))
-                {
-                    column.nullable = false;
-                }
-            }
+            enforce_key_columns_not_null(&index.columns, &mut next.columns)?;
             next.primary_key = index.columns.clone();
         }
         index.state = IndexState::Public;
@@ -3156,54 +3150,36 @@ impl Database {
     }
 
     pub fn drop_temp_index(&self, internal_key: &str, index_name: &str) -> Result<(), QueryError> {
-        let table = self
-            .temp_tables
-            .read()
-            .map_err(|_| {
-                error(
-                    crate::error::catalog::ER_GET_ERRNO,
-                    "temporary table lock poisoned",
-                )
-            })?
-            .get(internal_key)
-            .cloned()
-            .ok_or_else(|| ddl_table_not_found(&internal_key))?;
+        self.retire_temp_index(internal_key, index_name, false)
+    }
+
+    pub(crate) fn drop_temp_primary_key(&self, internal_key: &str) -> Result<(), QueryError> {
+        self.retire_temp_index(internal_key, "PRIMARY", true)
+    }
+
+    fn retire_temp_index(
+        &self,
+        internal_key: &str,
+        index_name: &str,
+        primary: bool,
+    ) -> Result<(), QueryError> {
+        let table = self.temp_ddl_schema(internal_key)?;
         let mut next = table.as_ref().clone();
-        if let Some(auto_idx) = next.auto_increment_column_index() {
-            let auto_col = normalize_name(&next.columns[auto_idx].name);
-            let dropping_auto_key = next.indexes.iter().any(|index| {
-                !index.primary
-                    && index.name.eq_ignore_ascii_case(index_name)
-                    && index.state == IndexState::Public
-                    && index
-                        .columns
-                        .first()
-                        .is_some_and(|column| normalize_name(column) == auto_col)
-            });
-            let replacement_auto_key = next.indexes.iter().any(|index| {
-                !index.name.eq_ignore_ascii_case(index_name)
-                    && index.state == IndexState::Public
-                    && index
-                        .columns
-                        .first()
-                        .is_some_and(|column| normalize_name(column) == auto_col)
-            });
-            if dropping_auto_key && !replacement_auto_key {
-                return Err(error(
-                    crate::error::catalog::ER_WRONG_AUTO_KEY,
-                    "Incorrect table definition; AUTO_INCREMENT column must be defined as a key",
-                ));
-            }
-        }
-        let before = next.indexes.len();
-        next.indexes
-            .retain(|index| !index.name.eq_ignore_ascii_case(index_name) || index.primary);
-        if next.indexes.len() == before {
+        let Some(position) = next.indexes.iter().position(|index| {
+            index.primary == primary && index.name.eq_ignore_ascii_case(index_name)
+        }) else {
             return Err(error(
                 crate::error::catalog::ER_CANT_DROP_FIELD_OR_KEY,
                 format!("index '{index_name}' does not exist"),
             ));
+        };
+        let removed = next.indexes.remove(position);
+        let index_name = &removed.name;
+        if primary {
+            // The columns retain the NOT NULL constraint after a key drop.
+            next.primary_key.clear();
         }
+        validate_auto_increment_schema(&next)?;
         #[cfg(windows)]
         let _delete_access = self.reserve_temp_deletes(&table)?;
         next.bump_schema_version();
@@ -3537,96 +3513,175 @@ impl Database {
         mut candidate: TableSchema,
         strict: bool,
     ) -> Result<Vec<crate::engine::api::SqlWarning>, QueryError> {
-        validate_auto_increment_schema(&candidate)?;
-        let txn = TxnView::read_only(u64::MAX, IsolationLevel::ReadCommitted);
         use crate::engine::executor::mem_budget::{
-            estimate_row_bytes, ControlledMemoryCategory, ControlledMemoryCharge,
+            estimate_row_bytes, query_mem_limit_bytes, ControlledMemoryCategory,
+            ControlledMemoryCharge,
         };
-        let mut retained = ControlledMemoryCharge::try_new(ControlledMemoryCategory::DdlCopy, 0)?;
+        // Respect Windows readers that deny deletion before starting a
+        // private build. Hold the delete reservation through publication.
+        #[cfg(windows)]
+        let _delete_guards = self.reserve_temp_deletes(&old_table)?;
+        validate_auto_increment_schema(&candidate)?;
         let expressions = added_column_expressions(&old_table, &candidate)?;
-        let mut warnings = Vec::new();
-        let mut rows = Vec::new();
-        self.scan_rows_ordered_streaming_owned(internal_key, txn, |row| {
-            crate::engine::cancel::check_cancelled()?;
-            let mut values = row.values;
-            while values.len() < candidate.columns.len() {
-                let column = &candidate.columns[values.len()];
-                values.push(crate::engine::executor::insert::column_read_backfill_default(column));
-            }
-            for (position, expr) in &expressions {
-                values[*position] = crate::engine::expr::eval_expr(expr, &candidate, &values)?;
-            }
-            coerce_row_for_alter_copy(&candidate, &mut values, strict, &mut warnings)?;
-            materialize_generated_columns(&candidate, &mut values, None)?;
-            self.validate_compound_copy_row(&candidate, &values)?;
-            retained.try_grow(
-                estimate_row_bytes(&values).saturating_add(2 * std::mem::size_of::<Vec<Value>>()),
-            )?;
-            rows.try_reserve(1).map_err(|_| {
-                crate::error::catalog::ER_OUTOFMEMORY.error("Temporary ALTER row budget exhausted")
-            })?;
-            rows.push(values);
-            Ok(())
-        })?;
-        // Validate the transformed keys before removing any source files.
-        // A failed ALTER must preserve both the source rows and its indexes.
-        for index in candidate.indexes.iter().filter(|index| index.enforces_uniqueness()) {
-            let mut charge = crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
-                crate::engine::executor::mem_budget::ControlledMemoryCategory::DdlCopy, 0,
-            )?;
-            let mut seen = HashSet::new();
-            for values in &rows {
-                crate::engine::cancel::check_cancelled()?;
-                for key in candidate.index_keys(index, values)? {
-                    if !index.primary && key.0.iter().any(|part| matches!(part, KeyPart::Null)) {
-                        continue;
-                    }
-                    charge.try_grow(crate::engine::executor::mem_budget::estimate_row_bytes(values)
-                        .saturating_add(2 * std::mem::size_of::<IndexKey>() + 32))?;
-                    seen.try_reserve(1).map_err(|_| crate::error::catalog::ER_OUTOFMEMORY
-                        .error("Temporary ALTER unique-key validation exhausted memory"))?;
-                    if !seen.insert(key.clone()) {
-                        return Err(duplicate_entry_error(&candidate, index, &key));
-                    }
-                }
-            }
-        }
         candidate.reset_row_layouts_for_rewrite();
         candidate.build_column_index();
         validate_row_fits_page(&candidate)?;
-        self.drop_temp_table(&fulltext_temp_counter_key(old_table.id))?;
-        for sid in old_table.storage_ids() {
-            self.remove_heap_cache_entry(sid)?;
-            self.remove_overflow_cache_entry(sid)?;
-            self.forget_zone_map(sid)?;
-            self.remove_temp_file(self.table_path(sid))?;
-            self.remove_temp_file(self.overflow_path(sid))?;
-            self.remove_temp_file(self.zone_map_file_path(sid))?;
-            for index in &old_table.indexes {
-                self.remove_index_cache_entry(sid, &index.name)?;
-                self.remove_temp_file(self.index_path(sid, &index.name))?;
-            }
-        }
-        self.create_temp_empty_file(self.table_path(candidate.id))?;
+        let id = self.next_temp_table_id.fetch_add(1, Ordering::AcqRel);
+        candidate.id = id;
+        let candidate = Arc::new(candidate);
+        let shadow = table_key("__wb_temp", &format!("copy_{id}"));
+        let registration =
+            crate::storage::temp_quota::register_auxiliary(&self.data_dir, id, old_table.id)?;
         self.temp_tables
             .write()
-            .map_err(|_| {
-                error(
-                    crate::error::catalog::ER_GET_ERRNO,
-                    "temporary table lock poisoned",
-                )
-            })?
-            .insert(internal_key.to_string(), Arc::new(candidate.clone()));
-        self.set_cached_heap_codec(candidate.id, candidate.row_codec.clone())?;
-        if !rows.is_empty() {
-            let write_txn = self.begin_txn()?;
-            if let Err(err) = self.insert_alter_copy_rewritten_rows(write_txn, &candidate, rows) {
-                let _ = self.rollback_txn(write_txn.txn_id);
-                return Err(err);
+            .map_err(|_| fulltext_statistics_error("temporary table lock poisoned"))?
+            .insert(shadow.clone(), candidate.clone());
+        registration.commit();
+
+        // The destination itself is the disk-backed spool. Its private ID is
+        // not in the session namespace. A failed chunk can discard the entire
+        // candidate without retaining undo or row values from earlier chunks.
+        let mut warnings = Vec::new();
+        let build = (|| {
+            self.create_temp_empty_file(self.table_path(id))?;
+            self.set_cached_heap_codec(id, candidate.row_codec.clone())?;
+            self.initialize_empty_spatial_indexes(&candidate)?;
+            if candidate.auto_increment_column_index().is_some() {
+                let maximum = self
+                    .auto_increment_state(old_table.id, 0)?
+                    .max_value
+                    .load(Ordering::Acquire);
+                self.auto_increment.install(id, 1, maximum)?;
             }
-            self.commit_txn(write_txn.txn_id)?;
+            let mut retained =
+                ControlledMemoryCharge::try_new(ControlledMemoryCategory::DdlCopy, 0)?;
+            let mut rows = Vec::new();
+            let limit = (query_mem_limit_bytes() / 8).clamp(PAGE_SIZE, 1024 * 1024);
+            let read = TxnView::read_only(u64::MAX, IsolationLevel::ReadCommitted);
+            self.scan_rows_ordered_streaming_owned(internal_key, read, |row| {
+                crate::engine::cancel::check_cancelled()?;
+                let mut values = row.values;
+                while values.len() < candidate.columns.len() {
+                    let column = &candidate.columns[values.len()];
+                    values.push(
+                        crate::engine::executor::insert::column_read_backfill_default(column),
+                    );
+                }
+                for (position, expr) in &expressions {
+                    values[*position] = crate::engine::expr::eval_expr(expr, &candidate, &values)?;
+                }
+                coerce_row_for_alter_copy(&candidate, &mut values, strict, &mut warnings)?;
+                materialize_generated_columns(&candidate, &mut values, None)?;
+                self.validate_compound_copy_row(&candidate, &values)?;
+                let bytes = estimate_row_bytes(&values)
+                    .saturating_add(2 * std::mem::size_of::<Vec<Value>>());
+                if !rows.is_empty()
+                    && (rows.len() >= 512 || retained.bytes().saturating_add(bytes) > limit)
+                {
+                    self.write_temp_copy_chunk(&candidate, std::mem::take(&mut rows))?;
+                    retained.shrink(retained.bytes());
+                }
+                retained.try_grow(bytes)?;
+                rows.try_reserve(1).map_err(|_| {
+                    crate::error::catalog::ER_OUTOFMEMORY
+                        .error("Temporary ALTER row budget exhausted")
+                })?;
+                rows.push(values);
+                Ok(())
+            })?;
+            if !rows.is_empty() {
+                self.write_temp_copy_chunk(&candidate, rows)?;
+            }
+            drop(retained);
+            // The physical tree is already sorted. Compare adjacent logical
+            // keys across page and chunk boundaries using constant key state.
+            for index in candidate.iter_public_indexes().filter(|i| i.unique) {
+                self.validate_sorted_unique_tree(&candidate, id, index)?;
+            }
+            crate::engine::cancel::check_cancelled()?;
+            let mut tables = self
+                .temp_tables
+                .write()
+                .map_err(|_| fulltext_statistics_error("temporary table lock poisoned"))?;
+            if tables
+                .get(internal_key)
+                .is_none_or(|t| t.id != old_table.id)
+            {
+                return Err(ddl_table_not_found(internal_key));
+            }
+            crate::storage::temp_quota::transfer_slot(&self.data_dir, old_table.id, id)?;
+            tables.insert(internal_key.to_string(), candidate);
+            tables.insert(shadow.clone(), old_table);
+            Ok::<_, QueryError>(())
+        })();
+        // After the swap the private key identifies the old storage.
+        let cleanup = self.close_temp_table(&shadow);
+        build?;
+        if let Err(err) = cleanup {
+            crate::engine::api::push_statement_warning(
+                crate::error::ConditionLevel::Warning,
+                crate::error::catalog::ER_GET_ERRNO,
+                format!(
+                    "Temporary COPY published, retired file cleanup failed: {}",
+                    err.message()
+                ),
+            );
         }
         Ok(warnings)
+    }
+
+    fn write_temp_copy_chunk(
+        &self,
+        table: &TableSchema,
+        rows: Vec<Vec<Value>>,
+    ) -> Result<(), QueryError> {
+        let txn = self.begin_txn()?;
+        if let Err(err) = self.insert_alter_copy_rewritten_rows(txn, table, rows) {
+            self.rollback_txn(txn.txn_id)?;
+            return Err(err);
+        }
+        self.commit_txn(txn.txn_id)?;
+        Ok(())
+    }
+
+    fn validate_sorted_unique_tree(
+        &self,
+        table: &TableSchema,
+        storage_id: u64,
+        index: &IndexSchema,
+    ) -> Result<(), QueryError> {
+        self.with_index_read(storage_id, &index.name, |tree| {
+            // Retain only the key spanning two pages. Within a page, borrow
+            // the logical prefix directly without cloning keys or payloads.
+            let mut last: Option<IndexKey> = None;
+            tree.try_visit_leaf_entries(0, |entries| {
+                crate::engine::cancel::check_cancelled()?;
+                if entries.is_empty() {
+                    return Ok(());
+                }
+                let mut previous = last.as_ref().map(|key| key.0.as_slice());
+                for entry in entries {
+                    let parts = entry.key.0.get(..index.columns.len()).ok_or_else(|| {
+                        crate::error::catalog::ER_GET_ERRNO.error("incomplete unique index key")
+                    })?;
+                    if parts.iter().any(|p| matches!(p, KeyPart::Null)) {
+                        if index.primary {
+                            return Err(error(
+                                crate::error::catalog::ER_INVALID_USE_OF_NULL,
+                                "NULL primary key",
+                            ));
+                        }
+                    } else if previous == Some(parts) {
+                        let logical = IndexKey(parts.iter().cloned().collect());
+                        return Err(duplicate_entry_error(table, index, &logical));
+                    }
+                    previous = Some(parts);
+                }
+                last = previous.map(|parts| IndexKey(parts.iter().cloned().collect()));
+                Ok(())
+            })?;
+            Ok(())
+        })
     }
 
     pub fn modify_temp_column(
@@ -3847,6 +3902,14 @@ impl Database {
         self.mutate_temp_table_schema(internal_key, |table| {
             for action in actions {
                 match action {
+                    A::SetTableOptions { default_charset, default_collation, comment, generic } => {
+                        let mut generic = generic.clone();
+                        let engine = generic.iter().position(|(key, _)| key.eq_ignore_ascii_case("ENGINE"))
+                            .map(|pos| generic.remove(pos).1);
+                        set_table_options_in_candidate(
+                            table, engine, default_charset.clone(), default_collation.clone(), comment.clone(), generic,
+                        )?;
+                    }
                     A::SetColumnDefault { column, default } => {
                         let idx = table.column_index(column)?;
                         set_column_default_in_candidate(table, idx, column, default.clone(), true)?;
@@ -4064,67 +4127,6 @@ impl Database {
                     return Err(error(
                         crate::error::catalog::ER_INVALID_USE_OF_NULL,
                         "invalid use of NULL value for primary key",
-                    ));
-                }
-                Ok(())
-            },
-        )
-    }
-
-    fn validate_temp_unique_index_values(
-        &self,
-        internal_key: &str,
-        table: &TableSchema,
-        index: &IndexSchema,
-    ) -> Result<(), QueryError> {
-        use crate::engine::executor::mem_budget::{
-            ControlledMemoryCategory, ControlledMemoryCharge,
-        };
-        let mut charge = ControlledMemoryCharge::try_new(ControlledMemoryCategory::DdlCopy, 0)?;
-        let mut seen = HashSet::new();
-        self.scan_rows_ordered_streaming(
-            internal_key,
-            TxnView::read_only(u64::MAX, IsolationLevel::ReadCommitted),
-            |values| {
-                if !table.index_contains_row(index, values)? {
-                    return Ok(());
-                }
-                let key = table.index_key(index, values)?;
-                if key.0.iter().any(|part| matches!(part, KeyPart::Null)) && !index.primary {
-                    return Ok(());
-                }
-                // Account retained key payload plus conservative hash-table growth
-                // before allocating. The streaming scan never materializes all rows.
-                let payload = key
-                    .0
-                    .iter()
-                    .map(|part| match part {
-                        KeyPart::Bytes(v) => v.capacity(),
-                        KeyPart::String(v) | KeyPart::CollatedString { value: v, .. } => {
-                            v.capacity()
-                        }
-                        KeyPart::DecimalWide { value, .. } => {
-                            (value.bits() as usize / 8).saturating_add(8)
-                        }
-                        _ => 0,
-                    })
-                    .sum::<usize>();
-                charge.try_grow(payload.saturating_add(
-                    2 * (std::mem::size_of::<IndexKey>()
-                        + key.0.len() * std::mem::size_of::<KeyPart>()
-                        + 16),
-                ))?;
-                seen.try_reserve(1).map_err(|_| {
-                    error(
-                        crate::error::catalog::ER_OUTOFMEMORY,
-                        "Temporary unique-index validation exhausted memory",
-                    )
-                })?;
-                if !seen.insert(key) {
-                    return Err(duplicate_entry_error(
-                        &table,
-                        index,
-                        &table.index_key(index, values)?,
                     ));
                 }
                 Ok(())
@@ -5469,10 +5471,10 @@ impl Database {
             }
             validate_add_index_definition(table, &index)?;
             if !index.included_columns.is_empty() {
-                if index.unique {
+                if index.primary {
                     return Err(error(
                         crate::error::catalog::ER_PARSE_ERROR,
-                        "UNIQUE INDEX cannot declare INCLUDE columns",
+                        "PRIMARY KEY cannot declare INCLUDE columns",
                     ));
                 }
                 validate_columns(&index.included_columns, &table.columns)?;
@@ -5481,15 +5483,7 @@ impl Database {
                 let mut candidate = table.as_ref().clone();
                 candidate.indexes.retain(|index| replacing_index_id != Some(index.index_id));
                 if index.primary {
-                    for column_name in &index.columns {
-                        if let Some(column) = candidate
-                            .columns
-                            .iter_mut()
-                            .find(|column| column.name.eq_ignore_ascii_case(column_name))
-                        {
-                            column.nullable = false;
-                        }
-                    }
+                    enforce_key_columns_not_null(&index.columns, &mut candidate.columns)?;
                     candidate.primary_key = index.columns.clone();
                 }
                 candidate.indexes.push(index.clone());
@@ -5594,15 +5588,7 @@ impl Database {
                 let mut candidate = table.clone();
                 candidate.indexes.retain(|index| replacing_index_id != Some(index.index_id));
                 if index.primary {
-                    for column_name in &index.columns {
-                        if let Some(column) = candidate
-                            .columns
-                            .iter_mut()
-                            .find(|column| column.name.eq_ignore_ascii_case(column_name))
-                        {
-                            column.nullable = false;
-                        }
-                    }
+                    enforce_key_columns_not_null(&index.columns, &mut candidate.columns)?;
                     candidate.primary_key = index.columns.clone();
                 }
                 candidate.indexes.push(index.clone());
@@ -6700,15 +6686,37 @@ impl Database {
     /// physical COPY operation: existing values must be representable in the
     /// destination character set and every collation-bearing index key must
     /// be rebuilt atomically with the schema change.
-    pub fn convert_table_charset(
+    pub(crate) fn rebuild_temp_table(
         &self,
-        table_name: &str,
-        charset: &str,
-        collation: Option<&str>,
+        internal_key: &str,
+        conversion: Option<(&str, Option<&str>)>,
         strict: bool,
     ) -> Result<Vec<crate::engine::api::SqlWarning>, QueryError> {
-        let (database, table_only) = split_table_name(DEFAULT_DATABASE, table_name);
-        check_table_ddl_writable(&database)?;
+        let old = self.temp_ddl_schema(internal_key)?;
+        let candidate = match conversion {
+            Some((charset, collation)) => {
+                let Some(candidate) = Self::charset_conversion_candidate(&old, charset, collation)? else {
+                    return Ok(Vec::new());
+                };
+                for index in candidate.iter_public_indexes() {
+                    validate_index_prefix_columns(&candidate, index, &index.column_prefix_lengths)?;
+                }
+                candidate
+            }
+            None => {
+                let mut candidate = old.as_ref().clone();
+                candidate.bump_schema_version();
+                candidate
+            }
+        };
+        self.rewrite_temp_table_candidate(internal_key, old, candidate, strict)
+    }
+
+    fn charset_conversion_candidate(
+        old_table: &TableSchema,
+        charset: &str,
+        collation: Option<&str>,
+    ) -> Result<Option<TableSchema>, QueryError> {
         let charset_info = crate::charset::resolve_charset(charset)?;
         let collation_name = match collation {
             Some(coll) => {
@@ -6718,14 +6726,7 @@ impl Database {
             }
             None => crate::charset::default_collation_for_charset(charset_info.name)?.to_string(),
         };
-        let key = table_key(&database, &table_only);
-        let old_table = self
-            .catalog_read()?
-            .tables
-            .get(&key)
-            .cloned()
-            .ok_or_else(|| ddl_table_not_found(&table_name))?;
-        let mut candidate = old_table.as_ref().clone();
+        let mut candidate = old_table.clone();
         candidate.charset = charset_info.name.to_string();
         candidate.collation = collation_name.clone();
         let mut changed = false;
@@ -6752,10 +6753,32 @@ impl Database {
             && old_table.charset.eq_ignore_ascii_case(charset_info.name)
             && old_table.collation.eq_ignore_ascii_case(&collation_name)
         {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         candidate.bump_schema_version();
         candidate.build_column_index();
+        Ok(Some(candidate))
+    }
+
+    pub fn convert_table_charset(
+        &self,
+        table_name: &str,
+        charset: &str,
+        collation: Option<&str>,
+        strict: bool,
+    ) -> Result<Vec<crate::engine::api::SqlWarning>, QueryError> {
+        let (database, table_only) = split_table_name(DEFAULT_DATABASE, table_name);
+        check_table_ddl_writable(&database)?;
+        let key = table_key(&database, &table_only);
+        let old_table = self
+            .catalog_read()?
+            .tables
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| ddl_table_not_found(&table_name))?;
+        let Some(candidate) = Self::charset_conversion_candidate(&old_table, charset, collation)? else {
+            return Ok(Vec::new());
+        };
         self.rewrite_table_for_alter_copy(table_name, old_table, candidate, strict)
     }
 
@@ -8530,6 +8553,10 @@ impl Database {
             error_message: progress.error_message.clone(),
             captured_entries: job.changes.captured_entries.load(Ordering::Relaxed),
             capture_peak_bytes: job.changes.peak_bytes.load(Ordering::Relaxed),
+            capture_spill_bytes: job.changes.spill_bytes.load(Ordering::Relaxed),
+            replay_us: job.changes.replay_us.load(Ordering::Relaxed),
+            barrier_wait_us: job.changes.barrier_wait_us.load(Ordering::Relaxed),
+            catch_up_passes: job.changes.catch_up_passes.load(Ordering::Relaxed),
             replayed_rows: progress.replayed_rows,
             cutover_retries: progress.cutover_retries,
             prepare_us: progress.prepare_us,
@@ -8940,22 +8967,13 @@ impl Database {
                     &defaults,
                 )?;
                 for index in candidate.indexes.iter().filter(|index| index.unique) {
-                    if !candidate.index_contains_row(index, &values)? {
-                        continue;
-                    }
-                    let key = candidate.index_key(index, &values)?;
-                    if key.0.iter().any(|part| matches!(part, KeyPart::Null)) && !index.primary {
-                        continue;
-                    }
                     let seen = unique_keys
                         .get_mut(&index.name)
                         .expect("unique index batch should exist");
-                    if !seen.insert(key) {
-                        return Err(duplicate_entry_error(
-                            &candidate,
-                            index,
-                            &candidate.index_key(index, &values)?,
-                        ));
+                    for key in candidate.constraint_keys(index, &values, false)? {
+                        if !seen.insert(key.clone()) {
+                            return Err(duplicate_entry_error(&candidate, index, &key));
+                        }
                     }
                 }
                 rewritten_rows.push(values);
@@ -9578,8 +9596,16 @@ impl Database {
                         }
                     }
                     mapping.prepare_final_tail()?;
+                    // A log already over the hard limit cannot be published.
+                    // Drain it before taking X, with the same retry budget.
+                    if attempts < 3 && job.changes.len() > 1024 {
+                        attempts += 1;
+                        continue;
+                    }
                     let barrier_started = Instant::now();
+                    let admission = OnlineIndexTimer(&job.changes.barrier_wait_us, barrier_started);
                     self.compound_copy_barrier(&old_table, &job, owner)?;
+                    drop(admission);
                     DDL_COPY_BARRIER_WAIT_US.fetch_add(
                         barrier_started.elapsed().as_micros() as u64,
                         Ordering::Relaxed,
@@ -11966,7 +11992,6 @@ fn validate_row_fits_page(table: &TableSchema) -> Result<(), QueryError> {
 fn validate_inline_included_columns(
     included: &[String],
     index_type: &str,
-    unique: bool,
     primary: bool,
     key_columns: &[String],
     column_schemas: &[ColumnSchema],
@@ -11974,10 +11999,10 @@ fn validate_inline_included_columns(
     if included.is_empty() {
         return Ok(Vec::new());
     }
-    if unique || primary {
+    if primary {
         return Err(error(
             crate::error::catalog::ER_PARSE_ERROR,
-            "UNIQUE INDEX cannot declare INCLUDE columns",
+            "PRIMARY KEY cannot declare INCLUDE columns",
         ));
     }
     if !index_type.eq_ignore_ascii_case("BTREE") {
@@ -13255,11 +13280,12 @@ impl<'a> IndexContentCheck<'a> {
         self.next = self.expected.next().transpose()?;
         if let Some(entry) = &self.next {
             if self.index.enforces_uniqueness() {
-                let key = if self.index.is_global() {
+                let mut key = if self.index.is_global() {
                     split_global_index_key(entry.key.clone(), self.key_parts())?.0
                 } else {
                     entry.key.clone()
                 };
+                key.0.truncate(self.index.columns.len());
                 if key.contains_null() {
                     if self.index.primary {
                         return Err(self.mismatch("NULL primary key"));
@@ -15868,10 +15894,7 @@ pub(crate) fn build_partition_info_from_def(
         if let Some(unique) = table.indexes.iter().find(|index| {
             index.unique
                 && index.columns.iter().all(|name| {
-                    table
-                        .columns
-                        .iter()
-                        .any(|column| column.name.eq_ignore_ascii_case(name) && !column.nullable)
+                    table.live_column(name).is_some_and(|column| !column.nullable)
                 })
         }) {
             return Ok(unique.columns.clone());
@@ -16151,10 +16174,7 @@ pub(crate) fn build_partition_info_from_def(
                         "Too many partition bound values",
                     )
                 })?;
-                let column = table
-                    .columns
-                    .iter()
-                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                let column = table.live_column(name)
                     .ok_or_else(|| {
                         error(
                             crate::error::catalog::ER_BAD_FIELD_ERROR,

@@ -7330,10 +7330,7 @@ fn expr_column<'a>(table: &'a TableSchema, expr: &Expr) -> Option<&'a ColumnSche
         Expr::CompoundIdentifier(parts) => parts.last()?.as_str(),
         _ => return None,
     };
-    table
-        .columns
-        .iter()
-        .find(|column| column.name.eq_ignore_ascii_case(name))
+    table.live_column(name)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

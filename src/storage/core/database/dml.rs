@@ -977,18 +977,13 @@ impl Database {
                 }
                 if need_batch_unique_keys {
                     for (slot, index) in unique_indexes.iter().enumerate() {
-                        if !table.index_contains_row(index, &values)? { continue; }
-                        let key = table.index_key(index, &values)?;
-                        if key.0.iter().any(|part| matches!(part, KeyPart::Null)) && !index.primary
-                        {
-                            continue;
-                        }
-                        if !batch_unique_keys_vec[slot].insert(key) {
-                            return Err(duplicate_entry_error(
-                                &table,
-                                index,
-                                &table.index_key(index, &values)?,
-                            ));
+                        for key in table.constraint_keys(index, values, false)? {
+                            match batch_unique_keys_vec[slot].entry(key) {
+                                hashbrown::hash_set::Entry::Occupied(entry) => {
+                                    return Err(duplicate_entry_error(&table, index, entry.get()));
+                                }
+                                hashbrown::hash_set::Entry::Vacant(entry) => { entry.insert(); }
+                            }
                         }
                     }
                 }
@@ -1052,14 +1047,11 @@ impl Database {
                         .enumerate()
                         .filter(|(_, index)| index.enforces_uniqueness())
                     {
-                        if index.predicate.is_some() {
-                            let mut seen = crate::util::fast_hash::ah_hash_set();
+                        if index.predicate.is_some() || index.expanded_unique() {
                             for values in &prepared_rows {
-                                if !table.index_contains_row(index, values)? { continue; }
-                                let key = table.index_key(index, values)?;
-                                if key.0.iter().any(|p| matches!(p, KeyPart::Null)) { continue; }
-                                if !seen.insert(key.clone()) { return Err(duplicate_entry_error(&table, index, &key)); }
-                                self.check_unique_constraint(&table, txn, None, index, key)?;
+                                for key in table.constraint_keys(index, values, false)? {
+                                    self.check_unique_constraint(&table, txn, None, index, key)?;
+                                }
                             }
                             continue;
                         }
@@ -1301,22 +1293,18 @@ impl Database {
                     .iter()
                     .filter(|index| index.enforces_uniqueness() && !skip_unique_check)
                 {
-                    if !table.index_contains_row(index, &values)? { continue; }
-                    let key = table.index_key(index, &values)?;
-                    if key.0.iter().any(|part| matches!(part, KeyPart::Null)) && !index.primary {
-                        continue;
-                    }
                     let seen = batch_unique_keys
                         .as_mut()
                         .expect("unique checks enabled")
                         .get_mut(&index.name)
                         .expect("unique index batch should exist");
-                    if !seen.insert(key) {
-                        return Err(duplicate_entry_error(
-                            &table,
-                            index,
-                            &table.index_key(index, &values)?,
-                        ));
+                    for key in table.constraint_keys(index, &values, false)? {
+                        match seen.entry(key) {
+                            hashbrown::hash_set::Entry::Occupied(entry) => {
+                                return Err(duplicate_entry_error(&table, index, entry.get()));
+                            }
+                            hashbrown::hash_set::Entry::Vacant(entry) => { entry.insert(); }
+                        }
                     }
                 }
                 let routed = table.route_row_to_partition(&values)?;
@@ -1666,21 +1654,16 @@ impl Database {
                         .iter()
                         .filter(|index| index.enforces_uniqueness())
                     {
-                        if !table.index_contains_row(index, &values)? { continue; }
-                        let key = table.index_key(index, &values)?;
-                        if key.0.iter().any(|part| matches!(part, KeyPart::Null)) && !index.primary
-                        {
-                            continue;
-                        }
                         let seen = batch_unique_keys
                             .get_mut(&index.name)
                             .expect("unique index batch should exist");
-                        if !seen.insert(key) {
-                            return Err(duplicate_entry_error(
-                                &table,
-                                index,
-                                &table.index_key(index, &values)?,
-                            ));
+                        for key in table.constraint_keys(index, &values, false)? {
+                            match seen.entry(key) {
+                                hashbrown::hash_set::Entry::Occupied(entry) => {
+                                    return Err(duplicate_entry_error(&table, index, entry.get()));
+                                }
+                                hashbrown::hash_set::Entry::Vacant(entry) => { entry.insert(); }
+                            }
                         }
                     }
                     prepared_rows.push(values);
@@ -2307,6 +2290,20 @@ impl Database {
                     let mut pending = Vec::new();
                     let mut duplicate = None;
                     for (set_pos, (_, index)) in batch_unique_indexes.iter().enumerate() {
+                        if index.expanded_unique() {
+                            // Mark this row released only after reserving every
+                            // retained element as well as newly added ones.
+                            pending.push((set_pos, None));
+                            for key in table.constraint_keys(index, &new_values, false)? {
+                                if batch_unique_keys[set_pos].contains(&key) {
+                                    duplicate = Some(duplicate_entry_error(&table, index, &key));
+                                    break;
+                                }
+                                pending.push((set_pos, Some(key)));
+                            }
+                            if duplicate.is_some() { break; }
+                            continue;
+                        }
                         if !table.index_contains_row(index, &new_values)? { pending.push((set_pos, None)); continue; }
                         let key = table.index_key(index, &new_values)?;
                         let old_key = table.index_contains_row(index, base_values)?.then(|| table.stored_index_key(index, base_values)).transpose()?;
@@ -4906,10 +4903,79 @@ impl Database {
         self.with_overflow_read(table_id, |ovf| Ok((ovf.page_count(), ovf.free_count())))
     }
 
+    // Legacy definitions may be internally consistent on disk but bind a
+    // reused name to an obsolete column. Never rewrite them during inspection.
+    fn check_table_definition(table: &TableSchema) -> Result<(), String> {
+        use crate::storage::partitioning::{PartitionBounds, PartitionLiteral, PartitionMethod};
+        use crate::storage::DataTypeKind as K;
+        for index in table.iter_public_indexes() {
+            if index.name.chars().count() > crate::storage::naming::MYSQL_MAX_IDENTIFIER_CHARS {
+                return Err(format!("index '{}' exceeds 64 characters", index.name));
+            }
+            for (pos, name) in index.columns.iter().chain(&index.included_columns).enumerate() {
+                if index.key_expressions.get(pos).is_some_and(Option::is_some) {
+                    continue;
+                }
+                let column = table.live_column(name).ok_or_else(|| {
+                    format!("index '{}' references missing column '{name}'", index.name)
+                })?;
+                if index.primary && column.nullable {
+                    return Err(format!("PRIMARY KEY column '{name}' is nullable"));
+                }
+            }
+        }
+        let Some(part) = &table.partitioning else { return Ok(()) };
+        if !matches!(part.method, PartitionMethod::RangeColumns | PartitionMethod::ListColumns) {
+            return Ok(());
+        }
+        for partition in &part.partitions {
+            let check = |tuple: &[PartitionLiteral]| -> Result<(), String> {
+                if tuple.len() != part.columns.len() {
+                    return Err(format!("partition '{}' has incorrect bound arity", partition.name));
+                }
+                for (name, literal) in part.columns.iter().zip(tuple) {
+                    let column = table.live_column(name).ok_or_else(|| {
+                        format!("partition '{}' references missing column '{name}'", partition.name)
+                    })?;
+                    let PartitionLiteral::Value(value) = literal else { continue };
+                    // Inspect the stored representation without SQL-mode dependent
+                    // casts or routing rows exchanged WITHOUT VALIDATION.
+                    let valid = matches!(value, Value::Null) || match column.data_type {
+                        K::Char { .. } | K::VarChar { .. } => matches!(value, Value::String(_) | Value::SmallString(_)),
+                        K::Binary { .. } | K::VarBinary { .. } => matches!(value, Value::Bytes(_)),
+                        K::Date => matches!(value, Value::Date(_)),
+                        K::DateTime { .. } => matches!(value, Value::DateTime(_)),
+                        K::Bit { .. } => matches!(value, Value::UInt(_)),
+                        _ => integer_value_fits_type(value, &column.data_type, column.unsigned),
+                    };
+                    if !valid {
+                        return Err(format!("partition '{}' bound type differs from column '{name}'", partition.name));
+                    }
+                }
+                Ok(())
+            };
+            match &partition.bounds {
+                PartitionBounds::RangeLessThan(bound) => check(bound)?,
+                PartitionBounds::ListIn(groups) => {
+                    for bound in groups {
+                        check(bound)?;
+                    }
+                }
+                PartitionBounds::Hash => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Validate published indexes without holding the handle exclusively.
     /// Vector graphs have their own storage format and are not B-trees.
     pub(crate) fn check_table_index_integrity(&self, table: &TableSchema, extended: bool) -> Vec<String> {
         let mut problems = Vec::new();
+        if extended {
+            if let Err(message) = Self::check_table_definition(table) {
+                problems.push(format!("table definition error: {message}"));
+            }
+        }
         let mut storage_ids = table.storage_ids();
         if table.indexes.iter().any(IndexSchema::is_global) {
             storage_ids.push(table.id);

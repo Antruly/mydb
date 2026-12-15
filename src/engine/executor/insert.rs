@@ -3778,25 +3778,20 @@ fn find_insert_conflicts(
     };
     let mut conflicts = smallvec::SmallVec::new();
     for index in table.indexes.iter().filter(|i| i.enforces_uniqueness()) {
-        if !table.index_contains_row(index, values)? {
-            continue;
-        }
-        let key = table.index_key(index, values)?;
-        if key.0.iter().any(|p| matches!(p, KeyPart::Null)) && !index.primary {
-            continue;
-        }
-        let conflict = if index.is_global() {
-            db.lock_global_index_conflict(txn, table, index, &key)?
-        } else {
-            db.lock_unique_index_row_for_write_at(txn, table, index, key, Some(storage_id))?
-        };
-        if let Some(row) = conflict {
-            super::partition_clause::check_partition_write(table.id, row.storage_id)?;
-            if !conflicts.contains(&row) {
-                conflicts.push(row);
-            }
-            if first_only {
-                break;
+        for key in table.constraint_keys(index, values, false)? {
+            let conflict = if index.is_global() {
+                db.lock_global_index_conflict(txn, table, index, &key)?
+            } else {
+                db.lock_unique_index_row_for_write_at(txn, table, index, key, Some(storage_id))?
+            };
+            if let Some(row) = conflict {
+                super::partition_clause::check_partition_write(table.id, row.storage_id)?;
+                if !conflicts.contains(&row) {
+                    conflicts.push(row);
+                }
+                if first_only {
+                    return Ok(conflicts);
+                }
             }
         }
     }

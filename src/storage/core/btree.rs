@@ -8486,6 +8486,23 @@ impl IndexFile {
     where
         F: FnMut(&[KeyPart]),
     {
+        self.try_visit_leaf_entries(max_pages, |entries| {
+            for entry in entries {
+                let len = if prefix_len == 0 { entry.key.0.len() } else {
+                    prefix_len.min(entry.key.0.len())
+                };
+                visit(&entry.key.0[..len]);
+            }
+            Ok(())
+        })
+    }
+
+    // Borrow one page at a time. The visitor must not mutate the tree.
+    fn try_visit_leaf_entries(
+        &self,
+        max_pages: usize,
+        mut visit: impl FnMut(&[IndexEntry]) -> Result<(), QueryError>,
+    ) -> Result<bool, QueryError> {
         let _structure = self.structure_lock.read_recursive();
         self.ensure_healthy()?;
         let mut leaf_id = self.leftmost_leaf()?;
@@ -8507,14 +8524,7 @@ impl IndexFile {
             if let Some(next) = leaf.next_leaf {
                 self.prefetch_next_leaves(next);
             }
-            for entry in &leaf.entries {
-                let len = if prefix_len == 0 || prefix_len >= entry.key.0.len() {
-                    entry.key.0.len()
-                } else {
-                    prefix_len
-                };
-                visit(&entry.key.0[..len]);
-            }
+            visit(&leaf.entries)?;
             pages += 1;
             let Some(next_leaf) = leaf.next_leaf else {
                 return Ok(true);
@@ -9510,6 +9520,19 @@ impl IndexFile {
         resume_after: Option<&(IndexKey, RowId)>,
         chunk_size: usize,
     ) -> Result<Vec<(IndexKey, RowId)>, QueryError> {
+        self.scan_entries_chunk(low, high, resume_after, chunk_size, true)
+    }
+
+    // A single row can own several array entries, and two different global
+    // members can use the same heap slot. DDL must visit every physical key.
+    fn scan_entries_chunk(
+        &self,
+        low: Option<&IndexBound>,
+        high: Option<&IndexBound>,
+        resume_after: Option<&(IndexKey, RowId)>,
+        chunk_size: usize,
+        collapse_row_ids: bool,
+    ) -> Result<Vec<(IndexKey, RowId)>, QueryError> {
         let _structure = self.structure_lock.read_recursive();
         self.ensure_healthy()?;
         if chunk_size == 0 {
@@ -9567,7 +9590,7 @@ impl IndexFile {
                 if !whole_leaf_in_bounds && index_key_past_high_bound(&entry.key, high) {
                     return Ok(entries);
                 }
-                if entries
+                if collapse_row_ids && entries
                     .last()
                     .is_some_and(|(_, row_id)| row_id == &entry.row_id)
                 {

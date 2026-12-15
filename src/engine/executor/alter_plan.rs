@@ -7,7 +7,6 @@ pub(super) struct AlterExecutionPlan {
     pub(super) required: AlterAlgorithm,
     pub(super) mdl: MdlLockType,
     pub(super) physical_copy: bool,
-    pub(super) online_copy: bool,
     pub(super) constraints: bool,
     pub(super) metadata_atomic: bool,
     pub(super) read_compatible_metadata: bool,
@@ -336,7 +335,6 @@ pub(super) fn plan_persistent_alter(
         required,
         mdl,
         physical_copy,
-        online_copy,
         constraints,
         metadata_atomic,
         read_compatible_metadata,
@@ -369,7 +367,13 @@ pub(super) fn alter_table_statement_mdl(
     })
 }
 
-pub(in crate::engine::executor) fn alter_explain_columns() -> Vec<Column> {
+pub(in crate::engine::executor) fn alter_explain_columns(json: bool) -> Vec<Column> {
+    if json {
+        return vec![crate::engine::show::col(
+            "EXPLAIN",
+            crate::types::ColumnType::VarString,
+        )];
+    }
     [
         "Table",
         "Plan",
@@ -386,15 +390,14 @@ pub(in crate::engine::executor) fn alter_explain_columns() -> Vec<Column> {
     .collect()
 }
 
-/// A capability check under shared MDL. No candidate generation, file,
-/// transaction commit or DDL job may be created while describing a plan.
-pub(super) fn explain_alter_table(
-    db: &Database,
+/// Checks that need the locked definition but no candidate files, work
+/// reservations, row scans, or publication. Used by both EXPLAIN and ALTER.
+pub(super) fn validate_alter_shape(
     session: &SessionContext,
+    table: &TableSchema,
     stmt: &AlterTable,
-) -> Result<QueryResponse, QueryError> {
-    let name = qualify_table_name(session, &stmt.table);
-    let table = db.table(&name)?;
+    temporary: bool,
+) -> Result<(), QueryError> {
     Database::validate_alter_identifiers(&stmt.actions)?;
     if stmt.algorithm == AlterAlgorithm::Instant && stmt.lock != AlterLock::Default {
         return Err(error(
@@ -402,6 +405,147 @@ pub(super) fn explain_alter_table(
             "Incorrect usage of ALGORITHM=INSTANT and LOCK=NONE/SHARED/EXCLUSIVE",
         ));
     }
+    for action in &stmt.partition_actions {
+        if let crate::parser::partition::PartitionAction::ExchangePartition { table, .. } = action {
+            let (database, _) =
+                crate::storage::split_table_name(&session.current_database, &stmt.table);
+            let (database, name) = crate::storage::split_table_name(&database, table);
+            if session
+                .resolve_temp_table_name(&crate::storage::table_key(&database, &name))
+                .is_some()
+            {
+                return Err(error(
+                    crate::error::catalog::ER_PARTITION_EXCHANGE_TEMP_TABLE,
+                    "EXCHANGE cannot target a TEMPORARY table",
+                ));
+            }
+        }
+    }
+    for action in &stmt.actions {
+        match action {
+            AlterAction::SetTableOptions { generic, .. } => {
+                crate::storage::schema::validate_supported_table_options(generic)?;
+            }
+            AlterAction::Noop {
+                order_column: Some(name),
+                ..
+            } => {
+                table.column_index(name)?;
+            }
+            AlterAction::AddIndex(index) if index.scope == crate::parser::IndexScope::Global => {
+                if temporary || (!table.is_partitioned() && stmt.partition_actions.is_empty()) {
+                    return Err(error(
+                        crate::error::catalog::ER_NOT_SUPPORTED_YET,
+                        "GLOBAL requires a persistent partitioned table",
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    // Compound generation allocates private storage identities during
+    // preparation. Simulate its column namespace without running that work.
+    if !temporary
+        && Database::compound_generation_supported(stmt)
+        && stmt
+            .actions
+            .iter()
+            .any(|a| matches!(a, AlterAction::AddColumn(_)))
+    {
+        let mut names = table
+            .column_name_map
+            .keys()
+            .cloned()
+            .collect::<HashSet<_>>();
+        for action in &stmt.actions {
+            match action {
+                AlterAction::AddColumn(c) => {
+                    if !names.insert(c.name.to_ascii_lowercase()) {
+                        return Err(error(
+                            crate::error::catalog::ER_DUP_FIELDNAME,
+                            format!("duplicate column '{}'", c.name),
+                        ));
+                    }
+                }
+                AlterAction::DropColumn(name) => {
+                    names.remove(&name.to_ascii_lowercase());
+                }
+                AlterAction::ChangeColumn { old_name, new_def } => {
+                    names.remove(&old_name.to_ascii_lowercase());
+                    names.insert(new_def.name.to_ascii_lowercase());
+                }
+                AlterAction::RenameColumn { old_name, new_name } => {
+                    names.remove(&old_name.to_ascii_lowercase());
+                    names.insert(new_name.to_ascii_lowercase());
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A capability check under shared MDL. No candidate generation, file,
+/// transaction commit or DDL job may be created while describing a plan.
+/// Count selected source leaves from the descriptor alone. A new partition
+/// has no source leaf. Mixed partition plans may choose different work sets.
+fn alter_source_scope(table: &TableSchema, stmt: &AlterTable, all: usize) -> Option<usize> {
+    use crate::parser::partition::{PartitionAction as P, PartitionTargets};
+    let names = match (stmt.partition_actions.as_slice(), stmt.actions.as_slice()) {
+        (
+            [],
+            [AlterAction::RebuildVectorIndex {
+                partition: Some(name),
+                ..
+            }],
+        )
+        | (
+            [P::ExchangePartition {
+                partition: name, ..
+            }],
+            [],
+        ) => std::slice::from_ref(name),
+        (
+            [P::DropPartitions(names)
+            | P::ReorganizePartitions {
+                old_partitions: names,
+                ..
+            }],
+            [],
+        ) => names.as_slice(),
+        (
+            [P::TruncatePartitions(target)
+            | P::AnalyzePartitions(target)
+            | P::OptimizePartitions(target)
+            | P::CheckPartitions(target)
+            | P::RepairPartitions(target)
+            | P::RebuildPartitions(target)],
+            [],
+        ) => match target {
+            PartitionTargets::All => return Some(all),
+            PartitionTargets::Names(names) => names.as_slice(),
+        },
+        ([P::AddPartitions(_)], []) => return Some(0),
+        ([], _) | ([P::RemovePartitioning | P::PartitionBy(_)], []) => return Some(all),
+        _ => return None,
+    };
+    let info = table.partitioning.as_ref()?;
+    let mut selected = std::collections::HashSet::new();
+    for name in names {
+        selected.extend(info.storage_ids_for_name(name)?);
+    }
+    Some(selected.len())
+}
+
+pub(super) fn explain_alter_table(
+    db: &Database,
+    session: &SessionContext,
+    stmt: &AlterTable,
+    json: bool,
+) -> Result<QueryResponse, QueryError> {
+    let name = qualify_table_name(session, &stmt.table);
+    let table = db.table(&name)?;
+    validate_alter_shape(session, &table, stmt, session.has_temp_table(&stmt.table))?;
     let (kind, algo, mdl) = if session.has_temp_table(&stmt.table) {
         (
             "TEMPORARY",
@@ -465,24 +609,82 @@ pub(super) fn explain_alter_table(
         .map(alter_action_label)
         .collect::<Vec<_>>();
     actions.extend(stmt.partition_actions.iter().map(|_| "PARTITION"));
+    let estimated_rows = table
+        .stats
+        .row_count
+        .saturating_add_signed(db.table_live_row_delta(table.id));
+    if json {
+        // No storage probes here. Recorded heap bytes are a scale estimate,
+        // never a reservation or a bound on indexes, LOBs, or the change log.
+        let pages = table.stats.heap_page_count;
+        let heap_bytes =
+            (pages != 0).then(|| pages.saturating_mul(crate::storage::PAGE_SIZE as u64));
+        let copies_heap = algo == AlterAlgorithm::Copy;
+        let temporary = kind == "TEMPORARY";
+        let scan = match algo {
+            AlterAlgorithm::Copy => "copy",
+            AlterAlgorithm::Instant => "metadata",
+            _ if kind == "INDEX_BUILD" => "index_build",
+            _ => "plan_dependent",
+        };
+        let existing_indexes = table
+            .iter_public_indexes()
+            .map(|i| i.name.as_str())
+            .collect::<Vec<_>>();
+        let mut planned = stmt.actions.clone();
+        name_alter_indexes(&table, &mut planned);
+        let additions = planned
+            .iter()
+            .filter_map(|a| match a {
+                AlterAction::AddIndex(i) => i.name.as_deref(),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let leaves = table.partitioning.as_ref().map_or(1, |info| {
+            info.partitions
+                .iter()
+                .map(|part| part.subpartitions.len().max(1))
+                .sum::<usize>()
+        });
+        let affected = alter_source_scope(&table, stmt, leaves);
+        let result = serde_json::json!({
+            "table":table.qualified_name(), "schema_version":table.schema_version,
+            "plan":kind, "algorithm":algorithm_label(algo), "actions":actions,
+            "reason": match (stmt.algorithm,algo) {
+                (AlterAlgorithm::Copy,_) => "requested physical copy",
+                (_,AlterAlgorithm::Copy) => "the selected plan rewrites physical data",
+                (_,AlterAlgorithm::Instant) => "the definition can change without a heap copy",
+                _ => "the selected plan requires in-place work",
+            },
+            "locks":{"requested":alter_lock_label(stmt.lock),"build":mdl,
+                "publish":if temporary {"SESSION"} else if mdl=="EXCLUSIVE" {"EXCLUSIVE"} else {"plan_dependent"}},
+            "work":scan, "data_validated":false, "source_leaves":leaves,
+            "affected_source_leaves":affected,
+            "source_indexes":existing_indexes, "add_indexes":additions,
+            "estimated_rows":(estimated_rows != 0 || pages != 0).then_some(estimated_rows), "recorded_heap_bytes":heap_bytes,
+            "estimated_copy_heap_bytes":if copies_heap && affected == Some(leaves) {heap_bytes} else {None},
+            "temporary_space_bytes":null,
+        });
+        return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
+            columns: alter_explain_columns(true),
+            rows: vec![vec![Value::String(result.to_string())]],
+        }));
+    }
     let row = vec![
         table.qualified_name(),
         kind.into(),
         algorithm_label(algo).into(),
         alter_lock_label(stmt.lock).into(),
         mdl.into(),
-        table
-            .stats
-            .row_count
-            .saturating_add_signed(db.table_live_row_delta(table.id))
-            .to_string(),
+        estimated_rows.to_string(),
         table.stats.heap_page_count.to_string(),
         table.schema_version.to_string(),
         actions.join(", "),
     ];
     Ok(QueryResponse::ResultSet(ResultSet {
         memory: Default::default(),
-        columns: alter_explain_columns(),
+        columns: alter_explain_columns(false),
         rows: vec![row.into_iter().map(Value::String).collect()],
     }))
 }

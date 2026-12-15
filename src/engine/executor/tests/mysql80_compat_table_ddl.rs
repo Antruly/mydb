@@ -1442,10 +1442,15 @@ fn invisible_column_modify_path_and_guards() {
     let err = exec_err(&engine, "CREATE TABLE t2 (x INT INVISIBLE)");
     assert_eq!(err.code(), 4028, "{err:?}");
 
-    // A primary-key column cannot be invisible.
-    assert!(engine
+    // A table must retain a visible column. The primary index must be visible.
+    let err = engine
         .execute("CREATE TABLE t3 (id INT PRIMARY KEY INVISIBLE)")
-        .is_err());
+        .unwrap_err();
+    assert_eq!(err.code(), 4028);
+    let err = engine
+        .execute("CREATE TABLE t3 (id INT, PRIMARY KEY(id) INVISIBLE)")
+        .unwrap_err();
+    assert_eq!(err.code(), 3522);
 }
 
 #[test]

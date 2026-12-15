@@ -59,6 +59,7 @@ struct OnlineIndexLogSpool {
     writer: Option<std::io::BufWriter<File>>,
     reader: Option<std::io::BufReader<File>>,
     max_key_bytes: usize,
+    written: u64,
     charge: crate::engine::executor::mem_budget::ControlledMemoryCharge,
 }
 
@@ -93,6 +94,7 @@ impl OnlineIndexLogSpool {
             )),
             reader: None,
             max_key_bytes: 0,
+            written: 0,
             charge,
         })
     }
@@ -126,6 +128,7 @@ impl OnlineIndexLogSpool {
         let writer = self.writer.as_mut().expect("capture precedes replay");
         writer.write_all(&header).map_err(io_err)?;
         writer.write_all(&encoded).map_err(io_err)?;
+        self.written = self.written.saturating_add((header.len() + encoded.len()) as u64);
         self.max_key_bytes = self.max_key_bytes.max(length);
         Ok(())
     }
@@ -1278,7 +1281,7 @@ impl Database {
             if targets.iter().any(|target| target.index.is_global()) {
                 partition_reorg_crash_at("global_index_before_publish");
             }
-            self.replay_online_index_targets(&mut targets, false)?;
+            self.replay_online_index_targets_with_budget(&mut targets, false, None, Some(&job))?;
             for target in &mut targets {
                 Self::initialize_online_index_validation(target)?;
             }
@@ -1298,7 +1301,7 @@ impl Database {
             let cutover_budget = OnlineIndexCutoverBudget::new();
             for attempt in 0..64 {
                 crate::engine::cancel::check_cancelled()?;
-                self.replay_online_index_targets(&mut targets, true)?;
+                self.replay_online_index_targets_with_budget(&mut targets, true, None, Some(&job))?;
                 for candidate in &mut vector_builds {
                     candidate.replay()?;
                     candidate.flush()?;
@@ -1315,9 +1318,27 @@ impl Database {
                 if let Some(hook) = online_index_cutover_test_hook::BEFORE_BARRIER.with(|hook| hook.borrow_mut().take()) {
                     hook();
                 }
+                // Avoid closing writer admission for an already oversized tail.
+                // Bound speculative passes. The authoritative check remains
+                // under the original barrier with the original time limit.
+                if attempt < 3 {
+                    let (rows, bytes) = targets.iter().fold((0usize, 0usize), |(r, b), t| {
+                        let log = t.log.state.lock();
+                        (r.saturating_add(log.count), b.saturating_add(log.bytes))
+                    });
+                    if rows > 4096 || bytes > 1024 * 1024 {
+                        // Count the tail retry, but not a cutover retry: no
+                        // writer admission was closed or reopened here.
+                        #[cfg(test)]
+                        ONLINE_INDEX_TAIL_RETRIES.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                }
+                let admission = OnlineIndexTimer(&job.changes.barrier_wait_us, Instant::now());
                 self.online_index_barrier_checked_with_budget(
                     &source, owner, false, barrier_mode, Some(&cutover_budget), || Ok(()),
                 )?;
+                drop(admission);
                 cutover_budget.check()?;
                 // Admission checks and retry windows also exclude writers.
                 // Count them alongside the final cutover, without counting
@@ -1398,7 +1419,7 @@ impl Database {
                     let _deadline = crate::engine::cancel::limit_statement_deadline(cutover_budget.deadline());
                     cutover_budget.check()?;
                     self.try_online_index_data_barrier_mode(ddl_txn.txn_id, &lock_ids, read_compatible)?;
-                    self.replay_online_index_targets_with_budget(&mut targets, true, Some(&cutover_budget))?;
+                    self.replay_online_index_targets_with_budget(&mut targets, true, Some(&cutover_budget), Some(&job))?;
                     for candidate in &mut vector_builds {
                         cutover_budget.check()?;
                         candidate.replay_with_budget(Some(&cutover_budget))?;
@@ -2285,17 +2306,14 @@ impl Database {
         if options.effective_degree < options.requested_degree {
             INDEX_BUILD_DEGREE_DOWNGRADES.fetch_add(1, Ordering::Relaxed);
         }
-        let storage_ids = targets.iter().map(|t| t.table.id).collect::<BTreeSet<_>>();
-        for storage_id in storage_ids {
-            let group = targets
-                .iter()
-                .filter(|t| t.table.id == storage_id)
-                .collect::<Vec<_>>();
+        // Keep the physical build order deterministic without rescanning all
+        // targets for every leaf or changing the replay/publication order.
+        let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for target in targets.iter_mut() {
+            groups.entry(target.table.id).or_default().push(target);
+        }
+        for (storage_id, mut group) in groups {
             let mut table = group[0].table.clone();
-            let names = group
-                .iter()
-                .map(|t| t.index.name.clone())
-                .collect::<Vec<_>>();
             table.indexes = group
                 .iter()
                 .map(|t| {
@@ -2307,17 +2325,23 @@ impl Database {
                     index
                 })
                 .collect();
-            if self.config.durability != DurabilityMode::Memory
-                && table
-                    .indexes
-                    .iter()
-                    .all(|index| !index.is_global() && encoded_btree_build_eligible(index))
-            {
-                let validation_indexes = group
-                    .iter()
-                    .filter(|target| target.index.unique)
-                    .map(|target| target.index.name.clone())
-                    .collect::<Vec<_>>();
+            // A specialized index in the same statement must not force every
+            // eligible local B-tree to scan and sort the heap separately.
+            let encoded = |index: &IndexSchema| {
+                self.config.durability != DurabilityMode::Memory
+                    && !index.is_global() && index.encoded_btree_build_eligible()
+            };
+            let mut names = Vec::new();
+            let mut validation_indexes = Vec::new();
+            for (index, target) in table.indexes.iter().zip(&group) {
+                if encoded(index) {
+                    names.push(index.name.clone());
+                    if target.index.unique && target.index.included_columns.is_empty() {
+                        validation_indexes.push(index.name.clone());
+                    }
+                }
+            }
+            if !names.is_empty() {
                 let mut validations = self.rebuild_indexes_encoded_batch(
                     &table,
                     &names,
@@ -2325,7 +2349,7 @@ impl Database {
                     true,
                     &validation_indexes,
                 )?;
-                for target in targets.iter_mut().filter(|t| t.table.id == storage_id) {
+                for target in &mut group {
                     if let Some(validation) = validations.remove(&target.index.name) {
                         target.null_key_groups = if target.index.primary {
                             validation.null_key_groups
@@ -2336,54 +2360,49 @@ impl Database {
                         target.validation_initialized = true;
                     }
                 }
-            } else {
-                for index in &table.indexes {
-                    if index.is_fulltext() && self.config.durability != DurabilityMode::Memory {
-                        let _generation =
-                            btree_logical_wal::LsnScope::new(Some(self.log.lock().last_lsn()));
-                        let file = self.build_fulltext_index_file(&table, index, options, true)?;
-                        targets.iter_mut()
-                            .find(|target| target.table.id == storage_id && target.index.name == index.name)
-                            .expect("FULLTEXT build target exists")
-                            .file = Some(file);
-                        continue;
-                    }
-                    let minimum = 16 * 1024 * 1024;
-                    let (_lease, _charge, scratch) = reserve_offline_index_build_scratch(
-                        self,
-                        crate::engine::executor::mem_budget::query_mem_limit_bytes().max(minimum),
-                        minimum,
-                    )?;
-                    let entries = self.collect_sorted_index_entries_with_degree(
-                        &table,
-                        index,
-                        options.effective_degree,
-                        scratch,
-                    )?;
-                    let path = self.index_path_for_table_schema(&table, storage_id, &index.name);
-                    let stream: Box<dyn Iterator<Item = Result<IndexEntry, QueryError>>> =
-                        match entries {
-                            SortedIndexEntries::Memory(entries) => {
-                                Box::new(entries.into_iter().map(Ok))
-                            }
-                            SortedIndexEntries::Spilled(runs) => Box::new(runs.into_merger()?),
-                        };
+            }
+            for (index, target) in table.indexes.iter().zip(group) {
+                if encoded(index) {
+                    continue;
+                }
+                if index.is_fulltext() && self.config.durability != DurabilityMode::Memory {
                     let _generation =
                         btree_logical_wal::LsnScope::new(Some(self.log.lock().last_lsn()));
-                    let file = IndexFile::create_rebuilt_from_sorted_stream_with_durability(
-                        path,
-                        stream,
-                        self.log.clone(),
-                        self.config.durability,
-                        self.buffer_pool.clone(),
-                    )?;
-                    file.flush()?;
-                    targets
-                        .iter_mut()
-                        .find(|t| t.table.id == storage_id && t.index.name == index.name)
-                        .unwrap()
-                        .file = Some(file);
+                    let file = self.build_fulltext_index_file(&table, index, options, true)?;
+                    target.file = Some(file);
+                    continue;
                 }
+                let minimum = 16 * 1024 * 1024;
+                let (_lease, _charge, scratch) = reserve_offline_index_build_scratch(
+                    self,
+                    crate::engine::executor::mem_budget::query_mem_limit_bytes().max(minimum),
+                    minimum,
+                )?;
+                let entries = self.collect_sorted_index_entries_with_degree(
+                    &table,
+                    index,
+                    options.effective_degree,
+                    scratch,
+                )?;
+                let path = self.index_path_for_table_schema(&table, storage_id, &index.name);
+                let stream: Box<dyn Iterator<Item = Result<IndexEntry, QueryError>>> =
+                    match entries {
+                        SortedIndexEntries::Memory(entries) => {
+                            Box::new(entries.into_iter().map(Ok))
+                        }
+                        SortedIndexEntries::Spilled(runs) => Box::new(runs.into_merger()?),
+                    };
+                let _generation =
+                    btree_logical_wal::LsnScope::new(Some(self.log.lock().last_lsn()));
+                let file = IndexFile::create_rebuilt_from_sorted_stream_with_durability(
+                    path,
+                    stream,
+                    self.log.clone(),
+                    self.config.durability,
+                    self.buffer_pool.clone(),
+                )?;
+                file.flush()?;
+                target.file = Some(file);
             }
         }
         for target in targets {
@@ -2409,7 +2428,7 @@ impl Database {
         targets: &mut [OnlineIndexTarget],
         validate: bool,
     ) -> Result<(), QueryError> {
-        self.replay_online_index_targets_with_budget(targets, validate, None)
+        self.replay_online_index_targets_with_budget(targets, validate, None, None)
     }
 
     fn replay_online_index_targets_with_budget(
@@ -2417,14 +2436,26 @@ impl Database {
         targets: &mut [OnlineIndexTarget],
         validate: bool,
         budget: Option<&OnlineIndexCutoverBudget>,
+        job: Option<&AlterCopyJob>,
     ) -> Result<(), QueryError> {
         let _timer = OnlineIndexTimer(&ONLINE_INDEX_REPLAY_US, Instant::now());
+        let _elapsed = job.map(|j| OnlineIndexTimer(&j.changes.replay_us, Instant::now()));
+        if let Some(job) = job.filter(|_| budget.is_none()) {
+            job.changes.catch_up_passes.fetch_add(1, Ordering::Relaxed);
+        }
         for target in targets {
             if let Some(budget) = budget { budget.check()?; }
             // Streamed counts describe the pre-replay tree. Every replay,
             // including the first, must update them before publication.
             let validate = validate || target.validation_initialized;
             let mut batch = target.log.take()?;
+            if let Some(job) = job {
+                job.changes.captured_entries.fetch_add(batch.count as u64, Ordering::Relaxed);
+                job.changes.peak_bytes.fetch_max(batch.bytes as u64, Ordering::Relaxed);
+                if let Some(spool) = &batch.spool {
+                    job.changes.spill_bytes.fetch_add(spool.written, Ordering::Relaxed);
+                }
+            }
             let file = target.file.as_ref().unwrap();
             loop {
                 if let Some(budget) = budget { budget.check()?; }
@@ -2454,7 +2485,11 @@ impl Database {
                     .map(|key| Self::online_index_key_state(target, &key).map(|state| (key, state)))
                     .collect::<Result<Vec<_>, _>>()?;
                 crate::engine::cancel::check_cancelled()?;
+                let applied = chunk.entries.len();
                 file.apply_batch_deferred(txn_id_for_ddl(), chunk.entries, None)?;
+                if let Some(job) = job {
+                    job.progress.lock().unwrap_or_else(|p| p.into_inner()).replayed_rows += applied as u64;
+                }
                 #[cfg(test)]
                 if budget.is_some() {
                     if let Some(hook) = online_index_cutover_test_hook::AFTER_REPLAY_CHUNK.with(|hook| hook.borrow_mut().take()) {
@@ -2484,11 +2519,12 @@ impl Database {
             key: key.clone(),
             inclusive: true,
         };
-        let entries = target.file.as_ref().unwrap().range_entries_chunk(
+        let entries = target.file.as_ref().unwrap().scan_entries_chunk(
             Some(&bound),
             Some(&bound),
             None,
             2,
+            false,
         )?;
         let null = key.0.iter().any(|part| matches!(part, KeyPart::Null));
         Ok((
@@ -2502,13 +2538,13 @@ impl Database {
         key: &IndexKey,
     ) -> Result<IndexKey, QueryError> {
         if index.is_global() {
-            return split_global_index_key(
-                key.clone(),
-                index.columns.len() + index.included_columns.len(),
-            )
-            .map(|(key, _)| key);
+            crate::storage::global_index::global_index_key_member(
+                key, index.columns.len() + index.included_columns.len(),
+            )?;
         }
-        Ok(key.clone())
+        let mut logical = key.clone();
+        logical.0.truncate(index.columns.len());
+        Ok(logical)
     }
 
     fn adjust_online_index_count(
@@ -2546,7 +2582,7 @@ impl Database {
         let mut repeated = false;
         loop {
             crate::engine::cancel::check_cancelled()?;
-            let entries = file.range_entries_chunk(None, None, resume.as_ref(), 4096)?;
+            let entries = file.scan_entries_chunk(None, None, resume.as_ref(), 4096, false)?;
             if entries.is_empty() {
                 return Ok(());
             }
@@ -2584,7 +2620,7 @@ impl Database {
             let mut resume = None;
             let mut previous = None;
             loop {
-                let entries = file.range_entries_chunk(None, None, resume.as_ref(), 4096)?;
+                let entries = file.scan_entries_chunk(None, None, resume.as_ref(), 4096, false)?;
                 if entries.is_empty() {
                     break;
                 }

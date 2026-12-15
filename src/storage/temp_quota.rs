@@ -3,6 +3,7 @@
 //! Rollback may leave reusable pages allocated; TRUNCATE/DROP release them.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::types::QueryError;
@@ -102,7 +103,7 @@ impl Drop for ByteReservation {
 }
 
 struct TableQuota {
-    counts_as_table: bool,
+    counts_as_table: AtomicBool,
     quota: Arc<SessionTempQuota>,
     files: Mutex<HashMap<PathBuf, u64>>,
 }
@@ -110,7 +111,7 @@ impl Drop for TableQuota {
     fn drop(&mut self) {
         let bytes: u64 = self.files.get_mut().values().sum();
         let mut used = self.quota.used.lock();
-        if self.counts_as_table {
+        if self.counts_as_table.load(Ordering::Relaxed) {
             used.tables = used.tables.saturating_sub(1);
         }
         used.storage = used.storage.saturating_sub(bytes);
@@ -154,7 +155,7 @@ pub(crate) fn register(
     registry().lock().insert(
         key.clone(),
         Arc::new(TableQuota {
-            counts_as_table: true,
+            counts_as_table: AtomicBool::new(true),
             quota: quota.clone(),
             files: Mutex::new(HashMap::new()),
         }),
@@ -182,7 +183,7 @@ pub(crate) fn register_auxiliary(
     tables.insert(
         key.clone(),
         Arc::new(TableQuota {
-            counts_as_table: false,
+            counts_as_table: AtomicBool::new(false),
             quota,
             files: Mutex::new(HashMap::new()),
         }),
@@ -191,6 +192,24 @@ pub(crate) fn register_auxiliary(
         key,
         committed: false,
     })
+}
+
+/// Move the session's single table slot at publication. Extent charges belong
+/// to their physical owners until the respective files are actually retired.
+pub(crate) fn transfer_slot(data_dir: &Path, old: u64, new: u64) -> Result<(), QueryError> {
+    let tables = registry().lock();
+    let missing = || crate::error::catalog::ER_GET_ERRNO.error("invalid temporary COPY owner");
+    let from = tables.get(&key(data_dir, old)).ok_or_else(missing)?;
+    let to = tables.get(&key(data_dir, new)).ok_or_else(missing)?;
+    if !Arc::ptr_eq(&from.quota, &to.quota)
+        || !from.counts_as_table.load(Ordering::Relaxed)
+        || to.counts_as_table.load(Ordering::Relaxed)
+    {
+        return Err(missing());
+    }
+    from.counts_as_table.store(false, Ordering::Relaxed);
+    to.counts_as_table.store(true, Ordering::Relaxed);
+    Ok(())
 }
 
 pub(crate) fn unregister(data_dir: &Path, table: u64) {

@@ -65,6 +65,7 @@ mod table_ddl_audit_1012;
 mod table_ddl_audit_1027;
 mod table_ddl_audit_1120;
 mod table_ddl_contract;
+mod table_ddl_evolution;
 mod tablesample;
 mod temporal_comparison_consistency;
 mod trigger_release_1122;

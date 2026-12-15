@@ -6,6 +6,8 @@ no CREATE INDEX statement. The benefit depends on data layout and selectivity;
 a small table, randomly mixed values, or a broad predicate can still need a full
 scan. B-trees remain useful for selective point lookups and ordered access.
 
+Zone Map predicates use the current column identity. Dropping a column and reusing its name does not transfer the old column's summary to the new column. If no usable summary exists for the live column, the scan keeps the region.
+
 ## Query normally
 
 This disposable example verifies query behavior; its few rows do not demonstrate

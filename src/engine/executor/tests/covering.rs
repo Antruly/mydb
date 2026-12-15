@@ -1473,16 +1473,25 @@ fn include_columns_extend_covering_set() {
 }
 
 #[test]
-fn unique_index_rejects_include_clause() {
+fn unique_index_supports_include_clause() {
     let (_dir, engine) = open_engine();
     engine
-        .execute("CREATE TABLE t (id INT PRIMARY KEY, k INT NOT NULL, v INT)")
+        .execute("CREATE TABLE t(id INT PRIMARY KEY,k INT,v INT)")
         .unwrap();
-    let result = engine.execute("CREATE UNIQUE INDEX uk ON t (k) INCLUDE (v)");
-    assert!(
-        result.is_err(),
-        "INCLUDE on UNIQUE INDEX should be rejected"
+    engine
+        .execute("CREATE UNIQUE INDEX uk ON t(k) INCLUDE(v)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO t VALUES (1,2,NULL),(2,NULL,3),(3,NULL,3)")
+        .unwrap();
+    assert_eq!(
+        engine
+            .execute("INSERT INTO t VALUES (4,2,5)")
+            .unwrap_err()
+            .code(),
+        1062
     );
+    assert!(show_create(&engine, "t").contains("INCLUDE (`v`)"));
 }
 
 #[test]
@@ -2370,35 +2379,44 @@ fn show_create_table_include_round_trips() {
 }
 
 #[test]
-fn inline_unique_index_rejects_include() {
+fn inline_unique_index_supports_include() {
     let (_dir, engine) = open_engine();
     engine
-        .execute("CREATE TABLE t (id INT PRIMARY KEY, k INT NOT NULL, v INT)")
+        .execute("CREATE TABLE u(id INT PRIMARY KEY,k INT,v INT, UNIQUE uk(k) INCLUDE(v))")
         .unwrap();
-    let err = engine
-        .execute(
-            "CREATE TABLE u (id INT PRIMARY KEY, k INT NOT NULL, v INT, UNIQUE uk (k) INCLUDE (v))",
-        )
-        .unwrap_err();
-    assert!(
-        format!("{err:?}").to_uppercase().contains("INCLUDE"),
-        "inline UNIQUE INCLUDE should be rejected, got {err:?}"
+    engine
+        .execute("INSERT INTO u VALUES (1,2,NULL),(2,NULL,3),(3,NULL,3)")
+        .unwrap();
+    assert_eq!(
+        engine
+            .execute("INSERT INTO u VALUES (4,2,5)")
+            .unwrap_err()
+            .code(),
+        1062
     );
+    assert!(show_create(&engine, "u").contains("INCLUDE (`v`)"));
 }
 
 #[test]
-fn alter_add_unique_index_rejects_include() {
+fn alter_add_unique_index_supports_include() {
     let (_dir, engine) = open_engine();
     engine
-        .execute("CREATE TABLE t (id INT PRIMARY KEY, k INT NOT NULL, v INT)")
+        .execute("CREATE TABLE t(id INT PRIMARY KEY,k INT,v INT)")
         .unwrap();
-    let err = engine
-        .execute("ALTER TABLE t ADD UNIQUE INDEX uk (k) INCLUDE (v)")
-        .unwrap_err();
-    assert!(
-        format!("{err:?}").to_uppercase().contains("INCLUDE"),
-        "ALTER ADD UNIQUE INCLUDE should be rejected, got {err:?}"
+    engine
+        .execute("ALTER TABLE t ADD UNIQUE INDEX uk(k) INCLUDE(v)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO t VALUES (1,2,NULL),(2,NULL,3),(3,NULL,3)")
+        .unwrap();
+    assert_eq!(
+        engine
+            .execute("INSERT INTO t VALUES (4,2,5)")
+            .unwrap_err()
+            .code(),
+        1062
     );
+    assert!(show_create(&engine, "t").contains("INCLUDE (`v`)"));
 }
 
 #[test]

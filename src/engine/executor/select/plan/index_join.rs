@@ -5626,7 +5626,7 @@ pub(super) fn range_index_ids_visible_with_budget(
     // (JSON-array) indexes truly need dedup because one row contributes
     // one entry per array element, and a range scan can return several
     // of those entries.
-    let needs_dedup = !index.unique && index.has_multi_valued_parts();
+    let needs_dedup = index.has_multi_valued_parts();
     let mut seen: Option<hashbrown::HashSet<RowId, ahash::RandomState>> = needs_dedup.then(|| {
         // Pre-size to the chunk size to avoid the first few rehashes on
         // hot scans; the table grows from there as needed. ahash beats

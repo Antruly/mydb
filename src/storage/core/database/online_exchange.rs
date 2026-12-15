@@ -159,9 +159,11 @@ impl Database {
                             "invalid use of NULL value for global primary key",
                         ));
                     }
-                    if global.enforces_uniqueness() && !key.contains_null() {
+                    let mut logical = key.clone();
+                    logical.0.truncate(global.columns.len());
+                    if global.enforces_uniqueness() && !logical.contains_null() {
                         let bound = IndexBound {
-                            key: key.clone(),
+                            key: logical.clone(),
                             inclusive: true,
                         };
                         let rows = self.read_global_index_range(
@@ -181,12 +183,13 @@ impl Database {
             let mut previous = None;
             let incoming = incoming.map(|entry| {
                 let entry = entry?;
-                if global.enforces_uniqueness() && !entry.key.contains_null() {
-                    if previous.as_ref() == Some(&entry.key) {
-                        let (key, _) = split_global_index_key(entry.key, global.columns.len())?;
-                        return Err(duplicate_entry_error(table, global, &key));
+                if global.enforces_uniqueness() {
+                    let mut logical = entry.key.clone();
+                    logical.0.truncate(global.columns.len());
+                    if !logical.contains_null() && previous.as_ref() == Some(&logical) {
+                        return Err(duplicate_entry_error(table, global, &logical));
                     }
-                    previous = Some(entry.key.clone());
+                    previous = Some(logical);
                 }
                 Ok(entry)
             });
@@ -309,11 +312,12 @@ impl Database {
                                 "invalid use of NULL value for global primary key",
                             ));
                         }
-                        if index.enforces_uniqueness()
-                            && !key.contains_null()
-                            && change.storage_id != outgoing
-                        {
-                            unique_keys.insert(key.clone());
+                        if index.enforces_uniqueness() && change.storage_id != outgoing {
+                            let mut logical = key.clone();
+                            logical.0.truncate(index.columns.len());
+                            if !logical.contains_null() {
+                                unique_keys.insert(logical);
+                            }
                         }
                         if change.storage_id == other.id {
                             incoming_ops.push(IndexBatchEntry {
@@ -341,7 +345,7 @@ impl Database {
                 let pending = self.with_index_read(table.id, name, |file| {
                     let mut count = 0;
                     for (key, _) in file.prefix_entries(&key, false)? {
-                        let (_, member) = split_global_index_key(key, index.columns.len())?;
+                        let (_, member) = split_global_index_key(key, index.columns.len() + index.included_columns.len())?;
                         count += usize::from(member == stage.member);
                     }
                     Ok(count)

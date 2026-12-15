@@ -1746,10 +1746,8 @@ pub enum AlterAction {
         invisible: bool,
     },
     /// `ALTER TABLE t CONVERT TO CHARACTER SET cs [COLLATE coll]` —
-    /// table default + every text-typed column converts. wodenbase stores
-    /// strings as UTF-8 regardless of declared charset, so this is a
-    /// catalog-only (INSTANT) operation; comparison semantics follow
-    /// the new collation immediately.
+    /// Changes the table default and converts text columns. The planner
+    /// accounts for validation, row conversion and index rebuilds.
     ConvertToCharset {
         charset: String,
         collation: Option<String>,
@@ -2093,8 +2091,8 @@ pub struct CreateIndex {
     pub unique: bool,
     /// Names of `INCLUDE (...)` columns, if specified. Empty when the
     /// statement omits the clause. Standard SQL spelling: `CREATE
-    /// INDEX ... ON t (k) INCLUDE (a, b)`. Forbidden when `unique` is
-    /// true so the unique constraint stays on the declared key.
+    /// INDEX ... ON t (k) INCLUDE (a, b)`. Payload columns never
+    /// participate in a unique constraint on the declared key.
     pub included_columns: Vec<String>,
     pub index_type: String,
     pub visible: bool,

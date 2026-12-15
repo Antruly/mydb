@@ -1905,6 +1905,14 @@ fn temporary_ddl_reuses_names_with_old_readers() {
         first_int(sql("SELECT id FROM tt FORCE INDEX(ix) WHERE a=22")),
         2
     );
+    // COPY replaces the physical generation while keeping the session name.
+    // Keep handles on both generations open across subsequent DDL.
+    let new_id = engine.db.table(&key).unwrap().id;
+    assert_ne!(new_id, id);
+    #[cfg(not(windows))]
+    assert!(!heap.exists() && !index.exists());
+    let index =
+        crate::storage::naming::temp_indexes_dir(dir.path()).join(format!("{new_id}_ix.idx"));
     let _altered = std::fs::File::open(&index).unwrap();
     sql("DROP INDEX ix ON tt");
     sql("CREATE INDEX ix ON tt(a)");

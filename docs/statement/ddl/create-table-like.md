@@ -17,7 +17,8 @@ Creates a new table from the definition of an existing table, without copying ro
 
 - Copies columns, CHECK constraints (with new names), indexes, supported table options, and partition definitions. Foreign key definitions and DATA/INDEX DIRECTORY placement are not copied; no SELECT is executed and no data is copied.
 - The CREATE privilege is required for the target, and `SELECT` is required on the source. A temporary target instead requires `CREATE TEMPORARY TABLES` in its schema.
-- A temporary target follows the session lifecycle; IF NOT EXISTS only handles an already existing target.
+- The source must resolve to a base table even when the target exists and the statement specifies IF NOT EXISTS. A missing source raises 1146. Only live columns contribute copied attributes and deprecation warnings.
+- A temporary target follows the session lifecycle.
 
 LIKE cannot be combined with a query, table options or partition overrides.
 When the source is temporary and the destination is persistent, logical
