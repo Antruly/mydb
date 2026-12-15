@@ -191,6 +191,7 @@ pub(crate) fn read_control(root: &Path) -> Result<Option<Control>, QueryError> {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ArchiveIdentity {
+    repository: Address,
     repository_id: String,
     source_id: String,
     timeline_id: String,
@@ -199,6 +200,7 @@ struct ArchiveIdentity {
 impl From<&Control> for ArchiveIdentity {
     fn from(state: &Control) -> Self {
         Self {
+            repository: state.repository.clone(),
             repository_id: state.repository_id.clone(),
             source_id: state.source_id.clone(),
             timeline_id: state.timeline_id.clone(),
@@ -723,19 +725,33 @@ impl Coordinator {
             drop(guard);
             return self.spawn_drain(target).map(Some);
         }
+        let active = guard
+            .as_ref()
+            .filter(|s| s.effective != Policy::Disabled)
+            .map(ArchiveIdentity::from);
+        let closing = guard.as_ref().is_some_and(|s| s.close_publication_pending);
         drop(guard);
-        let mut repo = Repository::for_source(&repository, &self.root, true)?;
+        // Keep the sole durable close intent until its publication is confirmed.
+        // Policy changes are serialized by the archive lock; budget patches bypass it.
+        if closing {
+            self.reconcile()?;
+        }
+        let mut repo = Repository::open_for_source(
+            &repository,
+            &self.root,
+            true,
+            active
+                .as_ref()
+                .map(|s| (&s.repository, s.repository_id.as_str())),
+        )?;
         let mut guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
         if policy != Policy::Disabled {
             repo.require_key(None)?;
         }
-        if guard.as_ref().is_some_and(|old| {
-            old.effective != Policy::Disabled && old.repository_id != repo.header.id
-        }) {
-            return Err(backup_err("active repository UUID changed"));
-        }
         let mut state = match guard.as_ref() {
-            Some(old) if old.repository_id == repo.header.id => old.clone(),
+            Some(old) if old.repository == repository && old.repository_id == repo.header.id => {
+                old.clone()
+            }
             _ => Control {
                 version: repository.version(),
                 repository: repo.address(),
@@ -1029,7 +1045,21 @@ impl Coordinator {
                         "full backup requires persistent standalone/master source",
                     ));
                 }
-                let repo = Repository::for_source(&path, &this.root, true)?;
+                let active = this
+                    .control
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .filter(|s| s.effective != Policy::Disabled)
+                    .map(ArchiveIdentity::from);
+                let repo = Repository::open_for_source(
+                    &path,
+                    &this.root,
+                    true,
+                    active
+                        .as_ref()
+                        .map(|s| (&s.repository, s.repository_id.as_str())),
+                )?;
                 if let Some(entry) = this
                     .jobs
                     .lock()
@@ -1081,7 +1111,8 @@ impl Coordinator {
                 {
                     let state = this.control.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(state) = state.as_ref() {
-                        if state.repository_id == repo.header.id
+                        if state.repository == path
+                            && state.repository_id == repo.header.id
                             && state.effective != Policy::Disabled
                         {
                             if state.lifecycle == "DRAINING" || state.lifecycle == "BROKEN" {
@@ -1211,7 +1242,7 @@ impl Coordinator {
                     }
                     let mut guard = this.control.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(state) = guard.as_mut() {
-                        if state.repository_id == repo.header.id {
+                        if state.repository == path && state.repository_id == repo.header.id {
                             state.latest_base = Some(base_id.clone());
                             state.latest_base_lsn = base.source_end_lsn;
                             state.latest_base_time = base.source_end_time;
@@ -1726,6 +1757,7 @@ impl Coordinator {
                 }
                 let _lease = repo.lease(false)?;
                 let mut position = repo.position()?;
+                repo.visit_since(&position, &state.position, |_| Ok(()))?;
                 let mut closed = false;
                 repo.visit_live(&position, |_, event| {
                     if let Publication::Close {

@@ -3,6 +3,9 @@ use super::coordinator::{Coordinator, Policy};
 use super::*;
 use crate::engine::StorageQueryEngine;
 
+#[path = "review_tests.rs"]
+mod review_tests;
+
 struct Fixture {
     source: StorageQueryEngine,
     coordinator: Arc<Coordinator>,
@@ -37,12 +40,16 @@ impl Fixture {
         }
     }
     fn wait(c: &Coordinator, job: super::coordinator::Job) -> super::coordinator::Job {
+        let found = Self::terminal(c, job);
+        assert_eq!(found.state, "COMPLETED", "{}", found.error);
+        found
+    }
+    fn terminal(c: &Coordinator, job: super::coordinator::Job) -> super::coordinator::Job {
         let deadline =
             Instant::now() + crate::util::file::test_wait_timeout(Duration::from_secs(60));
         loop {
             let found = c.jobs().into_iter().find(|j| j.id == job.id).unwrap();
             if found.state != "RUNNING" {
-                assert_eq!(found.state, "COMPLETED", "{}", found.error);
                 return found;
             }
             assert!(
@@ -1914,7 +1921,7 @@ fn complete_bundle_digest_does_not_authorize_duplicate_object_paths() {
         writer.write_all(&Sha256::digest(data)).unwrap();
         writer.objects += 1;
     }
-    writer.finish().unwrap();
+    writer.finish(root.path()).unwrap();
     drop(writer);
     let target = root.path().join("duplicate-import");
     let error = super::management::import_with_resume(&target, &path, None, true).unwrap_err();
@@ -2138,6 +2145,20 @@ fn restore_aggregate_budget_worker() {
     };
     let root = PathBuf::from(root);
     let base = fs::read_to_string(root.join("base-id")).unwrap();
+    let preflight_error = super::plan::preflight(
+        &root.join("repository"),
+        Some(&base),
+        None,
+        super::restore::Target::Latest,
+        &root.join("budget-image"),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        error_detail(&preflight_error).contains("spool budget"),
+        "{preflight_error:?}"
+    );
+    assert!(!root.join("budget-image").exists());
     let error = super::restore::restore(
         &root.join("repository"),
         Some(&base),
@@ -2228,7 +2249,7 @@ fn resumable_import_cannot_rewrite_a_hard_link_to_an_external_file() {
     writer.write_payload(payload, &root).unwrap();
     writer.write_all(&Sha256::digest(payload)).unwrap();
     writer.objects = 1;
-    writer.finish().unwrap();
+    writer.finish(&root).unwrap();
     drop(writer);
     let target = root.join("imported");
     super::faults::fail("import_block_written", &target);
@@ -2393,7 +2414,7 @@ fn audit1123_import_rejects_unreferenced_diagnostics_with_valid_transcript() {
     writer.write_payload(payload, f.root.path()).unwrap();
     writer.write_all(&Sha256::digest(payload)).unwrap();
     writer.objects += 1;
-    writer.finish().unwrap();
+    writer.finish(f.root.path()).unwrap();
     drop(writer);
     let destination = f.root.path().join("imported");
     let err = super::management::import(&destination, &modified, None).unwrap_err();

@@ -286,7 +286,8 @@ fn object_backup_reconciles_archive_intent_after_restart_and_resumes_restore() {
         None,
         Target::Base,
         &root.path().join("corrupt"),
-        None
+        None,
+        false,
     )
     .is_err());
     coordinator.shutdown().unwrap();
@@ -399,4 +400,26 @@ async fn object_backup_s3_mysql_protocol_and_continuous_pitr() {
     .unwrap();
     task.abort();
     let _ = task.await;
+}
+
+#[test]
+fn missing_bound_object_header_is_never_reinitialized() {
+    let bucket = TestBucket::new("s3");
+    let root = test_root();
+    let uri = bucket.uri();
+    let source = StorageQueryEngine::open(root.path().join("source")).unwrap();
+    source
+        .execute(&format!(
+            "ALTER WB BACKUP TO '{uri}' SET WAL_ARCHIVE=MANUAL"
+        ))
+        .unwrap();
+    let coordinator = Coordinator::get(source.db_handle()).unwrap();
+    bucket.delete_first("/repository.json");
+    let job = wait(
+        &coordinator,
+        &sql_job(&source, &format!("BACKUP DATABASE TO '{uri}'")),
+    );
+    assert_eq!(job.state, "FAILED", "{job:?}");
+    assert!(Repository::open_at(&Address::parse(&uri, false).unwrap(), None).is_err());
+    coordinator.shutdown().unwrap();
 }

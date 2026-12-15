@@ -1388,12 +1388,8 @@ fn resolve_key(
     let Some(key_id) = key_id else {
         return Ok(None);
     };
-    if key_id.eq_ignore_ascii_case("plain")
-        || key_id.is_empty()
-        || !key_id
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
-    {
+    validate_id(key_id)?;
+    if key_id.eq_ignore_ascii_case("plain") {
         return Err(backup_err(
             "backup encryption key id may contain only ASCII letters, digits, '-' and '_' and may not be 'plain'",
         ));
