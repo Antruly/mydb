@@ -54,9 +54,7 @@ fn run_main(args: Vec<String>) -> std::io::Result<()> {
     if first_arg.as_deref() == Some("admin") {
         // SAFETY: early dispatch precedes configuration and thread creation.
         std::process::exit(unsafe {
-            wodenbase::admin::cli_main(
-                args.map(std::ffi::OsString::from).collect(),
-            )
+            wodenbase::admin::cli_main(args.map(std::ffi::OsString::from).collect())
         });
     }
     if first_arg.as_deref() == Some("backup") {
