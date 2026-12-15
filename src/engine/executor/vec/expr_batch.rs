@@ -5,6 +5,8 @@
 //! looping over rows and calling `ExprProgram::eval_row` — the legacy
 //! interpreter remains the ground truth.
 
+#[cfg(test)]
+mod integer_tests;
 mod scalar_pairs;
 
 use crate::engine::expr_program::input_expr_column_index as resolve_batch_column;
@@ -113,6 +115,17 @@ struct TruthMask {
 }
 
 impl BatchExprProgram {
+    pub(crate) fn leading_column_range(&self) -> Option<(usize, BinaryOp, usize)> {
+        let mut node = &self.root;
+        while let BatchPredicateNode::And(left, _) = node {
+            node = left;
+        }
+        match node {
+            BatchPredicateNode::Leaf { program, .. } => program.leading_column_range(),
+            _ => None,
+        }
+    }
+
     /// Pair frontiers change evaluation order and may stop after a match.
     /// Warning/error, volatile and session-dependent leaves retain ordered
     /// evaluation, using the same capability contract as other batch nodes.
@@ -841,6 +854,12 @@ fn try_native_truth_mask(
             })
         }
         PredicateKernel::Scalar => {
+            if let Some(bits) = program.try_signed_predicate(batch) {
+                return Some(TruthMask {
+                    truth: restrict_bitmap_to_selection(batch, bits),
+                    null: Bitmap::new_all_invalid(batch.num_rows()),
+                });
+            }
             if !matches!(
                 program.result_type().kind,
                 crate::engine::expr_type::ExprTypeKind::Integer { .. }

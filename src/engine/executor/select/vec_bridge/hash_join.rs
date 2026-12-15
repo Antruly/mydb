@@ -35,6 +35,8 @@ mod aggregate;
 mod build_domain;
 mod dense_count;
 mod existence;
+mod ordered_range;
+use ordered_range::OrderedRange;
 #[cfg(test)]
 mod tests;
 
@@ -1788,7 +1790,19 @@ impl HashJoinBatchOperator<'_> {
             .then(|| {
                 vec_hash_join::StreamingProbe::new(&payload, &self.probe_keys, &self.key_collations)
             });
+            // Only the constant-key inner NLJ has a single Cartesian bucket.
+            let ordered_range = if self.build_plan.is_none()
+                && self.join_type == JoinType::Inner
+                && !self.build_is_left
+            {
+                self.residual.as_ref().and_then(|(program, schema)| {
+                    OrderedRange::bind(program, schema, &payload, *self.build_keys.first()?)
+                })
+            } else {
+                None
+            };
             self.state = Some(HashJoinState {
+                ordered_range,
                 payload,
                 streaming_probe,
                 matched_build: preserve_build.then(|| vec![false; build_rows]),
@@ -1839,6 +1853,10 @@ impl HashJoinBatchOperator<'_> {
             &key_collations,
         );
 
+        let range = state
+            .ordered_range
+            .as_ref()
+            .and_then(|bound| bound.for_batch(&state.payload.columns, &batch));
         let mut flush = |pair_build: &mut Vec<u32>,
                          pair_probe: &mut Vec<u32>,
                          match_rows: &mut u64|
@@ -1846,6 +1864,7 @@ impl HashJoinBatchOperator<'_> {
             if pair_build.is_empty() {
                 return Ok(());
             }
+            crate::engine::cancel::check_cancelled()?;
             let candidates = vec_hash_join::gather_pairs_batch(
                 &state.payload.columns,
                 &batch,
@@ -1873,6 +1892,10 @@ impl HashJoinBatchOperator<'_> {
                 analyze_stats::add_pending_runtime_filter_rejected(1);
             }
             if let Some(hits) = hits {
+                let hits = match &range {
+                    Some(bounds) => &hits[bounds(probe_row)],
+                    None => hits,
+                };
                 for &build_row in hits {
                     pair_build.push(build_row);
                     pair_probe.push(probe_row as u32);
@@ -2565,6 +2588,7 @@ fn project_internal_join_columns<'a>(
 /// pulled one batch at a time. Only Grace overflow owns a materialized output
 /// iterator because both sides must first be partitioned on disk.
 struct HashJoinState {
+    ordered_range: Option<OrderedRange>,
     payload: vec_hash_join::BuildPayload,
     streaming_probe: Option<vec_hash_join::StreamingProbe>,
     matched_build: Option<Vec<bool>>,

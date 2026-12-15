@@ -1,6 +1,7 @@
 mod borrowed_compare;
 mod column_batch;
 mod native_arithmetic;
+mod signed_predicate;
 mod unicode_like;
 use crate::engine::expr::expect_arg_count as expect_len;
 use crate::engine::expr::{null_or, ComparisonProvenance};
