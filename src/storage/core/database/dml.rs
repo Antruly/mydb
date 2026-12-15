@@ -819,10 +819,14 @@ impl Database {
             .iter()
             .any(|column| column.generated_expr.is_some());
         let mut prepared_rows = Vec::with_capacity(rows.len());
+        let mut tagged_temporal = false;
         for (row_index, mut values) in rows.into_iter().enumerate() {
             coerce_row(&table, &mut values).map_err(|err| err.with_input_row_number(row_index + 1))?;
             if has_generated_columns {
                 materialize_generated_columns(&table, &mut values, None)?;
+            }
+            if !tagged_temporal && crate::storage::core::row_has_tagged_temporal(&table, &values) {
+                tagged_temporal = true;
             }
             if table.columns.iter().zip(&values).any(|(column, value)| {
                 column.auto_increment
@@ -847,6 +851,9 @@ impl Database {
                     values,
                 )?;
             }
+        }
+        if tagged_temporal {
+            self.mark_tagged_temporal(table.id)?;
         }
         // ODKU must resolve conflicts before checking the proposed row's
         // constraints. The consuming insert checks conflict-free prefixes;
@@ -1306,9 +1313,15 @@ impl Database {
                 values: Vec<Value>,
             }
             let mut prepared: Vec<Prepared> = Vec::with_capacity(rows.len());
+            let mut tagged_temporal = false;
             for (orig_idx, mut values) in rows.into_iter().enumerate() {
                 coerce_row(table, &mut values).map_err(|err| err.with_input_row_number(orig_idx + 1))?;
                 materialize_generated_columns(table, &mut values, None)?;
+                if !tagged_temporal
+                    && crate::storage::core::row_has_tagged_temporal(table, &values)
+                {
+                    tagged_temporal = true;
+                }
                 for index in table
                     .indexes
                     .iter()
@@ -1342,6 +1355,9 @@ impl Database {
                     storage_id: routed.storage_id,
                     values,
                 });
+            }
+            if tagged_temporal && mode == BulkInsertMode::User {
+                self.mark_tagged_temporal(table.id)?;
             }
 
             let value_payload_capacity = |value: &Value| match value {
@@ -3889,6 +3905,9 @@ impl Database {
             let base_values = &current.values;
             let mut new_values = apply_updates(base_values)?;
             coerce_updated_row(table, &mut new_values, changed_columns)?;
+            if crate::storage::core::row_has_tagged_temporal(table, &new_values) {
+                self.mark_tagged_temporal(table.id)?;
+            }
             materialize_generated_columns(table, &mut new_values, effective_changed_columns)?;
             crate::engine::rls::check_row(
                 self,
@@ -4335,6 +4354,9 @@ impl Database {
                 }
                 let mut new_values = apply_updates(&current.values)?;
                 coerce_row(table, &mut new_values)?;
+                if crate::storage::core::row_has_tagged_temporal(table, &new_values) {
+                    self.mark_tagged_temporal(table.id)?;
+                }
                 materialize_generated_columns(table, &mut new_values, None)?;
                 crate::engine::rls::check_row(
                     self,
