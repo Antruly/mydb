@@ -2280,6 +2280,59 @@ impl Database {
             .map(|_| ())
     }
 
+    /// Conservatively record that this table has held at least one MySQL
+    /// tagged calendar value (`2026-11-00`, `2026-11-31`, …). Calendar
+    /// function range pushdown must not apply afterwards because tagged
+    /// values sort outside the ordinary temporal range.
+    ///
+    /// The marker is only ever set, never cleared: a table that once held
+    /// tagged values may still do so, and skipping one optimization is always
+    /// safe. Callers invoke this only after seeing a tagged value in a batch
+    /// they already coerced, so no heap scan happens here.
+    ///
+    /// Publication reuses the statistics-candidate path: it writes the
+    /// `mysql.tables` row (including `table_options_json`) and swaps the live
+    /// descriptor under one catalog transaction, bumping `schema_version` so
+    /// cached plans are re-planned. A rolled-back INSERT leaves the marker
+    /// set, which is the intended conservative behaviour.
+    pub(crate) fn mark_tagged_temporal(&self, table_id: u64) -> Result<(), QueryError> {
+        if is_temp_table_id(table_id) {
+            return Ok(());
+        }
+        // Idempotent fast path: the flag may already be visible from an
+        // earlier write (including one by another session).
+        {
+            let catalog = self.catalog_read()?;
+            let Some(table) = catalog.tables.values().find(|table| table.id == table_id) else {
+                return Ok(());
+            };
+            if table.has_tagged_temporal_values || table.system {
+                return Ok(());
+            }
+        }
+        // Retry the publication if a concurrent DDL moved the descriptor
+        // between our snapshot and the catalog transaction.
+        for _ in 0..3 {
+            let Some(expected) = self.table_by_id_checked(table_id)? else {
+                return Ok(());
+            };
+            if expected.system
+                || expected.columns.is_empty()
+                || expected.has_tagged_temporal_values
+            {
+                return Ok(());
+            }
+            let mut candidate = (*expected).clone();
+            candidate.has_tagged_temporal_values = true;
+            match self.publish_stats_candidate(&expected, candidate) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.is(crate::error::catalog::ER_TABLE_DEF_CHANGED) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
     fn reserve_stats_publication(
         &self,
         key: &str,

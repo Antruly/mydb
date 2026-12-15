@@ -27853,10 +27853,17 @@ fn date_format_column_is_temporal(db: &Database, select: &Select, expr: &Expr) -
 
     let mut matches = 0usize;
     let mut temporal = false;
+    let mut tagged = false;
     let mut consider = |table_ref: &crate::parser::TableRef| {
         let Ok(table) = db.table(&table_ref.name) else {
             return;
         };
+        // Tagged calendar values (component-valid but calendar-invalid, e.g.
+        // `2026-11-00`) compare outside the ordinary temporal range, so the
+        // rewritten range would return different rows. The marker is
+        // persisted by the central DML write path, so it survives sessions
+        // and restarts.
+        tagged |= table.has_tagged_temporal_values;
         if let Some(qualifier) = qualifier {
             let matches_qualifier = [
                 Some(table_ref.name.as_str()),
@@ -27889,7 +27896,7 @@ fn date_format_column_is_temporal(db: &Database, select: &Select, expr: &Expr) -
     for join in &select.joins {
         consider(&join.table);
     }
-    matches == 1 && temporal
+    matches == 1 && temporal && !tagged
 }
 
 /// MySQL's legacy zero-date compatibility rule is clause-sensitive:

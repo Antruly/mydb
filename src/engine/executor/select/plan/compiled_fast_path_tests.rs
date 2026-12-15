@@ -566,6 +566,7 @@ fn decimal_fact_schema() -> TableSchema {
         created_ms: 0,
         updated_ms: 0,
         table_type: "BASE TABLE".to_string(),
+        has_tagged_temporal_values: false,
         columns: vec![
             col(
                 "quantity",
@@ -1981,6 +1982,7 @@ fn compiled_predicate_handles_expression_in_const_set() {
         created_ms: 0,
         updated_ms: 0,
         table_type: "BASE TABLE".to_string(),
+        has_tagged_temporal_values: false,
         columns: vec![col("zip", DataTypeKind::VarChar { len: Some(10) }, 0)],
         primary_key: Vec::new(),
         indexes: Vec::new(),

@@ -2362,6 +2362,7 @@ mod tests {
             created_ms: 0,
             updated_ms: 0,
             table_type: "BASE TABLE".into(),
+            has_tagged_temporal_values: false,
             columns: Vec::new(),
             primary_key: Vec::new(),
             indexes: Vec::new(),

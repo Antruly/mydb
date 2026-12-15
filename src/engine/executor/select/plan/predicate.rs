@@ -95,6 +95,7 @@ pub(in crate::engine::executor::select) fn projected_schema_view(
         created_ms: schema.created_ms,
         updated_ms: schema.updated_ms,
         table_type: schema.table_type.clone(),
+        has_tagged_temporal_values: false,
         columns: projected_columns,
         primary_key: Vec::new(),
         indexes: Vec::new(),

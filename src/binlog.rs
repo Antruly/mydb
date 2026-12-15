@@ -8602,6 +8602,7 @@ mod tests {
             created_ms: 0,
             updated_ms: 0,
             table_type: "BASE TABLE".to_string(),
+            has_tagged_temporal_values: false,
             columns: vec![
                 ColumnSchema {
                     not_null_from_scn: 0,

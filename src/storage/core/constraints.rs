@@ -151,8 +151,28 @@ fn zero_date_policy(what: &str) -> Result<(), QueryError> {
     Ok(())
 }
 
-fn coerce_row(table: &TableSchema, values: &mut [Value]) -> Result<(), QueryError> {
-    let _engine_policy = NonTransactionalCoercionGuard::new(&table.engine);
+/// True when any temporal column of `values` holds a MySQL *tagged* calendar
+/// value (a component-valid but calendar-invalid DATE/DATETIME stored in the
+/// reserved negative encoding). Callers use this after coercion to publish a
+/// conservative per-table marker that disables calendar-function range
+/// pushdown for tables where tagged values sort outside the ordinary range.
+pub(crate) fn row_has_tagged_temporal(table: &TableSchema, values: &[Value]) -> bool {
+    table
+        .columns
+        .iter()
+        .zip(values)
+        .any(|(column, value)| match column.data_type {
+            crate::storage::DataTypeKind::Date => {
+                matches!(value, Value::Date(days) if crate::types::decode_tagged_date(*days).is_some())
+            }
+            crate::storage::DataTypeKind::DateTime { .. } => {
+                matches!(value, Value::DateTime(micros) if crate::types::decode_tagged_datetime(*micros).is_some())
+            }
+            _ => false,
+        })
+}
+
+fn coerce_row(table: &TableSchema, values: &mut [Value]) -> Result<(), QueryError> {    let _engine_policy = NonTransactionalCoercionGuard::new(&table.engine);
     if values.len() != table.columns.len() {
         return Err(error(
             crate::error::catalog::ER_WRONG_VALUE_COUNT_ON_ROW,

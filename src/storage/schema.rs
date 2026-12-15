@@ -891,6 +891,19 @@ pub struct TableSchema {
     pub table_type: String,
     pub columns: Vec<ColumnSchema>,
     pub primary_key: Vec<String>,
+    /// Set once any row written to this table carried a MySQL *tagged*
+    /// calendar value (a component-valid but calendar-invalid DATE/DATETIME
+    /// such as `2026-11-00` or `2026-11-31`, stored as a reserved negative
+    /// encoding). Tagged values sort outside the ordinary temporal range, so
+    /// calendar-function range pushdown (see `rewrite_date_format_predicates`)
+    /// must fall back to the original expression for such a table.
+    ///
+    /// Purely conservative: the marker may remain set after every tagged row
+    /// has been deleted. `#[serde(default)]` keeps pre-existing catalogs
+    /// loading — they deserialize as `false` and only start carrying the
+    /// marker after a tagged row is written.
+    #[serde(default)]
+    pub has_tagged_temporal_values: bool,
     #[serde(default)]
     pub pending_primary_key: Option<PendingPrimaryKey>,
     /// Old read views must not use a primary definition built from newer rows.
@@ -1038,6 +1051,12 @@ pub struct TableOptions {
     /// [`TableSchema::mysql_table_options`]). Empty = none set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mysql_options: Vec<(String, String)>,
+    /// Table carries MySQL tagged calendar values (see
+    /// [`TableSchema::has_tagged_temporal_values`]). Persisted in the same
+    /// `table_options_json` blob so the marker survives restart and is
+    /// visible to every session.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tagged_temporal_values: bool,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub system_time_epoch_us: u64,
     /// Transaction that published the current rewritten row generation.
@@ -1049,6 +1068,10 @@ fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 impl Default for TableOptions {
     fn default() -> Self {
         Self {
@@ -1056,6 +1079,7 @@ impl Default for TableOptions {
             pctfree: 0,
             pctused: 0,
             mysql_options: Vec::new(),
+            tagged_temporal_values: false,
             system_time_epoch_us: 0,
             row_generation_txn_id: 0,
         }
@@ -1079,6 +1103,7 @@ impl TableOptions {
             pctfree: t.pctfree,
             pctused: t.pctused,
             mysql_options: t.mysql_table_options.clone(),
+            tagged_temporal_values: t.has_tagged_temporal_values,
             system_time_epoch_us: t.system_time_epoch_us,
             row_generation_txn_id: t.row_generation_txn_id,
         }
@@ -1094,6 +1119,7 @@ impl TableOptions {
             && self.mysql_options.is_empty()
             && self.system_time_epoch_us == 0
             && self.row_generation_txn_id == 0
+            && !self.tagged_temporal_values
     }
 }
 
@@ -1287,6 +1313,7 @@ impl TableSchema {
             created_ms: 0,
             updated_ms: 0,
             table_type: default_table_type(),
+            has_tagged_temporal_values: false,
             columns,
             primary_key,
             indexes,
@@ -1390,6 +1417,7 @@ impl TableSchema {
             created_ms: 0,
             updated_ms: 0,
             table_type: default_table_type(),
+            has_tagged_temporal_values: false,
             columns,
             primary_key: Vec::new(),
             indexes: Vec::new(),
@@ -7316,6 +7344,7 @@ mod tests {
             created_ms: 0,
             updated_ms: 0,
             table_type: "BASE TABLE".into(),
+            has_tagged_temporal_values: false,
             columns: vec![ColumnSchema {
                 not_null_from_scn: 0,
                 name: "a".into(),
