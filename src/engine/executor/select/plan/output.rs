@@ -1154,7 +1154,7 @@ pub(in crate::engine::executor::select) fn collect_plan_fields(
                     alias: None,
                     column: w.output_alias.clone(),
                     column_type: w.output_type,
-                    source: Default::default(),
+                    source: w.output_source.as_ref().clone(),
                 });
             }
         }

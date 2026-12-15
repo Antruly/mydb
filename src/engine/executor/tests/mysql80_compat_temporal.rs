@@ -380,6 +380,7 @@ fn timestamp_column_converts_at_session_boundary_within_mysql_range() {
                     rows.push(row);
                 }
                 crate::engine::api::ResultSet {
+                    memory: Default::default(),
                     columns: result.columns,
                     rows,
                 }

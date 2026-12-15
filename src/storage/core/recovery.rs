@@ -2426,9 +2426,11 @@ fn redo_index_batch(
 
 fn is_rebuildable_index_redo_error(err: &QueryError) -> bool {
     // WAL payload/key decoding is validated before the B-tree apply call.
-    // An engine error returned by that apply path is therefore an index
-    // storage failure and may be rebuilt from heap/WAL state.
+    // A missing or damaged derived tree may be rebuilt. Do not overwrite an
+    // unsupported format or mistake an unavailable device for bad contents.
     err.is(crate::error::catalog::ER_GET_ERRNO)
+        && !err.is_internal(crate::error::InternalErrorKind::UnsupportedIndexFormat)
+        && !err.is_internal(crate::error::InternalErrorKind::IndexReadUnavailable)
 }
 
 fn decode_wal_index_key(bytes: &[u8]) -> Result<IndexKey, QueryError> {

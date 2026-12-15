@@ -1,8 +1,7 @@
 //! IN BOOLEAN MODE query parser.
 //!
-//! MySQL boolean full-text search is a flat list of operator-prefixed terms
-//! (no deep nesting in the subset we support). Each term carries an
-//! "occurrence" requirement and a matcher:
+//! Flat leaf operands. The bounded expression parser dispatches weighted
+//! terms, groups and proximity before the leaf evaluator runs.
 //!
 //! - `+word`   → [`Occur::Must`]    (the row must contain it)
 //! - `-word`   → [`Occur::MustNot`] (the row must not contain it)
@@ -14,11 +13,7 @@
 //!
 //! Operands are tokenised with the index's own [`Tokenizer`] so build-side
 //! and query-side tokens always agree (a CJK ngram word becomes several
-//! n-gram tokens, matched as a conjunction / phrase). `( )` grouping,
-//! relevance-weight operators `> < ~`, `@` proximity and `WITH QUERY
-//! EXPANSION` are rejected explicitly (operators: 1235; query expansion:
-//! 1064 in the SQL parser)
-//! rather than silently discarded.
+//! n-gram tokens, matched as a conjunction or phrase).
 
 use super::Tokenizer;
 
@@ -58,12 +53,7 @@ pub struct BoolClause {
 /// Parse a boolean-mode query string into clauses, tokenising each operand
 /// with `tokenizer`. Empty operands (all stopwords / too short) are dropped.
 ///
-/// **Unsupported operators error out (never silently)**: parentheses `( )`
-/// for grouping and the InnoDB relevance-weight operators `> < ~` return
-/// error 1235 with a clear message. Silently discarding them (the previous
-/// behavior) would make e.g. `+(a b) -c` behave as `+a b -c` and mislead
-/// users into thinking grouping worked. The `@dist` proximity operator is
-/// also rejected. Callers propagate the error to the client.
+/// Expression operators reaching this leaf-only evaluator are errors.
 pub fn parse_boolean_query(
     query: &str,
     tokenizer: &dyn Tokenizer,
@@ -121,8 +111,7 @@ pub fn parse_boolean_query(
             let words = tokenizer.raw_tokens(&phrase);
             let span = positioned
                 .first()
-                .zip(positioned.last())
-                .map(|(a, b)| words[a.1 as usize..=b.1 as usize].to_vec())
+                .map(|first| words[first.1 as usize..].to_vec())
                 .unwrap_or_default();
             let matcher = if span.len() != tokens.len() {
                 Matcher::FilteredPhrase {
@@ -161,9 +150,12 @@ pub fn parse_boolean_query(
         if let Some(stripped) = word.strip_suffix('*') {
             // Long ngram operands are phrases, not prefixes of the fixed-width
             // indexed tokens. Keep short prefixes unfiltered, including stopwords.
-            if tokenizer
-                .ngram_size()
-                .is_some_and(|n| stripped.chars().count() > n)
+            if (tokenizer.parser_name() == "mixed"
+                && stripped.chars().any(super::tokenizer::cjk)
+                && tokenizer.tokenize(stripped).len() > 1)
+                || tokenizer
+                    .ngram_size()
+                    .is_some_and(|n| stripped.chars().count() > n)
             {
                 let tokens = tokenizer.tokenize(stripped);
                 if !tokens.is_empty() {
@@ -187,7 +179,8 @@ pub fn parse_boolean_query(
         if !tokens.is_empty() || occur == Occur::Must {
             clauses.push(BoolClause {
                 occur,
-                matcher: if tokenizer.parser_name() == "ngram" && tokens.len() > 1 {
+                matcher: if matches!(tokenizer.parser_name(), "ngram" | "mixed") && tokens.len() > 1
+                {
                     Matcher::Phrase(tokens)
                 } else {
                     Matcher::Term(tokens)
@@ -196,6 +189,43 @@ pub fn parse_boolean_query(
         }
     }
     Ok(clauses)
+}
+
+/// Syntax checks must survive constant folding and a zero row goal.
+/// The index-specific tokenizer is only needed to evaluate the terms.
+pub(crate) fn validate_syntax(query: &str) -> Result<(), crate::types::QueryError> {
+    if super::expression::extended(query) {
+        super::expression::parse(query)?;
+    } else if query.bytes().any(|b| matches!(b, b'+' | b'-' | b'*')) {
+        let tokenizer = super::build_tokenizer_from_meta(&Default::default());
+        parse_boolean_query(query, tokenizer.as_ref())?;
+    }
+    Ok(())
+}
+
+/// The payload follows the term in the composite key. For an exact
+/// term, use the smallest longer string as an exclusive upper bound.
+pub(crate) fn posting_bounds(
+    term: &str,
+    exact: bool,
+) -> (
+    Option<crate::storage::IndexBound>,
+    Option<crate::storage::IndexBound>,
+) {
+    use crate::storage::{schema::KeyPart, IndexBound, IndexKey};
+    let bound = |text: String, inclusive| IndexBound {
+        key: IndexKey::from(vec![KeyPart::String(text)]),
+        inclusive,
+    };
+    let upper = if exact {
+        Some(format!("{term}\0"))
+    } else {
+        prefix_successor(term)
+    };
+    (
+        Some(bound(term.to_owned(), true)),
+        upper.map(|s| bound(s, false)),
+    )
 }
 
 /// Exclusive upper bound among UTF-8 string keys. Unicode scalar order agrees

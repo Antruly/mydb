@@ -2,7 +2,7 @@
 
 ## Description
 
-Shows the physical plan of a SELECT or DML statement. `EXPLAIN ANALYZE` actually executes the target and returns observed row counts and timings.
+Shows the physical plan of a SELECT or DML statement, or previews the execution strategy of ALTER TABLE. `EXPLAIN ANALYZE` actually executes the target and returns observed row counts and timings.
 
 ## Syntax
 
@@ -10,6 +10,7 @@ Shows the physical plan of a SELECT or DML statement. `EXPLAIN ANALYZE` actually
 <explain> ::= 'EXPLAIN' [ 'ANALYZE' ]
               [ 'FORMAT' [ '=' ] ( 'TRADITIONAL' | 'TREE' | 'JSON' ) ]
               <explainable-statement>
+            | 'EXPLAIN' [ 'FORMAT' [ '=' ] 'TRADITIONAL' ] <alter-table>
 <explainable-statement> ::= <select-statement> | <insert-statement>
                             | <update-statement> | <delete-statement>
                             | <table-query>
@@ -18,7 +19,7 @@ Shows the physical plan of a SELECT or DML statement. `EXPLAIN ANALYZE` actually
 ## Behavior and Limitations
 
 - Plain `EXPLAIN` does not execute the target; `ANALYZE` does, so DML may modify data.
-- When no format is specified explicitly, plain EXPLAIN uses the session `explain_format`; ANALYZE defaults to TREE.
+- For queries and DML with no explicit format, plain EXPLAIN uses the session `explain_format`; ANALYZE defaults to TREE.
 - The output includes the scan method, indexes, join order, estimated rows, and operator details.
   ANALYZE's TREE follows the MySQL iterator convention: `actual time=first..last` is the
   average time to the first result and to completion per loop, `rows` is the average output
@@ -61,6 +62,24 @@ Shows the physical plan of a SELECT or DML statement. `EXPLAIN ANALYZE` actually
 Plain EXPLAIN validates the target's read/write privileges even though it does not execute writes. EXPLAIN ANALYZE runs in the normal target transaction context. To inspect a write and then discard it, explicitly START TRANSACTION, run EXPLAIN ANALYZE, inspect the result, and ROLLBACK; autocommit ANALYZE may already commit the write.
 
 TRADITIONAL has id, select_type, table, partitions, type, possible_keys, key, key_len, ref, rows, filtered and Extra. TREE and JSON each return a single plan-text column. ANALYZE appends the documented actual fields or enriches the selected format. TABLE and SELECT-backed CTE/set queries use the ordinary query plan boundary. [Optimizer and operators](../../optimizer-and-operators.md) explains plan nodes and estimates.
+
+The ALTER preview always uses tabular output and rejects ANALYZE, TREE and JSON. See [EXPLAIN ALTER TABLE](../ddl/alter-table.md#previewing-an-alter).
+
+## Locking Reads
+
+Static TREE and JSON plans describe the locks requested by a SELECT without
+acquiring business-row locks. TREE includes a `Lock request` line for each
+target. The JSON array `query_block.locking_reads` contains `target`,
+`row_mode`, `table_intent`, `wait` and `scope`. The scope distinguishes
+matching rows from inputs locked before grouping or window paging.
+Transaction isolation and earlier statements can require stronger table
+locks. The plan cannot predict the rows that `SKIP LOCKED` will omit.
+
+`EXPLAIN ANALYZE` executes supported locking SELECTs under the caller's
+transaction, including NOWAIT conflicts and row-lock retention. Locking
+windows, derived sources, and locking SELECTs with a top-level WITH or set
+operation cannot be traced by this path and return 1235. Use static EXPLAIN
+for those queries.
 
 ## Examples
 

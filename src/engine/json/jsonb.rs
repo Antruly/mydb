@@ -178,6 +178,23 @@ pub(super) fn encode(value: &Json) -> Vec<u8> {
     encode_mode::<false>(value)
 }
 
+/// Admit the exact encoded payload before allocating a retained result.
+pub(crate) fn encode_charged(
+    value: &Json,
+    charge: &mut crate::engine::executor::mem_budget::ScopedCharge,
+) -> Result<Vec<u8>, crate::types::QueryError> {
+    let mut plans = Vec::new();
+    let size = plan_node(value, &mut plans);
+    charge.add_non_spillable(size)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(size).map_err(|_| {
+        crate::error::catalog::ER_OUTOFMEMORY.error("JSONB output allocation failed")
+    })?;
+    write_planned_node::<false>(value, &plans, &mut 0, &mut out);
+    debug_assert_eq!(out.len(), size);
+    Ok(out)
+}
+
 pub(super) fn encode_text_dom(value: &Json) -> Vec<u8> {
     encode_mode::<true>(value)
 }

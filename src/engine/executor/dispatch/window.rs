@@ -629,6 +629,12 @@ fn prepare_window_execution(
             ));
         }
     }
+    // Bind ordinary aliases before the inner projection gets private names.
+    // Window aliases have already been rejected above.
+    if stmt.having.is_some() {
+        crate::planner::resolve_group_by_refs(db, &mut stmt);
+        crate::planner::resolve_having_aliases(&mut stmt);
+    }
     struct WindowAliases<'a>(&'a std::collections::HashMap<String, Expr>);
     impl crate::parser::visit::AstVisitorMut for WindowAliases<'_> {
         fn enter_expr(&mut self, expr: &mut Expr) {
@@ -1049,8 +1055,15 @@ fn prepare_window_execution(
                 ));
             }
         }
-        let output_type =
-            crate::engine::expr_type::infer_expr_type(win_expr, &window_type_context).column_type();
+        let descriptor = crate::engine::expr_type::infer_expr_type(win_expr, &window_type_context);
+        let mut output_source = crate::types::ColumnSource::default();
+        descriptor.apply_to_source(&mut output_source);
+        if matches!(
+            name.to_ascii_uppercase().as_str(),
+            "BIT_AND" | "BIT_OR" | "BIT_XOR"
+        ) {
+            output_source.flags |= crate::mysql::protocol::UNSIGNED_FLAG;
+        }
         let top_k = topk_hint.as_ref().and_then(|(col, k)| {
             (single_window
                 && col.eq_ignore_ascii_case(alias)
@@ -1064,7 +1077,8 @@ fn prepare_window_execution(
             order_by: order_by.clone(),
             frame: frame.clone(),
             output_alias: alias.clone(),
-            output_type,
+            output_type: descriptor.column_type(),
+            output_source: std::sync::Arc::new(output_source),
             top_k,
         });
     }
@@ -1100,19 +1114,6 @@ fn prepare_window_execution(
 /// same for the original window SELECT as for its windowless inner rewrite —
 /// the rewrite only touches the projection / ORDER BY / LIMIT, not locking — so
 /// it is taken on `stmt` directly.
-/// Dispatch a plain `SELECT` to the appropriate read-view / transaction
-/// path. Extracted from the `Statement::Select` arm so the
-/// SQL_CALC_FOUND_ROWS pre-pass can reuse the exact same routing after
-/// stripping the user's LIMIT/OFFSET.
-///
-/// P2-C3: `SELECT SQL_CALC_FOUND_ROWS ... [LIMIT n [OFFSET m]]`. Strip the
-/// user's LIMIT/OFFSET so the planner emits no TopK/TopWindow (every row
-/// flows), materialise the full result to learn the pre-LIMIT total, then
-/// re-apply the user's window in memory. `FOUND_ROWS()` reads the total via
-/// `StreamingResultSet.found_rows` (the protocol/exec layers already prefer
-/// it over the sent-row count). This deliberately abandons streaming for
-/// these queries — MySQL does the same, which is why it deprecated the
-/// modifier in 8.0.17.
 pub(super) fn execute_select_with_window(
     db: &Arc<Database>,
     session: &mut SessionContext,
@@ -1130,7 +1131,7 @@ pub(super) fn execute_select_with_window(
     }
 
     execute_in_transaction_with_session(db, session, |db, session, txn| {
-        if !stmt.for_update && txn.isolation == IsolationLevel::Serializable {
+        if txn.isolation == IsolationLevel::Serializable {
             acquire_serializable_select_table_locks(db, session, txn, &stmt)?;
         }
         let ro_snapshot = tx::session_read_only_snapshot(session);
@@ -1172,6 +1173,17 @@ pub(in crate::engine::executor) fn execute_windowed_select(
 ) -> Result<QueryResponse, QueryError> {
     let _snapshot_guard =
         (!txn.snapshot_registered).then(|| db.register_statement_snapshot(txn.snapshot_scn));
+    if stmt.for_update {
+        if txn.txn_id == 0 {
+            return Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
+                .error("locking window queries require a transaction"));
+        }
+        return crate::engine::executor::locking_join::execute(db, txn, &stmt, registry)?
+            .ok_or_else(|| {
+                crate::error::catalog::ER_NOT_SUPPORTED_YET
+                    .error("cannot establish row provenance for locking window query")
+            });
+    }
     let mut ctes = materialize_window_sources(db, txn, &mut stmt, registry)?;
     // A FROM-less window query still has one logical input row in MySQL.
     // Feed that row through the same CTE-scan/window pipeline as every other
@@ -1867,16 +1879,8 @@ fn prepare_window_final_projection(
             } => {
                 let idx = win_start + spec_index;
                 final_cols.push(WindowFinalCol::Index(idx));
-                let mut source = crate::types::ColumnSource::default();
+                let mut source = window_specs[*spec_index].output_source.as_ref().clone();
                 source.canonical_metadata_name = metadata_result;
-                if window_specs.get(*spec_index).is_some_and(|s| {
-                    matches!(
-                        s.name.to_ascii_uppercase().as_str(),
-                        "BIT_AND" | "BIT_OR" | "BIT_XOR"
-                    )
-                }) {
-                    source.flags |= crate::mysql::protocol::UNSIGNED_FLAG;
-                }
                 final_columns.push(Column {
                     source,
                     name: name.clone(),
@@ -2236,6 +2240,7 @@ fn finish_window_plan_result(
         }
     }
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: final_columns,
         rows: final_rows,
     }))
@@ -2269,6 +2274,7 @@ enum OutputCol {
 /// DECIMAL keys must not pass through f64 (adjacent wide decimals collapse).
 fn exact_range_bound(
     values: &[Value],
+    (lo, hi): (usize, usize),
     current: usize,
     offset: &Value,
     preceding: bool,
@@ -2286,13 +2292,6 @@ fn exact_range_bound(
     };
     let target =
         crate::engine::expr::eval_arithmetic(&exact(&values[current]), op, &exact(offset))?;
-    // NULLs are a contiguous prefix or suffix; exclude them from a numeric frame.
-    let lo = values.partition_point(|v| matches!(v, Value::Null));
-    let hi = if lo > 0 {
-        values.len()
-    } else {
-        values.partition_point(|v| !matches!(v, Value::Null))
-    };
     let index = values[lo..hi].partition_point(|v| {
         let ord = compare_values(v, &target).unwrap_or(std::cmp::Ordering::Equal);
         if asc {
@@ -2363,34 +2362,37 @@ fn sort_window_partitions(
 /// For descending ORDER BY the comparisons flip.
 fn range_bound_start(
     order_values: &[f64],
+    bounds: (usize, usize),
     i: usize,
     offset: f64,
     is_preceding: bool,
     asc: bool,
 ) -> i64 {
-    range_bound::<true>(order_values, i, offset, is_preceding, asc)
+    range_bound::<true>(order_values, bounds, i, offset, is_preceding, asc)
 }
 
 /// Last included row; the common search preserves inclusive end semantics.
 fn range_bound_end(
     order_values: &[f64],
+    bounds: (usize, usize),
     i: usize,
     offset: f64,
     is_preceding: bool,
     asc: bool,
 ) -> i64 {
-    range_bound::<false>(order_values, i, offset, is_preceding, asc)
+    range_bound::<false>(order_values, bounds, i, offset, is_preceding, asc)
 }
 
 #[inline]
 fn range_bound<const START: bool>(
     order_values: &[f64],
+    bounds: (usize, usize),
     i: usize,
     offset: f64,
     is_preceding: bool,
     asc: bool,
 ) -> i64 {
-    let n = order_values.len();
+    let (lo, hi) = bounds;
     let cur = order_values[i];
     if cur.is_nan() {
         return i as i64;
@@ -2405,12 +2407,6 @@ fn range_bound<const START: bool>(
         cur + offset
     } else {
         cur - offset
-    };
-    let lo = order_values.partition_point(|v| v.is_nan());
-    let hi = if lo > 0 {
-        n
-    } else {
-        order_values.partition_point(|v| !v.is_nan())
     };
     let bound = lo
         + order_values[lo..hi].partition_point(|v| match (asc, START) {
@@ -3282,6 +3278,20 @@ fn compute_frame_ranges(
     } else {
         Vec::new()
     };
+    // partition_point requires a true prefix. A descending partition
+    // commonly has a NULL suffix instead. Share the actual non-NULL
+    // interval across both frame edges and every row in this partition.
+    let bounds = if matches!(exact_order_values.first(), Some(Value::Null)) {
+        (
+            exact_order_values.partition_point(|v| matches!(v, Value::Null)),
+            exact_order_values.len(),
+        )
+    } else {
+        (
+            0,
+            exact_order_values.partition_point(|v| !matches!(v, Value::Null)),
+        )
+    };
     let exact_offset = |bound: &WindowFrameBound| -> Result<Option<Value>, QueryError> {
         match bound {
             WindowFrameBound::Preceding(e) | WindowFrameBound::Following(e) if !interval_frame => {
@@ -3349,9 +3359,17 @@ fn compute_frame_ranges(
                     if matches!(exact_order_values[i], Value::Null) {
                         peer_first[i] as i64
                     } else if let Some(offset) = exact_start_offset {
-                        exact_range_bound(&exact_order_values, i, offset, true, order_asc, true)?
+                        exact_range_bound(
+                            &exact_order_values,
+                            bounds,
+                            i,
+                            offset,
+                            true,
+                            order_asc,
+                            true,
+                        )?
                     } else {
-                        range_bound_start(&order_values, i, start_off, true, order_asc)
+                        range_bound_start(&order_values, bounds, i, start_off, true, order_asc)
                     }
                 }
                 WindowFrameUnits::Groups => {
@@ -3364,9 +3382,17 @@ fn compute_frame_ranges(
                     if matches!(exact_order_values[i], Value::Null) {
                         peer_first[i] as i64
                     } else if let Some(offset) = exact_start_offset {
-                        exact_range_bound(&exact_order_values, i, offset, false, order_asc, true)?
+                        exact_range_bound(
+                            &exact_order_values,
+                            bounds,
+                            i,
+                            offset,
+                            false,
+                            order_asc,
+                            true,
+                        )?
                     } else {
-                        range_bound_start(&order_values, i, start_off, false, order_asc)
+                        range_bound_start(&order_values, bounds, i, start_off, false, order_asc)
                     }
                 }
                 WindowFrameUnits::Groups => {
@@ -3388,9 +3414,17 @@ fn compute_frame_ranges(
                     if matches!(exact_order_values[i], Value::Null) {
                         peer_last[i] as i64
                     } else if let Some(offset) = exact_end_offset {
-                        exact_range_bound(&exact_order_values, i, offset, true, order_asc, false)?
+                        exact_range_bound(
+                            &exact_order_values,
+                            bounds,
+                            i,
+                            offset,
+                            true,
+                            order_asc,
+                            false,
+                        )?
                     } else {
-                        range_bound_end(&order_values, i, end_off, true, order_asc)
+                        range_bound_end(&order_values, bounds, i, end_off, true, order_asc)
                     }
                 }
                 WindowFrameUnits::Groups => group_end(current_group.saturating_sub(end_off as i64)),
@@ -3401,9 +3435,17 @@ fn compute_frame_ranges(
                     if matches!(exact_order_values[i], Value::Null) {
                         peer_last[i] as i64
                     } else if let Some(offset) = exact_end_offset {
-                        exact_range_bound(&exact_order_values, i, offset, false, order_asc, false)?
+                        exact_range_bound(
+                            &exact_order_values,
+                            bounds,
+                            i,
+                            offset,
+                            false,
+                            order_asc,
+                            false,
+                        )?
                     } else {
-                        range_bound_end(&order_values, i, end_off, false, order_asc)
+                        range_bound_end(&order_values, bounds, i, end_off, false, order_asc)
                     }
                 }
                 WindowFrameUnits::Groups => group_end(current_group.saturating_add(end_off as i64)),
@@ -3765,6 +3807,11 @@ fn evaluate_window_per_partition_inner(
                     columns,
                     rows,
                 };
+                if let Some(arg) = arg {
+                    if input.try_sliding(upper.as_str(), arg, &frame_ranges, &mut result)? {
+                        continue;
+                    }
+                }
                 with_window_aggregate!(upper.as_str(), count_star, State, {
                     input.frames::<State>(arg, &frame_ranges, &mut result)
                 })?;

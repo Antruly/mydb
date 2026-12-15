@@ -598,9 +598,12 @@ fn prepared_param_lookup_routes_through_prefix_index_and_filters_at_heap() {
 
     let dir = tempfile::tempdir().unwrap();
     let engine = open_test_engine(dir.path());
+    // A binary collation preserves equality after character truncation.
+    // Keep the default UCA case as a separate negative routing assertion.
+    engine.execute("CREATE TABLE unsafe_prefix (id INT PRIMARY KEY, name VARCHAR(20) COLLATE utf8mb4_0900_ai_ci NOT NULL, INDEX idx_name(name(3)))").unwrap();
     engine
         .execute(
-            "CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(20) NOT NULL, \
+            "CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(20) COLLATE utf8mb4_bin NOT NULL, \
              INDEX idx_name (name(3)))",
         )
         .unwrap();
@@ -619,6 +622,8 @@ fn prepared_param_lookup_routes_through_prefix_index_and_filters_at_heap() {
         panic!("expected Select");
     };
     let where_expr = select.selection.as_ref().expect("WHERE clause");
+    let unsafe_table = engine.db_for_tests().table("unsafe_prefix").unwrap();
+    assert!(best_index_access(&unsafe_table, where_expr).is_none());
     let (index, access) =
         best_index_access(&table, where_expr).expect("placeholder must pick the prefix index");
     assert_eq!(

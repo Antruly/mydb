@@ -10,6 +10,7 @@ impl Database {
         txn: TxnView,
     ) -> Result<Option<StoredRow>, QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         // For partitioned tables a `row_id` is only meaningful in the
         // context of one partition's heap. Locate the owning partition
         // by probing each in turn; the first match wins. For
@@ -31,6 +32,7 @@ impl Database {
         txn: TxnView,
     ) -> Result<Option<StoredRow>, QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         let Some(row) = self.read_mvcc_row(storage_id, row_id)? else {
             return Ok(None);
         };
@@ -50,6 +52,8 @@ impl Database {
             },
             &mut visible.values,
         )?;
+        _io.rows(1);
+        crate::engine::perf_events::record_work(crate::engine::perf_events::WorkField::HandlerReadRnd,1);
         crate::engine::perf_events::record_rows_examined(1);
         Ok(Some(visible))
     }
@@ -75,6 +79,7 @@ impl Database {
         txn: TxnView,
     ) -> Result<bool, QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         let heap_read = heap.read();
         match self.is_row_id_visible_buffered_in_heap(&heap_read, row_id, txn)? {
             Some(visible) => Ok(visible),
@@ -101,6 +106,7 @@ impl Database {
         txn: TxnView,
     ) -> Result<Option<StoredRow>, QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         let row = {
             let heap_read = heap.read();
             heap_read.with_lob(|| -> Result<Option<MvccStoredRow>, QueryError> {
@@ -136,6 +142,7 @@ impl Database {
         columns: &[usize],
     ) -> Result<Option<Vec<Value>>, QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         if crate::storage::rowid::query_column_index(table)
             .is_some_and(|index| columns.contains(&index))
         {
@@ -169,7 +176,9 @@ impl Database {
             if projected_plan.needs_adjustment(&values, stored_count) {
                 projected_plan.apply(&mut values, columns, stored_count, table);
             }
-            crate::engine::perf_events::record_rows_examined(1);
+            _io.rows(1);
+        crate::engine::perf_events::record_work(crate::engine::perf_events::WorkField::HandlerReadRnd,1);
+        crate::engine::perf_events::record_rows_examined(1);
             return Ok(Some(values));
         }
         let Some(row) = self.read_row_with_handle(heap, table, row_id, txn)? else {
@@ -197,6 +206,7 @@ impl Database {
         columns: &[usize],
     ) -> Result<Vec<(RowId, Vec<Value>)>, QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         let projected_plan = ProjectedReadPlan::new(columns, table);
         self.read_row_columns_many_with_handle_and_plan(
             heap,
@@ -222,11 +232,13 @@ impl Database {
     pub(crate) fn read_row_columns_many_into_sink<S: crate::storage::RowDecodeSink>(
         &self,
         heap: &HeapHandle,
+        table:&TableSchema,
         row_ids: &[RowId],
         txn: TxnView,
         columns: &[usize],
         sink: &mut S,
     ) -> Result<Option<usize>, QueryError> {
+        let _io=crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table,None,false),0,1,0);
         if row_ids.is_empty() {
             return Ok(Some(0));
         }
@@ -262,7 +274,9 @@ impl Database {
             })
         })?;
         if complete {
-            crate::engine::perf_events::record_rows_examined(rows as u64);
+            _io.rows(rows as u64);
+        crate::engine::perf_events::record_work(crate::engine::perf_events::WorkField::HandlerReadRnd,rows as u64);
+        crate::engine::perf_events::record_rows_examined(rows as u64);
         }
         Ok(complete.then_some(rows))
     }
@@ -280,6 +294,7 @@ impl Database {
         mut visit: impl FnMut(RowId, Option<&[u8]>) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         debug_assert!(row_ids.windows(2).all(|rows| rows[0] <= rows[1]));
         let mut visibility = ScanVisibilityCache::new();
         let heap = heap.read();
@@ -319,6 +334,8 @@ impl Database {
                 read(remaining, &mut last)?;
             }
         }
+        _io.rows(examined);
+        crate::engine::perf_events::record_work(crate::engine::perf_events::WorkField::HandlerReadRnd,examined);
         crate::engine::perf_events::record_rows_examined(examined);
         Ok(())
     }
@@ -334,6 +351,7 @@ impl Database {
         projected_plan: &ProjectedReadPlan,
     ) -> Result<Vec<(RowId, Vec<Value>)>, QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         if let Some(index) =
             crate::storage::rowid::query_column_index(table).filter(|index| columns.contains(index))
         {
@@ -509,6 +527,8 @@ impl Database {
                 }
             }
         }
+        _io.rows(out.len() as u64);
+        crate::engine::perf_events::record_work(crate::engine::perf_events::WorkField::HandlerReadRnd,out.len() as u64);
         crate::engine::perf_events::record_rows_examined(out.len() as u64);
         Ok(out)
     }
@@ -530,6 +550,7 @@ impl Database {
         P: FnMut(&[Value]) -> Result<bool, QueryError>,
     {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         if crate::storage::rowid::query_column_index(table).is_some_and(|index| {
             predicate_columns.contains(&index) || output_columns.contains(&index)
         }) {
@@ -551,7 +572,7 @@ impl Database {
             }
             return Ok(output);
         }
-        let examined = crate::engine::perf_events::RowsExaminedBatch::new_index();
+        let examined = crate::engine::perf_events::RowsExaminedBatch::for_table(table, false);
         if row_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -669,6 +690,7 @@ impl Database {
         P: for<'a> FnMut(crate::storage::PayloadStreamHit<'a>) -> Result<Option<bool>, QueryError>,
     {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         if crate::storage::rowid::query_column_index(table).is_some_and(|index| {
             predicate_columns.contains(&index) || output_columns.contains(&index)
         }) {
@@ -750,6 +772,7 @@ impl Database {
         projection: Option<&[usize]>,
     ) -> Result<Vec<(RowId, f64, Vec<Value>)>, QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         let DataTypeKind::Vector {
             datatype,
             dim: Some(dimension),
@@ -870,7 +893,9 @@ impl Database {
                     })
                 })?
             };
-            crate::engine::perf_events::record_rows_examined((out.len() - base) as u64);
+            _io.rows((out.len() - base) as u64);
+        crate::engine::perf_events::record_work(crate::engine::perf_events::WorkField::HandlerReadRnd,(out.len() - base) as u64);
+        crate::engine::perf_events::record_rows_examined((out.len() - base) as u64);
             let window = &window[consumed..];
             if window.is_empty() {
                 continue;
@@ -947,6 +972,7 @@ impl Database {
         P: FnMut(&[Value]) -> Result<bool, QueryError>,
     {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         debug_assert!(row_ids.windows(2).all(|pair| pair[0] <= pair[1]));
         let DataTypeKind::Vector {
             datatype,
@@ -1055,7 +1081,9 @@ impl Database {
                 })?
             };
             in_page += output.len() - base;
-            crate::engine::perf_events::record_rows_examined(examined);
+            _io.rows(examined);
+        crate::engine::perf_events::record_work(crate::engine::perf_events::WorkField::HandlerReadRnd,examined);
+        crate::engine::perf_events::record_rows_examined(examined);
             if complete {
                 continue;
             }
@@ -1115,6 +1143,7 @@ impl Database {
         txn: TxnView,
     ) -> Result<Vec<StoredRow>, QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         let columns: Vec<usize> = (0..table.columns.len()).collect();
         self.read_row_columns_many_with_handle(heap, table, row_ids, txn, &columns)
             .map(|rows| {
@@ -1131,6 +1160,7 @@ impl Database {
         txn: TxnView,
     ) -> Result<bool, QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         Ok(self.read_row_columns(table, row_id, txn, &[])?.is_some())
     }
 
@@ -1191,6 +1221,7 @@ impl Database {
         txn: TxnView,
     ) -> Result<Vec<bool>, QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         let heap = self.heap_handle(table.id)?;
         self.filter_visible_index_entries_mask_with_handle(&heap, table, index, entries, txn)
     }
@@ -1204,6 +1235,7 @@ impl Database {
         txn: TxnView,
     ) -> Result<Vec<bool>, QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         let suspects = match self.index_entry_suspects(table, index, entries.len()) {
             Some(IndexEntrySuspects::All) => {
                 return self.filter_visible_index_entries_mask_exact(table, index, entries, txn)
@@ -1241,6 +1273,7 @@ impl Database {
         txn: TxnView,
     ) -> Result<Vec<bool>, QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         let suspects = match self.index_entry_suspects(table, index, entries.len()) {
             Some(IndexEntrySuspects::All) => {
                 return entries
@@ -1313,6 +1346,7 @@ impl Database {
         txn: TxnView,
     ) -> Result<Vec<bool>, QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         entries
             .iter()
             .map(|(key, row_id)| {
@@ -1391,6 +1425,7 @@ impl Database {
         txn: TxnView,
     ) -> Result<Vec<bool>, QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         if row_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -1413,6 +1448,7 @@ impl Database {
         fallback: impl Fn(RowId, usize) -> Result<bool, QueryError>,
     ) -> Result<Vec<bool>, QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         let mut visible = Vec::with_capacity(row_ids.len());
         if row_ids.is_empty() {
             return Ok(visible);
@@ -1564,6 +1600,7 @@ impl Database {
         columns: &[usize],
     ) -> Result<Option<Vec<Value>>, QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         // For partitioned tables the storage_id depends on which
         // partition the row lives in. `locate_row_storage_id` finds
         // it by probing each partition; unpartitioned tables
@@ -1585,6 +1622,7 @@ impl Database {
         columns: &[usize],
     ) -> Result<Option<Vec<Value>>, QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         self.read_row_columns_at_with_plan(storage_id, table, row_id, txn, columns, None, None)
     }
 
@@ -1599,6 +1637,7 @@ impl Database {
         projected_plan: Option<&ProjectedReadPlan>,
     ) -> Result<Option<Vec<Value>>, QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         if let Some(index) = crate::storage::rowid::query_column_index(table) {
             if columns.contains(&index) {
                 let physical: Vec<_> = columns
@@ -1760,6 +1799,7 @@ impl Database {
         col_pos: usize,
     ) -> Result<Option<Value>, QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         let heap = self.heap_handle(table.id)?;
         let heap_read = heap.read();
         let collector = std::sync::Arc::new(LobRefCollector::new());
@@ -1815,6 +1855,7 @@ impl Database {
         len: u64,
     ) -> Result<Option<Value>, QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         let heap = self.heap_handle(table.id)?;
         let heap_read = heap.read();
         let collector = std::sync::Arc::new(LobRefCollector::new());
@@ -1995,6 +2036,7 @@ impl Database {
         row_id: RowId,
     ) -> Result<(), QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         let Some(row) = self.with_heap_mut(table.id, |heap| heap.read_mvcc(row_id))? else {
             return Ok(());
         };
@@ -2013,6 +2055,7 @@ impl Database {
         row_id: RowId,
     ) -> Result<(), QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         self.acquire_table_write_binding(txn.txn_id, &table)?;
         let Some(row) = self.with_heap_mut(storage_id, |heap| heap.read_mvcc(row_id))? else {
             return Ok(());
@@ -2028,6 +2071,7 @@ impl Database {
         row_refs: &[crate::storage::DmlRowRef],
     ) -> Result<(), QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         if row_refs.is_empty() {
             return Ok(());
         }
@@ -2073,6 +2117,7 @@ impl Database {
         row_id: RowId,
     ) -> Result<(), QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         self.acquire_table_write_binding(txn.txn_id, &table)?;
         self.acquire_row_lock_blocking(txn.txn_id, table.id, row_id, LockMode::Exclusive)
     }
@@ -2085,6 +2130,7 @@ impl Database {
         row_refs: &[crate::storage::DmlRowRef],
     ) -> Result<(), QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         if row_refs.is_empty() {
             return Ok(());
         }
@@ -2130,6 +2176,7 @@ impl Database {
         mode: LockMode,
     ) -> Result<(), QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         if txn.txn_id != 0 {
             let table_mode = match mode {
                 LockMode::Shared => TableLockMode::IntentShared,
@@ -2167,6 +2214,7 @@ impl Database {
         mode: LockMode,
     ) -> Result<Vec<crate::storage::DmlRowRef>, QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         if row_refs.is_empty() {
             return Ok(Vec::new());
         }

@@ -1,0 +1,15 @@
+mysql_wodenbase_users:
+  query: "SELECT user AS user_name, statements, statement_latency / 1000000000000.0 AS statement_seconds, current_connections FROM sys.x$user_summary"
+  metrics:
+    - user_name:
+        usage: "LABEL"
+        description: "Foreground SQL account."
+    - statements:
+        usage: "COUNTER"
+        description: "Native completed statements within the statement-summary reset boundary."
+    - statement_seconds:
+        usage: "COUNTER"
+        description: "Native completed statement latency in seconds within the statement-summary reset boundary."
+    - current_connections:
+        usage: "GAUGE"
+        description: "Current foreground connections for the SQL account."

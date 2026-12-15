@@ -19,6 +19,7 @@
 | [`DIV`](div.md) | Performs integer division. |
 | [`EXP`](exp.md) | Returns e raised to the specified power. |
 | [`FLOOR`](floor.md) | Returns the largest integer not greater than the argument. |
+| [`IS_PRIME`](is_prime.md) | Checks whether an integer is prime. |
 | [`LN`](ln.md) | Returns the natural logarithm. |
 | [`LOG`](log.md) | Returns the natural logarithm, or the logarithm to a specified base. |
 | [`LOG10`](log10.md) | Returns the base-10 logarithm. |
@@ -28,6 +29,8 @@
 | [`PI`](pi.md) | Returns the value of π. |
 | [`POW`](pow.md) | Returns the base raised to the specified power. |
 | [`POWER`](power.md) | Returns the base raised to the specified power; an alias of `POW`. |
+| [`PRIME`](prime.md) | Finds a nearby prime, the Nth prime or a prime of a specified bit length. |
+| [`PRIME_FACTORS`](prime_factors.md) | Lists the prime factors of a positive integer. |
 | [`RADIANS`](radians.md) | Converts degrees to radians. |
 | [`RAND`](rand.md) | Returns a pseudorandom number in the range `[0, 1)`, with an optional seed. |
 | [`ROUND`](round.md) | Rounds a number to the specified number of decimal places. |

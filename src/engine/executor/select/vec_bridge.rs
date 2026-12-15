@@ -1441,7 +1441,8 @@ struct DeferredGroupingBatchOperator<'a> {
     schema: Arc<BatchSchema>,
     group_count: usize,
     aggregate_keys: Vec<u64>,
-    output: Option<std::vec::IntoIter<Batch>>,
+    source: Option<Box<dyn super::plan::PlanStream>>,
+    batch_rows: usize,
 }
 
 impl BatchOperator for DeferredGroupingBatchOperator<'_> {
@@ -1452,82 +1453,86 @@ impl BatchOperator for DeferredGroupingBatchOperator<'_> {
     }
 
     fn next_batch(&mut self) -> Result<Option<Batch>, QueryError> {
-        if self.output.is_none() {
-            // `execute_plan_rows` dispatches this exact aggregate node to its
-            // canonical implementation. Its children may themselves be native
-            // BatchOperators; there is no capability decision or input replay
-            // after this point.
-            // The enclosing BatchOperator owns this node's timing envelope;
-            // entering the row stream wrapper here records the same execution twice.
-            let rows = super::plan::execute_plan_rows_inner(self.db, self.txn, self.plan)?;
-            forward_vec_hash_agg_metrics(self.plan);
-            let group_names = (0..self.group_count)
-                .map(|index| format!("group_{index}"))
-                .collect::<Vec<_>>();
-            let mut values = Vec::with_capacity(rows.len());
-            for mut row in rows {
-                let mut output =
-                    Vec::with_capacity(self.group_count + self.aggregate_keys.len() + 1);
-                // Normal finalized groups contain only ordered group markers.
-                // Move their payloads; avoid per-cell names, searches and string
-                // clones while retaining the general representative-row path.
-                if row.fields.len() == self.group_count
-                    && row
-                        .fields
-                        .iter()
-                        .zip(&group_names)
-                        .all(|(field, name)| field.table == "$group" && field.column == *name)
-                {
-                    output.extend(row.fields.into_iter().map(|field| field.value));
-                } else {
-                    for name in &group_names {
+        if self.source.is_none() {
+            self.source = Some(match self.plan {
+                PhysicalPlan::StreamingRollupAggregate { .. }
+                | PhysicalPlan::StreamingGroupingSetsAggregate { .. } => {
+                    super::plan::ordered_group_stream(self.db, self.txn, self.plan)?
+                }
+                _ => {
+                    let rows = super::plan::execute_plan_rows_inner(self.db, self.txn, self.plan)?;
+                    forward_vec_hash_agg_metrics(self.plan);
+                    Box::new(super::plan::MaterializedStream::new(rows))
+                }
+            });
+        }
+        let stream = self.source.as_mut().expect("group stream opened");
+        let group_names = (0..self.group_count)
+            .map(|index| format!("group_{index}"))
+            .collect::<Vec<_>>();
+        let mut values = Vec::new();
+        while values.len() < self.batch_rows {
+            let Some(mut row) = stream.next()? else { break };
+            let mut output = Vec::with_capacity(self.group_count + self.aggregate_keys.len() + 1);
+            // Normal finalized groups contain only ordered group markers.
+            // Move their payloads; avoid per-cell names, searches and string
+            // clones while retaining the general representative-row path.
+            if row.fields.len() == self.group_count
+                && row
+                    .fields
+                    .iter()
+                    .zip(&group_names)
+                    .all(|(field, name)| field.table == "$group" && field.column == *name)
+            {
+                output.extend(row.fields.into_iter().map(|field| field.value));
+            } else {
+                for name in &group_names {
+                    output.push(
+                        row.fields
+                            .iter_mut()
+                            .find(|field| field.table == "$group" && field.column == *name)
+                            .map(|field| std::mem::replace(&mut field.value, Value::Null))
+                            .unwrap_or(Value::Null),
+                    );
+                }
+            }
+            match row.agg_values {
+                Some(cache) => match Arc::try_unwrap(cache) {
+                    Ok(mut cache) => {
+                        output.extend(
+                            self.aggregate_keys
+                                .iter()
+                                .map(|key| cache.remove(key).unwrap_or(Value::Null)),
+                        );
                         output.push(
-                            row.fields
-                                .iter_mut()
-                                .find(|field| field.table == "$group" && field.column == *name)
-                                .map(|field| std::mem::replace(&mut field.value, Value::Null))
-                                .unwrap_or(Value::Null),
+                            cache
+                                .remove(&super::aggregate::ROLLUP_MASK_AGG_KEY)
+                                .unwrap_or(Value::UInt(0)),
                         );
                     }
-                }
-                match row.agg_values {
-                    Some(cache) => match Arc::try_unwrap(cache) {
-                        Ok(mut cache) => {
-                            output.extend(
-                                self.aggregate_keys
-                                    .iter()
-                                    .map(|key| cache.remove(key).unwrap_or(Value::Null)),
-                            );
-                            output.push(
-                                cache
-                                    .remove(&super::aggregate::ROLLUP_MASK_AGG_KEY)
-                                    .unwrap_or(Value::UInt(0)),
-                            );
-                        }
-                        Err(cache) => {
-                            output.extend(
-                                self.aggregate_keys
-                                    .iter()
-                                    .map(|key| cache.get(key).cloned().unwrap_or(Value::Null)),
-                            );
-                            output.push(
-                                cache
-                                    .get(&super::aggregate::ROLLUP_MASK_AGG_KEY)
-                                    .cloned()
-                                    .unwrap_or(Value::UInt(0)),
-                            );
-                        }
-                    },
-                    None => {
-                        output.extend((0..self.aggregate_keys.len()).map(|_| Value::Null));
-                        output.push(Value::UInt(0));
+                    Err(cache) => {
+                        output.extend(
+                            self.aggregate_keys
+                                .iter()
+                                .map(|key| cache.get(key).cloned().unwrap_or(Value::Null)),
+                        );
+                        output.push(
+                            cache
+                                .get(&super::aggregate::ROLLUP_MASK_AGG_KEY)
+                                .cloned()
+                                .unwrap_or(Value::UInt(0)),
+                        );
                     }
+                },
+                None => {
+                    output.extend((0..self.aggregate_keys.len()).map(|_| Value::Null));
+                    output.push(Value::UInt(0));
                 }
-                values.push(output);
             }
-            self.output = Some(value_rows_into_batches(self.schema.clone(), values).into_iter());
+            values.push(output);
         }
-        Ok(self.output.as_mut().and_then(Iterator::next))
+        self.batch_rows = (self.batch_rows * 2).min(DEFAULT_BATCH_ROWS);
+        Ok(value_rows_into_batches(self.schema.clone(), values).pop())
     }
 }
 
@@ -1585,7 +1590,18 @@ fn try_build_grouping_batch<'a>(
             schema,
             group_count,
             aggregate_keys,
-            output: None,
+            source: None,
+            // Return the first completed prefix immediately to a LIMIT
+            // consumer. Amortize later calls for a full result.
+            batch_rows: if matches!(
+                plan,
+                PhysicalPlan::StreamingRollupAggregate { .. }
+                    | PhysicalPlan::StreamingGroupingSetsAggregate { .. }
+            ) {
+                1
+            } else {
+                DEFAULT_BATCH_ROWS
+            },
         }),
         template,
     }))
@@ -2545,7 +2561,18 @@ impl NativeVecCompiler {
             // before open and never replays an iteration after input starts.
             PhysicalPlan::RecursiveUnion { .. } => try_build_row_storage_batch(db, txn, plan)?,
             PhysicalPlan::CteScan { .. } => try_build_cte_batch_scan(plan)?,
-            PhysicalPlan::Exchange { input, .. } => try_native_vec_input_stream(db, txn, input)?,
+            PhysicalPlan::Exchange {
+                input,
+                output_order,
+                merge_keys,
+                ..
+            } => {
+                if super::parallel::exchange_needs_sort(input, *output_order, merge_keys) {
+                    try_build_vec_sort_input(db, txn, plan)?
+                } else {
+                    try_native_vec_input_stream(db, txn, input)?
+                }
+            }
             PhysicalPlan::SeqScan { .. }
             | PhysicalPlan::ZoneMapScan { .. }
             | PhysicalPlan::ParallelSeqScan { .. }
@@ -2594,14 +2621,11 @@ struct AnalyzedBatchOperator<'a> {
     first_row_ns: Option<u128>,
     activated: bool,
     operator_io: std::sync::Arc<crate::storage::QueryBufferStats>,
-    // Kept separately for ZoneMap's metadata/candidate/heap decomposition.
-    started: std::time::Instant,
     output_rows: u64,
     batches: u64,
     recorded: bool,
     runtime_filter_key: Option<crate::planner::PlanNodeId>,
     range_plan_key: Option<crate::planner::PlanNodeId>,
-    zone_before: Option<(u64, u64, u64, u64, u64, u64, u64)>,
     partition_visits: Option<(
         crate::planner::PlanNodeId,
         std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -2686,29 +2710,12 @@ impl AnalyzedBatchOperator<'_> {
                 scalar_expression_rows,
             );
         }
-        if let Some(before) = self.zone_before {
-            let after = super::plan::zone_map_runtime_snapshot();
-            let candidate_ns = after.1.saturating_sub(before.1);
+        if matches!(
+            self.plan,
+            PhysicalPlan::ZoneMapScan { .. } | PhysicalPlan::ParallelZoneMapScan { .. }
+        ) {
             if let Some(key) = analyze_stats::plan_key(self.plan) {
-                analyze_stats::add_zone_map_runtime_key(
-                    key,
-                    analyze_stats::ZoneMapRuntimeStats {
-                        metadata_ns: after.0.saturating_sub(before.0),
-                        candidate_ns,
-                        heap_scan_ns: self
-                            .started
-                            .elapsed()
-                            .as_nanos()
-                            .min(u64::MAX as u128)
-                            .saturating_sub(candidate_ns as u128)
-                            as u64,
-                        tasks: after.2.saturating_sub(before.2),
-                        pages_scanned: after.3.saturating_sub(before.3),
-                        pages_skipped: after.4.saturating_sub(before.4),
-                        fallbacks: after.5.saturating_sub(before.5) + u64::from(candidate_ns == 0),
-                        workers: after.6.saturating_sub(before.6),
-                    },
-                );
+                super::plan::record_zone_operator(key, &self.operator_io, self.active_ns);
             }
         }
         if let Some((key, counter)) = &self.partition_visits {
@@ -2721,6 +2728,10 @@ impl AnalyzedBatchOperator<'_> {
 }
 
 impl BatchOperator for AnalyzedBatchOperator<'_> {
+    fn restrict_output_prefix(&mut self, rows: usize) {
+        self.inner.restrict_output_prefix(rows);
+    }
+
     fn seek_visible_offset(&mut self, offset: usize, fetch: usize) -> Result<usize, QueryError> {
         let started = std::time::Instant::now();
         let io = Arc::clone(&self.operator_io);
@@ -2909,12 +2920,13 @@ fn try_native_vec_input_stream_checked<'a>(
     plan: &'a PhysicalPlan,
 ) -> Result<Option<VecBatchInput<'a>>, QueryError> {
     let analyze_started = std::time::Instant::now();
-    let zone_before = (analyze_stats::is_recording()
+    // Candidate generation can finish during open, including the empty case.
+    let zone_io = (analyze_stats::is_recording()
         && matches!(
             plan,
             PhysicalPlan::ZoneMapScan { .. } | PhysicalPlan::ParallelZoneMapScan { .. }
         ))
-    .then(super::plan::zone_map_runtime_snapshot);
+    .then(|| Arc::new(crate::storage::QueryBufferStats::default()));
     let partition_visits = if analyze_stats::is_recording() {
         match plan {
             PhysicalPlan::SeqScan { table, .. }
@@ -2940,7 +2952,11 @@ fn try_native_vec_input_stream_checked<'a>(
         .map(|(_, counter)| std::sync::Arc::clone(counter));
     let compiled = crate::engine::executor::partition_router::with_partition_visit_collector(
         compile_collector,
-        || NativeVecCompiler::compile(db, txn, plan),
+        || {
+            crate::storage::with_shared_operator_buffer_stats_if_present(zone_io.clone(), || {
+                NativeVecCompiler::compile(db, txn, plan)
+            })
+        },
     )?;
     match compiled {
         NativeCompileOutcome::Native(mut input) => {
@@ -2963,8 +2979,7 @@ fn try_native_vec_input_stream_checked<'a>(
                     active_ns: analyze_started.elapsed().as_nanos(),
                     first_row_ns: None,
                     activated: false,
-                    operator_io: std::sync::Arc::new(crate::storage::QueryBufferStats::default()),
-                    started: analyze_started,
+                    operator_io: zone_io.unwrap_or_default(),
                     output_rows: 0,
                     batches: 0,
                     recorded: false,
@@ -2985,7 +3000,6 @@ fn try_native_vec_input_stream_checked<'a>(
                     )
                     .then(|| analyze_stats::plan_key(plan))
                     .flatten(),
-                    zone_before,
                     partition_visits,
                 });
             }
@@ -3863,6 +3877,8 @@ fn query_projection_template(
                 };
                 if !matches!(lowered, VecResultProjection::Column(_)) {
                     source.canonical_metadata_name |= metadata_result;
+                    source.round_decimal_result |=
+                        crate::engine::expr::decimal_result_needs_shaping(expr);
                 }
                 output.push(PlanField {
                     meta: super::plan::intern_col_meta(ColMeta {
@@ -4468,11 +4484,18 @@ fn try_build_vec_limit_input<'a>(
     // topology and is captured while the scan source is constructed.
     let row_target = (target <= DEFAULT_BATCH_ROWS && scan_row_goal_pushdown_safe(input))
         .then_some(target.max(1));
-    let Some(VecBatchInput { stream, template }) =
-        with_scan_limit_hint(row_target, || try_native_vec_input_stream(db, txn, input))?
+    let Some(VecBatchInput {
+        mut stream,
+        template,
+    }) = with_scan_limit_hint(row_target, || try_native_vec_input_stream(db, txn, input))?
     else {
         return Ok(None);
     };
+    // Unlike the batch-size hint, an output cap must stop at every
+    // cardinality or ordering boundary, including residual predicates.
+    if target != usize::MAX {
+        stream.restrict_output_prefix(target);
+    }
     let schema = stream.schema().clone();
     let properties = stream.properties();
     Ok(Some(VecBatchInput {
@@ -4670,6 +4693,10 @@ struct ProjectColumnsBatchStream<'a> {
 }
 
 impl BatchOperator for ProjectColumnsBatchStream<'_> {
+    fn restrict_output_prefix(&mut self, rows: usize) {
+        self.upstream.restrict_output_prefix(rows);
+    }
+
     fn prefer_key_locality(&mut self, columns: &[usize]) -> bool {
         let Some(columns) = columns
             .iter()
@@ -4888,9 +4915,8 @@ fn try_build_vec_filter_input<'a>(
     }
     let properties = stream.properties();
     stream = join_domain::wrap_disjunction(input, predicate, stream)?;
-    if template.is_empty() {
-        return Ok(Some(VecBatchInput { stream, template }));
-    }
+    // A zero-column relation can still carry rows (VALUES, constant
+    // windows). Apply the predicate to their selection just like any batch.
     debug_assert_eq!(template.len(), planned_template.len());
     VEC_FILTER_INPUT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let stream: Box<dyn BatchOperator + 'a> = if let Some(program) = program {
@@ -5406,14 +5432,32 @@ pub(super) fn try_native_plan_row_stream<'a>(
     else {
         return Ok(None);
     };
-    Ok(Some(Box::new(BatchPlanRowStream {
+    Ok(Some(batch_plan_rows(stream, template)))
+}
+
+// Enter the set kernel directly. Calling the generic batch compiler here
+// could select this very row fallback for an unsupported child.
+pub(super) fn try_setop_row_stream<'a>(
+    db: &'a Arc<Database>,
+    txn: TxnView,
+    plan: &'a PhysicalPlan,
+) -> Result<Option<Box<dyn super::plan::PlanStream + 'a>>, QueryError> {
+    Ok(try_build_setop_batch(db, txn, plan)?
+        .map(|VecBatchInput { stream, template }| batch_plan_rows(stream, template)))
+}
+
+fn batch_plan_rows<'a>(
+    stream: Box<dyn BatchOperator + 'a>,
+    template: Vec<PlanField>,
+) -> Box<dyn super::plan::PlanStream + 'a> {
+    Box::new(BatchPlanRowStream {
         input: stream,
         template,
         current: None,
         visible: Vec::new(),
         position: 0,
         finished: false,
-    })))
+    })
 }
 
 /// Keep wide, spilling ROLLUP input columnar through sorting. Only the final

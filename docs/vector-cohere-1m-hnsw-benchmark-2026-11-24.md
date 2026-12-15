@@ -1,22 +1,21 @@
-# Cohere 1M HNSW benchmark: MyDB and pgvector
+# Cohere 1M HNSW benchmark: wodenbase and pgvector
 
-> Historical measurement: MyDB names, build identities and settings below
-> identify the tested pre-rename revision. These results have not been rerun
-> under the wodenbase name. See [current source changes](current-source.md).
+> Measurements apply to the identified build, dataset and environment.
+> See [current source changes](current-source.md) for current behavior.
 
-**Measured November 24, 2026.** This benchmark compares MyDB with PostgreSQL
+**Measured November 24, 2026.** This benchmark compares wodenbase with PostgreSQL
 18.6 and pgvector 0.8.7 on one million 768-dimensional FLOAT32 vectors, using
-cosine distance and Top-100 retrieval. MyDB query-candidate memoization is
+cosine distance and Top-100 retrieval. wodenbase query-candidate memoization is
 disabled throughout.
 
-On the same 16-vCPU host, MyDB delivered **2.39x the 16-client throughput**
+On the same 16-vCPU host, wodenbase delivered **2.39x the 16-client throughput**
 with a 32 GiB database memory limit and **3.29x with a 2 GiB limit**.
 Recall@100 is reported alongside performance; the engines were tested at the
 same search parameters, rather than tuned to identical recall.
 
 ## Results: 32 GiB memory limit
 
-| Measurement | MyDB | PostgreSQL + pgvector | MyDB advantage |
+| Measurement | wodenbase | PostgreSQL + pgvector | wodenbase advantage |
 | --- | ---: | ---: | ---: |
 | Search, 1 client | 631.83 queries/s | 197.73 queries/s | 3.20x throughput |
 | Search, 16 clients | 5,121 queries/s | 2,142 queries/s | 2.39x throughput |
@@ -26,7 +25,7 @@ same search parameters, rather than tuned to identical recall.
 
 ## Results: 2 GiB memory limit
 
-| Measurement | MyDB | PostgreSQL + pgvector | MyDB advantage |
+| Measurement | wodenbase | PostgreSQL + pgvector | wodenbase advantage |
 | --- | ---: | ---: | ---: |
 | Search, 1 client | 26.58 queries/s | 9.20 queries/s | 2.89x throughput |
 | Search, 16 clients | 458 queries/s | 139 queries/s | 3.29x throughput |
@@ -37,7 +36,7 @@ same search parameters, rather than tuned to identical recall.
 Both engines completed loading, index construction, and querying within their
 2 GiB cgroup configurations, with swap disabled and no OOM kills. The raw
 FLOAT32 coordinates alone occupy approximately 2.86 GiB, before graph and table
-overhead. MyDB built the index in **132.73 seconds**, compared with **83.48 minutes**
+overhead. wodenbase built the index in **132.73 seconds**, compared with **83.48 minutes**
 for pgvector. Each memory profile used its own independently constructed graph.
 
 ## Test environment
@@ -46,25 +45,25 @@ for pgvector. Each memory profile used its own independently constructed graph.
 | --- | --- |
 | CPU | Intel Xeon Platinum 8369B, 16 vCPUs, 8 cores / 16 threads |
 | Host | Ubuntu 24.04, Linux 6.8, x86_64; approximately 123 GiB RAM; NVMe storage |
-| MyDB | 1.0.3 development snapshot, commit [`63df0c7b`](https://github.com/yzsind/wodenbase/commit/63df0c7bef15da7f5984800c755750d8ac95895b) |
+| wodenbase | 1.0.3 development snapshot, commit [`63df0c7b`](https://github.com/yzsind/wodenbase/commit/63df0c7bef15da7f5984800c755750d8ac95895b) |
 | PostgreSQL | 18.6 with pgvector 0.8.7 |
 | Memory enforcement | Separate cgroup v2 limits of 32 GiB or 2 GiB per database; swap disabled |
 | Client placement | Local loopback, outside the database cgroup; clients and database share the 16 vCPUs |
-| Durability | MyDB strict durability; PostgreSQL fsync, synchronous_commit, and full_page_writes enabled |
+| Durability | wodenbase strict durability; PostgreSQL fsync, synchronous_commit, and full_page_writes enabled |
 
-MyDB was built with Rust/Cargo 1.95.0 using `cargo build --release --bin mydb`
-and the repository's release profile, without a target-cpu override.
+The measured build used Rust/Cargo 1.95.0 and the repository's release profile,
+without a target-cpu override.
 The [machine-readable results](vector-cohere-1m-hnsw-benchmark-2026-11-24-results.json) include executable hashes,
 resolved query plans, recall, and all three query rounds.
 
 | Memory setting | 32 GiB profile | 2 GiB profile |
 | --- | ---: | ---: |
-| MyDB memory target | 24 GiB | 1.5 GiB |
+| wodenbase memory target | 24 GiB | 1.5 GiB |
 | PostgreSQL shared_buffers | 8 GiB | 512 MiB |
 | PostgreSQL maintenance_work_mem | 8 GiB | 512 MiB |
 | PostgreSQL work_mem | 16 MiB | 16 MiB |
 
-MyDB's index-build thread limit was 16. PostgreSQL allowed up to seven parallel
+wodenbase's index-build thread limit was 16. PostgreSQL allowed up to seven parallel
 maintenance workers, in addition to the leader, with a global parallel-worker
 limit of 16. Memory limits include database processes, shared memory, and file
 cache charged to the cgroup. The 2 GiB limit is 2,147,483,648 bytes.
@@ -79,7 +78,7 @@ The [training vectors](https://assets.zilliz.com/benchmark/cohere_medium_1m/trai
 are identified by SHA256 in the results file.
 
 Both engines store the original FLOAT32 vector values, in the same input order,
-with row IDs 0 through 999,999. MyDB uses binary prepared INSERTs and pgvector
+with row IDs 0 through 999,999. wodenbase uses binary prepared INSERTs and pgvector
 uses binary COPY. Row counts, ID ranges, and sample vector bytes were verified.
 
 | Search setting | Value |
@@ -89,10 +88,10 @@ uses binary COPY. Row counts, ID ranges, and sample vector bytes were verified.
 | HNSW ef_construction | 64 |
 | Effective HNSW ef_search | 200 |
 | Index quantization | None; stored vectors are FLOAT32 |
-| MyDB rerank multiplier / candidate pool | 1 / 100 |
-| MyDB query-candidate memoization | Disabled: MYDB_HNSW_QUERY_MEMO=0 |
+| wodenbase rerank multiplier / candidate pool | 1 / 100 |
+| wodenbase query-candidate memoization | Disabled: WB_HNSW_QUERY_MEMO=0 |
 
-MyDB uses auxiliary 8-bit navigation codes and exact candidate rescoring.
+wodenbase uses auxiliary 8-bit navigation codes and exact candidate rescoring.
 An unquantized index therefore does not imply that every navigation distance
 uses full FLOAT32 coordinates. Final SQL results determine recall.
 
@@ -119,7 +118,7 @@ uses full FLOAT32 coordinates. Final SQL results determine recall.
   runtime. Each reported query metric is the median of three rounds. For p99,
   each round pools client latency samples, and the table reports the median of
   those three p99 values.
-- Clients use PyMySQL 2.2.8 for MyDB and psycopg 3.3.9 for PostgreSQL. MyDB
+- Clients use PyMySQL 2.2.8 for wodenbase and psycopg 3.3.9 for PostgreSQL. wodenbase
   connections use TLS 1.3; the isolated PostgreSQL instances use unencrypted
   loopback connections. These driver and transport costs are included.
 
@@ -130,7 +129,7 @@ creating its HNSW index, run it against the selected database, for example:
 ```bash
 export VECTOR_BENCH_PASSWORD='your-password'
 python3 scripts/vector_query_bench.py \
-  --engine mydb --host 127.0.0.1 --port 4837 --user root \
+  --engine wodenbase --host 127.0.0.1 --port 4837 --user root \
   --database cohere_retest --table vbench --column emb \
   --queries /tmp/mydb/cohere-queries.jsonl \
   --k 100 --ef 200 --dynamic-factor 2 \
@@ -138,8 +137,8 @@ python3 scripts/vector_query_bench.py \
   --output /tmp/mydb/cohere-mydb-c16.json
 ```
 
-Set `MYDB_HNSW_QUERY_MEMO=0` in the **database server's** environment before
-starting MyDB. Repeat with `--clients 1`; for pgvector, select `--engine postgres`
+Set `WB_HNSW_QUERY_MEMO=0` in the **database server's** environment before
+starting wodenbase. Repeat with `--clients 1`; for pgvector, select `--engine postgres`
 and its connection settings. Apply the chosen memory limit to the database
 service, leaving the client outside that cgroup.
 

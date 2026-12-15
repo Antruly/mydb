@@ -14,7 +14,9 @@
 //! interfaces (`Bytes` is an existing `KeyPart`), without touching the highly optimized compact
 //! leaf codec and without bumping `WAL_VERSION`. See [`super`] for the module-level doc.
 //!
-//! ## Encoding (self-describing, no separate header byte)
+//! ## Inline encoding
+//! Larger position streams use the reserved zero-length document marker
+//! and numbered chunks in a disjoint term namespace (see PositionSegments).
 //! ```text
 //! varint(doc_len)            # total token count |D| of the document under the indexed column set (no inter-column gap)
 //! varint(tf)                 # occurrences of this token in the document (== positions.len())
@@ -30,7 +32,7 @@ use std::borrow::Cow;
 use std::path::Path;
 use std::sync::OnceLock;
 
-pub(super) const MAX_NORMALIZED_TOKEN_BYTES: usize = 4 * 1024;
+pub(crate) const MAX_NORMALIZED_TOKEN_BYTES: usize = 4 * 1024;
 const DOCUMENT_RUN_BYTES: usize = 2 * 1024 * 1024;
 
 fn validate_posting_key(token: &str, payload_len: usize) -> Result<(), crate::types::QueryError> {
@@ -55,7 +57,7 @@ pub(super) struct PendingPosting {
 }
 
 impl PendingPosting {
-    pub(super) fn append(&mut self, term: &str, following: Self) -> Result<(), QueryError> {
+    pub(super) fn append(&mut self, following: Self) -> Result<(), QueryError> {
         self.frequency = checked_document_add(self.frequency, following.frequency)?;
         if !following.deltas.is_empty() {
             let mut offset = 0;
@@ -68,7 +70,6 @@ impl PendingPosting {
             write_varint_bytes(|byte| self.deltas.push(byte), delta);
             self.deltas.extend_from_slice(&following.deltas[offset..]);
             self.last_position = following.last_position;
-            validate_posting_key(term, self.deltas.len() + 2)?;
         }
         Ok(())
     }
@@ -76,8 +77,7 @@ impl PendingPosting {
 
 /// Encode the same posting for row maintenance and the sorted bulk build.
 /// Count-only indexes never collect a position array. Positional indexes
-/// accumulate the encoded deltas directly and enforce the page budget before
-/// retaining more bytes for a term that cannot fit in the current format.
+/// accumulate encoded deltas and split long streams into page-safe keys.
 pub(crate) fn build_postings<'a>(
     tokenizer: &dyn super::Tokenizer,
     config: &FtPayloadConfig,
@@ -234,15 +234,21 @@ impl<'a> PostingBuilder<'a> {
         }
         let posting = self.terms.entry(token).or_default();
         let old_capacity = posting.deltas.capacity();
-        Self::record_position(posting, token_len, position, self.config.positions)?;
+        Self::record_position(posting, position, self.config.positions)?;
         let growth = posting.deltas.capacity() - old_capacity;
+        if growth > 0
+            && self.stream_charge.is_none()
+            && self.spill_dir.is_none()
+            && old_capacity >= 2048
+        {
+            self.ensure_charge()?;
+        }
         self.charge(growth)?;
         self.flush_if_full()
     }
 
     fn record_position(
         posting: &mut PendingPosting,
-        token_len: usize,
         position: u64,
         store_positions: bool,
     ) -> Result<(), QueryError> {
@@ -253,9 +259,6 @@ impl<'a> PostingBuilder<'a> {
                 .ok_or_else(corrupt_payload)?;
             posting.last_position = position;
             write_varint_bytes(|byte| posting.deltas.push(byte), delta);
-            if 13 + token_len + posting.deltas.len() > crate::storage::BTREE_MAX_PAGE_KEY_BYTES {
-                return Err(posting_too_large());
-            }
         }
         Ok(())
     }
@@ -292,7 +295,7 @@ impl<'a> PostingBuilder<'a> {
             }
             let posting = self.terms.get_mut(token).expect("posting inserted");
             let old = posting.deltas.capacity();
-            Self::record_position(posting, token.len(), position, self.config.positions)?;
+            Self::record_position(posting, position, self.config.positions)?;
             let growth = posting.deltas.capacity() - old;
             self.charge(growth)?;
             self.flush_if_full()
@@ -309,9 +312,28 @@ impl<'a> PostingBuilder<'a> {
         let doc_len = self.doc_len;
         let mut write = |token: Cow<'a, str>, posting: PendingPosting| {
             payload.clear();
-            write_varint(&mut payload, doc_len);
-            write_varint(&mut payload, posting.frequency);
-            payload.extend_from_slice(&posting.deltas);
+            if posting.deltas.len() > INLINE_LIMIT {
+                let checksum = crc32fast::hash(&posting.deltas);
+                let term = segment_term(&token);
+                for (ordinal, chunk) in posting.deltas.chunks(SEGMENT_SIZE).enumerate() {
+                    crate::engine::cancel::check_cancelled()?;
+                    payload.clear();
+                    payload.extend_from_slice(&(ordinal as u64).to_be_bytes());
+                    payload.extend_from_slice(&checksum.to_le_bytes());
+                    payload.extend_from_slice(chunk);
+                    emit(Cow::Owned(term.clone()), &payload)?;
+                }
+                payload.clear();
+                payload.extend_from_slice(&[0, 1]);
+                write_varint(&mut payload, doc_len);
+                write_varint(&mut payload, posting.frequency);
+                write_varint(&mut payload, posting.deltas.len() as u64);
+                payload.extend_from_slice(&checksum.to_le_bytes());
+            } else {
+                write_varint(&mut payload, doc_len);
+                write_varint(&mut payload, posting.frequency);
+                payload.extend_from_slice(&posting.deltas);
+            }
             validate_posting_key(&token, payload.len())?;
             emit(token, &payload)
         };
@@ -394,6 +416,10 @@ impl FtPayload {
         bytes: &[u8],
         with_positions: bool,
     ) -> Result<(u64, u64), crate::types::QueryError> {
+        if bytes.first() == Some(&0) && with_positions {
+            let p = PositionSegments::new(bytes)?;
+            return Ok((p.doc_len, p.tf));
+        }
         // A complete one-byte stream has an exact, bounded position sum:
         // tf <= doc_len < 128 and every delta < 128. Validate every delta;
         // no positions are skipped or inferred from a truncated stream.
@@ -435,6 +461,9 @@ impl FtPayload {
         let (doc_len, tf) = Self::decode_scoring_only(bytes, with_positions)?;
         if !with_positions {
             return Ok((doc_len, tf, 0, 0));
+        }
+        if bytes.first() == Some(&0) {
+            return Err(corrupt_payload());
         }
         let mut header = 0;
         read_varint_u64(bytes, &mut header).ok_or_else(corrupt_payload)?;
@@ -512,6 +541,171 @@ impl FtPayload {
     }
 }
 
+// Neither tokenizer terms nor their collation encodings can start with NUL.
+// Keeping fragments in the same tree makes ordinary WAL, undo, snapshot
+// filtering, DDL and index retirement cover both kinds of record.
+const SEGMENT_SIZE: usize = 3584;
+const INLINE_LIMIT: usize = SEGMENT_SIZE;
+const _: () = assert!(
+    MAX_NORMALIZED_TOKEN_BYTES + INLINE_LIMIT + 32 <= crate::storage::BTREE_MAX_PAGE_KEY_BYTES
+);
+
+pub(crate) fn segment_term(term: &str) -> String {
+    format!("\0{term}")
+}
+
+pub(crate) fn validate_segment(bytes: &[u8]) -> Result<(), QueryError> {
+    if !(13..=SEGMENT_SIZE + 12).contains(&bytes.len()) {
+        return Err(corrupt_payload());
+    }
+    Ok(())
+}
+
+pub(crate) struct PositionSegments {
+    doc_len: u64,
+    tf: u64,
+    checksum: u32,
+    pub(crate) length: usize,
+    data: Vec<u8>,
+}
+
+impl PositionSegments {
+    pub(crate) fn new(header: &[u8]) -> Result<Self, QueryError> {
+        if !header.starts_with(&[0, 1]) {
+            return Err(corrupt_payload());
+        }
+        let mut offset = 2;
+        let mut read = || read_varint_u64(header, &mut offset).ok_or_else(corrupt_payload);
+        let doc_len = read()?;
+        let tf = read()?;
+        let length = read()?;
+        if tf == 0
+            || tf > doc_len
+            || length < tf
+            || length > tf.saturating_mul(10)
+            || length <= INLINE_LIMIT as u64
+        {
+            return Err(corrupt_payload());
+        }
+        let checksum =
+            u32::from_le_bytes(header[offset..].try_into().map_err(|_| corrupt_payload())?);
+        Ok(Self {
+            doc_len,
+            tf,
+            checksum,
+            length: usize::try_from(length).map_err(|_| corrupt_payload())?,
+            data: Vec::new(),
+        })
+    }
+
+    pub(crate) fn append(&mut self, bytes: &[u8]) -> Result<(), QueryError> {
+        validate_segment(bytes)?;
+        let ordinal = u64::from_be_bytes(bytes[..8].try_into().unwrap());
+        if self.data.len() % SEGMENT_SIZE != 0
+            || ordinal != (self.data.len() / SEGMENT_SIZE) as u64
+            || self.checksum.to_le_bytes() != bytes[8..12]
+            || bytes.len() - 12 != (self.length - self.data.len()).min(SEGMENT_SIZE)
+        {
+            return Err(corrupt_payload());
+        }
+        self.data.extend_from_slice(&bytes[12..]);
+        Ok(())
+    }
+
+    pub(crate) fn finish(self, mut visit: impl FnMut(u64)) -> Result<Vec<u8>, QueryError> {
+        if self.data.len() != self.length || crc32fast::hash(&self.data) != self.checksum {
+            return Err(corrupt_payload());
+        }
+        let mut off = 0;
+        let mut position = 0u64;
+        for i in 0..self.tf {
+            if i & 4095 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
+            let delta = read_varint_u64(&self.data, &mut off).ok_or_else(corrupt_payload)?;
+            if i != 0 && delta == 0 {
+                return Err(corrupt_payload());
+            }
+            position = position.checked_add(delta).ok_or_else(corrupt_payload)?;
+            visit(position);
+        }
+        if off != self.data.len() {
+            return Err(corrupt_payload());
+        }
+        Ok(self.data)
+    }
+}
+
+// The scan holds a single map per term. Only segmented hits need an
+// additional exact range scan, regardless of the number of documents.
+#[derive(Default)]
+pub(crate) struct PositionReads {
+    pending: std::collections::HashMap<crate::storage::RowId, (usize, PositionSegments)>,
+}
+
+impl PositionReads {
+    pub(crate) fn push(
+        &mut self,
+        batch: &mut super::FtPostingBatch,
+        row_id: crate::storage::RowId,
+        payload: &[u8],
+        with_positions: bool,
+        want_positions: bool,
+        charge: &mut crate::engine::executor::mem_budget::ScopedCharge,
+    ) -> Result<(), QueryError> {
+        let (doc_len, tf, pos_start, pos_len) = if !want_positions {
+            let (len, count) = FtPayload::decode_scoring_only(payload, with_positions)?;
+            (len, count, 0, 0)
+        } else if payload.first() == Some(&0) && with_positions {
+            let p = PositionSegments::new(payload)?;
+            let stats = (p.doc_len, p.tf, 0, 0);
+            charge.add_non_spillable(192)?;
+            if self
+                .pending
+                .insert(row_id, (batch.postings.len(), p))
+                .is_some()
+            {
+                return Err(corrupt_payload());
+            }
+            stats
+        } else {
+            charge.add_non_spillable(payload.len().saturating_mul(2))?;
+            FtPayload::copy_position_stream(payload, &mut batch.positions_arena, with_positions)?
+        };
+        batch.postings.push(super::FtPosting {
+            row_id,
+            doc_len,
+            tf,
+            pos_start,
+            pos_len,
+        });
+        Ok(())
+    }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+    pub(crate) fn append(
+        &mut self,
+        row: crate::storage::RowId,
+        bytes: &[u8],
+    ) -> Result<(), QueryError> {
+        self.pending
+            .get_mut(&row)
+            .ok_or_else(corrupt_payload)?
+            .1
+            .append(bytes)
+    }
+    pub(crate) fn finish(self, batch: &mut super::FtPostingBatch) -> Result<(), QueryError> {
+        for (_, (idx, p)) in self.pending {
+            let deltas = p.finish(|_| {})?;
+            batch.postings[idx].pos_start = batch.positions_arena.len();
+            batch.postings[idx].pos_len = deltas.len();
+            batch.positions_arena.extend_from_slice(&deltas);
+        }
+        Ok(())
+    }
+}
+
 /// Monotone cursor over a validated delta stream. It retains one position
 /// regardless of the number of occurrences of the term in the document.
 pub(crate) struct PositionCursor<'a> {
@@ -564,7 +758,7 @@ fn write_varint_bytes(mut emit: impl FnMut(u8), mut v: u64) {
     }
 }
 
-fn corrupt_payload() -> crate::types::QueryError {
+pub(crate) fn corrupt_payload() -> crate::types::QueryError {
     crate::storage::error(
         crate::error::catalog::ER_INDEX_CORRUPT,
         "corrupt FULLTEXT posting payload",
@@ -915,4 +1109,45 @@ mod strict_fast_path_tests {
         )
         .is_err());
     }
+}
+
+#[test]
+fn fulltext_segmented_positions_validate_missing_reordered_and_corrupted_bytes() {
+    let mut builder = PostingBuilder::new(&FtPayloadConfig {
+        positions: true,
+        position_gap: 100,
+    });
+    let mut parts = Vec::new();
+    for i in 0..(SEGMENT_SIZE as u64 + 3) {
+        builder.record(Cow::Borrowed("term"), i * 129).unwrap();
+    }
+    builder
+        .finish(|term, data| {
+            parts.push((term.into_owned(), data.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+    let (word, head) = parts.pop().unwrap();
+    assert_eq!(word, "term");
+    assert_eq!(parts.len(), 3);
+    assert!(parts.iter().all(|p| p.0 == segment_term("term")));
+    let mut bad = PositionSegments::new(&head).unwrap();
+    assert!(bad.append(&parts[1].1).is_err());
+    bad.append(&parts[0].1).unwrap();
+    assert!(bad.append(&parts[0].1).is_err());
+    assert!(bad.finish(|_| {}).is_err());
+    let mut good = PositionSegments::new(&head).unwrap();
+    for (_, bytes) in &parts {
+        good.append(bytes).unwrap();
+    }
+    let mut last = 0;
+    good.finish(|p| last = p).unwrap();
+    assert_eq!(last, (SEGMENT_SIZE as u64 + 2) * 129);
+    parts[1].1[15] ^= 1;
+    let mut corrupt = PositionSegments::new(&head).unwrap();
+    for (_, bytes) in &parts {
+        corrupt.append(bytes).unwrap();
+    }
+    assert!(corrupt.finish(|_| {}).is_err());
+    assert!(PositionSegments::new(&head[..head.len() - 1]).is_err());
 }

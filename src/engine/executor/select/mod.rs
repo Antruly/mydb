@@ -8,6 +8,7 @@ pub(crate) use eval::aggregate_function_result_type;
 mod explain;
 pub(super) mod external_sort;
 pub(crate) mod fulltext_context;
+pub(crate) mod fulltext_functions;
 pub(crate) mod fulltext_row;
 pub(crate) mod generate_series;
 pub(crate) mod grace;
@@ -284,6 +285,21 @@ fn expression_column_source_for_expr(
                 });
             }
         }
+    }
+    // Computed integer fields use a 64-bit result packet even when CTAS
+    // can prove that the expression fits in a stored INT.
+    if matches!(
+        descriptor.kind,
+        crate::engine::expr_type::ExprTypeKind::Integer {
+            width: crate::engine::expr_type::IntegerWidth::Int,
+            ..
+        }
+    ) && matches!(expr,Expr::Function { name,.. } if matches!(crate::engine::sys_schema::NormalizedFuncName::new(name).as_str(),
+        "YEAR" | "DATEDIFF" | "DAYOFWEEK" | "DAYOFMONTH" | "DAYOFYEAR" | "QUARTER"
+        | "MONTH" | "WEEKDAY" | "WEEK" | "WEEKOFYEAR" | "ASCII" | "STRCMP"
+        | "CHAR_LENGTH" | "CHARACTER_LENGTH" | "CRC32"))
+    {
+        source.wire_type = Some(8);
     }
     source.dynamic_parameter |= crate::engine::expr::xml::parameter_dependent_result(expr);
     source
@@ -896,6 +912,7 @@ fn execute_select_with_cte_joins_inner(
     }
     let _ = _snapshot_guard_marker(); // silence unused-import lints if any
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: out_columns,
         rows: out_rows,
     }))
@@ -2789,15 +2806,21 @@ fn source_column_for_expr<'a>(
         Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
             let qualifier = &parts[parts.len() - 2];
             let column_name = parts.last()?;
-            sources
-                .iter()
-                .find(|source| source.alias.eq_ignore_ascii_case(qualifier))
-                .and_then(|source| {
-                    source
-                        .columns
-                        .iter()
-                        .find(|column| column.name.eq_ignore_ascii_case(column_name))
+            let mut matches = sources.iter().flat_map(|source| {
+                source.columns.iter().filter(move |column| {
+                    column.name.eq_ignore_ascii_case(column_name)
+                        && if source.table_name == "$nested_join_preserve" {
+                            // Match the same leaf namespace as the runtime
+                            // PlanRow; losing provenance here breaks another
+                            // enclosing group after its wildcard is bound.
+                            column.source.table.eq_ignore_ascii_case(qualifier)
+                        } else {
+                            source.alias.eq_ignore_ascii_case(qualifier)
+                        }
                 })
+            });
+            let first = matches.next()?;
+            matches.next().is_none().then_some(first)
         }
         _ => None,
     }
@@ -2871,6 +2894,7 @@ pub(super) fn execute_analyze_table(
         None => {
             db.analyze_table(&table_name)?;
             Ok(QueryResponse::ResultSet(ResultSet {
+                memory: Default::default(),
                 columns,
                 rows: vec![analyze_row("analyze", "status", "OK".to_string())],
             }))
@@ -2891,7 +2915,7 @@ pub(super) fn execute_analyze_table(
                     Err(err) => analyze_row("histogram", "Error", err.message().to_string()),
                 })
                 .collect();
-            Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+            Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
         }
         Some(HistogramAction::Drop { columns: cols }) => {
             let dropped = db.drop_table_histograms(&table_name, cols)?;
@@ -2906,7 +2930,7 @@ pub(super) fn execute_analyze_table(
                     Err(err) => analyze_row("histogram", "Error", err.message().to_string()),
                 })
                 .collect();
-            Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+            Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
         }
     }
 }
@@ -3259,6 +3283,20 @@ pub(super) fn prepare_select_for_planning(
         && (stmt.table.is_some() || stmt.derived.is_some())
     {
         planner::validate_select_column_references(db, stmt)?;
+    } else if stmt.table.is_none()
+        && stmt.from.is_empty()
+        && stmt.derived.is_none()
+        && stmt.values.is_none()
+        && stmt.json_table.is_none()
+        && stmt.joins.is_empty()
+    {
+        // A constant predicate may disappear during normalization. Bind its names first.
+        if let Some(column) = stmt.selection.as_ref().and_then(first_column_ref) {
+            return Err(error(
+                crate::error::catalog::ER_BAD_FIELD_ERROR,
+                format!("Unknown column '{column}' in 'where clause'"),
+            ));
+        }
     }
     warn_group_by_resolution_diagnostics(db, stmt);
     // Resolve typed comparisons before normalization can prune an empty
@@ -3693,6 +3731,7 @@ pub(super) fn execute_select(
         (!txn.dirty_read).then_some(txn.snapshot_scn),
     );
     check_primary_definition_for_select(db, txn, &stmt)?;
+    let _ft_functions = fulltext_functions::bind(db, txn, &stmt)?;
     let _distinct = stmt.distinct.then(|| {
         crate::engine::cancel::enter_process_stage(
             crate::engine::session_registry::ProcessState::RemovingDuplicates,
@@ -3796,6 +3835,7 @@ fn execute_select_inner(
                 let (_, mut cursor) = super::dispatch::response_into_cursor(response)?;
                 if cursor.next_row()?.is_none() {
                     return Ok(QueryResponse::ResultSet(ResultSet {
+                        memory: Default::default(),
                         columns: describe_select_columns(db, &stmt)?,
                         rows: Vec::new(),
                     }));
@@ -4646,6 +4686,9 @@ fn expr_has_observable_side_effect(expr: &Expr) -> bool {
                         | "NEXTVAL"
                         | "SETVAL"
                         | "SLEEP"
+                        | "WAIT_FOR_EXECUTED_GTID_SET"
+                        | "SOURCE_POS_WAIT"
+                        | "MASTER_POS_WAIT"
                         | "GET_LOCK"
                         | "RELEASE_LOCK"
                         | "RELEASE_ALL_LOCKS"
@@ -5012,9 +5055,13 @@ fn validate_prepared_dml_names(
     if let Some(assignments) = assignments {
         for assignment in assignments {
             let target = match &assignment.table_qualifier {
-                Some(qualifier) => {
-                    Expr::CompoundIdentifier(vec![qualifier.clone(), assignment.column.clone()])
-                }
+                Some(qualifier) => Expr::CompoundIdentifier(
+                    qualifier
+                        .split('.')
+                        .map(str::to_owned)
+                        .chain(std::iter::once(assignment.column.clone()))
+                        .collect(),
+                ),
                 None => Expr::Identifier(assignment.column.clone()),
             };
             projection.push(SelectItem::Expr {
@@ -5063,11 +5110,7 @@ pub(super) fn describe_statement_columns<'q>(
         crate::parser::QueryRef::Select(stmt) => {
             // Bind query-block names once at the PREPARE boundary. Metadata
             // recursion alone must retain its caller's LATERAL/outer scope.
-            if stmt
-                .joins
-                .iter()
-                .any(|join| join.natural || !join.using_columns.is_empty())
-            {
+            if planner::select_has_join_using_natural(stmt) {
                 let mut bound = stmt.clone();
                 planner::resolve_join_using_natural(db, &mut bound)?;
                 for join in &mut bound.joins {
@@ -5129,6 +5172,9 @@ pub(super) fn describe_statement_columns<'q>(
             format,
             analyze,
         }) => {
+            if matches!(target.as_ref(), Statement::AlterTable(_)) {
+                return Ok(super::dispatch::alter_explain_columns());
+            }
             let supported = matches!(
                 crate::parser::QueryRef::from(target.as_ref()),
                 crate::parser::QueryRef::Select(_)
@@ -5297,6 +5343,9 @@ pub(super) fn describe_statement_columns<'q>(
         crate::parser::QueryRef::Other(Statement::ShowProcesslist { .. }) => {
             Ok(processlist_columns())
         }
+        crate::parser::QueryRef::Other(Statement::ShowWbAuth(kind)) => {
+            Ok(crate::engine::show::auth_admin::columns(kind))
+        }
         crate::parser::QueryRef::Other(Statement::ShowGrants) => {
             Ok(crate::engine::show::show_grants_result(db, session, None, &[])?.columns())
         }
@@ -5403,25 +5452,25 @@ pub(crate) fn describe_subquery_columns(
     }
 }
 
-pub(super) fn describe_select_columns(
+pub(crate) fn describe_select_columns(
     db: &Database,
     stmt: &Select,
 ) -> Result<Vec<Column>, QueryError> {
     // USING/NATURAL publish merged columns. Bind that projection before any
     // metadata-only shortcut concatenates the independent source fields.
-    if stmt
-        .joins
-        .iter()
-        .any(|join| join.natural || !join.using_columns.is_empty())
-    {
+    if planner::select_has_join_using_natural(stmt) {
         let mut described = stmt.clone();
         crate::planner::resolve_join_using_natural(db, &mut described)?;
         for join in &mut described.joins {
             join.natural = false;
             join.using_columns.clear();
         }
-        return describe_select_columns(db, &described);
+        return describe_bound_select_columns(db, &described);
     }
+    describe_bound_select_columns(db, stmt)
+}
+
+fn describe_bound_select_columns(db: &Database, stmt: &Select) -> Result<Vec<Column>, QueryError> {
     planner::validate_outer_aggregate_nesting(db, stmt)?;
     // Metadata fast paths must apply the same DISTINCT/ORDER BY binding rules
     // as execution, without running the query or costing a physical plan.
@@ -5915,22 +5964,155 @@ pub(super) fn json_table_doc_arg(value: &Value) -> Result<Vec<u8>, QueryError> {
     }
 }
 
-pub(super) fn json_table_eval_path(doc: &[u8], path: &str) -> Result<Vec<Vec<u8>>, QueryError> {
-    use crate::engine::json::JsonbRef;
-    let root = JsonbRef::new(doc)?;
-    let path = crate::engine::func_cache::cached_json_path(path)?;
-    Ok(path
-        .eval(root)
-        .into_iter()
-        .map(|node| node.to_owned_bytes())
-        .collect())
+// All matches are ranges into the same immutable binary document. Keep one
+// parent per active NESTED PATH, never a queue of all its expanded rows.
+struct JsonTableRows<'a> {
+    doc: Vec<u8>,
+    level: JsonTableLevel<'a>,
+    _charge: super::mem_budget::ScopedCharge,
 }
 
-pub(super) fn json_table_rows_for_columns(
+type JsonNested<'a> = (usize, usize, &'a str, &'a [JsonTableColumnDef]);
+
+struct JsonTableLevel<'a> {
+    columns: &'a [JsonTableColumnDef],
+    matches: std::vec::IntoIter<std::ops::Range<usize>>,
+    ordinal: u64,
+    parent: Option<JsonTableParent<'a>>,
+    _charge: super::mem_budget::ScopedCharge,
+}
+
+struct JsonTableParent<'a> {
+    context: std::ops::Range<usize>,
+    base: Vec<Value>,
+    nested: std::vec::IntoIter<JsonNested<'a>>,
+    child: Option<(usize, usize, Box<JsonTableLevel<'a>>)>,
+    matched: bool,
+    _charge: super::mem_budget::ScopedCharge,
+}
+
+impl<'a> JsonTableRows<'a> {
+    fn new(source: &'a crate::parser::JsonTableSource) -> Result<Self, QueryError> {
+        let value = crate::engine::expr::eval_const(&source.expr)?;
+        let doc = if matches!(value, Value::Null) {
+            Vec::new()
+        } else {
+            json_table_doc_arg(&value)?
+        };
+        let mut charge = super::mem_budget::ScopedCharge::new(0);
+        charge.add_non_spillable(doc.capacity())?;
+        let level = JsonTableLevel::new(&doc, 0..doc.len(), &source.path, &source.columns)?;
+        Ok(Self {
+            doc,
+            level,
+            _charge: charge,
+        })
+    }
+
+    fn next(&mut self) -> Result<Option<Vec<Value>>, QueryError> {
+        self.level.next(&self.doc)
+    }
+}
+
+impl<'a> JsonTableLevel<'a> {
+    fn new(
+        doc: &[u8],
+        context: std::ops::Range<usize>,
+        path: &str,
+        columns: &'a [JsonTableColumnDef],
+    ) -> Result<Self, QueryError> {
+        let mut charge = super::mem_budget::ScopedCharge::new(0);
+        let matches = if doc.is_empty() {
+            Vec::new()
+        } else {
+            let root = crate::engine::json::JsonbRef::new(&doc[context])?;
+            let path = crate::engine::func_cache::cached_json_path(path)?;
+            let nodes = path.eval(root);
+            charge.add_non_spillable(
+                nodes
+                    .len()
+                    .saturating_mul(std::mem::size_of::<std::ops::Range<usize>>()),
+            )?;
+            nodes
+                .into_iter()
+                .map(|node| {
+                    // Path evaluation only returns borrowed nodes of this document.
+                    let start = node.identity() - doc.as_ptr() as usize;
+                    start..start + node.as_bytes().len()
+                })
+                .collect()
+        };
+        Ok(Self {
+            columns,
+            matches: matches.into_iter(),
+            ordinal: 0,
+            parent: None,
+            _charge: charge,
+        })
+    }
+
+    fn next(&mut self, doc: &[u8]) -> Result<Option<Vec<Value>>, QueryError> {
+        loop {
+            crate::engine::cancel::check_cancelled()?;
+            if self.parent.is_none() {
+                let Some(context) = self.matches.next() else {
+                    return Ok(None);
+                };
+                self.ordinal += 1;
+                let (base, nested) =
+                    json_table_base(&doc[context.clone()], self.columns, self.ordinal)?;
+                if nested.is_empty() {
+                    return Ok(Some(base));
+                }
+                let mut charge = super::mem_budget::ScopedCharge::new(0);
+                charge.add_non_spillable(
+                    super::mem_budget::estimate_row_bytes(&base).saturating_add(
+                        nested
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<JsonNested>()),
+                    ),
+                )?;
+                self.parent = Some(JsonTableParent {
+                    context,
+                    base,
+                    nested: nested.into_iter(),
+                    child: None,
+                    matched: false,
+                    _charge: charge,
+                });
+            }
+            let parent = self.parent.as_mut().expect("active JSON_TABLE parent");
+            // Sibling paths are a union. Inactive sibling fields stay NULL.
+            if let Some((offset, width, child)) = &mut parent.child {
+                if let Some(row) = child.next(doc)? {
+                    debug_assert_eq!(row.len(), *width);
+                    parent.matched = true;
+                    let mut output = parent.base.clone();
+                    for (cell, value) in output[*offset..*offset + *width].iter_mut().zip(row) {
+                        *cell = value;
+                    }
+                    return Ok(Some(output));
+                }
+                parent.child = None;
+            }
+            if let Some((offset, width, path, columns)) = parent.nested.next() {
+                let level = Self::new(doc, parent.context.clone(), path, columns)?;
+                parent.child = Some((offset, width, Box::new(level)));
+                continue;
+            }
+            let parent = self.parent.take().expect("exhausted JSON_TABLE parent");
+            if !parent.matched {
+                return Ok(Some(parent.base));
+            }
+        }
+    }
+}
+
+fn json_table_base<'a>(
     context: &[u8],
-    columns: &[JsonTableColumnDef],
+    columns: &'a [JsonTableColumnDef],
     ordinality: u64,
-) -> Result<Vec<Vec<Value>>, QueryError> {
+) -> Result<(Vec<Value>, Vec<JsonNested<'a>>), QueryError> {
     let total_width = columns.iter().map(json_table_column_width).sum();
     let mut base = Vec::with_capacity(total_width);
     let mut nested = Vec::new();
@@ -5960,44 +6142,11 @@ pub(super) fn json_table_rows_for_columns(
                 let offset = base.len();
                 let width: usize = nested_columns.iter().map(json_table_column_width).sum();
                 base.resize(offset + width, Value::Null);
-                nested.push((offset, width, path, nested_columns));
+                nested.push((offset, width, path.as_str(), nested_columns.as_slice()));
             }
         }
     }
-    if nested.is_empty() {
-        return Ok(vec![base]);
-    }
-
-    // MySQL treats sibling NESTED PATH clauses as a union (sum of rows),
-    // with every inactive sibling's columns NULL-complemented. Sequentially
-    // multiplying child row sets produces an incorrect Cartesian product.
-    let mut rows = Vec::new();
-    for (offset, width, path, nested_columns) in nested {
-        let matches = json_table_eval_path(context, path)?;
-        let child_rows = if matches.is_empty() {
-            Vec::new()
-        } else {
-            let mut out = Vec::new();
-            for (idx, child) in matches.iter().enumerate() {
-                out.extend(json_table_rows_for_columns(
-                    child,
-                    nested_columns,
-                    (idx + 1) as u64,
-                )?);
-            }
-            out
-        };
-        for child in child_rows {
-            debug_assert_eq!(child.len(), width);
-            let mut row = base.clone();
-            row[offset..offset + width].clone_from_slice(&child);
-            rows.push(row);
-        }
-    }
-    if rows.is_empty() {
-        rows.push(base);
-    }
-    Ok(rows)
+    Ok((base, nested))
 }
 
 fn json_table_column_width(column: &JsonTableColumnDef) -> usize {
@@ -6018,7 +6167,8 @@ fn json_table_column_value(
     on_empty: &JsonTableOnResponse,
     on_error: &JsonTableOnResponse,
 ) -> Result<Value, QueryError> {
-    let matches = json_table_eval_path(context, path)?;
+    let path = crate::engine::func_cache::cached_json_path(path)?;
+    let matches = path.eval(crate::engine::json::JsonbRef::new(context)?);
     if exists {
         return Ok(Value::Int((!matches.is_empty()) as i64));
     }
@@ -6027,11 +6177,12 @@ fn json_table_column_value(
     };
     if matches.len() != 1 {
         if matches!(data_type, crate::parser::DataType::Json) {
-            return Ok(Value::Json(crate::engine::json::build_array(&matches)));
+            let values: Vec<_> = matches.iter().map(|node| node.to_owned_bytes()).collect();
+            return Ok(Value::Json(crate::engine::json::build_array(&values)));
         }
         return json_table_on_response(on_error, data_type, unsigned, false, None);
     }
-    match json_table_jsonb_to_value(first, data_type, unsigned) {
+    match json_table_jsonb_to_value(first.as_bytes(), data_type, unsigned) {
         Ok(value) => Ok(value),
         Err(conversion_error) => {
             json_table_on_response(on_error, data_type, unsigned, false, Some(conversion_error))
@@ -7417,6 +7568,42 @@ pub(crate) fn execute_const_select(
             "wildcard requires a table",
         ));
     }
+    // LIMIT can suppress evaluation, but never column binding or result metadata.
+    // The source-free input contributes at most one row (also for an implicit group).
+    if !stmt.sql_calc_found_rows
+        && (select_limit(stmt)? == Some(0) || select_offset(stmt)? > 0)
+        && stmt.grouping_sets.is_empty()
+        && stmt.group_by.is_empty()
+    {
+        for item in &stmt.projection {
+            if let SelectItem::Expr { expr, .. } = item {
+                if let Some(column) = first_column_ref(expr) {
+                    return Err(error(
+                        crate::error::catalog::ER_BAD_FIELD_ERROR,
+                        format!("Unknown column '{column}' in 'field list'"),
+                    ));
+                }
+            }
+        }
+        for (expr, clause) in stmt
+            .selection
+            .iter()
+            .map(|e| (e, "where"))
+            .chain(stmt.order_by.iter().map(|order| (&order.expr, "order")))
+            .chain(stmt.having.iter().map(|e| (e, "having")))
+        {
+            if let Some(column) = first_column_ref(expr) {
+                return Err(error(
+                    crate::error::catalog::ER_BAD_FIELD_ERROR,
+                    format!("Unknown column '{column}' in '{clause} clause'"),
+                ));
+            }
+        }
+        return Ok(QueryResponse::ResultSet(ResultSet::new(
+            describe_const_select_columns_with_db(Some(db), stmt)?,
+            Vec::new(),
+        )));
+    }
     // Issue #56: a FROM-less / `FROM DUAL` / single-row-constant-derived-table
     // query whose projection or HAVING contains an aggregate is an implicit
     // single-group aggregate over one synthetic input row (MySQL semantics) —
@@ -7559,7 +7746,7 @@ pub(crate) fn execute_const_select(
     } else {
         vec![row]
     };
-    Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
 /// Like `expr_has_aggregate`, but does NOT descend into nested query blocks
@@ -7775,7 +7962,7 @@ fn execute_const_aggregate_select(
             }
             vec![out]
         };
-    Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
 fn first_column_ref(expr: &Expr) -> Option<String> {
@@ -7877,21 +8064,7 @@ pub(super) fn execute_system_select(
             }
         })
         .collect();
-    let pushed = stmt.selection.as_ref().and_then(zone_map_diagnostic_filter);
-    let scan_request = crate::engine::information_schema::SystemScanRequest {
-        table_schema: pushed
-            .as_ref()
-            .and_then(|filter| filter.table_schema.clone()),
-        table_name: pushed.as_ref().and_then(|filter| filter.table_name.clone()),
-        column_name: pushed
-            .as_ref()
-            .and_then(|filter| filter.column_name.clone()),
-        storage_id: pushed.as_ref().and_then(|filter| filter.storage_id),
-        equalities: pushed
-            .as_ref()
-            .map(|filter| filter.equalities.clone())
-            .unwrap_or_default(),
-    };
+    let scan_request = diagnostic_scan_request(stmt.selection.as_ref());
     if system_count_star_fast_path(&stmt)
         && stmt
             .selection
@@ -7906,6 +8079,7 @@ pub(super) fn execute_system_select(
                 .map(Value::Int)
                 .unwrap_or(Value::UInt(count));
             return Ok(QueryResponse::ResultSet(ResultSet {
+                memory: Default::default(),
                 columns,
                 rows: vec![vec![value]],
             }));
@@ -7976,7 +8150,7 @@ pub(super) fn execute_system_select(
             }
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
 fn system_count_star_fast_path(stmt: &Select) -> bool {
@@ -8107,6 +8281,21 @@ fn system_rows_capacity_bytes(rows: &Vec<Vec<Value>>) -> usize {
         }
     }
     bytes
+}
+
+fn diagnostic_scan_request(
+    filter: Option<&Expr>,
+) -> crate::engine::information_schema::SystemScanRequest {
+    let filter = filter
+        .and_then(zone_map_diagnostic_filter)
+        .unwrap_or_default();
+    crate::engine::information_schema::SystemScanRequest {
+        table_schema: filter.table_schema,
+        table_name: filter.table_name,
+        column_name: filter.column_name,
+        storage_id: filter.storage_id,
+        equalities: filter.equalities,
+    }
 }
 
 #[derive(Debug, Default)]
@@ -8265,13 +8454,29 @@ pub(super) fn system_table_rows(
     registry: &SessionRegistry,
     request: &crate::engine::information_schema::SystemScanRequest,
 ) -> Result<GovernedSystemRows, QueryError> {
+    system_table_rows_limited(db, table_name, registry, request, None)
+}
+
+fn system_table_rows_limited(
+    db: &Database,
+    table_name: &str,
+    registry: &SessionRegistry,
+    request: &crate::engine::information_schema::SystemScanRequest,
+    limit: Option<usize>,
+) -> Result<GovernedSystemRows, QueryError> {
     use crate::engine::executor::mem_budget::{ControlledMemoryCategory, ControlledMemoryCharge};
     let estimate = estimate_system_rows_capacity_bytes(db, table_name, registry, request);
     let mut charge =
         ControlledMemoryCharge::try_new(ControlledMemoryCategory::SystemMetadata, estimate)?;
     let rows = crate::engine::information_schema::rows_for_table_name_with_request(
-        db, table_name, registry, request,
+        db,
+        table_name,
+        registry,
+        request,
+        &mut charge,
+        limit,
     )?;
+    let estimate = charge.bytes();
     let actual = system_rows_capacity_bytes(&rows);
     if actual > estimate {
         charge.try_grow(actual - estimate)?;

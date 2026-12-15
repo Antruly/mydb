@@ -835,6 +835,10 @@ fn collect_build_payload_impl(
     key_collations: &[Option<u16>],
     i64_only: bool,
 ) -> Result<BuildPayload, QueryError> {
+    crate::engine::perf_events::record_work(
+        crate::engine::perf_events::WorkField::SelectFullJoin,
+        1,
+    );
     let ncols = build.schema().fields().len();
     let mut columns: Vec<ColumnVector> =
         (0..ncols).map(|_| ColumnVector::Null { len: 0 }).collect();
@@ -948,6 +952,10 @@ pub(crate) fn collect_full_build_payload(
     null_safe: &[bool],
     key_collations: &[Option<u16>],
 ) -> Result<BuildPayload, QueryError> {
+    crate::engine::perf_events::record_work(
+        crate::engine::perf_events::WorkField::SelectFullJoin,
+        1,
+    );
     let ncols = build.schema().fields().len();
     let mut columns: Vec<ColumnVector> =
         (0..ncols).map(|_| ColumnVector::Null { len: 0 }).collect();
@@ -1022,6 +1030,10 @@ pub(crate) fn collect_full_build_payload_i64_pair_only(
     build_keys: &[usize],
     reserve_rows: usize,
 ) -> Result<BuildPayload, QueryError> {
+    crate::engine::perf_events::record_work(
+        crate::engine::perf_events::WorkField::SelectFullJoin,
+        1,
+    );
     debug_assert_eq!(build_keys.len(), 2);
     let mut columns: Vec<ColumnVector> = (0..build.schema().fields().len())
         .map(|_| ColumnVector::Null { len: 0 })

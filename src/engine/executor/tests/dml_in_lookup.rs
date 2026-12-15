@@ -329,3 +329,59 @@ fn dml_in_lookup_vector_delete_commit_rollback_and_restart() {
         );
     }
 }
+
+#[test]
+fn memory_review_1213_candidate_ids() {
+    use crate::engine::executor::mem_budget;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE m (id INT PRIMARY KEY, v INT, KEY k(v))")
+        .unwrap();
+    engine
+        .execute("INSERT INTO m SELECT n,n%2 FROM generate_series(1,4096) g(n)")
+        .unwrap();
+    let table = engine.db.table("test.m").unwrap();
+    let txn = engine
+        .db
+        .read_only_statement_view(IsolationLevel::ReadCommitted, None);
+    let mut readings = Vec::new();
+    for selection in [
+        Expr::Binary {
+            left: Box::new(Expr::Identifier("v".into())),
+            op: crate::parser::BinaryOp::Eq,
+            right: Box::new(Expr::Literal(Literal::Int(1))),
+        },
+        Expr::InList {
+            expr: Box::new(Expr::Identifier("v".into())),
+            list: [0, 1]
+                .into_iter()
+                .map(|i| Expr::Literal(Literal::Int(i)))
+                .collect(),
+            negated: false,
+        },
+    ] {
+        let budget = mem_budget::MemBudget::for_database(&engine.db);
+        mem_budget::with_query_budget(budget.clone(), || {
+            let ids = candidate_row_ids_for_write(&engine.db, txn, &table, Some(&selection))
+                .unwrap()
+                .unwrap();
+            let bytes = ids.capacity() * std::mem::size_of_val(&ids[0]);
+            let count = ids.len();
+            let held = budget.used();
+            drop(ids);
+            eprintln!(
+                "candidates={} capacity_bytes={} charged_held={} charged_after_drop={}",
+                count,
+                bytes,
+                held,
+                budget.used()
+            );
+            readings.push((count, bytes, held, budget.used()));
+        });
+    }
+    assert_eq!((readings[0].0, readings[1].0), (2048, 4096));
+    assert!(readings
+        .iter()
+        .all(|(_, bytes, held, after)| held >= bytes && *after == 0));
+}

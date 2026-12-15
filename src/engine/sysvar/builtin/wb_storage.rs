@@ -15,6 +15,13 @@ static GLOBAL_REDO_ENABLED: AtomicBool = AtomicBool::new(true);
 static REDO_ENV_INIT: Once = Once::new();
 static INNODB_FT_AUX_TABLE: OnceLock<RwLock<String>> = OnceLock::new();
 
+fn memory_mebibytes(value: SysVarValue) -> Result<usize, QueryError> {
+    usize::try_from(value.as_u64().unwrap_or(0)).map_err(|_| {
+        crate::error::catalog::ER_WRONG_VALUE_FOR_VAR
+            .error("memory setting exceeds the addressable range")
+    })
+}
+
 fn innodb_ft_aux_table_cell() -> &'static RwLock<String> {
     INNODB_FT_AUX_TABLE.get_or_init(|| RwLock::new(String::new()))
 }
@@ -456,7 +463,7 @@ pub(crate) fn register(reg: &mut Registry) {
             )
         },
         |ctx: &mut WriteCtx<'_>, v: SysVarValue| -> Result<(), QueryError> {
-            let n = v.as_u64().unwrap_or(0) as usize;
+            let n = memory_mebibytes(v)?;
             if let Some(db) = ctx.db {
                 crate::engine::executor::mem_budget::validate_memory_target_mb_with_buffer(
                     n,
@@ -469,7 +476,6 @@ pub(crate) fn register(reg: &mut Registry) {
                     crate::engine::executor::mem_budget::memory_target_bytes(),
                 );
             }
-            crate::engine::executor::work_area::refresh_target_from_env();
             Ok(())
         },
     ));
@@ -490,7 +496,7 @@ pub(crate) fn register(reg: &mut Registry) {
             )
         },
         |ctx: &mut WriteCtx<'_>, v: SysVarValue| -> Result<(), QueryError> {
-            let n = v.as_u64().unwrap_or(0) as usize;
+            let n = memory_mebibytes(v)?;
             if let Some(db) = ctx.db {
                 crate::engine::executor::mem_budget::validate_executor_target_mb_with_buffer(
                     n,
@@ -498,7 +504,6 @@ pub(crate) fn register(reg: &mut Registry) {
                 )?;
             }
             crate::engine::executor::mem_budget::set_executor_memory_target_mb(n)?;
-            crate::engine::executor::work_area::refresh_target_from_env();
             Ok(())
         },
     ));
@@ -521,7 +526,7 @@ pub(crate) fn register(reg: &mut Registry) {
             )
         },
         |_ctx: &mut WriteCtx<'_>, v: SysVarValue| -> Result<(), QueryError> {
-            let n = v.as_u64().unwrap_or(0) as usize;
+            let n = memory_mebibytes(v)?;
             crate::engine::executor::mem_budget::set_query_mem_limit_mb(n)?;
             Ok(())
         },
@@ -543,7 +548,7 @@ pub(crate) fn register(reg: &mut Registry) {
             )
         },
         |_ctx: &mut WriteCtx<'_>, v: SysVarValue| -> Result<(), QueryError> {
-            let n = v.as_u64().unwrap_or(0) as usize;
+            let n = memory_mebibytes(v)?;
             crate::engine::executor::mem_budget::set_process_mem_limit_mb(n)?;
             Ok(())
         },

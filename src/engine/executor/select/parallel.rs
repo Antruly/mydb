@@ -97,6 +97,88 @@ pub(super) struct ScanTask {
     pub(super) page_hi: u64,
 }
 
+/// An alternating match pattern can create one task per two zones.
+/// Keep its query reservation alive across worker handoffs and cancellation.
+pub(super) struct ScanTasks {
+    pub(super) items: Vec<ScanTask>,
+    pub(super) charge: Option<crate::engine::executor::mem_budget::ScopedCharge>,
+}
+
+impl std::ops::Deref for ScanTasks {
+    type Target = [ScanTask];
+    fn deref(&self) -> &[ScanTask] {
+        &self.items
+    }
+}
+
+impl ScanTasks {
+    fn new(pruned: bool) -> Self {
+        Self {
+            items: Vec::new(),
+            charge: pruned.then(|| crate::engine::executor::mem_budget::ScopedCharge::new(0)),
+        }
+    }
+
+    fn push(&mut self, task: ScanTask) -> Result<(), QueryError> {
+        if self.items.len() == self.items.capacity() {
+            crate::engine::cancel::check_cancelled()?;
+            let extra = self.items.capacity().max(4);
+            if let Some(charge) = self.charge.as_mut() {
+                charge.add_non_spillable(extra.saturating_mul(std::mem::size_of::<ScanTask>()))?;
+            }
+            self.items.try_reserve_exact(extra).map_err(|_| {
+                error(
+                    crate::error::catalog::ER_OUTOFMEMORY,
+                    "scan task allocation failed",
+                )
+            })?;
+        }
+        self.items.push(task);
+        Ok(())
+    }
+
+    pub(super) fn reserve_copy(
+        &self,
+    ) -> Result<Option<Arc<crate::engine::executor::mem_budget::ScopedCharge>>, QueryError> {
+        let Some(lease) = &self.charge else {
+            return Ok(None);
+        };
+        let mut copy = lease.sibling();
+        copy.add_non_spillable(
+            self.items
+                .len()
+                .saturating_mul(std::mem::size_of::<ScanTask>()),
+        )?;
+        Ok(Some(Arc::new(copy)))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn zone_map_review_scan_task_budget_follows_ownership() {
+    use crate::engine::executor::mem_budget::{with_query_budget, MemBudget};
+    let bytes = std::mem::size_of::<ScanTask>();
+    let budget = Arc::new(MemBudget::new(6 * bytes));
+    let task = ScanTask {
+        storage_id: 2,
+        page_lo: 0,
+        page_hi: 1,
+    };
+    let tasks = with_query_budget(budget.clone(), || {
+        let mut tasks = ScanTasks::new(true);
+        for _ in 0..4 {
+            tasks.push(task).unwrap();
+        }
+        assert!(tasks.push(task).is_err());
+        assert!(tasks.reserve_copy().is_err());
+        tasks
+    });
+    assert_eq!(budget.used(), 4 * bytes);
+    assert_eq!(tasks.len(), 4);
+    drop(tasks);
+    assert_eq!(budget.used(), 0);
+}
+
 /// Sink used by decoded-predicate scans. Variable-width text is compared
 /// while it is still borrowed from the pinned heap page; one reusable truth
 /// slot per compiled leaf supports boolean trees and multiple predicates over
@@ -269,38 +351,37 @@ pub(super) fn scan_tasks(
     table: &PlanTable,
     filter: Option<&Expr>,
     use_zone_map: bool,
-) -> Result<Vec<ScanTask>, QueryError> {
+) -> Result<ScanTasks, QueryError> {
     let candidate_started = use_zone_map.then(std::time::Instant::now);
     let mut storage_ids = if table.schema.is_partitioned() {
-        let all_storage_ids = table.schema.storage_ids();
-        let planned = table.resolved_partition_storage_ids(filter);
-        let current = crate::engine::executor::partition_router::current_pruned_partitions();
-        match (current, planned) {
-            (Some(current), Some(planned)) => current
-                .into_iter()
-                .filter(|storage_id| planned.contains(storage_id))
-                .collect(),
-            (Some(current), None) => current
-                .into_iter()
-                .filter(|storage_id| all_storage_ids.contains(storage_id))
-                .collect(),
-            (None, Some(planned)) => planned,
-            (None, None) => all_storage_ids,
+        let mut planned = table
+            .resolved_partition_storage_ids(filter)
+            .unwrap_or_else(|| table.schema.storage_ids());
+        if let Some(mut current) =
+            crate::engine::executor::partition_router::current_pruned_partitions()
+        {
+            current.sort_unstable();
+            planned.retain(|id| current.binary_search(id).is_ok());
         }
+        planned
     } else {
         vec![table.schema.id]
     };
     storage_ids.sort_unstable();
     storage_ids.dedup();
 
-    let mut tasks = Vec::new();
+    let mut tasks = ScanTasks::new(use_zone_map);
+    let probe = filter
+        .filter(|_| use_zone_map && !txn.dirty_read)
+        .and_then(|expr| db.zone_map_probe(&table.schema, expr, Some(&storage_ids), true));
     let mut fallback_tasks = 0u64;
     let mut fallback_pages = 0u64;
     for storage_id in storage_ids {
         let page_count = db.heap_page_count_for_storage(storage_id)?;
-        let candidates = use_zone_map.then(|| filter).flatten().and_then(|expr| {
-            db.zone_map_candidate_ranges_for_storage_for_plan(txn, &table.schema, storage_id, expr)
-        });
+        let candidates = probe
+            .as_ref()
+            .and_then(|probe| db.zone_map_ranges_for_probe(txn, probe, storage_id));
+        crate::engine::cancel::check_cancelled()?;
         let ranges = match candidates {
             Some(ranges)
                 if ranges
@@ -314,6 +395,14 @@ pub(super) fn scan_tasks(
             // for this storage heap while retaining pruning on healthy heaps.
             Some(_) | None => {
                 if use_zone_map {
+                    if probe.is_none() {
+                        if let Some(io) = crate::storage::current_shared_operator_buffer_stats() {
+                            io.zone.fallbacks.fetch_add(1, AtomicOrdering::Relaxed);
+                            io.zone
+                                .unsupported_fallbacks
+                                .fetch_add(1, AtomicOrdering::Relaxed);
+                        }
+                    }
                     ZONE_MAP_RUNTIME_FALLBACKS.fetch_add(1, AtomicOrdering::Relaxed);
                     fallback_tasks = fallback_tasks.saturating_add(u64::from(page_count > 0));
                     fallback_pages = fallback_pages.saturating_add(page_count);
@@ -327,11 +416,11 @@ pub(super) fn scan_tasks(
                     storage_id,
                     page_lo,
                     page_hi,
-                });
+                })?;
             }
         }
     }
-    tasks.sort_unstable_by_key(|task| (task.storage_id, task.page_lo, task.page_hi));
+    // Sorted storage ids and ordered ranges already give physical order.
     if let Some(started) = candidate_started.filter(|_| fallback_tasks > 0) {
         // Successful candidate calls publish their exact ranges/pages through
         // the storage counters.  Only publish work here for heaps that fell
@@ -341,6 +430,14 @@ pub(super) fn scan_tasks(
             started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
             AtomicOrdering::Relaxed,
         );
+        if let Some(io) = crate::storage::current_shared_operator_buffer_stats() {
+            io.zone
+                .tasks
+                .fetch_add(fallback_tasks, AtomicOrdering::Relaxed);
+            io.zone
+                .pages
+                .fetch_add(fallback_pages, AtomicOrdering::Relaxed);
+        }
         ZONE_MAP_SCAN_TASKS_SCHEDULED.fetch_add(fallback_tasks, AtomicOrdering::Relaxed);
         ZONE_MAP_SCAN_PAGES_SCHEDULED.fetch_add(fallback_pages, AtomicOrdering::Relaxed);
     }
@@ -353,7 +450,7 @@ pub(super) fn parallel_zone_map_morsels(
     table: &PlanTable,
     filter: Option<&Expr>,
     degree: u32,
-) -> Result<(Vec<ScanTask>, usize), QueryError> {
+) -> Result<(ScanTasks, usize), QueryError> {
     scan_morsels(db, txn, table, filter, true, degree)
 }
 
@@ -364,12 +461,12 @@ pub(super) fn scan_morsels(
     filter: Option<&Expr>,
     use_zone_map: bool,
     degree: u32,
-) -> Result<(Vec<ScanTask>, usize), QueryError> {
+) -> Result<(ScanTasks, usize), QueryError> {
     let ranges = scan_tasks(db, txn, table, filter, use_zone_map)?;
 
     let surviving_pages = ranges.iter().map(|task| task.pages()).sum::<u64>();
     if surviving_pages == 0 {
-        return Ok((Vec::new(), 0));
+        return Ok((ranges, 0));
     }
     let workers = effective_degree_for_pages(degree, surviving_pages) as usize;
     // Keep enough morsels in flight to absorb skew from MVCC chains, cold
@@ -388,8 +485,11 @@ pub(super) fn scan_morsels(
     } else {
         target_pages
     };
-    let mut tasks = Vec::new();
-    for range in ranges {
+    if ranges.iter().all(|range| range.pages() <= chunk_pages) {
+        return Ok((ranges, workers));
+    }
+    let mut tasks = ScanTasks::new(use_zone_map);
+    for range in ranges.iter() {
         let mut page_lo = range.page_lo;
         while page_lo < range.page_hi {
             let page_hi = page_lo.saturating_add(chunk_pages).min(range.page_hi);
@@ -397,30 +497,20 @@ pub(super) fn scan_morsels(
                 storage_id: range.storage_id,
                 page_lo,
                 page_hi,
-            });
+            })?;
             page_lo = page_hi;
         }
     }
 
-    // Physical order maximises prefetch/locality for the common case. Dynamic
-    // claim order still prevents an expensive early morsel from pinning one
-    // worker while peers go idle.
-    tasks.sort_unstable_by_key(|task| (task.storage_id, task.page_lo));
     Ok((tasks, workers))
 }
 
-pub(super) fn record_parallel_task_partition_visits(
-    table: &PlanTable,
-    assignments: &[Vec<ParallelScanTask>],
-) {
+pub(super) fn record_parallel_task_partition_visits(table: &PlanTable, tasks: &[ParallelScanTask]) {
     if !table.schema.is_partitioned() {
         return;
     }
-    let mut storage_ids = std::collections::BTreeSet::new();
-    for task in assignments.iter().flatten() {
-        storage_ids.insert(task.storage_id);
-    }
-    for _ in storage_ids {
+    // The scheduler keeps ranges ordered by physical storage throughout.
+    for _ in tasks.chunk_by(|a, b| a.storage_id == b.storage_id) {
         crate::engine::executor::partition_router::record_partition_visit();
     }
 }
@@ -1149,11 +1239,10 @@ fn execute_parallel_zone_map_scan(
     if tasks.is_empty() {
         return Ok(Vec::new());
     }
-    let all_tasks = vec![tasks.clone()];
-    record_parallel_task_partition_visits(table, &all_tasks);
+    record_parallel_task_partition_visits(table, &tasks);
     if requested_workers <= 1 || tasks.len() == 1 {
         let mut out = Vec::new();
-        for task in &tasks {
+        for task in tasks.iter() {
             out.extend(run_one_worker_storage(
                 db,
                 txn,
@@ -1172,6 +1261,11 @@ fn execute_parallel_zone_map_scan(
     let worker_count = requested_workers.min(tasks.len());
     PARALLEL_SEQ_SCAN_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
     PARALLEL_ZONE_MAP_SCAN_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
+    if let Some(io) = crate::storage::current_shared_operator_buffer_stats() {
+        io.zone
+            .workers
+            .fetch_add(worker_count as u64, AtomicOrdering::Relaxed);
+    }
     PARALLEL_WORKERS_SPAWNED.fetch_add(worker_count as u64, AtomicOrdering::Relaxed);
     let execution_context = super::execution_context::ExecutionContext::capture(txn);
 
@@ -2476,6 +2570,7 @@ pub(super) fn execute_parallel_rollup_aggregate(
         group_by,
         &slots,
         having.is_none(),
+        degree as usize,
     )? {
         return super::plan::rollup_emit_from_vec_finest(finest, group_by, &slots, having);
     }
@@ -3212,9 +3307,14 @@ fn try_execute_parallel_distinct_topk_scan(
     PARALLEL_SEQ_SCAN_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
     if use_zone_map {
         PARALLEL_ZONE_MAP_SCAN_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
-        record_parallel_task_partition_visits(table, &[tasks.clone()]);
+        record_parallel_task_partition_visits(table, &tasks);
     }
     PARALLEL_SORT_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
+    if let Some(io) = crate::storage::current_shared_operator_buffer_stats() {
+        io.zone
+            .workers
+            .fetch_add(worker_count as u64, AtomicOrdering::Relaxed);
+    }
     PARALLEL_WORKERS_SPAWNED.fetch_add(worker_count as u64, AtomicOrdering::Relaxed);
 
     let analyze_started = super::analyze_stats::is_recording().then(std::time::Instant::now);
@@ -3806,28 +3906,32 @@ fn k_way_merge_sorted(
     Ok(out)
 }
 
-/// Drive a `Exchange` node. The `Sorted` output_order does a sort over
-/// the unioned per-worker outputs on `merge_keys`. (When upstream is a
-/// `ParallelSort` we already get sorted per-worker chunks but we still
-/// re-sort defensively because individual workers may have produced
-/// rows in arbitrary order.)
+/// A ParallelSort delivers the global merge, not a concatenation of
+/// individually sorted runs. Its exact order (including direction) is the
+/// only parallel proof accepted here. Other inputs need an explicit merge.
+pub(super) fn exchange_needs_sort(
+    input: &PhysicalPlan,
+    order: ExchangeOrder,
+    keys: &[OrderBy],
+) -> bool {
+    matches!(order, ExchangeOrder::Sorted)
+        && !keys.is_empty()
+        && !matches!(input, PhysicalPlan::ParallelSort { order_by, .. } | PhysicalPlan::Sort {order_by,..} if order_by == keys)
+}
+
 pub(super) fn execute_exchange(
     db: &Arc<Database>,
     txn: TxnView,
     input: &PhysicalPlan,
-    _degree: u32,
+    degree: u32,
     output_order: ExchangeOrder,
     merge_keys: &[OrderBy],
 ) -> Result<Vec<PlanRow>, QueryError> {
     EXCHANGE_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
-    let mut rows = super::plan::execute_plan_rows(db, txn, input)?;
-    if matches!(output_order, ExchangeOrder::Sorted) && !merge_keys.is_empty() {
-        if matches!(input, PhysicalPlan::ParallelSort { order_by, .. } if order_by == merge_keys) {
-            return Ok(rows);
-        }
-        super::eval::sort_plan_rows_by_order(&mut rows, merge_keys)?;
+    if exchange_needs_sort(input, output_order, merge_keys) {
+        return execute_parallel_sort(db, txn, input, merge_keys, degree);
     }
-    Ok(rows)
+    super::plan::execute_plan_rows(db, txn, input)
 }
 
 pub(super) fn execute_exchange_limited(

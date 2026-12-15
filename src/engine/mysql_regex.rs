@@ -163,7 +163,7 @@ impl Regex {
     pub(crate) fn find<'a>(&self, s: &'a str) -> Option<Match<'a>> {
         self.find_at(s, 0)
     }
-    fn find_at<'a>(&self, s: &'a str, at: usize) -> Option<Match<'a>> {
+    pub(crate) fn find_at<'a>(&self, s: &'a str, at: usize) -> Option<Match<'a>> {
         if self.needs_lines(s) {
             self.captures_at(s, at)?.get(0)
         } else {

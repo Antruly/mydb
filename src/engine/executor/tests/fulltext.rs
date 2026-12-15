@@ -46,8 +46,8 @@ fn fulltext_boolean_rejects_hidden_operators_and_malformed_operands() {
     let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
     let engine = docs_engine(dir.path());
     for query in [
-        "+(database)",
-        "+>database",
+        "+(database",
+        "+>>database",
         "database)",
         "database@2",
         "++database",
@@ -215,7 +215,7 @@ fn fulltext_payload_settings_are_part_of_the_persisted_index_definition() {
 }
 
 #[test]
-fn fulltext_oversized_postings_reject_before_btree_publication() {
+fn fulltext_oversized_terms_reject_before_btree_publication() {
     let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
     {
         let engine = open_strict_ft_engine(dir.path());
@@ -224,7 +224,7 @@ fn fulltext_oversized_postings_reject_before_btree_publication() {
             .unwrap();
         engine.execute("INSERT INTO healthy VALUES(1)").unwrap();
         engine
-            .execute("CREATE TABLE ft_page(id INT PRIMARY KEY, body TEXT, FULLTEXT ft(body))")
+            .execute("CREATE TABLE ft_page(id INT PRIMARY KEY, body TEXT, FULLTEXT ft(body) WITH (max_token_size=9000))")
             .unwrap();
         engine
             .execute("CREATE TABLE ft_build(id INT PRIMARY KEY, body TEXT)")
@@ -233,14 +233,14 @@ fn fulltext_oversized_postings_reject_before_btree_publication() {
             .execute("INSERT INTO ft_page VALUES(1,'xyz quartz'),(2,'xyz')")
             .unwrap();
         engine
-            .execute("INSERT INTO ft_build VALUES(1,REPEAT('xyz ',16263))")
+            .execute("INSERT INTO ft_build VALUES(1,REPEAT('x',6000))")
             .unwrap();
-        // 16,263 deltas fit in a leaf but do not fit in an internal separator.
+        // The normalized term itself is over the limit even with no position data.
         for sql in [
-            "INSERT INTO ft_page VALUES(3,REPEAT('xyz ',16263))",
-            "UPDATE ft_page SET body=REPEAT('xyz ',16370) WHERE id=2",
-            "INSERT INTO ft_page VALUES(3,'xyz quartz'),(4,REPEAT('xyz ',16263))",
-            "CREATE FULLTEXT INDEX ft ON ft_build(body)",
+            "INSERT INTO ft_page VALUES(3,REPEAT('x',6000))",
+            "UPDATE ft_page SET body=REPEAT('x',6500) WHERE id=2",
+            "INSERT INTO ft_page VALUES(3,'xyz quartz'),(4,REPEAT('x',6000))",
+            "CREATE FULLTEXT INDEX ft ON ft_build(body) WITH (max_token_size=9000)",
         ] {
             let error = engine.execute(sql).unwrap_err();
             assert_eq!(error.code(), 1118, "{sql}: {error}");
@@ -269,8 +269,59 @@ fn fulltext_oversized_postings_reject_before_btree_publication() {
     );
     assert_eq!(
         first_col(exec_set(&engine, "SELECT OCTET_LENGTH(body) FROM ft_build")),
-        vec!["65052"]
+        vec!["6000"]
     );
+}
+
+#[test]
+fn fulltext_segmented_positions_build_rollback_reopen() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    {
+        let e = open_strict_ft_engine(dir.path());
+        e.execute("CREATE TABLE ft_seg(id INT PRIMARY KEY, body LONGTEXT)")
+            .unwrap();
+        e.execute("INSERT INTO ft_seg VALUES (1,CONCAT(REPEAT('xyz ',70000),'quartz')),(2,CONCAT(REPEAT('xyz ',16263),'extra quartz'))").unwrap();
+        e.execute("CREATE FULLTEXT INDEX ft ON ft_seg(body)")
+            .unwrap();
+        e.execute("INSERT INTO ft_seg VALUES(3,CONCAT(REPEAT('xyz ',16370),'quartz'))")
+            .unwrap();
+        let mut s = SessionContext::default();
+        for q in [
+            "BEGIN",
+            "UPDATE ft_seg SET body='abc' WHERE id=1",
+            "DELETE FROM ft_seg WHERE id=3",
+            "ROLLBACK",
+        ] {
+            e.execute_with_session(&mut s, q).unwrap();
+        }
+        let table = e.database().table("ft_seg").unwrap();
+        let index = table.indexes.iter().find(|i| i.is_fulltext()).unwrap();
+        let physical = e
+            .database()
+            .fulltext_diagnostic_postings(&table, index)
+            .unwrap();
+        assert_eq!(physical.iter().filter(|p| p.word == "xyz").count(), 3);
+        assert!(physical
+            .iter()
+            .any(|p| p.word == "xyz" && p.positions.len() == 70000 && p.positions[69999] == 69999));
+        e.database().check_fulltext_contents(&table).unwrap();
+    }
+    let e = open_strict_ft_engine(dir.path());
+    for (q, expected) in [
+        (r#""xyz quartz""#, vec!["1", "3"]),
+        ("xy*", vec!["1", "2", "3"]),
+        ("xyz", vec!["1", "2", "3"]),
+    ] {
+        let sql = format!(
+            "SELECT id FROM ft_seg WHERE MATCH(body) AGAINST('{q}' IN BOOLEAN MODE) ORDER BY id"
+        );
+        assert_eq!(first_col(exec_set(&e, &sql)), expected);
+    }
+    e.execute("UPDATE ft_seg SET body='abc' WHERE id=1")
+        .unwrap();
+    e.database()
+        .check_fulltext_contents(&e.database().table("ft_seg").unwrap())
+        .unwrap();
 }
 
 #[test]
@@ -1798,32 +1849,53 @@ fn natural_language_stopwords_are_filtered_end_to_end() {
     assert_eq!(first_col(rs), vec!["1".to_string(), "2".to_string()]);
 }
 
-/// Boolean-mode unsupported operators must fail loudly (1235), not
-/// silently discard. The exhaustive parser-level check lives in
-/// `boolean::tests::unsupported_operators_error_1235`; this one covers
-/// the end-to-end SQL path.
 #[test]
-fn boolean_unsupported_operators_error_1235() {
-    let dir = tempfile::tempdir().unwrap();
-    let engine = docs_engine(dir.path());
-    let queries = [
-        "SELECT id FROM docs WHERE MATCH(body) AGAINST('(database)' IN BOOLEAN MODE)",
-        "SELECT id FROM docs WHERE MATCH(body) AGAINST('>heavy' IN BOOLEAN MODE)",
-        "SELECT id FROM docs WHERE MATCH(body) AGAINST('<light' IN BOOLEAN MODE)",
-        "SELECT id FROM docs WHERE MATCH(body) AGAINST('~excl' IN BOOLEAN MODE)",
-    ];
-    for q in queries {
-        let err = engine
-            .execute(q)
-            .err()
-            .unwrap_or_else(|| panic!("expected 1235 for `{q}`"));
-        assert_eq!(err.code(), 1235, "query `{q}`: {}", err.message());
-        assert!(
-            err.message().contains("is not supported"),
-            "query `{q}`: {}",
-            err.message()
-        );
+fn fulltext_weighted_groups_and_proximity_obey_membership() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE weighted(id INT PRIMARY KEY,a TEXT,b TEXT,FULLTEXT ft(a,b) WITH (positions=0))").unwrap();
+    e.execute("INSERT INTO weighted VALUES (1,'alpha beta','gamma'),(2,'alpha the beta',''),(3,'beta alpha alpha',NULL),(4,NULL,'gamma'),(5,'alpha','beta'),(6,'delta',NULL)").unwrap();
+    for (query, expected) in [
+        ("+(alpha gamma) -beta", vec!["4"]),
+        (
+            "+((alpha beta) gamma) -delta",
+            vec!["1", "2", "3", "4", "5"],
+        ),
+        ("+(+alpha +be*) -gamma", vec!["2", "3", "5"]),
+        ("-((alpha) beta)", vec![]),
+        ("\"alpha beta\"@2", vec!["1", "3"]),
+        ("\"alpha beta\" @3", vec!["1", "2", "3"]),
+        ("\"alpha alpha\"@2", vec!["3"]),
+        ("alpha ~alpha", vec![]),
+        ("~gamma", vec!["1", "4"]),
+    ] {
+        let expr = format!("MATCH(a,b) AGAINST('{query}' IN BOOLEAN MODE)");
+        for filter in [expr.clone(), format!("{expr}<>0")] {
+            let sql = format!("SELECT id FROM weighted WHERE {filter} ORDER BY id");
+            assert_eq!(first_col(exec_set(&e, &sql)), expected, "{sql}");
+        }
+        let scalar = rows_to_strings(exec_set(
+            &e,
+            &format!("SELECT id,{expr} FROM weighted ORDER BY id"),
+        ));
+        for row in scalar {
+            let score = row[1].parse::<f64>().unwrap();
+            assert_eq!(
+                score != 0.0,
+                expected.contains(&row[0].as_str()),
+                "{expr} {row:?}"
+            );
+        }
     }
+    let scores = rows_to_strings(exec_set(&e,"SELECT MATCH(a,b) AGAINST('alpha' IN BOOLEAN MODE), MATCH(a,b) AGAINST('+>alpha' IN BOOLEAN MODE), MATCH(a,b) AGAINST('<(alpha)' IN BOOLEAN MODE), MATCH(a,b) AGAINST('~alpha' IN BOOLEAN MODE) FROM weighted WHERE id=1"));
+    let v = scores[0]
+        .iter()
+        .map(|s| s.parse::<f64>().unwrap())
+        .collect::<Vec<_>>();
+    assert!(v[0] > 0.0);
+    assert!((v[1] - v[0] * 1.5).abs() < 1e-12);
+    assert!((v[2] - v[0] * 0.5).abs() < 1e-12);
+    assert!((v[3] + v[0]).abs() < 1e-12);
 }
 
 /// P1-B: prefix `word*` hits must participate in BM25. Previously
@@ -2173,4 +2245,677 @@ fn fulltext_audit_20261109_all_indexes_are_diagnosable() {
         vec!["betaaaaa"]
     );
     engine.execute("SET GLOBAL innodb_ft_aux_table=''").unwrap();
+}
+
+#[test]
+fn fulltext_scalar_dml_never_uses_postings_as_scalar_keys() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_test_engine(dir.path());
+    for (i, indexes) in [
+        "FULLTEXT ft(b)",
+        "FULLTEXT ft(b), KEY scalar_b(b)",
+        "KEY scalar_b(b), FULLTEXT ft(b)",
+        "FULLTEXT ft(b) WITH PARSER ngram",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let t = format!("scalar{i}");
+        e.execute(&format!(
+            "CREATE TABLE {t}(id INT PRIMARY KEY,b VARCHAR(128),v INT,{indexes})"
+        ))
+        .unwrap();
+        e.execute(&format!(
+            "INSERT INTO {t} VALUES (1,'alpha beta',0),(2,'al',0),(3,NULL,0),(4,'beta',0)"
+        ))
+        .unwrap();
+        for (predicate, expected) in [
+            ("b='alpha beta'", vec!["1"]),
+            ("b IS NULL", vec!["3"]),
+            ("b LIKE 'al%'", vec!["1", "2"]),
+            ("b >= 'beta'", vec!["4"]),
+        ] {
+            let sql = format!("SELECT id FROM {t} WHERE {predicate} ORDER BY id FOR UPDATE");
+            assert_eq!(first_col(exec_set(&e, &sql)), expected, "{sql}");
+        }
+        e.execute(&format!("UPDATE {t} SET v=1 WHERE b LIKE 'al%'"))
+            .unwrap();
+        e.execute(&format!("DELETE FROM {t} WHERE b IS NULL"))
+            .unwrap();
+        assert_eq!(
+            first_col(exec_set(&e, &format!("SELECT v FROM {t} ORDER BY id"))),
+            ["1", "1", "0"]
+        );
+    }
+}
+
+#[test]
+fn fulltext_partition_locked_scope_and_score_match_plain_read() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE scope_ft(id INT PRIMARY KEY, b TEXT, FULLTEXT ft(b)) PARTITION BY HASH(id) PARTITIONS 2").unwrap();
+    e.execute("INSERT INTO scope_ft VALUES(1,'alpha'),(2,'alpha'),(3,'alpha'),(4,'beta')")
+        .unwrap();
+    let q = "SELECT id,MATCH(b) AGAINST('alpha') FROM scope_ft PARTITION(p0) WHERE MATCH(b) AGAINST('alpha') ORDER BY id";
+    let expected = rows_to_strings(exec_set(&e, q));
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[0][0], "2");
+    assert!((expected[0][1].parse::<f64>().unwrap() - 2f64.ln()).abs() < 1e-10);
+    for suffix in ["FOR UPDATE", "FOR SHARE", "LIMIT 1 FOR UPDATE"] {
+        assert_eq!(
+            rows_to_strings(exec_set(&e, &format!("{q} {suffix}"))),
+            expected
+        );
+        assert_eq!(
+            first_col(exec_set(
+                &e,
+                &format!("SELECT id FROM scope_ft PARTITION(p0) ORDER BY id {suffix}")
+            ))[0],
+            "2"
+        );
+    }
+}
+
+#[test]
+fn fulltext_sparse_corpus_keeps_fractional_mean_length() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE sparse_ft(id INT PRIMARY KEY,b TEXT,FULLTEXT ft(b))")
+        .unwrap();
+    e.execute("INSERT INTO sparse_ft VALUES(1,'alpha'),(2,NULL),(3,''),(4,'the')")
+        .unwrap();
+    let score = first_col(exec_set(
+        &e,
+        "SELECT MATCH(b) AGAINST('alpha') FROM sparse_ft WHERE id=1",
+    ))[0]
+        .parse::<f64>()
+        .unwrap();
+    let expected = (10.0f64 / 3.0).ln() * 2.2 / (1.0 + 1.2 * (0.25 + 0.75 * 4.0));
+    assert!((score - expected).abs() < 1e-10, "{score} vs {expected}");
+}
+
+#[test]
+fn fulltext_normalized_counter_terms_survive_restart_without_truncation() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    {
+        let e = open_strict_ft_engine(dir.path());
+        e.execute("CREATE TABLE long_ft(id INT PRIMARY KEY,b TEXT COLLATE utf8mb4_0900_ai_ci,FULLTEXT ft(b))").unwrap();
+        e.execute(
+            "INSERT INTO long_ft VALUES(1,REPEAT('文',64)),(2,REPEAT('文',65)),(3,REPEAT('文',84))",
+        )
+        .unwrap();
+    }
+    let e = open_strict_ft_engine(dir.path());
+    for n in [64, 65, 84] {
+        let expr = format!("MATCH(b) AGAINST('{}')", "文".repeat(n));
+        let scores = first_col(exec_set(
+            &e,
+            &format!("SELECT {expr} FROM long_ft WHERE {expr}"),
+        ));
+        assert_eq!(scores.len(), 1);
+        assert!((scores[0].parse::<f64>().unwrap() - (8.0f64 / 3.0).ln()).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn fulltext_boolean_tail_weight_equivalence_and_short_circuit_errors() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute(
+        "CREATE TABLE tails(id INT PRIMARY KEY,b TEXT COLLATE utf8mb4_0900_ai_ci,FULLTEXT ft(b))",
+    )
+    .unwrap();
+    e.execute("INSERT INTO tails VALUES(1,'cat the'),(2,'cat dog'),(3,'cat'),(4,'cat the day'),(5,'thé'),(6,'the cat')").unwrap();
+    for (query, expected) in [
+        ("\"cat the\"", vec!["1", "4"]),
+        ("\"cat no\"", vec![]),
+        ("+cat -\"cat the\"", vec!["2", "3", "6"]),
+        ("the", vec![]),
+        ("thé", vec![]),
+    ] {
+        let sql = format!(
+            "SELECT id FROM tails WHERE MATCH(b) AGAINST('{query}' IN BOOLEAN MODE) ORDER BY id"
+        );
+        assert_eq!(first_col(exec_set(&e, &sql)), expected, "{query}");
+    }
+    for tail in ["", " LIMIT 0", " AND 0=1"] {
+        let sql =
+            format!("SELECT id FROM tails WHERE MATCH(b) AGAINST('(+alpha' IN BOOLEAN MODE){tail}");
+        assert_eq!(e.execute(&sql).unwrap_err().code(), 1064, "{sql}");
+    }
+}
+
+#[test]
+fn fulltext_ddl_rejects_direction_and_mixed_collations() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_test_engine(dir.path());
+    let cols = "id INT PRIMARY KEY,a TEXT COLLATE utf8mb4_0900_ai_ci,b TEXT COLLATE utf8mb4_bin";
+    e.execute(&format!("CREATE TABLE defs({cols})")).unwrap();
+    for direction in ["ASC", "DESC"] {
+        for sql in [
+            format!("CREATE TABLE bad_def({cols}, FULLTEXT ft(a {direction}))"),
+            format!("ALTER TABLE defs ADD FULLTEXT ft(a {direction})"),
+            format!("CREATE FULLTEXT INDEX ft ON defs(a {direction})"),
+        ] {
+            assert_eq!(e.execute(&sql).unwrap_err().code(), 1221, "{sql}");
+        }
+    }
+    for sql in [
+        format!("CREATE TABLE mixed({cols},FULLTEXT ft(a,b))"),
+        "ALTER TABLE defs ADD FULLTEXT ft(b,a)".to_string(),
+        "CREATE FULLTEXT INDEX ft ON defs(a,b)".to_string(),
+    ] {
+        assert_eq!(e.execute(&sql).unwrap_err().code(), 1283, "{sql}");
+    }
+    e.execute("ALTER TABLE defs ADD FULLTEXT ft(a)").unwrap();
+}
+
+#[test]
+fn fulltext_equivalent_hints_outer_operands_assignments_and_lock_aliases() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE scopes(id INT PRIMARY KEY,b TEXT,v INT DEFAULT 0,FULLTEXT f1(b),FULLTEXT f2(b))").unwrap();
+    e.execute(
+        "INSERT INTO scopes(id,b) VALUES(1,'alpha beta'),(2,'gamma'),(3,'123 alpha'),(4,NULL)",
+    )
+    .unwrap();
+    for hint in ["FORCE INDEX(f2)", "IGNORE INDEX(f1)"] {
+        for lock in ["", " FOR UPDATE"] {
+            let sql = format!("SELECT id FROM scopes {hint} WHERE MATCH(b) AGAINST('alpha' IN BOOLEAN MODE) ORDER BY id{lock}");
+            assert_eq!(first_col(exec_set(&e, &sql)), ["1", "3"], "{sql}");
+        }
+    }
+    let expr = "MATCH(b) AGAINST('alpha')";
+    assert_eq!(
+        first_col(exec_set(
+            &e,
+            &format!("SELECT id FROM scopes WHERE ({expr}>0) IN (SELECT 1) ORDER BY id")
+        )),
+        ["1", "3"]
+    );
+    e.execute(&format!("UPDATE scopes SET v={expr}>0")).unwrap();
+    assert_eq!(
+        first_col(exec_set(&e, "SELECT v FROM scopes ORDER BY id")),
+        ["1", "0", "1", "0"]
+    );
+    let query = format!("SELECT id,{expr} AS score FROM scopes WHERE {expr} ORDER BY score DESC,id LIMIT 1 FOR UPDATE");
+    assert_eq!(first_col(exec_set(&e, &query)), ["1"]);
+}
+
+#[test]
+fn fulltext_fallback_counts_oversize_unindexed_document_without_encoding_it() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute(
+        "CREATE TABLE residual(id INT PRIMARY KEY,b LONGTEXT,v INT,FULLTEXT ft(b) WHERE v=1)",
+    )
+    .unwrap();
+    e.execute("INSERT INTO residual VALUES(1,'alpha',1),(2,REPEAT('gamma ',10000),0)")
+        .unwrap();
+    for (predicate, expected) in [
+        ("MATCH(b) AGAINST('alpha')", "1"),
+        ("v=1 AND MATCH(b) AGAINST('alpha')", "1"),
+        ("MATCH(b) AGAINST('\"gamma gamma\"' IN BOOLEAN MODE)", "2"),
+    ] {
+        for suffix in ["", " FOR UPDATE"] {
+            let sql = format!("SELECT id FROM residual WHERE {predicate}{suffix}");
+            assert_eq!(first_col(exec_set(&e, &sql)), [expected], "{sql}");
+        }
+    }
+}
+
+#[test]
+fn fulltext_partition_retirements_keep_same_local_ids_and_unchanged_terms() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE ft_move(id INT PRIMARY KEY,body TEXT,FULLTEXT ft(body)) PARTITION BY HASH(id) PARTITIONS 2").unwrap();
+    engine
+        .execute(
+            "INSERT INTO ft_move VALUES(1,'alpha alpine'),(2,'alpha alpine'),(3,NULL),(4,'other')",
+        )
+        .unwrap();
+    let mut reader = SessionContext::default();
+    engine
+        .execute_with_session(
+            &mut reader,
+            "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        )
+        .unwrap();
+    engine.execute_with_session(&mut reader, "BEGIN").unwrap();
+    let select = |session: &mut SessionContext, term: &str| {
+        let expr = format!("MATCH(body) AGAINST('{term}' IN BOOLEAN MODE)");
+        let sql = format!("SELECT id,{expr} FROM ft_move WHERE {expr} ORDER BY id");
+        let QueryResponse::ResultSet(result) = engine.execute_with_session(session, &sql).unwrap()
+        else {
+            panic!("expected rows")
+        };
+        result.rows
+    };
+    let queries = ["al*", "alpine", "alpha", "\"alpha alpine\""];
+    let expected = queries.map(|q| select(&mut reader, q));
+    assert!(expected.iter().all(|rows| rows.len() == 2));
+    let mut writer = SessionContext::default();
+    for action in ["ROLLBACK", "COMMIT"] {
+        for sql in [
+            "BEGIN",
+            "UPDATE ft_move SET body='alpha river' WHERE id=1",
+            "DELETE FROM ft_move WHERE id=2",
+            "UPDATE ft_move SET body='alpine' WHERE id=3",
+        ] {
+            engine.execute_with_session(&mut writer, sql).unwrap();
+        }
+        assert_eq!(queries.map(|q| select(&mut reader, q)), expected);
+        assert_eq!(
+            queries.map(|q| select(&mut SessionContext::default(), q)),
+            expected
+        );
+        assert_eq!(
+            first_col(exec_set(
+                &engine,
+                "SELECT id FROM ft_move WHERE MATCH(body) AGAINST('alpine') LIMIT 8"
+            ))
+            .len(),
+            2
+        );
+        assert_eq!(
+            rows_to_strings(exec_set(&engine, "CHECK TABLE ft_move EXTENDED"))[0][3],
+            "OK"
+        );
+        engine.execute_with_session(&mut writer, action).unwrap();
+        assert_eq!(queries.map(|q| select(&mut reader, q)), expected);
+    }
+    engine.execute_with_session(&mut reader, "COMMIT").unwrap();
+    let current = select(&mut reader, "alpine");
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0][0], Value::Int(3));
+}
+
+#[test]
+fn fulltext_partition_stream_uses_logical_frequencies_and_distinct_local_ids() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_test_engine(dir.path());
+    for (t, part) in [
+        ("flat", ""),
+        ("leaves", " PARTITION BY HASH(id) PARTITIONS 4"),
+    ] {
+        e.execute(&format!(
+            "CREATE TABLE {t}(id INT PRIMARY KEY,b TEXT,FULLTEXT ft(b)){part}"
+        ))
+        .unwrap();
+        e.execute(&format!("INSERT INTO {t} VALUES(1,'alpha'),(2,'alpha beta'),(3,'alpine beta'),(4,'alpha alpha'),(5,'beta'),(6,'alpha beta'),(7,'alpha'),(8,NULL)")).unwrap();
+    }
+    for term in [
+        "'alpha'",
+        "'al*' IN BOOLEAN MODE",
+        "'+alpha +beta' IN BOOLEAN MODE",
+        "'\"alpha beta\"' IN BOOLEAN MODE",
+    ] {
+        let query = |table| {
+            format!("SELECT id,MATCH(b) AGAINST({term}) FROM {table} WHERE MATCH(b) AGAINST({term}) ORDER BY id")
+        };
+        let plain = rows_to_strings(exec_set(&e, &query("flat")));
+        assert!(!plain.is_empty());
+        assert_eq!(
+            rows_to_strings(exec_set(&e, &query("leaves"))),
+            plain,
+            "{term}"
+        );
+    }
+    for mode in ["", " IN BOOLEAN MODE"] {
+        let sql = format!("SELECT id FROM leaves WHERE MATCH(b) AGAINST('alpha'{mode}) LIMIT 12");
+        let mut ids = first_col(exec_set(&e, &sql));
+        ids.sort();
+        assert_eq!(ids, ["1", "2", "4", "6", "7"]);
+    }
+}
+
+#[test]
+fn fulltext_extended_check_and_analyze_report_actual_paths() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_test_engine(dir.path());
+    for (t, suffix, path) in [
+        ("fx_plain", "", "postings"),
+        (
+            "fx_leaf",
+            " PARTITION BY HASH(id) PARTITIONS 2",
+            "partition_postings",
+        ),
+    ] {
+        e.execute(&format!(
+            "CREATE TABLE {t}(id INT PRIMARY KEY,b TEXT,FULLTEXT ft(b)){suffix}"
+        ))
+        .unwrap();
+        e.execute(&format!(
+            "INSERT INTO {t} VALUES(1,'alpha beta'),(2,'alpha'),(3,NULL)"
+        ))
+        .unwrap();
+        let checked = rows_to_strings(exec_set(&e, &format!("CHECK TABLE {t} EXTENDED")));
+        assert_eq!(checked[0][3], "OK", "{checked:?}");
+        let sql = format!("EXPLAIN ANALYZE SELECT id,MATCH(b) AGAINST('alpha') AS score FROM {t} WHERE MATCH(b) AGAINST('alpha') ORDER BY score DESC");
+        let text = first_col(exec_set(&e, &sql)).join(" ");
+        for field in [
+            format!("ft_path={path}"),
+            "ft_statistics=counters".into(),
+            "ft_candidates=2".into(),
+            "ft_scored_postings=2".into(),
+        ] {
+            assert!(text.contains(&field), "{field}: {text}");
+        }
+    }
+}
+
+#[test]
+fn fulltext_index_options_replay_and_restart() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    {
+        let e = open_strict_ft_engine(dir.path());
+        e.execute("CREATE TABLE ft_cfg(id INT PRIMARY KEY,a TEXT, b TEXT,c TEXT,FULLTEXT fa(a) WITH (min_token_size=2,max_token_size=8,positions=0,stopword_list='skip omit'))").unwrap();
+        e.execute("CREATE FULLTEXT INDEX fb ON ft_cfg(b) WITH PARSER ngram WITH (ngram_size=3,stopwords=off)").unwrap();
+        e.execute("ALTER TABLE ft_cfg ADD FULLTEXT fc(c) WITH (min_token_size=2,positions=1,position_gap=9,stopwords=0)").unwrap();
+        let text = rows_to_strings(exec_set(&e, "SHOW CREATE TABLE ft_cfg"))[0][1].clone();
+        assert!(
+            text.contains("stopword_list='omit skip'")
+                && text.contains("ngram_size=3")
+                && text.contains("position_gap=9"),
+            "{text}"
+        );
+        e.execute(&text.replace("ft_cfg", "ft_copy")).unwrap();
+        for t in ["ft_cfg", "ft_copy"] {
+            e.execute(&format!("INSERT INTO {t} VALUES(1,'aa skip café the','abcd','the cc'),(2,'omit verylongtoken','abc','dd')")).unwrap();
+        }
+        for options in [
+            "positions=2",
+            "position_gap=0",
+            "min_token_size=9,max_token_size=3",
+            "stopwords=0,stopword_list='skip'",
+            "ngram_size=3",
+            "min_token_size=1,min_token_size=2",
+            "unknown=4",
+        ] {
+            let sql = format!("CREATE FULLTEXT INDEX bad ON ft_cfg(a) WITH ({options})");
+            assert_eq!(e.execute(&sql).unwrap_err().code(), 1064, "{sql}");
+        }
+    }
+    let e = open_strict_ft_engine(dir.path());
+    for t in ["ft_cfg", "ft_copy"] {
+        for (column, query, expected) in [
+            ("a", "aa", vec!["1"]),
+            ("a", "the", vec!["1"]),
+            ("a", "skip", vec![]),
+            ("a", "OMIT", vec![]),
+            ("a", "verylongtoken", vec![]),
+            ("b", "ab", vec![]),
+            ("b", "abc", vec!["1", "2"]),
+            ("c", "the", vec!["1"]),
+        ] {
+            let sql =
+                format!("SELECT id FROM {t} WHERE MATCH({column}) AGAINST('{query}') ORDER BY id");
+            assert_eq!(first_col(exec_set(&e, &sql)), expected, "{sql}");
+        }
+        let checked = rows_to_strings(exec_set(&e, &format!("CHECK TABLE {t} EXTENDED")));
+        assert_eq!(checked[0][3], "OK", "{checked:?}");
+    }
+}
+
+#[test]
+fn fulltext_mixed_preview_highlight_and_explanation() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_strict_ft_engine(dir.path());
+    e.execute("CREATE TABLE mixft (id INT PRIMARY KEY, b TEXT, FULLTEXT ft(b) WITH PARSER mixed WITH (min_token_size=2,ngram_size=2,stopwords=0))").unwrap();
+    e.execute(
+        "INSERT INTO mixft VALUES(1,'Rust数据库<&>Rust'),(2,'Rust数据杂库'),(3,NULL),(4,'other')",
+    )
+    .unwrap();
+    drop(e);
+    let e = open_strict_ft_engine(dir.path());
+    assert_eq!(
+        first_col(exec_set(
+            &e,
+            r#"SELECT id FROM mixft WHERE MATCH(b) AGAINST('+Rust +数据库' IN BOOLEAN MODE) ORDER BY id"#
+        )),
+        vec!["1"]
+    );
+    assert_eq!(
+        first_col(exec_set(
+            &e,
+            "SELECT FT_HIGHLIGHT(b,'数据库 rust') FROM mixft WHERE id=1"
+        )),
+        vec!["<mark>Rust数据库</mark>&lt;&amp;&gt;<mark>Rust</mark>"]
+    );
+    assert_eq!(
+        first_col(exec_set(
+            &e,
+            "SELECT FT_HIGHLIGHT(b,'数据库',1) FROM mixft WHERE id=1"
+        )),
+        vec!["…t<mark>数据库</mark>&lt;…"]
+    );
+    let preview = exec_set(
+        &e,
+        "SELECT FT_TOKENS(b), FT_EXPLAIN(b,'rust rust'), MATCH(b) AGAINST('rust') FROM mixft ORDER BY id",
+    );
+    let as_json =
+        |v: &Value| serde_json::from_str::<serde_json::Value>(&v.to_display_string()).unwrap();
+    let tokens = as_json(&preview.rows[0][0]);
+    assert_eq!(tokens[2]["text"], "据库");
+    assert_eq!(tokens[2]["start"], 5);
+    assert_eq!(tokens[2]["end"], 7);
+    let detail = as_json(&preview.rows[0][1]);
+    assert_eq!(detail["terms"][0]["tf"], 2);
+    assert_eq!(detail["terms"][0]["df"], 2);
+    assert_eq!(detail["documents"], 4);
+    for row in preview.rows {
+        let score = as_json(&row[1])["score"].as_f64().unwrap();
+        let reference = row[2].to_display_string().parse::<f64>().unwrap();
+        assert!((score - reference).abs() < 1e-9, "{score} {reference}");
+    }
+    assert!(matches!(
+        exec_set(&e, "SELECT FT_TOKENS(NULL)").rows[0][0],
+        Value::Null
+    ));
+    let inspected = exec_set(&e, "SELECT FT_TOKEN_TRACE('the 中 AI 编程','mixed',2)");
+    let inspect = as_json(&inspected.rows[0][0]);
+    assert_eq!(inspect[0]["reason"], "stopword");
+    assert_eq!(inspect[1]["reason"], "short_ngram");
+    assert_eq!(inspect[2]["reason"], "short_word");
+    assert_eq!(inspect[3]["reason"], "indexed");
+    let sample = exec_set(&e, "SELECT FT_TOKENS('Rust数据库','mixed',2)");
+    assert_eq!(as_json(&sample.rows[0][0])[1]["text"], "数据");
+}
+
+#[test]
+fn fulltext_bm25f_uses_per_field_means_and_union_df() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE docsft(id INT PRIMARY KEY,t TEXT,b TEXT,FULLTEXT ft(t,b))")
+        .unwrap();
+    e.execute("INSERT INTO docsft VALUES(1,'rust','rust rust extra'),(2,NULL,'rust'),(3,'extra extra',NULL)").unwrap();
+    let rows = exec_set(
+        &e,
+        "SELECT id,BM25F('rust',t,2,b,1) AS s FROM docsft ORDER BY s DESC,id",
+    );
+    let idf = (1.0_f64 + 1.5 / 2.5).ln();
+    let p = crate::storage::fulltext::bm25::global_params();
+    let normalized = 2.0 + 2.0 / (1.0 - p.b + p.b * 3.0 / (4.0 / 3.0));
+    let expected = idf * (1.0 + p.k1) * normalized / (normalized + p.k1);
+    let actual = rows.rows[0][1].to_display_string().parse::<f64>().unwrap();
+    assert!((actual - expected).abs() < 1e-10, "{actual} {expected}");
+    assert_eq!(first_col(rows), vec!["1", "2", "3"]);
+    for sql in [
+        "SELECT BM25F('rust',t,-1,b,1) FROM docsft",
+        "SELECT BM25F('rust',t,1,t,1) FROM docsft",
+        "SELECT FT_TOKENS('abc','mixed',0)",
+    ] {
+        assert!(e.execute(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn fulltext_ranked_window_matches_complete_sort_and_checks_residuals() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_test_engine(dir.path());
+    for (name, ddl) in [
+        ("ftrank", ""),
+        ("ftrankp", " PARTITION BY HASH(id) PARTITIONS 3"),
+    ] {
+        e.execute(&format!(
+            "CREATE TABLE {name}(id INT PRIMARY KEY, tag INT, b TEXT, FULLTEXT ft(b)){ddl}"
+        ))
+        .unwrap();
+        let data = (0..150)
+            .map(|id| format!("({id},{},'{} beta')", id % 4, "alpha ".repeat(id % 10 + 1)))
+            .collect::<Vec<_>>()
+            .join(",");
+        e.execute(&format!("INSERT INTO {name} VALUES {data}"))
+            .unwrap();
+        for condition in [
+            "",
+            " AND tag=2",
+            " AND id>=80 AND tag<2",
+            " AND MATCH(b) AGAINST('beta')",
+        ] {
+            for order in ["s DESC,id DESC", "s ASC,id", "s DESC"] {
+                let sql = format!("SELECT id,MATCH(b) AGAINST('alpha') AS s FROM {name} WHERE MATCH(b) AGAINST('alpha'){condition} ORDER BY {order}");
+                let reference = rows_to_strings(exec_set(&e, &sql));
+                for off in [0, 3, 14, 148] {
+                    let limited = format!("{sql} LIMIT 5 OFFSET {off}");
+                    let actual = rows_to_strings(exec_set(&e, &limited));
+                    let wanted = reference
+                        .iter()
+                        .skip(off)
+                        .take(5)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if order == "s DESC" {
+                        assert_eq!(
+                            actual.iter().map(|r| &r[1]).collect::<Vec<_>>(),
+                            wanted.iter().map(|r| &r[1]).collect::<Vec<_>>(),
+                            "{limited}"
+                        );
+                    } else {
+                        assert_eq!(actual, wanted, "{limited}");
+                    }
+                }
+            }
+        }
+    }
+    let q = "EXPLAIN ANALYZE SELECT id,MATCH(b) AGAINST('alpha') AS s FROM ftrank WHERE MATCH(b) AGAINST('alpha') ORDER BY s DESC LIMIT 5";
+    let trace = first_col(exec_set(&e, q)).join(" ");
+    assert!(
+        ["ft_rank_goal=5", "ft_rank_rows=5"]
+            .iter()
+            .all(|expected| trace.split_whitespace().any(|metric| metric == *expected)),
+        "{trace}"
+    );
+    e.execute("UPDATE ftrank SET b='alpha alpha gamma' WHERE tag=1")
+        .unwrap();
+    e.execute("DELETE FROM ftrank WHERE tag=2").unwrap();
+    e.database()
+        .check_fulltext_contents(&e.database().table("ftrank").unwrap())
+        .unwrap();
+}
+
+#[test]
+fn fulltext_residual_rank_crosses_windows_and_finishes_ties() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE peers(id INT PRIMARY KEY, tag INT, b TEXT, FULLTEXT ft(b))")
+        .unwrap();
+    let data = (0..1800)
+        .map(|id| format!("({id},{},'alpha beta')", id % 90))
+        .collect::<Vec<_>>()
+        .join(",");
+    e.execute(&format!("INSERT INTO peers VALUES {data}"))
+        .unwrap();
+    let sql = "SELECT id,MATCH(b) AGAINST('alpha') AS s FROM peers
+               WHERE MATCH(b) AGAINST('alpha') AND tag=0 ORDER BY s DESC,id DESC";
+    let query = format!("{sql} LIMIT 3 OFFSET 2");
+    let explain = format!("EXPLAIN ANALYZE {query}");
+    assert_eq!(first_col(exec_set(&e, &query)), ["1530", "1440", "1350"]);
+    let plan = first_col(exec_set(&e, &explain)).join(" ");
+    assert!(
+        plan.contains("ft_path=postings") && !plan.contains("ft_rank_goal="),
+        "{plan}"
+    );
+
+    // The extra document has a lower score. The other 1,800 peers
+    // now straddle multiple ranked windows before the filter runs.
+    e.execute("INSERT INTO peers VALUES (1800,1,'alpha beta beta')")
+        .unwrap();
+    let plan = first_col(exec_set(&e, &explain)).join(" ");
+    assert!(plan.contains("ft_rank_goal=5 "), "{plan}");
+    let actual = first_col(exec_set(&e, &query));
+    assert_eq!(actual, ["1530", "1440", "1350"]);
+    let few = first_col(exec_set(&e, &format!("{sql} LIMIT 5 OFFSET 19")));
+    assert_eq!(few, ["0"]);
+}
+
+#[test]
+fn fulltext_prepared_diagnostics_rebind_to_point_lookup() {
+    use crate::engine::api::PreparedSelectMemoState;
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE prepft(id INT PRIMARY KEY,b TEXT,FULLTEXT ft(b))")
+        .unwrap();
+    e.execute("INSERT INTO prepft VALUES(1,'alpha'),(2,'beta beta')")
+        .unwrap();
+    let mut session = SessionContext::default();
+    let sql = "SELECT FT_TOKENS(b), FT_HIGHLIGHT(b,?), FT_EXPLAIN(b,?) FROM prepft WHERE id=?";
+    let parsed = e.prepare_cached(&mut session, sql, 3).unwrap();
+    let mut state = PreparedSelectMemoState::default();
+    for (id, term, hits) in [(1, "alpha", 1), (2, "beta", 2), (1, "beta", 0)] {
+        let params = vec![
+            Value::String(term.into()),
+            Value::String(term.into()),
+            Value::Int(id),
+        ];
+        let response = e
+            .execute_prepared_select(&mut session, &mut state, &parsed, sql, &params)
+            .unwrap_or_else(|| {
+                crate::engine::params::with_params(params, || {
+                    e.execute_prepared_statement(&mut session, sql, (*parsed).clone())
+                        .unwrap()
+                })
+            })
+            .unwrap()
+            .materialize()
+            .unwrap();
+        let QueryResponse::ResultSet(result) = response else {
+            panic!("expected a prepared result set")
+        };
+        let row = &result.rows[0];
+        let json =
+            |v: &Value| serde_json::from_str::<serde_json::Value>(&v.to_display_string()).unwrap();
+        assert_eq!(json(&row[0]).as_array().unwrap().len(), id as usize);
+        assert_eq!(row[1].to_display_string().matches("<mark>").count(), hits);
+        assert_eq!(json(&row[2])["terms"][0]["tf"], hits);
+    }
+}
+
+#[test]
+fn fulltext_grouped_having_and_locking_join_scores_remain_bound() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE groupsft(id INT PRIMARY KEY,g INT,b TEXT,FULLTEXT ft(b))")
+        .unwrap();
+    e.execute("INSERT INTO groupsft VALUES (1,1,'alpha beta'),(2,1,'gamma'),(3,2,'alpha'),(4,3,NULL),(5,3,'alpha')").unwrap();
+    let base = "MATCH(b) AGAINST('alpha')";
+    let q = |having: &str| {
+        rows_to_strings(exec_set(
+            &e,
+            &format!("SELECT b,COUNT(*) FROM groupsft GROUP BY b HAVING {having} ORDER BY b"),
+        ))
+    };
+    assert_eq!(q(base), q(&format!("MAX({base})")));
+    assert_eq!(q(base).len(), 2);
+    for sql in [
+        "SELECT m.id,t.id FROM groupsft m JOIN groupsft t ON m.g=t.g WHERE MATCH(m.b) AGAINST('alpha') ORDER BY m.id,t.id",
+        "SELECT m.id,t.id,MATCH(m.b) AGAINST('alpha') s,MATCH(t.b) AGAINST('gamma') v FROM groupsft m JOIN groupsft t ON m.g=t.g ORDER BY s DESC,v DESC,m.id,t.id",
+        "SELECT m.id,t.id,MATCH(m.b) AGAINST('alpha') s FROM groupsft m LEFT JOIN groupsft t ON m.id=t.id+1 ORDER BY m.id",
+    ]{
+        let reference = rows_to_strings(exec_set(&e,sql));
+        assert!(!reference.is_empty());
+        for clause in ["FOR UPDATE","FOR SHARE","FOR UPDATE OF m"]{
+            assert_eq!(rows_to_strings(exec_set(&e,&format!("{sql} {clause}"))),reference,"{sql} {clause}");
+        }
+    }
 }

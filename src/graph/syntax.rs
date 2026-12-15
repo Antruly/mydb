@@ -56,11 +56,13 @@ pub(crate) fn parse(sql: &str, head: Option<&[u8]>) -> Option<Result<Command>> {
                 && second("UNIQUE")
                 && word(&rest[next.len()..]).is_some_and(|w| w.eq_ignore_ascii_case("GRAPH"))));
     if graph_ddl
+        || (first(b"ANALYZE") && second("GRAPH"))
+        || (first(b"SHOW") && (second("GRAPHS") || second("GRAPH")))
         || first(b"MATCH")
         || first(b"OPTIONAL")
         || first(b"FOR")
         || first(b"SESSION")
-        || (first(b"INSERT") && rest.starts_with('('))
+        || ((first(b"INSERT") || first(b"MERGE")) && rest.starts_with('('))
     {
         Some(Parser::new(sql).and_then(Parser::command))
     } else {
@@ -79,17 +81,8 @@ pub(crate) fn parse_table(sql: &str) -> Result<(crate::parser::QualifiedName, Pr
     };
     let name = crate::parser::QualifiedName::new(database, graph)
         .map_err(|message| parse_error(sql, 0, message))?;
-    if name.object().len() > 51
-        || !name
-            .object()
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-    {
-        return Err(parse_error(
-            sql,
-            0,
-            "Graph names must be ASCII identifiers of at most 51 bytes",
-        ));
+    if !valid_name(name.object()) {
+        return Err(parse_error(sql, 0, GRAPH_NAME_ERROR));
     }
     let body_start = parser.tokens[parser.pos].0;
     let program = parser.program(true)?;
@@ -97,6 +90,38 @@ pub(crate) fn parse_table(sql: &str) -> Result<(crate::parser::QualifiedName, Pr
         return parser.err("Unexpected GRAPH_TABLE clause");
     }
     Ok((name, program, body_start))
+}
+
+pub(super) fn seed_column(item: &crate::parser::SelectItem) -> Option<&str> {
+    use crate::parser::SelectItem;
+    match item {
+        SelectItem::Expr { alias: Some(a), .. } => Some(a),
+        SelectItem::Expr {
+            expr: Expr::Identifier(n),
+            ..
+        } => Some(n),
+        SelectItem::Expr {
+            expr: Expr::CompoundIdentifier(p),
+            ..
+        } => p.last().map(String::as_str),
+        _ => None,
+    }
+}
+
+/// Check the complete query tree both before and after view expansion.
+pub(crate) fn valid_seed_select(query: &crate::parser::Select) -> bool {
+    struct Check(bool);
+    impl crate::parser::visit::AstVisitor for Check {
+        fn enter_select(&mut self, q: &crate::parser::Select) {
+            self.0 |= q.for_update || q.lock_clause.is_some() || q.sql_calc_found_rows;
+        }
+        fn enter_table_ref(&mut self, t: &crate::parser::TableRef) {
+            self.0 |= t.graph_table.is_some() || t.system_time.is_some();
+        }
+    }
+    let mut check = Check(false);
+    crate::parser::visit::visit_select(&mut check, query);
+    !check.0
 }
 
 fn parse_error(sql: &str, offset: usize, message: impl Into<String>) -> ParseError {
@@ -198,7 +223,7 @@ fn lex(sql: &str) -> Result<Vec<(usize, Token)>> {
                 let end = chars.peek().map_or(sql.len(), |&(i, _)| i);
                 Token::Word(sql[offset..end].into())
             }
-            c if "()[]{}.,:?;=<>!+~-&*".contains(c) => Token::Symbol(c),
+            c if "()[]{}.,:?;=<>!+~-&*/%|^".contains(c) => Token::Symbol(c),
             _ => {
                 return Err(parse_error(
                     sql,
@@ -236,12 +261,77 @@ impl<'s> Parser<'s> {
         })
     }
 
+    // RANGE remains a valid graph name.
+    fn eat_range_index_prefix(&mut self) -> bool {
+        self.tokens
+            .get(self.pos + 1)
+            .is_some_and(|(_, t)| matches!(t,Token::Word(w) if w.eq_ignore_ascii_case("INDEX")))
+            && self.eat("RANGE")
+    }
+
+    fn range_index(&mut self, create: bool) -> Result<Command> {
+        self.require("INDEX")?;
+        self.require("ON")?;
+        let graph = self.name()?;
+        self.require("EDGE")?;
+        let incoming = self.eat("IN");
+        if !incoming {
+            self.require("OUT")?;
+        }
+        self.require_symbol('(')?;
+        let property = self.name()?;
+        self.require_symbol(')')?;
+        Ok(Command::RangeIndex {
+            graph,
+            property,
+            incoming,
+            create,
+        })
+    }
+
     fn command(mut self) -> Result<Command> {
-        let command = if self.eat("CREATE") {
+        let command = if self.eat("ANALYZE") {
+            self.require("GRAPH")?;
+            Command::Analyze(self.name()?)
+        } else if self.eat("SHOW") {
+            if self.eat("GRAPHS") {
+                Command::ShowGraphs
+            } else {
+                self.require("GRAPH")?;
+                let retirements = self.eat("RETIREMENTS");
+                let edges = !retirements && self.eat("EDGE");
+                let ranges = !retirements && !edges && self.eat("RANGE");
+                if edges && !self.at("INDEXES") {
+                    return self.err("Expected EDGE INDEXES");
+                }
+                let indexes = !retirements && self.eat("INDEXES");
+                if ranges && !indexes {
+                    return self.err("Expected RANGE INDEXES");
+                }
+                if !retirements && !indexes {
+                    self.require("PROJECTIONS")?;
+                }
+                self.require("ON")?;
+                let name = self.name()?;
+                if retirements {
+                    Command::ShowRetirements(name)
+                } else if ranges {
+                    Command::ShowRanges(name)
+                } else if edges {
+                    Command::ShowEdgeIndexes(name)
+                } else if indexes {
+                    Command::ShowIndexes(name)
+                } else {
+                    Command::ShowProjections(name)
+                }
+            }
+        } else if self.eat("CREATE") {
             let unique = self.eat("UNIQUE");
             self.eat("PROPERTY");
             self.require("GRAPH")?;
-            if !unique && self.eat("PROJECTION") {
+            if !unique && self.eat_range_index_prefix() {
+                self.range_index(true)?
+            } else if !unique && self.eat("PROJECTION") {
                 let name = self.name()?;
                 self.require("ON")?;
                 let graph = self.name()?;
@@ -267,28 +357,43 @@ impl<'s> Parser<'s> {
                 let name = self.name()?;
                 self.require("ON")?;
                 let graph = self.name()?;
-                self.require("NODE")?;
+                let edge = self.eat("EDGE");
+                if edge && !unique {
+                    return self.err("An EDGE index requires UNIQUE");
+                }
+                if !edge {
+                    self.require("NODE")?;
+                }
                 self.require("LABEL")?;
                 let label = self.name()?;
                 self.require_symbol('(')?;
-                let property = self.name()?;
-                let kind = if self.eat("STRING") {
-                    IndexType::String
-                } else {
-                    self.require("INT64")?;
-                    IndexType::Int64
-                };
+                let mut parts = self.list(|p| {
+                    let key = p.name()?;
+                    let kind = if p.eat("STRING") {
+                        IndexType::String
+                    } else {
+                        p.require("INT64")?;
+                        IndexType::Int64
+                    };
+                    Ok((key, kind))
+                })?;
                 self.require_symbol(')')?;
-                Command::CreateIndex {
-                    graph,
-                    name,
-                    spec: PropertyIndex {
-                        label,
-                        property,
-                        kind,
-                        unique,
-                    },
-                }
+                let (property, kind) = if parts.len() == 1 {
+                    parts.pop().unwrap()
+                } else {
+                    (String::new(), IndexType::Composite)
+                };
+                let Ok(spec) = PropertyIndex::try_from(StoredPropertyIndex {
+                    label,
+                    property,
+                    kind,
+                    unique,
+                    edge,
+                    parts,
+                }) else {
+                    return self.err("Expected 1 to 8 distinct graph index properties");
+                };
+                Command::CreateIndex { graph, name, spec }
             } else {
                 if unique {
                     return self.err("Expected GRAPH INDEX after CREATE UNIQUE");
@@ -307,7 +412,9 @@ impl<'s> Parser<'s> {
         } else if self.eat("DROP") {
             self.eat("PROPERTY");
             self.require("GRAPH")?;
-            if self.eat("PROJECTION") {
+            if self.eat_range_index_prefix() {
+                self.range_index(false)?
+            } else if self.eat("PROJECTION") {
                 let name = self.name()?;
                 self.require("ON")?;
                 Command::DropProjection {
@@ -360,13 +467,106 @@ impl<'s> Parser<'s> {
         Ok(true)
     }
 
+    fn projection_expr(&mut self) -> Result<Expression> {
+        if matches!(self.tokens.get(self.pos + 1), Some((_, Token::Symbol('(')))) {
+            for (name, kind) in [
+                ("MIN", Reduction::Min),
+                ("MAX", Reduction::Max),
+                ("SUM", Reduction::Sum),
+                ("AVG", Reduction::Avg),
+            ] {
+                if self.eat(name) {
+                    self.require_symbol('(')?;
+                    let input = self.expression(0)?;
+                    self.require_symbol(')')?;
+                    return Ok(Expression::Reduce(kind, Box::new(input)));
+                }
+            }
+        }
+        let expression = if self.at("COUNT")
+            && matches!(self.tokens.get(self.pos + 1), Some((_, Token::Symbol('('))))
+        {
+            self.pos += 2;
+            let distinct = self.eat("DISTINCT");
+            let argument = if self.symbol('*') {
+                None
+            } else {
+                Some(Box::new(self.expression(0)?))
+            };
+            self.require_symbol(')')?;
+            if distinct {
+                Expression::CountDistinct(match argument {
+                    Some(value) => value,
+                    None => return self.err("COUNT(DISTINCT) requires an expression"),
+                })
+            } else {
+                Expression::Count(argument)
+            }
+        } else {
+            self.expression(0)?
+        };
+        Ok(expression)
+    }
+
+    /// Parse the nested SQL in its own source scope. Keep the SELECT in
+    /// atoms so name resolution, dependencies and parameter visitors see it.
+    fn seed_select(&mut self) -> Result<usize> {
+        use crate::parser::Statement;
+        self.require_symbol('(')?;
+        if !self.at("SELECT") {
+            return self.err("TABLE input requires a SELECT");
+        }
+        let start = self.tokens[self.pos].0;
+        let mut depth = 0;
+        loop {
+            if self.at("GRAPH_TABLE") || self.at_symbol(';') || self.token() == &Token::End {
+                return self
+                    .err("Expected a single relational seed SELECT without nested GRAPH_TABLE");
+            }
+            if self.at_symbol(')') {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            } else if self.at_symbol('(') {
+                depth += 1;
+            }
+            self.pos += 1;
+        }
+        let end = self.tokens[self.pos].0;
+        self.pos += 1;
+        let mut stmt = crate::parser::parse_statement(&self.sql[start..end])
+            .map_err(|e| parse_error(self.sql, start + e.span.start, e.message))?;
+        crate::parser::visit::number_statement_placeholders(&mut stmt, &mut self.placeholders);
+        let Statement::Select(query) = stmt else {
+            return self.err("TABLE input requires a read-only SELECT");
+        };
+        if !valid_seed_select(&query) {
+            return self.err("TABLE input requires a nonlocking SELECT in the statement snapshot");
+        }
+        let mut names = std::collections::HashSet::new();
+        for item in &query.projection {
+            let Some(name) = seed_column(item) else {
+                return self.err("Each TABLE seed column needs a name or AS alias");
+            };
+            if name.is_empty() || !names.insert(name.to_ascii_lowercase()) {
+                return self.err("Duplicate or empty TABLE seed column");
+            }
+        }
+        let slot = self.atoms.len();
+        self.atoms.push(Expr::Subquery(Box::new(query)));
+        Ok(slot)
+    }
+
     fn program(&mut self, embedded: bool) -> Result<Program> {
         let mut clauses = Vec::new();
         loop {
             if embedded
-                && ["INSERT", "SET", "REMOVE", "DELETE", "DETACH", "NODETACH"]
-                    .iter()
-                    .any(|word| self.at(word))
+                && [
+                    "INSERT", "MERGE", "SET", "REMOVE", "DELETE", "DETACH", "NODETACH",
+                ]
+                .iter()
+                .any(|word| self.at(word))
             {
                 return self.err("GRAPH_TABLE accepts read-only GQL");
             }
@@ -384,11 +584,98 @@ impl<'s> Parser<'s> {
                     patterns,
                     predicate,
                 });
+            } else if self.eat("MERGE") {
+                let mut pattern = self.pattern(true)?;
+                let (element, endpoints) = if pattern.steps.is_empty() {
+                    if !clauses
+                        .iter()
+                        .all(|c| matches!(c, Clause::For(..) | Clause::ForJson(..)))
+                    {
+                        return self.err("MERGE only accepts FOR inputs");
+                    }
+                    (pattern.start, None)
+                } else {
+                    if pattern.steps.len() != 1
+                        || !clauses.iter().all(|c| {
+                            matches!(
+                                c,
+                                Clause::For(..)
+                                    | Clause::ForJson(..)
+                                    | Clause::Match {
+                                        optional: false,
+                                        ..
+                                    }
+                            )
+                        })
+                    {
+                        return self.err("Edge MERGE requires a single step after FOR or MATCH");
+                    }
+                    let step = pattern.steps.pop().unwrap();
+                    let endpoint = |e: Element| {
+                        e.variable.filter(|_| {
+                            e.labels.is_empty() && e.properties.is_empty() && e.predicate.is_none()
+                        })
+                    };
+                    let (Some(from), Some(to)) = (endpoint(pattern.start), endpoint(step.node))
+                    else {
+                        return self.err("Edge MERGE requires bound node variables");
+                    };
+                    (step.edge, Some((from, to, step.direction)))
+                };
+                if element.labels.len() != 1 || element.properties.is_empty() {
+                    return self.err("MERGE needs one label and a complete unique key");
+                }
+                let changes = if self.eat("SET") {
+                    let changes = self.list(|p| p.change(true))?;
+                    if !changes.iter().all(|c| {
+                        let Change::Property { variable, key, .. } = c else {
+                            return false;
+                        };
+                        element.variable.as_ref() == Some(variable)
+                            && !element.properties.iter().any(|(name, _)| name == key)
+                    }) {
+                        return self.err("MERGE SET only supports non-key properties");
+                    }
+                    Some(changes)
+                } else {
+                    None
+                };
+                clauses.push(match endpoints {
+                    Some((from, to, direction)) => Clause::MergeEdge {
+                        from,
+                        to,
+                        direction,
+                        edge: element,
+                    },
+                    None => Clause::Merge(element),
+                });
+                if let Some(changes) = changes {
+                    clauses.push(Clause::Set(changes));
+                }
+                break;
             } else if self.eat("INSERT") {
                 clauses.push(Clause::Insert(self.patterns(true)?));
             } else if self.eat("FOR") {
                 let key = self.name()?;
                 self.require("IN")?;
+                if self.eat("TABLE") {
+                    if !embedded || !clauses.is_empty() {
+                        return self.err("FOR IN TABLE must be the first clause of GRAPH_TABLE");
+                    }
+                    let slot = self.seed_select()?;
+                    clauses.push(Clause::ForTable(key, slot));
+                    continue;
+                }
+                if self.eat("JSON") {
+                    self.require_symbol('(')?;
+                    let input = self.expression(0)?;
+                    if !matches!(input, Expression::Atom(_)) {
+                        return self.err("FOR IN JSON requires a literal or a parameter");
+                    }
+                    self.require_symbol(')')?;
+                    clauses.push(Clause::ForJson(key, input));
+                    continue;
+                }
                 self.require_symbol('[')?;
                 let values = if self.at_symbol(']') {
                     Vec::new()
@@ -426,28 +713,7 @@ impl<'s> Parser<'s> {
             }
             let items = self.list(|p| {
                 let start = p.tokens[p.pos].0;
-                let expression = if p.at("COUNT")
-                    && matches!(p.tokens.get(p.pos + 1), Some((_, Token::Symbol('('))))
-                {
-                    p.pos += 2;
-                    let distinct = p.eat("DISTINCT");
-                    let argument = if p.symbol('*') {
-                        None
-                    } else {
-                        Some(Box::new(p.expression(0)?))
-                    };
-                    p.require_symbol(')')?;
-                    if distinct {
-                        Expression::CountDistinct(match argument {
-                            Some(value) => value,
-                            None => return p.err("COUNT(DISTINCT) requires an expression"),
-                        })
-                    } else {
-                        Expression::Count(argument)
-                    }
-                } else {
-                    p.expression(0)?
-                };
+                let expression = p.projection_expr()?;
                 let alias = if p.eat("AS") {
                     p.name()?
                 } else if columns {
@@ -470,7 +736,13 @@ impl<'s> Parser<'s> {
             let order = if !columns && self.eat("ORDER") {
                 self.require("BY")?;
                 self.list(|p| {
-                    let expr = p.expression(0)?;
+                    let mut expr = p.projection_expr()?;
+                    if let Some((projected, _)) = items
+                        .iter()
+                        .find(|(item, _)| equivalent(item, &expr, &p.atoms))
+                    {
+                        expr = projected.clone();
+                    }
                     let desc = p.eat("DESC") || p.eat("DESCENDING");
                     if !desc && !p.eat("ASC") {
                         p.eat("ASCENDING");
@@ -481,7 +753,13 @@ impl<'s> Parser<'s> {
                 Vec::new()
             };
             let limit = if !columns && self.eat("LIMIT") {
-                Some(self.expression(0)?)
+                let limit = self.expression(0)?;
+                Some(if self.eat("PER") {
+                    self.require("INPUT")?;
+                    Expression::PerInputLimit(Box::new(limit))
+                } else {
+                    limit
+                })
             } else {
                 None
             };
@@ -575,10 +853,30 @@ impl<'s> Parser<'s> {
         } else {
             None
         };
-        let shortest = !insert && self.eat("ANY");
-        if shortest {
-            self.require("SHORTEST")?;
+        let any = !insert && self.eat("ANY");
+        let cheapest = !insert && self.eat("CHEAPEST");
+        let shortest = cheapest || (!insert && self.eat("SHORTEST"));
+        if any && !shortest {
+            return self.err("ANY requires SHORTEST or CHEAPEST");
         }
+        let count = if shortest && !any {
+            let Token::Integer(text) = self.token() else {
+                return self.err("Expected a path count between 1 and 64");
+            };
+            let Ok(k @ 1..=64) = text.parse::<u8>() else {
+                return self.err("Expected a path count between 1 and 64");
+            };
+            self.pos += 1;
+            k
+        } else {
+            1
+        };
+        let weight = if cheapest {
+            self.require("BY")?;
+            Some(self.name()?)
+        } else {
+            None
+        };
         let mode = if !insert && self.eat("TRAIL") {
             PathMode::Trail
         } else if !insert && self.eat("ACYCLIC") {
@@ -589,9 +887,7 @@ impl<'s> Parser<'s> {
             }
             PathMode::Walk
         };
-        if !insert && !self.eat("PATH") {
-            self.eat("PATHS");
-        }
+        let whole_path = !insert && (self.eat("PATH") || self.eat("PATHS"));
         let start = self.element('(', ')', insert)?;
         let mut steps = Vec::new();
         let mut max_hops = 0u16;
@@ -651,8 +947,20 @@ impl<'s> Parser<'s> {
             });
         }
         if shortest && steps.is_empty() {
-            return self.err("ANY SHORTEST requires an edge pattern");
+            return self.err("Shortest paths require an edge pattern");
         }
+        let mode = if cheapest || (shortest && !any) {
+            if steps.len() != 1 && !whole_path {
+                return self.err("Multi-step ranking requires PATH before the start node");
+            }
+            PathMode::Ranked {
+                constraint: Box::new(mode),
+                count,
+                weight,
+            }
+        } else {
+            mode
+        };
         Ok(Pattern {
             path,
             mode,
@@ -729,6 +1037,12 @@ impl<'s> Parser<'s> {
             if operators == 64 {
                 return self.err("GQL expression contains too many chained operators");
             }
+            let negated = min <= 3
+                && self.at("NOT")
+                && matches!(self.tokens.get(self.pos+1),Some((_,Token::Word(n))) if n.eq_ignore_ascii_case("IN"));
+            if negated {
+                self.pos += 1;
+            }
             if min <= 3 && self.eat("IN") {
                 operators += 1;
                 self.require_symbol('[')?;
@@ -740,6 +1054,9 @@ impl<'s> Parser<'s> {
                     values
                 };
                 left = Expression::In(Box::new(left), list);
+                if negated {
+                    left = Expression::Not(Box::new(left));
+                }
                 continue;
             }
             if min <= 3 && self.eat("IS") {
@@ -823,6 +1140,30 @@ impl<'s> Parser<'s> {
             };
             self.require_symbol(')')?;
             return Ok(Expression::Cast(Box::new(expr), kind));
+        }
+        if self.eat("COALESCE") {
+            self.require_symbol('(')?;
+            let items = self.list(|p| p.expression(0))?;
+            self.require_symbol(')')?;
+            return Ok(Expression::Coalesce(items));
+        }
+        if self.at("PATH_NODE_ID") || self.at("PATH_EDGE_ID") {
+            let edge = self.eat("PATH_EDGE_ID");
+            if !edge {
+                self.require("PATH_NODE_ID")?;
+            }
+            self.require_symbol('(')?;
+            let name = self.name()?;
+            self.require_symbol(',')?;
+            let offset = self.expression(0)?;
+            self.require_symbol(')')?;
+            return Ok(Expression::PathElementId(name, Box::new(offset), edge));
+        }
+        if self.eat("PATH_COST") {
+            self.require_symbol('(')?;
+            let name = self.name()?;
+            self.require_symbol(')')?;
+            return Ok(Expression::PathCost(name));
         }
         if self.at("ELEMENT_ID") || self.at("PATH_LENGTH") {
             let id = self.eat("ELEMENT_ID");
@@ -979,5 +1320,37 @@ impl<'s> Parser<'s> {
     }
     fn err<T>(&self, message: impl Into<String>) -> Result<T> {
         Err(parse_error(self.sql, self.tokens[self.pos].0, message))
+    }
+}
+
+// Atoms keep lexical positions for protocol parameters. Only identical
+// literals (including their types) may stand for another projection slot.
+fn equivalent(a: &Expression, b: &Expression, atoms: &[Expr]) -> bool {
+    use Expression::*;
+    let same = |x: &Expression, y: &Expression| equivalent(x, y, atoms);
+    match (a, b) {
+        (Reduce(k, x), Reduce(l, y)) => k == l && same(x, y),
+        (Atom(i), Atom(j)) => atoms[*i] == atoms[*j],
+        (Count(Some(x)), Count(Some(y)))
+        | (CountDistinct(x), CountDistinct(y))
+        | (Not(x), Not(y)) => same(x, y),
+        (Cast(x, k), Cast(y, l)) => k == l && same(x, y),
+        (IsNull(x, k), IsNull(y, l)) => k == l && same(x, y),
+        (Binary(x, k, r), Binary(y, l, s)) => k == l && same(x, y) && same(r, s),
+        (PathElementId(n, x, e), PathElementId(m, y, f)) => n == m && e == f && same(x, y),
+        (Coalesce(xs), Coalesce(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same(x, y))
+        }
+        (In(x, xs), In(y, ys)) => {
+            same(x, y) && xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same(x, y))
+        }
+        (Record(xs), Record(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys)
+                    .all(|((n, x), (m, y))| n == m && same(x, y))
+        }
+        _ => a == b,
     }
 }

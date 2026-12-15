@@ -37,10 +37,13 @@ WINDOW_NAMES = {
 # Extensions with dedicated SQL integration suites rather than oracle fixtures.
 # Keep these explicit so a newly registered function still requires coverage.
 INTEGRATION_SUITES = {
+    "mysql80_compat_binlog_multi.rs": {"WAIT_FOR_EXECUTED_GTID_SET", "SOURCE_POS_WAIT", "MASTER_POS_WAIT"},
     "sm_crypto.rs": {'SM4_GCM_DECRYPT', 'SM2_DECRYPT', 'SM4_DECRYPT', 'SM2_SIGN', 'SM3', 'SM4_GCM_ENCRYPT', 'SM2_ENCRYPT', 'SM2_VERIFY', 'SM4_ENCRYPT'},
+    "prime_functions.rs": {"IS_PRIME", "PRIME", "PRIME_FACTORS"},
     "ai.rs": {"AI_GENERATE", "AI_GENERATE_DETAIL", "AI_EMBED", "AI_EMBED_DETAIL"},
     "xml_functions.rs": {"EXTRACTVALUE", "UPDATEXML"},
     "rls.rs": {"RLS_CONTEXT"},
+    "fulltext.rs": {"BM25F", "FT_EXPLAIN", "FT_HIGHLIGHT", "FT_TOKENS", "FT_TOKEN_TRACE"},
     "vector_datatypes.rs": {
         "VECTOR_DATATYPE", "VECTOR_FROM_BINARY", "VECTOR_TO_BINARY", "JACCARD_DISTANCE",
     },
@@ -97,7 +100,10 @@ def registered_names() -> set[str]:
     xml_source = (ROOT / "src/engine/expr/xml.rs").read_text()
     xml_body = xml_source.split("pub(crate) fn is_xml(", 1)[1].split("\n}", 1)[0]
     xml = set(re.findall(r'"([A-Z_]+)"', xml_body))
-    return scalar | geo | vector | aggregate | WINDOW_NAMES | ai | xml
+    prime_source = (ROOT / "src/engine/expr/prime.rs").read_text()
+    prime_body = prime_source.split("pub(crate) fn is_function(", 1)[1].split("\n}", 1)[0]
+    prime = set(re.findall(r'"([A-Z_]+)"', prime_body))
+    return scalar | geo | vector | aggregate | WINDOW_NAMES | ai | xml | prime
 
 
 def documented_names() -> set[str]:

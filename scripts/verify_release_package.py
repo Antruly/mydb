@@ -181,6 +181,22 @@ def main():
         sql('CREATE TABLE release_smoke(id INT PRIMARY KEY, amount DECIMAL(20,4), label VARCHAR(64), doc JSON, KEY amount_idx(amount));'
             'INSERT INTO release_smoke VALUES(1,12.3456,\'release\',\'{"ok":true}\');'
             'BEGIN; UPDATE release_smoke SET amount=99 WHERE id=1; ROLLBACK;')
+        sql('CREATE INDEX online_label ON release_smoke(label) ALGORITHM=INPLACE LOCK=NONE')
+        require(sql("SELECT id FROM release_smoke FORCE INDEX(online_label) WHERE label='release'") == '1',
+                'online B-tree creation or lookup failed')
+        sql('CREATE TABLE online_unique(id INT PRIMARY KEY,v INT);'
+            'INSERT INTO online_unique VALUES(1,7),(2,7)')
+        try:
+            sql('CREATE UNIQUE INDEX uv ON online_unique(v) LOCK=NONE')
+        except subprocess.CalledProcessError as error:
+            require('1062' in error.output, error.output)
+        else:
+            raise ValueError('duplicate unique index build unexpectedly succeeded')
+        sql('DELETE FROM online_unique WHERE id=2;'
+            'CREATE UNIQUE INDEX uv ON online_unique(v) LOCK=NONE;'
+            'INSERT INTO online_unique VALUES(3,8)')
+        require(sql('SELECT id FROM online_unique FORCE INDEX(uv) WHERE v=8') == '3',
+                'failed online build did not leave the database usable')
         expected = '1\t12.3456\trelease\ttrue'
         query = "SELECT id,amount,label,JSON_EXTRACT(doc,'$.ok') FROM release_smoke ORDER BY id"
         require(sql(query) == expected, 'typed SQL or transaction rollback result mismatch')
@@ -190,6 +206,10 @@ def main():
         require(sql(query) == expected, 'committed data or rollback changed after crash recovery')
         require(sql('SELECT id FROM release_smoke FORCE INDEX(amount_idx) WHERE amount=12.3456') == '1',
                 'secondary index lookup failed after recovery')
+        require(sql("SELECT id FROM release_smoke FORCE INDEX(online_label) WHERE label='release'") == '1',
+                'online B-tree lookup failed after recovery')
+        require(sql('SELECT id FROM online_unique FORCE INDEX(uv) WHERE v=8') == '3',
+                'replacement unique index failed after recovery')
         repo = root / 'recovery repository'
         repo_sql = "'" + repo.as_posix().replace("'", "''") + "'"
         sql(f'ALTER WB BACKUP TO {repo_sql} SET WAL_ARCHIVE=MANUAL')
@@ -211,6 +231,7 @@ def main():
         result.update(versions=versions, server_version=server_version, execution='native')
         result['checks'] += ['binary-versions', 'binary-help', 'tls-required', 'sql-types',
                              'transaction-rollback', 'crash-recovery', 'secondary-index',
+                             'online-btree', 'failed-unique-build-retry',
                              'backup-entrypoints', 'offline-wal-recovery']
         (root / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
         print(json.dumps(result))

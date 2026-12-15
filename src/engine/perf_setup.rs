@@ -20,7 +20,7 @@
 //! `row_producers` in `perf_schema.rs` read this state so `SELECT`s reflect
 //! live configuration.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::OnceLock;
 
 use parking_lot::RwLock;
@@ -634,7 +634,9 @@ pub(crate) fn truncate_actors() {
 
 /// `TRUNCATE TABLE performance_schema.setup_objects` — MySQL removes all rows.
 pub(crate) fn truncate_objects() {
-    state().objects.write().clear();
+    let mut objects = state().objects.write();
+    OBJECT_GENERATION.fetch_add(1, Ordering::Relaxed);
+    objects.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -822,6 +824,7 @@ fn update_objects(assignments: &[Assignment], selection: Option<&Expr>) -> Resul
         }
     }
     let mut objects = state().objects.write();
+    OBJECT_GENERATION.fetch_add(1, Ordering::Relaxed);
     let mut affected = 0;
     for row in objects.iter_mut() {
         let matched = {
@@ -962,6 +965,7 @@ fn insert_actors(columns: Option<&[String]>, rows: &[Vec<Expr>]) -> Result<u64, 
 
 fn insert_objects(columns: Option<&[String]>, rows: &[Vec<Expr>]) -> Result<u64, QueryError> {
     let mut objects = state().objects.write();
+    OBJECT_GENERATION.fetch_add(1, Ordering::Relaxed);
     let mut inserted = 0;
     for values in rows {
         let object_type = match column_index(columns, "OBJECT_TYPE", 0) {
@@ -1041,6 +1045,7 @@ pub(crate) fn delete(table: &str, selection: Option<&Expr>) -> Result<u64, Query
         }
         "setup_objects" => {
             let mut objects = state().objects.write();
+            OBJECT_GENERATION.fetch_add(1, Ordering::Relaxed);
             delete_retaining(&mut objects, selection, |row| {
                 [
                     ("OBJECT_TYPE", row.object_type.clone()),
@@ -1382,4 +1387,38 @@ mod boolean_contract_tests {
             );
         }
     }
+}
+
+/// Most-specific setup_objects match wins, independent of insertion order.
+static OBJECT_GENERATION: AtomicU64 = AtomicU64::new(1);
+pub(crate) fn object_generation() -> u64 {
+    OBJECT_GENERATION.load(Ordering::Relaxed)
+}
+
+pub(crate) fn table_instrumentation(schema: &str, name: &str) -> (bool, bool) {
+    state()
+        .objects
+        .read()
+        .iter()
+        .filter(|row| {
+            row.object_type == "TABLE"
+                && like_match(schema, &row.schema)
+                && like_match(name, &row.name)
+        })
+        .max_by_key(|row| {
+            (
+                row.schema != "%",
+                row.name != "%",
+                row.schema.len(),
+                row.name.len(),
+            )
+        })
+        .map_or((false, false), |row| (row.enabled, row.timed))
+}
+
+pub(crate) fn instrument_flags_at(index: usize) -> u8 {
+    state()
+        .instrument_flags
+        .get(index)
+        .map_or(0, |flag| flag.load(Ordering::Relaxed))
 }

@@ -39,7 +39,7 @@
 // (`LockManager::acquire_row_lock_with_mode` + `try_acquire_waited_row` +
 // `record_resource_wait` + `unlock_txn` + `restore_savepoint_locks`), only
 // relocated. The whole subsystem is gated behind `WB_ROW_LOCK_SHARDS`
-// (default off => the legacy single-latch path is used unchanged); when off,
+// (default on, with an explicit opt-out for the legacy path); when off,
 // none of these structures are consulted.
 
 /// Number of row shards and txn shards. Power of two so the mask is cheap.
@@ -56,6 +56,25 @@ const ROW_LOCK_SHARD_DEFAULT: usize = 8;
 pub(crate) struct RowShard {
     pub(crate) locks: FastHashMap<(u64, RowId), RowLockState>,
     pub(crate) row_waiters: FastHashMap<(u64, RowId), VecDeque<RowWaiter>>,
+    // Updated under the existing shard latch. Reentry is not a grant.
+    grants: RowGrantStats,
+}
+
+#[derive(Default, Debug)]
+struct RowGrantStats {
+    shared: u64,
+    exclusive: u64,
+    upgrades: u64,
+    upgrade_conflicts: u64,
+}
+
+impl RowGrantStats {
+    fn grant(&mut self, mode: LockMode) {
+        match mode {
+            LockMode::Shared => self.shared = self.shared.saturating_add(1),
+            LockMode::Exclusive => self.exclusive = self.exclusive.saturating_add(1),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -83,9 +102,11 @@ pub(crate) enum RowAcquireOutcome {
     /// `waiting_on` updated (stale prior waiter migrated off its shard). The
     /// caller records the `waits_for` edge + runs deadlock detection.
     Conflict { owners: LockBlockers },
+    Capacity,
 }
 
 pub(crate) struct ShardedRowLocks {
+    budget: Arc<crate::storage::txn::LockBudget>,
     row_shards: Box<[parking_lot::Mutex<RowShard>]>,
     txn_shards: Box<[parking_lot::Mutex<FastHashMap<u64, TxnRowState>>]>,
     mask: usize,
@@ -119,6 +140,19 @@ impl ShardedRowLocks {
         );
     }
 
+    fn grant_stats(&self) -> RowGrantStats {
+        let mut total = RowGrantStats::default();
+        for shard in &self.row_shards {
+            let guard = shard.lock();
+            let stats = &guard.grants;
+            total.shared = total.shared.saturating_add(stats.shared);
+            total.exclusive = total.exclusive.saturating_add(stats.exclusive);
+            total.upgrades = total.upgrades.saturating_add(stats.upgrades);
+            total.upgrade_conflicts = total.upgrade_conflicts.saturating_add(stats.upgrade_conflicts);
+        }
+        total
+    }
+
     pub(crate) fn new() -> Self {
         let n = row_lock_shard_count();
         let mut row_shards = Vec::with_capacity(n);
@@ -128,6 +162,7 @@ impl ShardedRowLocks {
             txn_shards.push(parking_lot::Mutex::new(FastHashMap::default()));
         }
         Self {
+            budget: Arc::default(),
             row_shards: row_shards.into_boxed_slice(),
             txn_shards: txn_shards.into_boxed_slice(),
             mask: n - 1,
@@ -136,11 +171,13 @@ impl ShardedRowLocks {
     }
 
     pub(crate) fn with_notifications(
+        budget: Arc<crate::storage::txn::LockBudget>,
         signals: Arc<RowLockSignals>,
         parkers: Arc<RowLockParkers>,
         asynchronous: Arc<crate::engine::api::AsyncRowLockRegistry>,
     ) -> Self {
         let mut locks = Self::new();
+        locks.budget = budget;
         locks.notifications = Some(RowQueueNotifications {
             signals,
             parkers,
@@ -444,6 +481,9 @@ impl ShardedRowLocks {
                             }
                         }
                     }
+                    if upgraded {
+                        shard.grants.upgrades = shard.grants.upgrades.saturating_add(1);
+                    }
                     self.diagnostic_event(
                         if upgraded {
                             crate::util::lock_diagnostics::GRANT
@@ -480,6 +520,7 @@ impl ShardedRowLocks {
                             }
                         }
                         Self::pop_front_waiter(&mut shard, key, txn_id);
+                        shard.grants.grant(mode);
                         granted = Some(HeldLock::RowMode(table_id, row_id, mode));
                         self.diagnostic_event(
                             crate::util::lock_diagnostics::GRANT,
@@ -493,8 +534,12 @@ impl ShardedRowLocks {
                 }
                 LockOwnerCheck::Free => {
                     if record_log {
+                        if self.budget.reserve(1).is_err() {
+                            return RowAcquireOutcome::Capacity;
+                        }
                         shard.locks.insert(key, RowLockState::new(mode, txn_id));
                         Self::pop_front_waiter(&mut shard, key, txn_id);
+                        shard.grants.grant(mode);
                         granted = Some(HeldLock::RowMode(table_id, row_id, mode));
                         self.diagnostic_event(
                             crate::util::lock_diagnostics::GRANT,
@@ -507,6 +552,9 @@ impl ShardedRowLocks {
                     }
                 }
                 LockOwnerCheck::Conflict(owners) => {
+                    if mode == LockMode::Exclusive && shard.locks.get(&key).is_some_and(|s| s.holds(txn_id)) {
+                        shard.grants.upgrade_conflicts = shard.grants.upgrade_conflicts.saturating_add(1);
+                    }
                     if enqueue_on_conflict {
                         Self::enqueue_waiter(&mut shard, key, txn_id, mode);
                         conflict_owners = owners;
@@ -650,14 +698,13 @@ impl ShardedRowLocks {
             .unwrap_or(0)
     }
 
-    /// Total number of row-lock + waiter entries held by a single txn batch
-    /// pre-size hint; not exact across shards (only used as a reserve hint).
+    #[cfg(test)]
     pub(crate) fn approx_lock_count(&self) -> usize {
         self.row_shards.iter().map(|s| s.lock().locks.len()).sum()
     }
 
     /// Release every row lock held by `txn_id` (commit / rollback). Returns the
-    /// freed `(table_id, row_id)` pairs so the caller can wake waiters.
+    /// notification keys, including any FIFO from which we removed a waiter.
     pub(crate) fn release_txn(&self, txn_id: u64) -> Vec<(u64, RowId)> {
         let entry = self.txn_shard(txn_id).lock().remove(&txn_id);
         let Some(entry) = entry else {
@@ -772,13 +819,15 @@ impl ShardedRowLocks {
             }
 
             HeldLock::Row(table_id, row_id) | HeldLock::RowMode(table_id, row_id, _) => {
-                self.release_row_owner(*table_id, *row_id, txn_id);
-                freed.push((*table_id, *row_id));
+                if self.release_row_owner(*table_id, *row_id, txn_id) {
+                    freed.push((*table_id, *row_id));
+                }
             }
             HeldLock::Rows(table_id, rows) => {
                 for row_id in rows {
-                    self.release_row_owner(*table_id, *row_id, txn_id);
-                    freed.push((*table_id, *row_id));
+                    if self.release_row_owner(*table_id, *row_id, txn_id) {
+                        freed.push((*table_id, *row_id));
+                    }
                 }
             }
             // Unique / Table entries are never in the sharded row log.
@@ -786,7 +835,7 @@ impl ShardedRowLocks {
         }
     }
 
-    fn release_row_owner(&self, table_id: u64, row_id: RowId, txn_id: u64) {
+    fn release_row_owner(&self, table_id: u64, row_id: RowId, txn_id: u64) -> bool {
         let key = (table_id, row_id);
         let mut shard = self.row_shard(key).lock();
         let mut remove = false;
@@ -803,10 +852,15 @@ impl ShardedRowLocks {
         }
         if remove {
             shard.locks.remove(&key);
+            self.budget.release(1);
         }
         if let Some(mode) = released_mode {
             self.diagnostic_event(crate::util::lock_diagnostics::RELEASE, txn_id, key, mode);
         }
+        // Contended acquisitions enqueue under this same latch. A later
+        // arrival will observe the released state before deciding to wait.
+        // Skip building and revisiting a notification list for cold rows.
+        shard.row_waiters.contains_key(&key)
     }
 
     /// Batch fast path: acquire `mode` on every row that is immediately
@@ -835,8 +889,11 @@ impl ShardedRowLocks {
             }
             match Self::compat(&shard, key, txn_id, mode) {
                 LockOwnerCheck::Free => {
+                    #[cfg(test)]
+                    self.budget.restore(1);
                     shard.locks.insert(key, RowLockState::new(mode, txn_id));
                     acquired.push(row_id);
+                    shard.grants.grant(mode);
                     self.diagnostic_event(crate::util::lock_diagnostics::GRANT, txn_id, key, mode);
                 }
                 LockOwnerCheck::CanShare => {
@@ -848,6 +905,7 @@ impl ShardedRowLocks {
                         shard.locks.insert(key, RowLockState::new(mode, txn_id));
                     }
                     acquired.push(row_id);
+                    shard.grants.grant(mode);
                     self.diagnostic_event(crate::util::lock_diagnostics::GRANT, txn_id, key, mode);
                 }
                 LockOwnerCheck::SelfHolds | LockOwnerCheck::Conflict(_) => deferred.push(row_id),
@@ -1096,6 +1154,7 @@ impl Database {
                     }
                     Ok(true)
                 }
+                RowAcquireOutcome::Capacity => Err(crate::storage::txn::lock_capacity_error()),
                 RowAcquireOutcome::Conflict { .. } => Ok(false),
             };
         }
@@ -1129,6 +1188,7 @@ impl Database {
                 }
                 Ok(())
             }
+            RowAcquireOutcome::Capacity => Err(crate::storage::txn::lock_capacity_error()),
             RowAcquireOutcome::Conflict { owners } => self
                 .lock_manager()
                 .record_row_lock_wait(txn_id, owners, table_id, row_id, mode),
@@ -1221,40 +1281,23 @@ impl Database {
         row_ids: &[RowId],
         mode: LockMode,
     ) -> Result<Vec<RowId>, QueryError> {
-        // Honour WB_MAX_LOCKS if set (default 0 = unlimited). Count row locks
-        // (sharded) plus unique-key locks (still global) to match the legacy
-        // `self.locks.len() + self.unique_locks.len()` semantics. Release
-        // builds cache the parse once per process — the env cannot change
-        // under a running server and the `getenv` lock showed up on TPC-C
-        // profiles at this per-DML-batch call rate. Test builds keep the
-        // fresh read through the env shim so `util::env::with_vars`
-        // scoped overrides are honoured.
-        #[cfg(not(test))]
-        let max = {
-            static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            *MAX.get_or_init(|| {
-                crate::util::env::var("WB_MAX_LOCKS")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    .unwrap_or(0)
-            })
-        };
-        #[cfg(test)]
-        let max = crate::util::env::var("WB_MAX_LOCKS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(0);
-        if max > 0 {
-            let current = self
-                .row_locks_sharded
-                .approx_lock_count()
-                .saturating_add(self.lock_manager_read().unique_key_lock_count());
-            if current.saturating_add(row_ids.len()) > max {
-                return Err(error(
-                    crate::error::catalog::ER_LOCK_TABLE_FULL,
-                    "The total number of locks exceeds the lock table size",
-                ));
+        // With a finite limit use exact, per-resource admission. Undo a
+        // partially granted batch on exhaustion, including S -> X upgrades.
+        if crate::storage::txn::max_locks() != 0 {
+            let watermark = self.row_locks_sharded.row_log_len(txn_id);
+            let mut deferred = Vec::new();
+            for &row_id in row_ids {
+                match self.try_row_lock_without_wait(txn_id, table_id, row_id, mode) {
+                    Ok(true) => {}
+                    Ok(false) => deferred.push(row_id),
+                    Err(err) => {
+                        let freed = self.row_locks_sharded.restore_savepoint(txn_id, watermark);
+                        self.notify_lock_waiters_for_rows(freed);
+                        return Err(err);
+                    }
+                }
             }
+            return Ok(deferred);
         }
         let (deferred, cleared_wait) = self
             .row_locks_sharded
@@ -1287,6 +1330,35 @@ pub(crate) fn row_lock_sharding_enabled() -> bool {
 #[cfg(test)]
 mod audit_reinstate_tests {
     use super::*;
+
+    #[test]
+    fn release_targets_the_contended_rows_and_preserves_fifo() {
+        let rows = ShardedRowLocks::new();
+        let hot = RowId::new(7, 5);
+        for slot in 0..12 {
+            assert!(matches!(
+                rows.try_acquire(1, 77, RowId::new(7, slot), LockMode::Exclusive, true),
+                RowAcquireOutcome::Acquired { .. }
+            ));
+        }
+        for txn in [2, 3] {
+            assert!(matches!(
+                rows.try_acquire(txn, 77, hot, LockMode::Exclusive, true),
+                RowAcquireOutcome::Conflict { .. }
+            ));
+        }
+        assert_eq!(rows.release_txn(1), vec![(77, hot)]);
+        assert!(matches!(
+            rows.try_acquire(2, 77, hot, LockMode::Exclusive, true),
+            RowAcquireOutcome::Acquired { .. }
+        ));
+        assert_eq!(rows.release_txn(2), vec![(77, hot)]);
+        assert!(matches!(
+            rows.try_acquire(3, 77, hot, LockMode::Exclusive, true),
+            RowAcquireOutcome::Acquired { .. }
+        ));
+        assert!(rows.release_txn(3).is_empty());
+    }
 
     #[test]
     fn deadlock_detection_rechecks_released_owner_before_fifo_reentry() {

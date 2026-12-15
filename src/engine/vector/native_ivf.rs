@@ -29,6 +29,8 @@ use std::{
 /// memory backend's payloads live behind one pointer to keep entries small.
 #[derive(Debug)]
 struct Entry {
+    // Logical posting list, retained through clustering and tombstoning.
+    list: u32,
     exception: bool,
     deleted: bool,
     /// Cached FLOAT32 cosine squared norm (`f32` bits, `0` = not yet known).
@@ -117,6 +119,7 @@ impl Entry {
         deleted: bool,
     ) -> Self {
         Self {
+            list: 0,
             exception,
             deleted,
             norm: AtomicU32::new(0),
@@ -147,6 +150,9 @@ impl Entry {
 
 /// Rows per batch of the parallel bulk-insert pipeline.
 pub(crate) const BULK_INSERT_BATCH: usize = 16 * 1024;
+/// Posting header, scan metadata, reverse map and list entry admission.
+/// Also used when pricing random reads from the filtered cursor.
+pub(crate) const POSTING_METADATA_BYTES: usize = 128;
 #[derive(Debug)]
 struct State {
     cursor_epoch: u64,
@@ -154,6 +160,7 @@ struct State {
     candidate_memo: std::sync::OnceLock<(QueryNavCache, ControlledMemoryCharge)>,
     exceptions: usize,
     incremental_exceptions: usize,
+    baseline: super::persistence::TrainingBaseline,
     entries: Vec<Entry>,
     rows: HashMap<RowId, usize>,
     centers: Vec<VectorValue>,
@@ -163,7 +170,9 @@ struct State {
     prepared_charge: Option<ControlledMemoryCharge>,
     /// Bumped whenever `centers` is replaced.
     centers_epoch: u64,
+    assignment_metric: Metric,
     lists: Vec<Vec<usize>>,
+    live_by_list: Vec<usize>,
     list_pages: Vec<AtomicU64>,
     /// Per entry: its code location, [`NO_CODE`] or [`DELETED_WORD`]. Phase
     /// one of a paged coded scan reads only these words, not the entries.
@@ -217,7 +226,17 @@ impl State {
         self.entries.push(entry);
     }
 
+    fn register_posting(&mut self, list: usize, id: usize) {
+        let entry = &mut self.entries[id];
+        entry.list = list as u32;
+        if !entry.deleted {
+            self.live_by_list[list] += 1;
+        }
+        self.lists[list].push(id);
+    }
+
     fn mark_deleted(&mut self, id: usize) {
+        self.live_by_list[self.entries[id].list as usize] -= 1;
         split_run(&mut self.scan_words, id);
         self.entries[id].deleted = true;
         self.scan_words[id] = DELETED_WORD;
@@ -238,12 +257,19 @@ impl State {
         datatype: VectorDataType,
         metric: Metric,
     ) -> Result<(), QueryError> {
-        let prepared = prepare_centers(&centers, datatype, metric)?;
-        self.install_centers(centers, prepared);
+        let assignment = assignment_metric(&centers, metric);
+        let prepared = prepare_centers(&centers, datatype, assignment)?;
+        self.install_centers(centers, prepared, assignment);
         Ok(())
     }
 
-    fn install_centers(&mut self, centers: Vec<VectorValue>, prepared: PreparedCenters) {
+    fn install_centers(
+        &mut self,
+        centers: Vec<VectorValue>,
+        prepared: PreparedCenters,
+        assignment: Metric,
+    ) {
+        self.assignment_metric = assignment;
         (self.prepared, self.prepared_charge) = match prepared {
             Some((prepared, charge)) => (Some(prepared), Some(charge)),
             None => (None, None),
@@ -254,6 +280,43 @@ impl State {
 }
 
 type PreparedCenters = Option<(PreparedCentroids, ControlledMemoryCharge)>;
+
+/// Detect a dominant center in linear time, once per immutable center set.
+/// If the longest center outscores at least half of the centers even at
+/// their own coordinates, assigning by inner product can collapse the
+/// posting lists. In that case use the L2 geometry used for training.
+/// The query still ranks centers and rows by the requested inner product.
+/// Deterministic f64 reductions give inserts the same rule after reopen.
+fn assignment_metric(centers: &[VectorValue], metric: Metric) -> Metric {
+    if metric != Metric::Dot || centers.len() < 2 {
+        return metric;
+    }
+    let dot = |a: &VectorValue, b: &VectorValue| -> f64 {
+        (0..a.dimension as usize)
+            .map(|i| a.element(i) * b.element(i))
+            .sum()
+    };
+    let mut longest = &centers[0];
+    let mut norm = dot(longest, longest);
+    for center in &centers[1..] {
+        let candidate = dot(center, center);
+        if candidate > norm {
+            longest = center;
+            norm = candidate;
+        }
+    }
+    let threshold = centers.len().div_ceil(2);
+    let dominated = centers
+        .iter()
+        .filter(|center| dot(center, longest) > dot(center, center))
+        .take(threshold)
+        .count();
+    if dominated == threshold {
+        Metric::L2
+    } else {
+        metric
+    }
+}
 
 /// Blocked ranking form of numeric centers, charged to storage scratch.
 fn prepare_centers(
@@ -318,13 +381,16 @@ impl NativeIvf {
                 candidate_memo: Default::default(),
                 exceptions: 0,
                 incremental_exceptions: 0,
+                baseline: Default::default(),
                 entries: Vec::new(),
                 rows: HashMap::new(),
                 centers: Vec::new(),
                 prepared: None,
                 prepared_charge: None,
                 centers_epoch: 0,
+                assignment_metric: metric,
                 lists: vec![Vec::new()],
+                live_by_list: vec![0],
                 list_pages: vec![AtomicU64::new(0)],
                 scan_words: Vec::new(),
                 codec: None,
@@ -347,11 +413,11 @@ impl NativeIvf {
             query_counters: super::query_stats::QueryCounters::default(),
         })
     }
-    fn definition_bytes(&self) -> Result<Vec<u8>, QueryError> {
-        let state = self.state.read();
+    fn definition_bytes(&self, state: &State) -> Result<Vec<u8>, QueryError> {
         self.definition_bytes_for(
             self.quantizer(),
             self.generation.load(Ordering::Acquire),
+            state.baseline,
             &state.centers,
             state.codec.as_deref(),
         )
@@ -360,6 +426,7 @@ impl NativeIvf {
         &self,
         model: Option<&Arc<super::quantization::Quantizer>>,
         generation: u64,
+        baseline: super::persistence::TrainingBaseline,
         centers: &[VectorValue],
         codec: Option<&ScanCodec>,
     ) -> Result<Vec<u8>, QueryError> {
@@ -390,6 +457,9 @@ impl NativeIvf {
             .map_err(super::persistence::io_error)?;
         writer
             .u64(generation)
+            .map_err(super::persistence::io_error)?;
+        baseline
+            .write(&mut writer)
             .map_err(super::persistence::io_error)?;
         let model = model
             .map(|q| q.serialize(None))
@@ -432,7 +502,14 @@ impl NativeIvf {
         };
         let lineage = reader.u64()?;
         let generation = reader.u64()?;
+        let baseline = super::persistence::TrainingBaseline::read(&mut reader)?;
         let model = reader.bytes()?;
+        if (model.is_empty() && (baseline.model_exceptions != 0 || baseline.raw_training_rows))
+            || (!model.is_empty() && !requested)
+            || (baseline.raw_training_rows && file.is_none())
+        {
+            return Err(super::persistence::corrupt());
+        }
         let quantizer = if model.is_empty() {
             None
         } else {
@@ -447,6 +524,7 @@ impl NativeIvf {
         }
         let mut graph = Self::new(datatype, dimension, metric, params, file)?;
         graph.lineage = lineage;
+        graph.state.get_mut().baseline = baseline;
         graph.set_quantizer(requested, quantizer, generation);
         let count = reader.count(9)?;
         let mut state = graph.state.write();
@@ -466,6 +544,7 @@ impl NativeIvf {
         state.set_centers(centers, datatype, metric)?;
         let lists = count.max(1);
         state.lists = (0..lists).map(|_| Vec::new()).collect();
+        state.live_by_list = vec![0; lists];
         state.list_pages = (0..lists).map(|_| AtomicU64::new(0)).collect();
         state.code_pages = (0..lists).map(|_| AtomicU64::new(0)).collect();
         let codec = reader.bytes()?;
@@ -502,8 +581,13 @@ impl NativeIvf {
     }
 
     pub(crate) fn persist_definition(&self) -> Result<(), QueryError> {
+        // Called once after bulk population, before applying the online tail.
+        let mut state = self.state.write();
+        state.baseline.build_entries = state.entries.len();
+        state.baseline.model_exceptions = state.exceptions;
+        state.incremental_exceptions = 0;
         if let Some(file) = &self.file {
-            file.write_native_definition(&self.definition_bytes()?)?;
+            file.write_native_definition(&self.definition_bytes(&state)?)?;
         }
         Ok(())
     }
@@ -588,11 +672,24 @@ impl NativeIvf {
                 converted.push(value);
             }
         }
+        let baseline = super::persistence::TrainingBaseline {
+            build_entries: state.baseline.build_entries,
+            model_exceptions: if self.file.is_some() {
+                count
+            } else {
+                converted
+                    .iter()
+                    .filter(|v| v.payload.first() == Some(&1))
+                    .count()
+            },
+            raw_training_rows: self.file.is_some(),
+        };
         if let Some(file) = &self.file {
             file.write_quantization_model(&model.serialize(None)?, generation)?;
             file.write_native_definition(&self.definition_bytes_for(
                 Some(&model),
                 generation,
+                baseline,
                 &state.centers,
                 state.codec.as_deref(),
             )?)?;
@@ -616,6 +713,7 @@ impl NativeIvf {
             .iter()
             .filter(|node| node.exception && !node.deleted)
             .count();
+        state.baseline = baseline;
         state.incremental_exceptions = 0;
         self.generation.store(generation, Ordering::Release);
         self.trained_pending
@@ -651,10 +749,32 @@ impl NativeIvf {
 
     pub(crate) fn load_paged(file: Arc<VectorIndexFile>) -> Result<Self, QueryError> {
         let graph = Self::from_definition(&file.read_native_definition()?, Some(file.clone()))?;
+        let count =
+            usize::try_from(file.node_count()).map_err(|_| super::persistence::corrupt())?;
+        let _headers_charge = ControlledMemoryCharge::try_new_recoverable(
+            ControlledMemoryCategory::StorageScratch,
+            count.saturating_mul(32),
+        )?;
         let mut headers = Vec::new();
-        file.for_each_node(|vid, row, deleted| headers.push((vid, row, deleted)))?;
+        headers
+            .try_reserve_exact(count)
+            .map_err(|_| codec::vector_err("IVF header allocation failed"))?;
+        let mut overflow = false;
+        file.for_each_node(|vid, row, deleted| {
+            if headers.len() == count {
+                overflow = true;
+            } else {
+                headers.push((vid, row, deleted));
+            }
+        })?;
+        if overflow || headers.len() != count {
+            return Err(super::persistence::corrupt());
+        }
         let mut state = graph.state.write();
-        for (vid, row, deleted) in headers {
+        for (ordinal, (vid, row, deleted)) in headers.into_iter().enumerate() {
+            if ordinal % 1024 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
             let (level, list, _) = file.native_node_header(vid)?;
             let list = usize::try_from(list).map_err(|_| super::persistence::corrupt())?;
             if level != 0 || list >= state.lists.len() {
@@ -662,13 +782,15 @@ impl NativeIvf {
             }
             let exception = graph.quantizer().is_some()
                 && file.with_native_vector(vid, |v| Ok(v.payload.first() == Some(&1)))?;
-            state.charge.try_grow_recoverable(128)?;
+            state.charge.try_grow_recoverable(POSTING_METADATA_BYTES)?;
             let id = state.entries.len();
             state.push_entry(Entry::new(exception, row, None, vid, deleted));
-            state.lists[list].push(id);
+            state.register_posting(list, id);
             state.list_pages[list].store(vid >> 32, Ordering::Relaxed);
             if !deleted {
-                state.rows.insert(row, id);
+                if state.rows.insert(row, id).is_some() {
+                    return Err(super::persistence::corrupt());
+                }
                 state.exceptions += usize::from(exception);
             }
         }
@@ -696,6 +818,10 @@ impl NativeIvf {
                 },
             )?;
         }
+        state.incremental_exceptions = state.baseline.incremental(
+            state.entries.len(),
+            state.entries.iter().filter(|node| node.exception).count(),
+        )?;
         drop(state);
         graph.cluster_entries_by_list();
         Ok(graph)
@@ -711,8 +837,10 @@ impl NativeIvf {
                 "paged IVF does not use resident snapshots",
             ));
         }
-        let definition = self.definition_bytes().map_err(std::io::Error::other)?;
         let state = self.state.read();
+        let definition = self
+            .definition_bytes(&state)
+            .map_err(std::io::Error::other)?;
         let mut writer = super::persistence::Writer::new(out, 2)?;
         writer.bytes(&definition)?;
         writer.u64(covered_lsn)?;
@@ -756,10 +884,14 @@ impl NativeIvf {
                 codec::validate_internal(&value)?;
             }
             let exception = graph.quantizer().is_some() && value.payload.first() == Some(&1);
-            state.charge.try_grow_recoverable(128 + value.len())?;
+            state
+                .charge
+                .try_grow_recoverable(POSTING_METADATA_BYTES + value.len())?;
             state.push_entry(Entry::new(exception, row, Some(value), vid, deleted));
             if !deleted {
-                state.rows.insert(row, id);
+                if state.rows.insert(row, id).is_some() {
+                    return Err(super::persistence::corrupt());
+                }
                 state.exceptions += usize::from(exception);
             }
         }
@@ -775,7 +907,7 @@ impl NativeIvf {
                 if id >= count || std::mem::replace(&mut seen[id], true) {
                     return Err(super::persistence::corrupt());
                 }
-                state.lists[list].push(id);
+                state.register_posting(list, id);
             }
         }
         if seen.iter().any(|seen| !seen) {
@@ -793,6 +925,10 @@ impl NativeIvf {
                 }
             }
         }
+        state.incremental_exceptions = state.baseline.incremental(
+            state.entries.len(),
+            state.entries.iter().filter(|node| node.exception).count(),
+        )?;
         drop(state);
         Ok(graph)
     }
@@ -834,13 +970,14 @@ impl NativeIvf {
     pub(crate) fn quantization_pending(&self) -> bool {
         self.quantization_requested && self.quantizer().is_none()
     }
-    pub(crate) fn quantization_stats(&self) -> (usize, usize, usize) {
+    pub(crate) fn quantization_stats(&self) -> (usize, usize, usize, usize) {
         let state = self.state.read();
         (
             self.quantizer().map_or(0, |q| q.bytes()),
             self.quantizer()
                 .map_or(0, |q| q.record_len() * state.entries.len()),
             state.exceptions,
+            state.incremental_exceptions,
         )
     }
     pub(crate) fn invalidate(&self) {
@@ -858,9 +995,39 @@ impl NativeIvf {
             return true;
         }
         let state = self.state.read();
-        state.centers.is_empty()
-            && self.params.nlist != 1
-            && state.rows.len() >= self.params.nlist.max(16)
+        if self.quantizer().is_some_and(|q| {
+            state.baseline.needs_refresh(
+                q,
+                state.entries.len(),
+                state.rows.len(),
+                state.incremental_exceptions,
+            )
+        }) {
+            return true;
+        }
+        let live = state.rows.len();
+        if self.params.nlist == 1 || live < 16 {
+            return false;
+        }
+        let target = if self.params.nlist == 0 {
+            (live as f64).sqrt() as usize
+        } else {
+            self.params.nlist.min(live)
+        };
+        // An initially tiny or duplicate-heavy sample can leave a nonempty
+        // single-list index. Require genuine population growth before each
+        // retry so an unchanged, low-cardinality table cannot rebuild forever.
+        if state.centers.is_empty() {
+            return live >= self.params.nlist;
+        }
+        let required_growth = if self.params.nlist == 0 { 4 } else { 2 };
+        target > state.lists.len()
+            && live
+                >= state
+                    .baseline
+                    .build_entries
+                    .max(1)
+                    .saturating_mul(required_growth)
     }
 
     pub(crate) fn is_valid(&self) -> bool {
@@ -874,6 +1041,44 @@ impl NativeIvf {
     }
     pub(crate) fn len(&self) -> usize {
         self.state.read().rows.len()
+    }
+    /// Read only per-list counters. Do not fault paged payloads into memory.
+    pub(super) fn accumulate_lists(&self, stats: &mut super::VectorIndexRuntimeStats) {
+        let state = self.state.read();
+        stats.nlist = stats.nlist.max(state.lists.len() as u64);
+        stats.inserts_since_train += state
+            .entries
+            .len()
+            .saturating_sub(state.baseline.build_entries)
+            as u64;
+        stats.loaded_lists += state.live_by_list.len() as u64;
+        for &live in &state.live_by_list {
+            stats.nonempty_lists += u64::from(live != 0);
+            *stats.list_histogram.entry(live as u64).or_default() += 1;
+        }
+        let lists: u64 = stats.list_histogram.values().sum();
+        let mut cumulative = 0;
+        let rank = (lists * 95).div_ceil(100);
+        stats.list_avg_entries = stats
+            .list_histogram
+            .iter()
+            .map(|(size, n)| size * n)
+            .sum::<u64>()
+            / lists.max(1);
+        stats.list_max_entries = stats
+            .list_histogram
+            .last_key_value()
+            .map_or(0, |(size, _)| *size);
+        for (&size, &n) in &stats.list_histogram {
+            cumulative += n;
+            if cumulative >= rank {
+                stats.list_p95_entries = size;
+                break;
+            }
+        }
+    }
+    pub(crate) fn try_nlist(&self) -> Option<usize> {
+        Some(self.state.try_read()?.lists.len())
     }
     pub(crate) fn nlist(&self) -> usize {
         self.state.read().lists.len()
@@ -1040,7 +1245,7 @@ impl NativeIvf {
                 return Ok(list);
             }
         }
-        Self::nearest(&state.centers, value, self.metric)
+        Self::nearest(&state.centers, value, state.assignment_metric)
     }
 
     /// Lists of many values: blocked ranking over `threads` workers, with the
@@ -1049,6 +1254,7 @@ impl NativeIvf {
         &self,
         centers: &[VectorValue],
         prepared: Option<&PreparedCentroids>,
+        assignment: Metric,
         values: &[&VectorValue],
         threads: usize,
     ) -> Result<Vec<usize>, QueryError> {
@@ -1084,7 +1290,7 @@ impl NativeIvf {
             .zip(lists)
             .map(|(value, list)| {
                 if list == EXACT {
-                    Self::nearest(centers, value, self.metric)
+                    Self::nearest(centers, value, assignment)
                 } else {
                     Ok(list as usize)
                 }
@@ -1138,7 +1344,13 @@ impl NativeIvf {
             let state = self.state.read();
             let threads = assignment_threads(values.len(), state.centers.len(), self.dim());
             (
-                self.assign_lists(&state.centers, state.prepared.as_ref(), &values, threads)?,
+                self.assign_lists(
+                    &state.centers,
+                    state.prepared.as_ref(),
+                    state.assignment_metric,
+                    &values,
+                    threads,
+                )?,
                 state.centers_epoch,
                 if defer_codes {
                     None
@@ -1379,9 +1591,9 @@ impl NativeIvf {
             code.unwrap_or_else(|| self.encode_stored_code(codec, &value))
                 .map(|bytes| (bytes, codec.first_pass_len()))
         });
-        state
-            .charge
-            .try_grow_recoverable(128 + if self.file.is_none() { value.len() } else { 0 })?;
+        state.charge.try_grow_recoverable(
+            POSTING_METADATA_BYTES + if self.file.is_none() { value.len() } else { 0 },
+        )?;
         let id = state.entries.len();
         let vid = if let Some(f) = &self.file {
             f.append_native_ivf_entry(row, &value.payload, list as u64, &state.list_pages[list])?
@@ -1426,14 +1638,14 @@ impl NativeIvf {
         }
         state.push_entry(entry);
         state.rows.insert(row, id);
-        state.lists[list].push(id);
+        state.register_posting(list, id);
         if let Some(q) = self.quantizer() {
-            let exceptions = state.incremental_exceptions;
-            let limit = 64usize.max(state.rows.len().div_ceil(20));
-            if (matches!(q.name(), "sq8" | "sq4") && exceptions >= limit)
-                || (matches!(q.name(), "pq" | "bq")
-                    && state.entries.len() >= q.trained_rows() + 256usize.max(q.trained_rows() / 4))
-            {
+            if state.baseline.needs_refresh(
+                q,
+                state.entries.len(),
+                state.rows.len(),
+                state.incremental_exceptions,
+            ) {
                 self.retrain.store(true, Ordering::Release);
             }
         }
@@ -1689,6 +1901,7 @@ impl NativeIvf {
             state.charge.try_grow_recoverable(codec.allocated_bytes())?;
         }
         state.lists = (0..centers.len()).map(|_| Vec::new()).collect();
+        state.live_by_list = vec![0; centers.len()];
         state.list_pages = (0..centers.len()).map(|_| AtomicU64::new(0)).collect();
         state.code_pages = (0..centers.len()).map(|_| AtomicU64::new(0)).collect();
         state.set_centers(centers, self.datatype, self.metric)?;
@@ -1896,7 +2109,8 @@ impl NativeIvf {
         state
             .charge
             .try_grow_recoverable(centers.iter().map(|v| v.len() + 64).sum())?;
-        let prepared = prepare_centers(&centers, self.datatype, self.metric)?;
+        let assignment = assignment_metric(&centers, self.metric);
+        let prepared = prepare_centers(&centers, self.datatype, assignment)?;
         let nlist = centers.len();
         let mut lists = vec![Vec::new(); nlist];
         // Decode bounded chunks and rank them against the new centers in parallel.
@@ -1918,18 +2132,29 @@ impl NativeIvf {
                 .collect::<Result<Vec<_>, _>>()?;
             let refs: Vec<&VectorValue> = values.iter().collect();
             let threads = assignment_threads(refs.len(), nlist, self.dim());
-            let assigned =
-                self.assign_lists(&centers, prepared.as_ref().map(|(p, _)| p), &refs, threads)?;
+            let assigned = self.assign_lists(
+                &centers,
+                prepared.as_ref().map(|(p, _)| p),
+                assignment,
+                &refs,
+                threads,
+            )?;
             for (&id, list) in ids.iter().zip(assigned) {
                 lists[list].push(id);
             }
         }
-        state.install_centers(centers, prepared);
+        state.install_centers(centers, prepared, assignment);
         state.list_pages = (0..lists.len()).map(|_| AtomicU64::new(0)).collect();
         state.code_pages = (0..lists.len()).map(|_| AtomicU64::new(0)).collect();
         clear_runs(&mut state.scan_words);
+        state.live_by_list = lists.iter().map(Vec::len).collect();
+        for (list, ids) in lists.iter().enumerate() {
+            for &id in ids {
+                state.entries[id].list = list as u32;
+            }
+        }
+        state.baseline.build_entries = state.entries.len();
         state.lists = lists;
-
         Ok(())
     }
     pub(crate) fn advance_cursor(
@@ -1957,29 +2182,24 @@ impl NativeIvf {
                 .hnsw
                 .charge
                 .try_grow_recoverable(state.centers.len().saturating_mul(48))?;
-            let mut probes = state
-                .centers
-                .iter()
-                .enumerate()
-                .map(|(id, value)| {
-                    Ok(Scored {
-                        id,
-                        dist: typed_ordering_distance(&cursor.query, value, self.metric)?,
-                    })
-                })
-                .collect::<Result<Vec<_>, QueryError>>()?;
-            probes.sort_unstable();
-            cursor.probes = probes.into_iter().map(|p| p.id).collect();
-            if cursor.probes.is_empty() {
-                cursor.probes.push(0);
-            }
+            cursor.probes = self.probe_keys(&state, &cursor.query)?;
             cursor.work.distances += state.centers.len() as u64;
             cursor.initialized = true;
         }
+        let target = effort.max(1).min(cursor.probes.len());
+        if cursor.ordered_probes < target {
+            let additional = target - cursor.ordered_probes;
+            let tail = &mut cursor.probes[cursor.ordered_probes..];
+            if additional < tail.len() {
+                tail.select_nth_unstable(additional);
+            }
+            tail[..additional].sort_unstable();
+            cursor.ordered_probes = target;
+        }
         let mut scanned = 0;
-        while cursor.probe_position < effort.max(1).min(cursor.probes.len()) {
+        while cursor.probe_position < target {
             crate::engine::cancel::check_cancelled()?;
-            let list = &state.lists[cursor.probes[cursor.probe_position]];
+            let list = &state.lists[cursor.probes[cursor.probe_position].id];
             while cursor.probe_offset < list.len() {
                 if scanned == 1024 {
                     cursor.resume_work = true;
@@ -2000,7 +2220,7 @@ impl NativeIvf {
                 }
                 let distance = self.score(&state, id, &cursor.query, cursor.prepared.as_ref())?;
                 cursor.work.distances += 1;
-                cursor.hnsw.push_pending(entry.row, distance)?;
+                cursor.offer_ivf(entry.row, distance)?;
             }
             cursor.probe_position += 1;
             cursor.probe_offset = 0;
@@ -2016,6 +2236,20 @@ impl NativeIvf {
         query: &VectorValue,
         nprobe: usize,
     ) -> Result<Vec<Scored<usize>>, QueryError> {
+        let mut probes = self.probe_keys(state, query)?;
+        if nprobe < probes.len() {
+            probes.select_nth_unstable(nprobe);
+            probes.truncate(nprobe);
+        }
+        probes.sort_unstable();
+        Ok(probes)
+    }
+
+    fn probe_keys(
+        &self,
+        state: &State,
+        query: &VectorValue,
+    ) -> Result<Vec<Scored<usize>>, QueryError> {
         let mut probes = Vec::new();
         if let Some(prepared) = state.prepared.as_ref().filter(|_| {
             query.dimension == self.dimension && query.datatype != VectorDataType::Binary
@@ -2026,7 +2260,9 @@ impl NativeIvf {
                 None => prepared.row_bytes(&query.payload),
             };
             let mut keys = Vec::new();
-            if row.is_some_and(|row| prepared.keys(row, &mut keys)) {
+            if row
+                .is_some_and(|row| prepared.probe_keys(row, &mut keys, self.metric == Metric::Dot))
+            {
                 probes = keys
                     .into_iter()
                     .enumerate()
@@ -2050,11 +2286,6 @@ impl NativeIvf {
                 })
                 .collect::<Result<_, QueryError>>()?;
         }
-        if nprobe < probes.len() {
-            probes.select_nth_unstable(nprobe);
-            probes.truncate(nprobe);
-        }
-        probes.sort_unstable();
         if probes.is_empty() {
             probes.push(Scored { dist: 0.0, id: 0 });
         }
@@ -2730,6 +2961,7 @@ impl NativeIvf {
                 candidates,
                 exact_order: true,
                 exhausted: nprobe == state.lists.len(),
+                ..Default::default()
             });
         }
         let probes = self.rank_probes(&state, query, nprobe)?;
@@ -2921,7 +3153,10 @@ impl NativeIvf {
             // through the buffer pool.
             None => {
                 for probe in &probes {
-                    for &id in &state.lists[probe.id] {
+                    for (pos, &id) in state.lists[probe.id].iter().enumerate() {
+                        if pos % 1024 == 0 {
+                            crate::engine::cancel::check_cancelled()?;
+                        }
                         if state.entries[id].deleted {
                             continue;
                         }
@@ -2950,6 +3185,7 @@ impl NativeIvf {
             candidates,
             exact_order: self.quantizer().is_none(),
             exhausted: nprobe == state.lists.len(),
+            ..Default::default()
         })
     }
 }
@@ -3820,6 +4056,20 @@ mod tests {
         let err = ivf.insert_batch(all).unwrap_err();
         assert!(err.to_string().contains("zero vectors"), "{err}");
         assert_eq!(ivf.len(), 120);
+    }
+
+    #[test]
+    fn dot_assignment_uses_l2_only_for_dominant_centers() {
+        let values = |rows: &[[f32; 2]]| {
+            rows.iter()
+                .map(|row| codec::from_f32(row))
+                .collect::<Vec<_>>()
+        };
+        let spread = values(&[[1., 0.], [0., 1.], [0., -1.], [-1., 0.]]);
+        assert_eq!(assignment_metric(&spread, Metric::Dot), Metric::Dot);
+        let aligned = values(&[[1., 1.], [2., 2.], [4., 4.], [8., 8.]]);
+        assert_eq!(assignment_metric(&aligned, Metric::Dot), Metric::L2);
+        assert_eq!(assignment_metric(&aligned, Metric::Cosine), Metric::Cosine);
     }
 
     #[test]

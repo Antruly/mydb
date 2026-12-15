@@ -23,6 +23,7 @@ pub(crate) use setop::{
 };
 #[path = "alter_plan.rs"]
 mod alter_plan;
+pub(super) use alter_plan::alter_explain_columns;
 use alter_plan::{alter_table_statement_mdl, plan_persistent_alter};
 mod mdl;
 pub(super) use mdl::{
@@ -212,9 +213,10 @@ fn algorithm_for_action(action: &AlterAction) -> AlterAlgorithm {
         AlterAction::AlterCheck {
             enforced: false, ..
         } => AlterAlgorithm::Instant,
-        AlterAction::AddCheck(_) | AlterAction::AddIndex(_) | AlterAction::AlterCheck { .. } => {
-            AlterAlgorithm::Inplace
-        }
+        AlterAction::AddCheck(_)
+        | AlterAction::AddIndex(_)
+        | AlterAction::RebuildVectorIndex { .. }
+        | AlterAction::AlterCheck { .. } => AlterAlgorithm::Inplace,
         AlterAction::Rebuild | AlterAction::ConvertToCharset { .. } => AlterAlgorithm::Copy,
         // ADD FOREIGN KEY may build a backing index and scans the child
         // heap for orphan rows — same-table work, so INPLACE.
@@ -251,19 +253,102 @@ fn alter_algorithm_rank(algo: AlterAlgorithm) -> u8 {
     }
 }
 
-/// Reject a user-supplied ALGORITHM= hint when wodenbase cannot honour the
-/// contract. Matches MySQL 8.0 semantics:
-/// * `Default` always accepted (executor picks).
-/// * `Instant` accepted only when the action is INSTANT-eligible.
-/// * `Inplace` accepted for any action that does not require a shadow
-///   table rewrite.
-/// * `Copy` is accepted; the executor/storage layer may still run a
-///   cheaper implementation for metadata-only actions.
-pub(super) fn validate_alter_algorithm(
-    requested: AlterAlgorithm,
-    action: &AlterAction,
-) -> Result<(), QueryError> {
-    validate_alter_algorithm_for_required(requested, algorithm_for_action(action))
+fn replacement_index_name(stmt: &AlterTable) -> Option<String> {
+    if stmt.partition_actions.is_empty()
+        && matches!(
+            stmt.algorithm,
+            AlterAlgorithm::Default | AlterAlgorithm::Inplace
+        )
+    {
+        match stmt.actions.as_slice() {
+            [AlterAction::DropIndex(name), AlterAction::AddIndex(index)]
+                if index.index_type.eq_ignore_ascii_case("BTREE") =>
+            {
+                Some(name.clone())
+            }
+            [AlterAction::DropPrimaryKey, AlterAction::AddIndex(index)]
+                if index.index_type.eq_ignore_ascii_case("BTREE") =>
+            {
+                Some("PRIMARY".into())
+            }
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+fn replaces_index_scope(
+    stmt: &AlterTable,
+    source: &crate::storage::TableSchema,
+    replacement: Option<&str>,
+) -> bool {
+    replacement.is_some_and(|old_name| {
+        let Some(AlterAction::AddIndex(index)) = stmt.actions.get(1) else {
+            return false;
+        };
+        let target_global = index.scope == crate::parser::IndexScope::Global;
+        source
+            .indexes
+            .iter()
+            .find(|old| old.name.eq_ignore_ascii_case(old_name))
+            .map_or(target_global, |old| old.is_global() != target_global)
+    })
+}
+fn temporary_alter_algorithm(
+    db: &Database,
+    key: &str,
+    stmt: &AlterTable,
+) -> Result<AlterAlgorithm, QueryError> {
+    validate_alter_lock(stmt.lock)?;
+    if !stmt.partition_actions.is_empty() {
+        return Err(error(
+            crate::error::catalog::ER_NOT_SUPPORTED_YET,
+            "ALTER TABLE partition operations on TEMPORARY tables are not supported",
+        ));
+    }
+    let mut required = AlterAlgorithm::Instant;
+    for action in &stmt.actions {
+        let work = match action {
+            AlterAction::ModifyColumn(_) | AlterAction::ChangeColumn { .. } => AlterAlgorithm::Copy,
+            AlterAction::AddColumn(_) if db.alter_action_requires_copy(key, action)? => {
+                AlterAlgorithm::Copy
+            }
+            AlterAction::DropColumn(name)
+                if db
+                    .table(key)?
+                    .primary_key
+                    .iter()
+                    .any(|col| col.eq_ignore_ascii_case(name)) =>
+            {
+                AlterAlgorithm::Copy
+            }
+            AlterAction::DropColumn(name) if db.alter_drop_column_rebuilds_index(key, name)? => {
+                AlterAlgorithm::Inplace
+            }
+            AlterAction::Rebuild
+            | AlterAction::RebuildVectorIndex { .. }
+            | AlterAction::ConvertToCharset { .. }
+            | AlterAction::DropPrimaryKey
+            | AlterAction::AddForeignKey(_)
+            | AlterAction::DropForeignKey { .. }
+            | AlterAction::SetTableOptions { .. }
+            | AlterAction::SetStorageProperties { .. } => {
+                return Err(error(
+                    crate::error::catalog::ER_NOT_SUPPORTED_YET,
+                    format!(
+                        "ALTER TABLE action '{}' on TEMPORARY tables is not supported",
+                        alter_action_label(action)
+                    ),
+                ))
+            }
+            _ => algorithm_for_action(action),
+        };
+        if alter_algorithm_rank(work) > alter_algorithm_rank(required) {
+            required = work;
+        }
+    }
+    validate_alter_algorithm_for_required(stmt.algorithm, required)?;
+    Ok(required)
 }
 
 fn validate_alter_lock(requested: AlterLock) -> Result<(), QueryError> {
@@ -600,6 +685,7 @@ pub(crate) fn statement_is_pure_read<'q>(
         | crate::parser::QueryRef::Other(Statement::ShowOpenTables { .. })
         | crate::parser::QueryRef::Other(Statement::ShowProcesslist { .. })
         | crate::parser::QueryRef::Other(Statement::ShowGrants)
+        | crate::parser::QueryRef::Other(Statement::ShowWbAuth(_))
         | crate::parser::QueryRef::Other(Statement::ShowGrantsFor { .. })
         | crate::parser::QueryRef::Other(Statement::ShowCreateUser { .. })
         | crate::parser::QueryRef::Other(Statement::BinlogAdmin { .. })
@@ -799,6 +885,9 @@ fn execute_statement_inner(
         view_security_overrides,
     );
     let result = (|| {
+        if super::routines::validates_expression_calls(&statement) {
+            super::routines::validate_expression_function_names(db, session, &statement)?;
+        }
         let mut function_resolution =
             super::routines::resolve_stored_functions(db, session, &mut statement, registry)?;
         // Resolve user references before inserting persistently bound view bodies.
@@ -884,7 +973,12 @@ fn execute_statement_inner(
         let _ai_scope = (ai_generic && !crate::engine::http::generic_ai())
             .then(crate::engine::http::enter_generic_ai)
             .transpose()?;
+        let indexed_functions = function_names
+            .iter()
+            .any(|name| select::fulltext_functions::is_function(name));
+        let _ft_scope = indexed_functions.then(select::fulltext_functions::enable);
         let _serial_guard = (function_resolution.needs_serial
+            || indexed_functions
             || sequence_dependent
             || user_var_dependent
             || http_dependent
@@ -979,7 +1073,8 @@ fn enforce_stored_function_table_restrictions(
 fn statement_uses_query_memory(statement: &Statement) -> bool {
     matches!(
         statement,
-        Statement::Graph(_)
+        Statement::ShowWbAuth(_)
+            | Statement::Graph(_)
             | Statement::Select(_)
             | Statement::SetOperation(_)
             | Statement::WithCte(_)
@@ -1381,6 +1476,14 @@ fn execute_with_cte(
     statement: Statement,
     registry: &SessionRegistry,
 ) -> Result<QueryResponse, QueryError> {
+    // Inspect the original, qualified tree. Rewrites can replace every
+    // reference to a persistent table with a query-local CTE scan.
+    if session.effective_isolation() == IsolationLevel::Serializable
+        && (session.explicit_txn || !session.autocommit || session.current_txn.is_some())
+    {
+        let txn = ensure_statement_txn(db, session)?;
+        acquire_serializable_select_table_locks(db, session, txn, &statement)?;
+    }
     let Statement::WithCte(WithCte { mut ctes, body, .. }) = statement else {
         unreachable!("execute_with_cte called with non-WithCte statement")
     };
@@ -1420,6 +1523,28 @@ fn execute_with_cte(
     // Install a per-query memory budget for the whole WITH execution
     // so `materialize_recursive` and the body share one budget. Mirrors
     // the pattern in `execute_select`.
+    let previous = session.statement_snapshot_scn;
+    let _registration = if previous.is_none() && !ctes.is_empty() {
+        let isolation = session.effective_isolation();
+        let pinned = session
+            .txn_snapshot_guard
+            .as_ref()
+            .and(session.txn_snapshot_scn);
+        let (view, guard) = db.read_only_statement_view_with_guard(isolation, pinned);
+        session.statement_snapshot_scn = Some(view.snapshot_scn);
+        if isolation.uses_repeatable_snapshot()
+            && pinned.is_none()
+            && (session.explicit_txn || !session.autocommit)
+            && statement_is_pure_read(&body_stmt)
+        {
+            session.pin_transaction_snapshot_with_guard(view.snapshot_scn, guard);
+            None
+        } else {
+            Some(guard)
+        }
+    } else {
+        None
+    };
     let body_fn = || -> Result<QueryResponse, QueryError> {
         let cte_map = super::cte::materialize_ctes(db, session, &ctes, &body_stmt, registry)?;
         super::cte::with_cte_registry_extended(cte_map, || match body_query_hint {
@@ -1429,13 +1554,15 @@ fn execute_with_cte(
             None => execute_cte_statement(db, session, body_stmt, registry),
         })
     };
-    if crate::engine::executor::mem_budget::current_budget().is_some() {
+    let result = if crate::engine::executor::mem_budget::current_budget().is_some() {
         body_fn()
     } else {
         let budget =
             std::sync::Arc::new(crate::engine::executor::mem_budget::MemBudget::from_env());
         crate::engine::executor::mem_budget::with_query_budget(budget, body_fn)
-    }
+    };
+    session.statement_snapshot_scn = previous;
+    result
 }
 
 /// Helper used by the CTE materialiser to execute a sub-statement (anchor /
@@ -1734,8 +1861,15 @@ fn type_derived_ctas_column(
 }
 
 fn warn_metadata_only_create_options(table: &crate::parser::CreateTable) {
-    for (key, value) in &table.table_options {
-        if key.eq_ignore_ascii_case("ZONE_MAP") || key.eq_ignore_ascii_case("ZONE_SIZE") {
+    warn_metadata_only_options(&table.table_options);
+}
+
+fn warn_metadata_only_options(options: &[(String, String)]) {
+    for (key, value) in options {
+        if key.eq_ignore_ascii_case("ENGINE")
+            || key.eq_ignore_ascii_case("ZONE_MAP")
+            || key.eq_ignore_ascii_case("ZONE_SIZE")
+        {
             continue;
         }
         crate::engine::api::push_statement_warning(
@@ -2087,28 +2221,8 @@ fn execute_create_table_as_select(
     let result = (|| {
         ensure_statement_txn(db, session)?;
         let source = prepare_ctas_source(db, session, query, registry)?;
-        let definition = source.definition(target, explicit_definition);
-        let catalog_guard = crate::storage::CatalogTxnBatchGuard::new();
-        let target = definition.target;
-        db.create_table_with_partition(
-            &qualified,
-            target.columns,
-            target.primary_key,
-            target.indexes,
-            target.checks,
-            target.foreign_keys,
-            target.auto_increment_start,
-            target.partition,
-            target.default_charset,
-            target.default_collation,
-            target.column_comments,
-            target.table_comment,
-            target.pctfree,
-            target.pctused,
-            target.table_options,
-            target.engine,
-        )?;
-        let load = (|| {
+        let definition = source.definition(target, explicit_definition)?;
+        create_and_load_ctas(db, session, &qualified, definition.target, |txn| {
             let scatter = definition
                 .select_slot
                 .map(|slots| {
@@ -2122,31 +2236,92 @@ fn execute_create_table_as_select(
                 })
                 .transpose()?;
             emit_copied_numeric_deprecations(definition.copied_numeric_deprecations);
-            ctas_persistent_load(db, session, &qualified, source, scatter, conflict_policy)
-        })();
-        let (intent, affected_rows) = match load {
-            Ok(intent) => intent,
-            Err(err) => {
-                let _ = tx::rollback_session_txn(db, session);
-                let _permanent_cleanup = crate::recyclebin::PolicyGuard::enter(Some(false));
-                let _ = db.drop_table(&qualified);
-                return Err(err);
-            }
-        };
-        let needs_flush = catalog_guard.any_flush_requested();
-        drop(catalog_guard);
-        if needs_flush {
-            // Retain the committed-load intent on failure so recovery can
-            // finish publishing the schema after restart.
-            db.commit_catalog_txn_now()?;
-        }
-        db.remove_ctas_intent(intent.as_ref());
-        Ok(QueryResponse::OkAffected { affected_rows })
+            ctas_load_rows(db, txn, &qualified, source, scatter, conflict_policy)
+        })
     })();
     if result.is_err() {
         let _ = tx::rollback_session_txn(db, session);
     }
     result
+}
+
+// Both SELECT output and a relay transaction use the same publication,
+// crash recovery and failure cleanup protocol under the target MDL.
+fn create_and_load_ctas(
+    db: &Arc<Database>,
+    session: &mut SessionContext,
+    qualified: &str,
+    target: crate::parser::CreateTable,
+    load_rows: impl FnOnce(crate::storage::TxnView) -> Result<u64, QueryError>,
+) -> Result<QueryResponse, QueryError> {
+    let catalog_guard = crate::storage::CatalogTxnBatchGuard::new();
+    db.create_table_with_partition(
+        qualified,
+        target.columns,
+        target.primary_key,
+        target.indexes,
+        target.checks,
+        target.foreign_keys,
+        target.auto_increment_start,
+        target.partition,
+        target.default_charset,
+        target.default_collation,
+        target.column_comments,
+        target.table_comment,
+        target.pctfree,
+        target.pctused,
+        target.table_options,
+        target.engine,
+    )?;
+    let mut intent = None;
+    let load = (|| {
+        let txn = ensure_statement_txn(db, session)?;
+        intent = db.write_ctas_intent(qualified, txn.txn_id)?;
+        let (database, ddl, ctx) = ctas_binlog_create(db, session, qualified)?;
+        if let Some(((database, ddl), ctx)) = database.zip(ddl).zip(ctx) {
+            crate::binlog::record_ctas_transactional_with(txn.txn_id, &database, &ddl, &ctx)?;
+        }
+        let affected = load_rows(txn)?;
+        tx::commit_session_txn(db, session)?;
+        Ok::<_, QueryError>(affected)
+    })();
+    let affected_rows = match load {
+        Ok(affected) => affected,
+        Err(err) => {
+            // Keep the recovery descriptor until both undo and physical
+            // cleanup have succeeded. Never drop an ambiguous commit.
+            if let Err(cleanup) = db
+                .ensure_operational()
+                .and_then(|()| tx::rollback_session_txn(db, session))
+            {
+                return Err(err.with_followup_error(cleanup));
+            }
+            let _permanent_cleanup = crate::recyclebin::PolicyGuard::enter(Some(false));
+            let _suspend = crate::binlog::suspend_ddl_txn_context();
+            if let Err(cleanup) = db.drop_table(qualified) {
+                return Err(err.with_followup_error(cleanup));
+            }
+            db.remove_ctas_intent(intent.as_ref());
+            return Err(err);
+        }
+    };
+    // The committed transaction remains authoritative if rewriting the
+    // marker fails. Complete the dictionary commit before clearing it.
+    let marker_error = db.mark_ctas_intent_committed(intent.as_ref()).err();
+    let needs_flush = catalog_guard.any_flush_requested();
+    drop(catalog_guard);
+    if needs_flush {
+        // Retain the committed-load intent on failure so recovery can
+        // finish publishing the schema after restart.
+        if let Err(err) = db.commit_catalog_txn_now() {
+            return Err(match marker_error {
+                Some(marker) => err.with_followup_error(marker),
+                None => err,
+            });
+        }
+    }
+    db.remove_ctas_intent(intent.as_ref());
+    Ok(QueryResponse::OkAffected { affected_rows })
 }
 
 fn ctas_outer_nullable_sources<'q>(
@@ -2337,43 +2512,51 @@ impl CtasSource {
         &self,
         mut target: crate::parser::CreateTable,
         explicit_definition: bool,
-    ) -> CtasDefinition {
+    ) -> Result<CtasDefinition, QueryError> {
         warn_metadata_only_create_options(&target);
         let mut copied_numeric_deprecations = Vec::new();
         let mut slots = Vec::with_capacity(self.inferred_columns.len());
-        let declared = std::mem::take(&mut target.columns);
-        if explicit_definition {
-            // SELECT fields occupy the projection order, including fields
-            // whose definitions were overridden by an explicit declaration.
-            target.columns.extend(
-                declared
-                    .iter()
-                    .filter(|column| {
-                        !self
-                            .inferred_columns
-                            .iter()
-                            .any(|selected| selected.name.eq_ignore_ascii_case(&column.name))
-                    })
-                    .cloned(),
+        // Resolve explicit names before SELECT can hide duplicate declarations.
+        let mut declarations = HashMap::with_capacity(target.columns.len());
+        for (slot, column) in target.columns.iter().enumerate() {
+            if declarations
+                .insert(column.name.to_ascii_lowercase(), slot)
+                .is_some()
+            {
+                return Err(error(
+                    crate::error::catalog::ER_DUP_FIELDNAME,
+                    format!("duplicate column '{}'", column.name),
+                ));
+            }
+        }
+        let mut declared = std::mem::take(&mut target.columns)
+            .into_iter()
+            .map(Some)
+            .collect::<Vec<_>>();
+        let mut overrides = Vec::with_capacity(self.inferred_columns.len());
+        for column in &self.inferred_columns {
+            overrides.push(
+                declarations
+                    .get(&column.name.to_ascii_lowercase())
+                    .and_then(|slot| declared[*slot].take()),
             );
         }
-        for column in &self.inferred_columns {
+        target.columns.extend(declared.into_iter().flatten());
+        for (column, declaration) in self.inferred_columns.iter().zip(overrides) {
             slots.push(target.columns.len());
-            if let Some(declared) = declared.iter().find(|declared| {
-                explicit_definition && declared.name.eq_ignore_ascii_case(&column.name)
-            }) {
-                target.columns.push(declared.clone());
+            if let Some(declared) = declaration {
+                target.columns.push(declared);
             } else {
                 copied_numeric_deprecations
                     .extend(copied_numeric_deprecations_for_column_def(column));
                 target.columns.push(column.clone());
             }
         }
-        CtasDefinition {
+        Ok(CtasDefinition {
             target,
             select_slot: explicit_definition.then_some(slots),
             copied_numeric_deprecations,
-        }
+        })
     }
 }
 
@@ -2691,40 +2874,6 @@ fn execute_recyclebin(
     }
 }
 
-fn ctas_persistent_load(
-    db: &Arc<Database>,
-    session: &mut SessionContext,
-    qualified: &str,
-    source: CtasSource,
-    scatter: Option<CtasDeclaredScatter>,
-    conflict_policy: crate::parser::CtasConflictPolicy,
-) -> Result<(Option<std::path::PathBuf>, u64), QueryError> {
-    let txn = ensure_statement_txn(db, session)?;
-    let intent = db.write_ctas_intent(qualified, txn.txn_id)?;
-    let result = (|| {
-        let (database, ddl, ctx) = ctas_binlog_create(db, session, qualified)?;
-        if let Some((database, ddl, ctx)) = database.zip(ddl).zip(ctx).map(|((a, b), c)| (a, b, c))
-        {
-            crate::binlog::record_ddl_transactional_with(txn.txn_id, &database, &ddl, &ctx)?;
-        }
-        let affected = ctas_load_rows(db, txn, qualified, source, scatter, conflict_policy)?;
-        tx::commit_session_txn(db, session)?;
-        Ok(affected)
-    })();
-    let affected = match result {
-        Ok(affected) => affected,
-        Err(err) => {
-            let _ = tx::rollback_session_txn(db, session);
-            // The caller drops the uncommitted target while catalog flushes are
-            // still deferred. Leave no intent for an already rolled-back load.
-            db.remove_ctas_intent(intent.as_ref());
-            return Err(err);
-        }
-    };
-    let _ = db.mark_ctas_intent_committed(intent.as_ref());
-    Ok((intent, affected))
-}
-
 /// CTAS logs the resolved column list (not the original `AS SELECT` text,
 /// which would be non-deterministic statement-based replication) followed by
 /// the WRITE_ROWS stream — matching MySQL 8.0's atomic CTAS binlog shape.
@@ -2844,7 +2993,7 @@ fn execute_create_temp_table_as_select(
         ));
     }
     let source = prepare_ctas_source(db, session, query, registry)?;
-    let definition = source.definition(target, explicit_definition);
+    let definition = source.definition(target, explicit_definition)?;
     let target = definition.target;
     let internal_key = db.create_temp_table_with_partition(
         &visible_name,
@@ -3081,7 +3230,7 @@ fn create_index_schema_from_parts(
     index_type: String,
     visible: bool,
     comment: String,
-    fulltext_parser: String,
+    fulltext_parser: crate::parser::FulltextParser,
     vector_options: Option<crate::storage::vector_config::VectorIndexOptions>,
     defer_expressions: bool,
     predicate: Option<String>,
@@ -3104,6 +3253,7 @@ fn create_index_schema_from_parts(
             .enumerate()
             .map(|(position, expression)| {
                 expression.map(|expr_sql| crate::storage::IndexExpression {
+                    context: crate::storage::schema::IndexExpressionContext::capture(),
                     expr_sql,
                     data_type: crate::storage::DataTypeKind::VarChar { len: None },
                     nullable: true,
@@ -3177,12 +3327,7 @@ fn create_index_schema_from_parts(
     let fulltext = index_type.eq_ignore_ascii_case("FULLTEXT").then(|| {
         // Snapshot the current tokenizer settings so the build/query sides
         // never diverge across restarts that change WB_FT_* env.
-        let mut meta = crate::storage::FulltextMeta {
-            parser: fulltext_parser,
-            ..Default::default()
-        };
-        crate::storage::fulltext::snapshot_tokenizer_config_into(&mut meta);
-        meta
+        crate::storage::FulltextMeta::from_parser(&fulltext_parser)
     });
     let vector = crate::storage::vector_config::VectorIndexConfig::from_options(
         &index_type,
@@ -3336,12 +3481,25 @@ fn execute_temp_alter_table(
         return Ok(QueryResponse::Ok);
     }
 
+    temporary_alter_algorithm(db, &temp.internal_key, &stmt)?;
+    if stmt.actions.iter().all(|a| {
+        matches!(
+            a,
+            AlterAction::SetColumnDefault { .. }
+                | AlterAction::SetColumnComment { .. }
+                | AlterAction::SetColumnVisibility { .. }
+                | AlterAction::AlterIndexVisibility { .. }
+        )
+    }) && !stmt.actions.is_empty()
+    {
+        db.alter_temp_metadata(&temp.internal_key, &stmt.actions)?;
+        return Ok(QueryResponse::Ok);
+    }
     let snapshot = db.snapshot_temp_table(&temp.internal_key)?;
     let check_drop_visibility = stmt.actions.len() == 1;
     let mut pending_temp_rename = None;
     let result = (|| -> Result<(), QueryError> {
         for action in stmt.actions {
-            validate_alter_algorithm(stmt.algorithm, &action)?;
             match action {
                 AlterAction::RenameTable { new_name } => {
                     let new_name = qualify_alter_rename_target(session, &stmt.table, &new_name);
@@ -3357,7 +3515,13 @@ fn execute_temp_alter_table(
                     pending_temp_rename = Some(new_key);
                 }
                 AlterAction::AddColumn(column) => {
-                    db.add_temp_column(&temp.internal_key, column)?;
+                    for warning in db.add_temp_column(
+                        &temp.internal_key,
+                        column,
+                        session.is_strict_sql_mode(),
+                    )? {
+                        crate::engine::api::push_sql_warning(warning);
+                    }
                 }
                 AlterAction::DropColumn(column) => {
                     db.drop_temp_column_checked(
@@ -3486,7 +3650,7 @@ fn execute_temp_alter_table(
                 AlterAction::AlterCheck { name, enforced } => {
                     db.alter_temp_check_constraint(&temp.internal_key, &name, enforced)?;
                 }
-                AlterAction::Noop { warning } => {
+                AlterAction::Noop { warning, .. } => {
                     if let Some((level, code, message)) = warning {
                         let level = if level.eq_ignore_ascii_case("Note") {
                             crate::error::ConditionLevel::Note
@@ -3546,6 +3710,7 @@ fn execute_temp_alter_table(
 fn alter_action_label(action: &AlterAction) -> &'static str {
     match action {
         AlterAction::Rebuild => "REBUILD",
+        AlterAction::RebuildVectorIndex { .. } => "REBUILD VECTOR INDEX",
         AlterAction::Noop { .. } => "NOOP",
         AlterAction::SetColumnVisibility { .. } => "ALTER COLUMN VISIBILITY",
         AlterAction::ConvertToCharset { .. } => "CONVERT TO CHARACTER SET",
@@ -3672,6 +3837,12 @@ pub(super) fn execute_statement_with_qualification(
             &statement,
         )
     {
+        // Already-qualified prepared statements bypass execute_statement.
+        // Keep their existing authorization and quota path while installing
+        // the same statement-local tokenizer and scoring context.
+        let indexed_functions = select::fulltext_functions::statement_uses_functions(&statement);
+        let _ft_scope = indexed_functions.then(select::fulltext_functions::enable);
+        let _serial = indexed_functions.then(crate::planner::force_serial_scope);
         execute_mdl_protected_statement(
             db,
             session,
@@ -4017,8 +4188,12 @@ fn auth_statement_privileges(
         Statement::TruncateTable { name } => vec![table(Privilege::Drop, name)],
         Statement::CreateIndex(stmt) => vec![table(Privilege::Index, &stmt.table)],
         Statement::DropIndex { table: name, .. } => vec![table(Privilege::Index, name)],
+        Statement::RepairZoneMap { table: name, .. } => vec![
+            table(Privilege::Select, name),
+            table(Privilege::Insert, name),
+        ],
         Statement::AnalyzeTable { tables, .. }
-        | Statement::RepairTable { tables }
+        | Statement::RepairTable { tables, .. }
         | Statement::OptimizeTable { tables, .. } => tables
             .iter()
             .flat_map(|name| {
@@ -4028,7 +4203,7 @@ fn auth_statement_privileges(
                 ]
             })
             .collect(),
-        Statement::CheckTable { tables } => {
+        Statement::CheckTable { tables, .. } => {
             tables.iter().map(|t| table(Privilege::Select, t)).collect()
         }
         Statement::ChecksumTable { tables, .. } => {
@@ -4385,7 +4560,7 @@ fn auth_statement_privileges(
             "SYSTEM_VARIABLES_ADMIN".to_string(),
         ))],
         Statement::ReplicationAdmin { sql } => {
-            if sql.trim_start().to_ascii_uppercase().starts_with("SHOW ") {
+            if crate::replication::sql::ReplicationShow::classify(sql).is_some() {
                 vec![global(Privilege::ReplClient)]
             } else {
                 vec![global(Privilege::Dynamic("REPLICATION_SLAVE_ADMIN".into()))]
@@ -4487,6 +4662,11 @@ fn auth_statement_privileges(
         {
             Vec::new()
         }
+        Statement::ShowWbAuth(kind) => match kind {
+            crate::parser::WbAuthShow::Status => vec![global(Privilege::Process)],
+            crate::parser::WbAuthShow::Sources => Vec::new(),
+            crate::parser::WbAuthShow::Export(_) => vec![database(Privilege::Select, "mysql")],
+        },
         Statement::ShowGrantsFor { .. } => vec![table(Privilege::Select, "mysql.user")],
         Statement::ShowCreateUser { .. } => vec![database(Privilege::Select, "mysql")],
         Statement::CreateRole { .. } => vec![global(Privilege::CreateRole)],
@@ -4515,18 +4695,9 @@ fn auth_statement_privileges(
         }
         Statement::SetPassword { .. } => vec![global(Privilege::CreateUser)],
         Statement::SetDefaultRole(stmt) => {
-            // MySQL requires CREATE USER to set default roles for
-            // *other* accounts. Setting your own default roles (among roles
-            // already granted to you — enforced in execute_set_default_role)
-            // needs no special privilege.
-            let targets = match stmt {
-                SetDefaultRole::All { to }
-                | SetDefaultRole::None { to }
-                | SetDefaultRole::Roles { to, .. } => to,
-            };
-            if targets
+            if default_role_targets(stmt, session)
                 .iter()
-                .all(|acct| account_ident_matches_session(acct, session))
+                .all(|key| *key == session.authenticated_as)
             {
                 Vec::new()
             } else {
@@ -4770,14 +4941,18 @@ pub(super) fn authorize_prepared_statement_with_epoch(
         _ => {}
     }
     let generation = crate::engine::auth::authorization_generation();
+    // Keep only the column binding for this statement, never the decision.
+    let recipe = StatementRecipe::new();
     let bound = if matches!(statement,Statement::Update(u) if !u.joins.is_empty())
         || matches!(statement,Statement::Delete(d) if !d.joins.is_empty())
     {
-        super::auth_recipe::BoundAccessRecipe::build(db, session, statement)
+        recipe
+            .get_or_init(|| super::auth_recipe::BoundAccessRecipe::build(db, session, statement))
+            .as_ref()
     } else {
         None
     };
-    let bound_required = bound.as_ref().map(|r| {
+    let bound_required = bound.map(|r| {
         let mut requirements = r.requirements();
         // Column binding refines ordinary table access, but cannot replace
         // independent dynamic privileges or protected system-object checks.
@@ -4857,9 +5032,9 @@ pub(super) fn authorize_prepared_statement_with_epoch(
             {
                 continue;
             }
-            if view_security_override_allows(db, auth, session, statement, &required)
+            if view_security_override_allows(db, auth, session, statement, &required, &recipe)
                 || auth.account_has_privilege(&ctx, &required, false)
-                || column_privilege_fallback(db, auth, &ctx, session, statement, &required)
+                || column_privilege_fallback(db, auth, &ctx, session, statement, &required, &recipe)
             {
                 continue;
             }
@@ -4887,9 +5062,12 @@ pub(super) fn authorize_prepared_statement_with_epoch(
             {
                 continue;
             }
-            if let Some(column) =
-                super::auth_recipe::BoundAccessRecipe::build(db, session, statement)
-                    .and_then(|recipe| recipe.denied_column(auth, &ctx, required))
+            if let Some(column) = recipe
+                .get_or_init(|| {
+                    super::auth_recipe::BoundAccessRecipe::build(db, session, statement)
+                })
+                .as_ref()
+                .and_then(|recipe| recipe.denied_column(auth, &ctx, required))
             {
                 return Err(error(
                     crate::error::catalog::ER_COLUMNACCESS_DENIED_ERROR,
@@ -5050,12 +5228,15 @@ fn explain_dml_view_privileges(
     }]
 }
 
+type StatementRecipe = std::cell::OnceCell<Option<super::auth_recipe::BoundAccessRecipe>>;
+
 fn view_security_override_allows(
     db: &Database,
     auth: &crate::engine::auth::AuthCatalog,
     session: &SessionContext,
     statement: &Statement,
     required: &crate::engine::auth::RequiredPrivilege,
+    recipe: &StatementRecipe,
 ) -> bool {
     if required.privilege != Privilege::Select {
         return false;
@@ -5070,7 +5251,15 @@ fn view_security_override_allows(
         return false;
     };
     auth.account_has_privilege(&override_.context, required, false)
-        || column_privilege_fallback(db, auth, &override_.context, session, statement, required)
+        || column_privilege_fallback(
+            db,
+            auth,
+            &override_.context,
+            session,
+            statement,
+            required,
+            recipe,
+        )
 }
 
 fn required_privilege_targets_session_temp(
@@ -5094,6 +5283,7 @@ fn column_privilege_fallback(
     session: &SessionContext,
     statement: &Statement,
     required: &crate::engine::auth::RequiredPrivilege,
+    recipe: &StatementRecipe,
 ) -> bool {
     if let PrivilegeScope::Table { database, table } = &required.scope {
         if matches!(
@@ -5142,11 +5332,21 @@ fn column_privilege_fallback(
             | Statement::SelectIntoVars { .. }
             | Statement::SelectIntoFile { .. }
     ) {
-        return super::auth_recipe::BoundAccessRecipe::build(db, session, statement)
+        return recipe
+            .get_or_init(|| super::auth_recipe::BoundAccessRecipe::build(db, session, statement))
+            .as_ref()
             .is_some_and(|recipe| recipe.allows(auth, ctx, required));
     }
     if let Statement::Explain { target, .. } = statement {
-        return column_privilege_fallback(db, auth, ctx, session, target, required);
+        return column_privilege_fallback(
+            db,
+            auth,
+            ctx,
+            session,
+            target,
+            required,
+            &StatementRecipe::new(),
+        );
     }
     let PrivilegeScope::Table { database, table } = &required.scope else {
         return false;
@@ -5507,7 +5707,7 @@ fn execute_create_user(
             .default_roles
             .iter()
             .map(account_key)
-            .collect::<Vec<_>>();
+            .collect::<BTreeSet<_>>();
         for role in &default_roles {
             if !auth.accounts.get(&account_id(role)).is_some() {
                 return Err(error(
@@ -5644,6 +5844,7 @@ fn execute_create_user(
     }
     if !generated_passwords.is_empty() {
         return Ok(QueryResponse::ResultSet(crate::engine::api::ResultSet {
+            memory: Default::default(),
             columns: vec![
                 col("user", crate::types::ColumnType::VarString),
                 col("host", crate::types::ColumnType::VarString),
@@ -5664,6 +5865,108 @@ fn execute_create_user(
         }));
     }
     Ok(QueryResponse::Ok)
+}
+
+pub(crate) fn check_root_password_recovery_target(
+    db: &Database,
+    target: &AccountKey,
+    unlock: bool,
+) -> Result<(), QueryError> {
+    let auth = db.auth_catalog();
+    let account = auth
+        .accounts
+        .get(&account_id(target))
+        .ok_or_else(|| crate::admin::context::failure("target root account does not exist"))?;
+    if target.user != "root"
+        || account.is_role
+        || !crate::engine::auth::is_supported_auth_plugin(&account.plugin)
+        || !crate::engine::auth::is_valid_authentication_string(
+            &account.plugin,
+            &account.authentication_string,
+        )
+    {
+        return Err(crate::admin::context::failure(
+            "target is not a supported root user account",
+        ));
+    }
+    if account.account_locked && !unlock {
+        return Err(crate::admin::context::failure(
+            "account is permanently locked; specify --unlock explicitly",
+        ));
+    }
+    Ok(())
+}
+
+/// Both entries are one ALTER USER transaction, including on logical replay.
+/// The outer DDL context contains only a placeholder, never the new plaintext.
+pub(crate) fn recover_root_password(
+    db: &Arc<Database>,
+    target: &AccountKey,
+    password: &str,
+    unlock: bool,
+) -> Result<(), (bool, QueryError)> {
+    use zeroize::Zeroize;
+    check_root_password_recovery_target(db, target, unlock).map_err(|e| (false, e))?;
+    {
+        let auth = db.auth_catalog();
+        let account = auth.accounts.get(&account_id(target)).unwrap();
+        if std::iter::once(account.authentication_string.as_str())
+            .chain(account.secondary_authentication_string.as_deref())
+            .any(|credential| {
+                crate::engine::auth::verify_plaintext_auth_string(
+                    &account.plugin,
+                    credential,
+                    password,
+                )
+            })
+        {
+            return Err((
+                false,
+                crate::error::catalog::ER_NOT_VALID_PASSWORD.error(
+                    "New recovery password must differ from the primary and retained passwords",
+                ),
+            ));
+        }
+    }
+    let source = format!("ALTER USER {} IDENTIFIED BY 'recovery-placeholder', {} DISCARD OLD PASSWORD ACCOUNT UNLOCK", target.display(), target.display());
+    let Statement::AlterUsers(statements) = parse_statement(&source).map_err(|_| {
+        (
+            false,
+            crate::admin::context::failure("cannot build recovery change"),
+        )
+    })?
+    else {
+        return Err((
+            false,
+            crate::admin::context::failure("invalid recovery change"),
+        ));
+    };
+    let session = SessionContext::system_default();
+    let query = crate::binlog::BinlogQueryContext::default();
+    let _ddl = crate::binlog::enter_ddl_txn_context("mysql", &source, &query, target);
+    let mut committing = false;
+    db.mutate_auth_catalog(|auth| {
+        for (index, stmt) in statements.into_iter().enumerate() {
+            let (mut effect, _) = apply_alter_user_with_password(
+                auth,
+                &session,
+                stmt,
+                (index == 0).then_some(password),
+            )?;
+            if let Some(secret) = effect.cache_password.as_mut() {
+                secret.zeroize();
+            }
+        }
+        let account = auth.accounts.get_mut(&account_id(target)).unwrap();
+        account.failed_login_count = 0;
+        account.locked_until_ms = None;
+        committing = true;
+        Ok(())
+    })
+    .map_err(|e| (committing, e))?;
+    crate::engine::auth::failed_login_clear(target);
+    crate::engine::auth::auth_cache_forget(target);
+    Ok(())
 }
 
 struct AlterUserEffects {
@@ -5731,6 +6034,17 @@ fn apply_alter_user(
     session: &SessionContext,
     stmt: crate::parser::AlterUser,
 ) -> Result<(AlterUserEffects, Option<crate::engine::api::ResultSet>), QueryError> {
+    apply_alter_user_with_password(auth, session, stmt, None)
+}
+
+// The offline command lends its zeroizing input buffer. It never puts the new
+// plaintext in SQL, an AST, or the online authentication-cache hint.
+fn apply_alter_user_with_password(
+    auth: &mut crate::engine::auth::AuthCatalog,
+    session: &SessionContext,
+    stmt: crate::parser::AlterUser,
+    password_override: Option<&str>,
+) -> Result<(AlterUserEffects, Option<crate::engine::api::ResultSet>), QueryError> {
     // L4: RANDOM PASSWORD generates a 20-char ASCII password the executor
     // returns to the client. Resolve it up-front so we can both apply it
     // *and* surface it in the result set below.
@@ -5738,11 +6052,15 @@ fn apply_alter_user(
     if stmt.random_password {
         generated_random_password = Some(generate_random_password());
     }
-    let cache_password = generated_random_password.clone().or_else(|| {
-        (!stmt.password_is_pre_hashed)
-            .then(|| stmt.password.clone())
-            .flatten()
-    });
+    let cache_password = if password_override.is_some() {
+        None
+    } else {
+        generated_random_password.clone().or_else(|| {
+            (!stmt.password_is_pre_hashed)
+                .then(|| stmt.password.clone())
+                .flatten()
+        })
+    };
     let credential_cache_changed =
         cache_password.is_some() || stmt.plugin.is_some() || stmt.discard_old_password;
 
@@ -5854,18 +6172,18 @@ fn apply_alter_user(
         //   4. no password change → leave alone
         let new_auth_string: Option<String> = if let Some(ref plain) = generated_random_password {
             Some(checked_password_auth_string(&account.plugin, plain)?)
-        } else if let Some(password) = stmt.password.clone() {
+        } else if let Some(password) = password_override.or(stmt.password.as_deref()) {
             if stmt.password_is_pre_hashed {
-                Some(password)
+                Some(password.to_owned())
             } else {
                 // Stage 3: validate_password enforcement on the new plaintext
                 // (no-op unless the component is installed).
                 crate::engine::password_policy::validate_with_installation(
                     auth.password_validation_component,
-                    &password,
+                    password,
                     Some(&account.key.user),
                 )?;
-                Some(checked_password_auth_string(&account.plugin, &password)?)
+                Some(checked_password_auth_string(&account.plugin, password)?)
             }
         } else {
             None
@@ -5914,6 +6232,7 @@ fn apply_alter_user(
                 account.password_auth_string_reused(&new_auth, current_time_ms())
             } else if let Some(plain) = generated_random_password
                 .as_deref()
+                .or(password_override)
                 .or(stmt.password.as_deref())
             {
                 account.plaintext_password_reused(plain, current_time_ms())
@@ -6042,6 +6361,7 @@ fn apply_alter_user(
         return Ok((
             effects,
             Some(crate::engine::api::ResultSet {
+                memory: Default::default(),
                 columns: vec![
                     col("user", crate::types::ColumnType::VarString),
                     col("host", crate::types::ColumnType::VarString),
@@ -6169,6 +6489,7 @@ fn execute_checksum_table(
         }
     }
     Ok(QueryResponse::ResultSet(crate::engine::api::ResultSet {
+        memory: Default::default(),
         columns,
         rows,
     }))
@@ -6246,6 +6567,7 @@ fn execute_table_maintenance_status(
     session: &SessionContext,
     tables: &[String],
     op: &str,
+    extended: bool,
 ) -> Result<QueryResponse, QueryError> {
     let columns = vec![
         col("Table", crate::types::ColumnType::VarString),
@@ -6293,6 +6615,23 @@ fn execute_table_maintenance_status(
                 .unwrap_or_else(|| qualify_table_name(session, tbl));
             ensure_base_table(db, &resolved)?;
             let schema = db.table(&resolved)?;
+            if op == "repair" && schema.iter_public_indexes().any(IndexSchema::is_fulltext) {
+                if session.has_temp_table(tbl) || schema.indexes.iter().any(IndexSchema::is_global)
+                {
+                    return Err(error(
+                        crate::error::catalog::ER_NOT_SUPPORTED_YET,
+                        "FULLTEXT REPAIR requires a persistent table without global indexes",
+                    ));
+                }
+                // Online COPY reads the heap and constructs fresh trees and
+                // counter shards in private storage. Never patch a live key
+                // or remove a corruption fence in place.
+                let _all = super::partition_router::suspend_pruned_partitions();
+                db.optimize_table_online(&schema.qualified_name(), session.connection_id as u64)?;
+                let repaired = db.table(&resolved)?;
+                db.check_fulltext_contents(&repaired)?;
+                return Ok(repaired);
+            }
             if op == "repair" && schema.iter_public_indexes().any(IndexSchema::is_global) {
                 db.repair_global_indexes_online(
                     &schema.qualified_name(),
@@ -6300,12 +6639,6 @@ fn execute_table_maintenance_status(
                 )?;
             }
             if op == "optimize" {
-                if schema.indexes.iter().any(IndexSchema::is_global) {
-                    return Err(error(
-                        crate::error::catalog::ER_NOT_SUPPORTED_YET,
-                        "OPTIMIZE TABLE does not yet maintain global indexes",
-                    ));
-                }
                 db.optimize_table_online(&schema.qualified_name(), session.connection_id as u64)?;
                 // Log only the targets that actually succeeded. The generic
                 // DDL audit cannot distinguish per-table maintenance failures.
@@ -6333,7 +6666,13 @@ fn execute_table_maintenance_status(
                 // table still returns `status = OK`.
                 if op == "check" {
                     let mut problems = db.check_table_lob_integrity(&schema);
-                    problems.extend(db.check_table_index_integrity(&schema));
+                    let _all = extended.then(super::partition_router::suspend_pruned_partitions);
+                    problems.extend(db.check_table_index_integrity(&schema, extended));
+                    if extended && problems.is_empty() {
+                        if let Err(error) = db.check_fulltext_contents(&schema) {
+                            problems.push(error.message().to_string());
+                        }
+                    }
                     crate::engine::cancel::check_cancelled()?;
                     if problems.is_empty() {
                         rows.push(vec![
@@ -6356,7 +6695,11 @@ fn execute_table_maintenance_status(
                 }
                 let (msg_type, msg_text): (&str, &str) = match op {
                     "optimize" => ("status", "OK"),
-                    "repair" if schema.iter_public_indexes().any(IndexSchema::is_global) => {
+                    "repair"
+                        if schema
+                            .iter_public_indexes()
+                            .any(|i| i.is_global() || i.is_fulltext()) =>
+                    {
                         ("status", "OK")
                     }
                     "repair" => (
@@ -6393,6 +6736,7 @@ fn execute_table_maintenance_status(
         }
     }
     Ok(QueryResponse::ResultSet(crate::engine::api::ResultSet {
+        memory: Default::default(),
         columns,
         rows,
     }))
@@ -6572,6 +6916,7 @@ fn execute_set_password(
     crate::engine::auth::auth_cache_remember_password(&key, &password, &cache_credential);
     if random_password {
         return Ok(QueryResponse::ResultSet(crate::engine::api::ResultSet {
+            memory: Default::default(),
             columns: vec![
                 col("user", crate::types::ColumnType::VarString),
                 col("host", crate::types::ColumnType::VarString),
@@ -7246,8 +7591,7 @@ fn execute_revoke(
                         if matches!(scope, PrivilegeScope::Global) || revoke_all {
                             continue;
                         }
-                        let has_grant = auth.grants.iter().any(|g| {
-                            if &g.grantee != grantee { return false; }
+                        let has_grant = auth.grants_for(grantee).any(|g| {
                             if matches!(privilege, Privilege::GrantOption) || (stmt.grant_option_only && !matches!(privilege, Privilege::Dynamic(_))) {
                                 !matches!(g.privilege, Privilege::Dynamic(_))
                                     && (g.grant_option || matches!(g.privilege, Privilege::GrantOption))
@@ -7257,7 +7601,7 @@ fn execute_revoke(
                             }
                         });
                         let may_restrict = partial && !stmt.grant_option_only && matches!(scope, PrivilegeScope::Database { .. })
-                            && auth.grants.iter().any(|g| &g.grantee == grantee && &g.privilege == privilege && matches!(g.scope, PrivilegeScope::Global));
+                            && auth.grants_for(grantee).any(|g| &g.privilege == privilege && matches!(g.scope, PrivilegeScope::Global));
                         if !has_grant && !may_restrict {
                             return Err(error(crate::error::catalog::ER_NONEXISTING_GRANT, format!("There is no such grant defined for user {}", grantee.display())));
                         }
@@ -7269,12 +7613,11 @@ fn execute_revoke(
                             let PrivilegeScope::Database { database } = scope else {
                                 continue;
                             };
-                            let has_global = auth.grants.iter().any(|g| {
-                                &g.grantee == grantee
-                                    && &g.privilege == privilege
+                            let has_global = auth.grants_for(grantee).any(|g| {
+                                &g.privilege == privilege
                                     && matches!(g.scope, PrivilegeScope::Global)
                             });
-                            let has_schema = auth.grants.iter().any(|g| &g.grantee == grantee && &g.privilege == privilege && crate::engine::auth::scope_equal(&g.scope, scope));
+                            let has_schema = auth.grants_for(grantee).any(|g| &g.privilege == privilege && crate::engine::auth::scope_equal(&g.scope, scope));
                             if has_global && !has_schema && !stmt.grant_option_only {
                                 let already_restricted = auth.restrictions.iter().any(|r| {
                                     &r.grantee == grantee
@@ -7567,82 +7910,90 @@ fn execute_set_role(
     Ok(QueryResponse::Ok)
 }
 
+fn default_role_targets(stmt: &SetDefaultRole, session: &SessionContext) -> BTreeSet<AccountKey> {
+    use crate::parser::DefaultRoleTargets;
+    match stmt.targets() {
+        DefaultRoleTargets::Set(to) => to.iter().map(account_key).collect(),
+        DefaultRoleTargets::Alter { account, .. } => BTreeSet::from([account
+            .as_ref()
+            .map(account_key)
+            .unwrap_or_else(|| session.authenticated_as.clone())]),
+    }
+}
+
 fn execute_set_default_role(
     db: &Arc<Database>,
     session: &SessionContext,
     stmt: SetDefaultRole,
 ) -> Result<QueryResponse, QueryError> {
+    let targets = default_role_targets(&stmt, session);
     db.mutate_auth_catalog(|auth| {
-        let targets = match &stmt {
-            SetDefaultRole::All { to }
-            | SetDefaultRole::None { to }
-            | SetDefaultRole::Roles { to, .. } => to,
-        };
-        let keys: Vec<_> = targets.iter().map(account_key).collect();
-        ensure_system_account_access(auth, session, keys.iter())?;
-        if !matches!(&stmt, SetDefaultRole::None { .. }) {
-            for key in &keys {
-                if !auth.accounts.contains_key(&account_id(key)) {
-                    return Err(error(
-                        crate::error::catalog::ER_UNKNOWN_AUTHID,
-                        format!("Unknown authorization ID {}", key.display()),
-                    ));
+        ensure_system_account_access(auth, session, targets.iter())?;
+        for target in &targets {
+            if auth.accounts.contains_key(&account_id(target)) {
+                continue;
+            }
+            if let crate::parser::DefaultRoleTargets::Alter { if_exists, .. } = stmt.targets() {
+                if *if_exists {
+                    crate::engine::api::push_statement_warning(
+                        crate::error::ConditionLevel::Note,
+                        crate::error::catalog::ER_USER_DOES_NOT_EXIST,
+                        format!("Authorization ID {} does not exist.", target.display()),
+                    );
+                    return Ok(());
                 }
+                return Err(error(
+                    crate::error::catalog::ER_CANNOT_USER,
+                    format!("Operation ALTER USER failed for {}", target.display()),
+                ));
+            }
+            // Standalone SET DEFAULT ROLE NONE is idempotent for absent accounts.
+            if !matches!(stmt, SetDefaultRole::None { .. }) {
+                return Err(error(
+                    crate::error::catalog::ER_UNKNOWN_AUTHID,
+                    format!("Unknown authorization ID {}", target.display()),
+                ));
             }
         }
-        match stmt {
-            SetDefaultRole::All { to } => {
-                for target in to {
-                    let to_account = account_key(&target);
-                    auth.default_roles.retain(|e| e.to_account != to_account);
-                    // Snapshot first to release the immutable borrow before
-                    // we push into auth.default_roles.
-                    let new_edges: Vec<_> = auth
-                        .role_edges
-                        .iter()
-                        .filter(|e| e.to_account == to_account)
-                        .cloned()
-                        .collect();
-                    for edge in new_edges {
-                        auth.default_roles.push(edge);
+
+        let selected = match &stmt {
+            SetDefaultRole::Roles { roles, .. } => {
+                let roles = roles.iter().map(account_key).collect::<BTreeSet<_>>();
+                for target in &targets {
+                    let granted = auth.applicable_roles(target);
+                    if let Some(missing) = roles.difference(&granted).next() {
+                        return Err(error(
+                            crate::error::catalog::ER_ROLE_NOT_GRANTED,
+                            format!(
+                                "Role {} has not been granted to {}",
+                                missing.display(),
+                                target.display()
+                            ),
+                        ));
                     }
                 }
+                Some(roles)
             }
-            SetDefaultRole::None { to } => {
-                let targets: std::collections::BTreeSet<_> = to.iter().map(account_key).collect();
-                auth.default_roles
-                    .retain(|e| !targets.contains(&e.to_account));
-            }
-            SetDefaultRole::Roles { roles, to } => {
-                let roles: Vec<_> = roles.iter().map(account_key).collect();
-                for target in to {
-                    let to_account = account_key(&target);
-                    // L19: validate that every role being set as default
-                    // is actually granted to the target account. Without
-                    // this check, an admin could set an unrelated role as
-                    // default and the user would silently activate it
-                    // (with the role's privileges) on every login.
-                    let granted = auth.applicable_roles(&to_account);
-                    for role in &roles {
-                        if !granted.contains(role) {
-                            return Err(error(
-                                crate::error::catalog::ER_ROLE_NOT_GRANTED,
-                                format!(
-                                    "Role {} has not been granted to {}",
-                                    role.display(),
-                                    to_account.display()
-                                ),
-                            ));
-                        }
+            _ => None,
+        };
+        auth.default_roles
+            .retain(|edge| !targets.contains(&edge.to_account));
+        if !matches!(stmt, SetDefaultRole::None { .. }) {
+            for target in targets {
+                let direct;
+                let roles = match &selected {
+                    Some(roles) => roles,
+                    None => {
+                        direct = auth.roles_granted_directly(&target);
+                        &direct
                     }
-                    auth.default_roles.retain(|e| e.to_account != to_account);
-                    for role in &roles {
-                        auth.default_roles.push(RoleEdge {
-                            from_role: role.clone(),
-                            to_account: to_account.clone(),
-                            admin_option: false,
-                        });
-                    }
+                };
+                for role in roles {
+                    auth.default_roles.push(RoleEdge {
+                        from_role: role.clone(),
+                        to_account: target.clone(),
+                        admin_option: false,
+                    });
                 }
             }
         }
@@ -7736,6 +8087,7 @@ fn execute_fetch_sql_cursor(
     let result =
         crate::engine::cursor_registry::named_fetch(session.connection_id, &name, count.max(1))?;
     Ok(QueryResponse::ResultSet(crate::engine::api::ResultSet {
+        memory: Default::default(),
         columns: result.columns,
         rows: result.rows,
     }))
@@ -7947,7 +8299,7 @@ pub(super) fn execute_sql_prepare(
         expand_views(db, session, &mut validation_statement, 0)
     })?;
     qualify_statement_tables(db, session, &mut validation_statement)?;
-    super::routines::validate_prepared_function_names(db, session, &validation_statement)?;
+    super::routines::validate_expression_function_names(db, session, &validation_statement)?;
     let routine_resolution = super::routines::resolve_stored_functions(
         db,
         session,
@@ -8071,6 +8423,7 @@ fn execute_sql_prepared(
     }
     super::validate_preparable_statement(&prepared.statement)?;
     let execute_started = std::time::Instant::now();
+    crate::engine::perf_events::attach_prepared_work(Arc::clone(&prepared.pfs.counters));
     let examined_before = crate::engine::prepared_counters::examined(session.status.as_ref());
     if using.len() != prepared.parameter_count {
         session.record_sql_prepared_execute(name, execute_started.elapsed(), true);
@@ -8375,6 +8728,150 @@ pub(super) fn execute_qualified_statement(
     let _sample_scope = sample_context.map(|context| super::select::sampling::enter(Some(context)));
     let temporal_context = super::temporal::preflight_statement(db, &statement)?;
     let _temporal_scope = temporal_context.map(|context| super::temporal::enter(Some(context)));
+    // CTEs, set operations and EXPLAIN re-enter this dispatcher. Keep the
+    // command handlers' large stack frame off the nested query path. The
+    // authorization and statement scopes above must cover both paths.
+    match statement {
+        Statement::Select(stmt) => {
+            let mut stmt = stmt;
+            inline_single_use_with_in_select(db, &mut stmt)?;
+            // `sql_select_limit`: inject an implicit LIMIT when the user
+            // didn't supply one. `u64::MAX` is the registry's sentinel
+            // for "no cap" so we skip the rewrite in that common case
+            // to avoid touching the plan-cache key needlessly.
+            // Count the unlimited input, but return the effective client
+            // window, including an implicit session limit.
+            apply_sql_select_limit(session, &mut stmt);
+            let calc_window = if stmt.sql_calc_found_rows {
+                Some((stmt.limit.clone(), stmt.offset.clone()))
+            } else {
+                None
+            };
+            if calc_window.is_some() {
+                // MySQL 8.0.17 deprecation warning for the modifier itself.
+                crate::engine::api::push_statement_warning(
+                    crate::error::ConditionLevel::Warning,
+                    crate::error::catalog::ER_WARN_DEPRECATED_SYNTAX,
+                    "'SQL_CALC_FOUND_ROWS' is deprecated and will be \
+                     removed in a future release. Consider using two \
+                     separate queries instead",
+                );
+            }
+            // `max_execution_time`: install a statement deadline. Zero
+            // disables the timeout. Guard restores the previous slot on
+            // drop so nested SELECTs (subqueries, CTEs) inherit the
+            // outermost statement's deadline.
+            //
+            // P2-C2: `/*+ MAX_EXECUTION_TIME(N) */` hint overrides the
+            // session sysvar for this statement only. Picked from the
+            // hint list before the sysvar fallback. `ms=0` from the hint
+            // explicitly disables the cap (matches MySQL semantics).
+            let deadline_ms = select_deadline_ms(&stmt, session);
+            let _deadline = crate::engine::cancel::install_query_deadline(
+                std::time::Duration::from_millis(deadline_ms),
+            );
+            if stmt.projection.iter().any(|item| {
+                    matches!(item, SelectItem::Expr { expr, .. } if crate::engine::ai::sql::expr_has_ai(expr))
+                })
+                && !crate::engine::http::generic_ai()
+            {
+                return ai::project(db, session, stmt, registry);
+            }
+            refresh_select_stats(db, &stmt)?;
+            if let Some((user_limit, user_offset)) = calc_window {
+                execute_select_calc_found_rows(db, session, stmt, registry, user_limit, user_offset)
+            } else {
+                run_select_response(db, session, stmt, registry)
+            }
+        }
+        Statement::SetOperation(stmt) => {
+            execute_set_operation_dispatch(db, session, stmt, registry)
+        }
+        s @ Statement::WithCte(_) => {
+            // Keep the whole WITH inside the enclosing MDL scope, including
+            // native materialization and parallel fallback dispatch.
+            execute_with_cte(db, session, s, registry)
+        }
+        Statement::Explain {
+            target,
+            format,
+            analyze,
+        } => {
+            if let Statement::AlterTable(stmt) = target.as_ref() {
+                if analyze
+                    || matches!(
+                        format,
+                        Some(
+                            crate::parser::ExplainFormat::Tree | crate::parser::ExplainFormat::Json
+                        )
+                    )
+                {
+                    return Err(crate::mysql::errors::unsupported(
+                        "EXPLAIN ALTER TABLE accepts only the tabular format",
+                    ));
+                }
+                return alter_plan::explain_alter_table(db, session, stmt);
+            }
+            // NOTE(explain-mysql80-compat A1/A2): MySQL 8.0 renders
+            // `EXPLAIN ANALYZE` only as TREE and rejects explicit
+            // `FORMAT=TRADITIONAL`/`FORMAT=JSON` with error 1235. wodenbase is a
+            // deliberate *superset* here: explicit TRADITIONAL/JSON/TREE are
+            // all supported and carry real execution metrics. A bare ANALYZE
+            // defaults to TREE, matching the operator-oriented nature of the
+            // command. DML ANALYZE is also a documented write-executing wodenbase
+            // extension.
+            let resolved_format =
+                super::select::resolve_explain_format(format, analyze, session.explain_format);
+            let explain = Statement::Explain {
+                target,
+                format,
+                analyze,
+            };
+            let external_projection = crate::engine::ai::sql::statement_has_ai(&explain)
+                && ai::use_projection(session, &explain);
+            let Statement::Explain { target, .. } = explain else {
+                unreachable!()
+            };
+            if external_projection {
+                return ai::explain(db, session, *target, resolved_format, analyze, registry);
+            }
+            if analyze {
+                execute_explain(db, session, *target, resolved_format, true, registry)
+            } else {
+                // Plain EXPLAIN prepares and optimizes the target but does not
+                // execute it.  Constant evaluation used by planning must
+                // therefore not leak data-conversion warnings (for example
+                // INET_ATON('bad')) into the statement diagnostics.  Preserve
+                // warnings already published for the EXPLAIN text itself,
+                // including optimizer-hint diagnostics.
+                let explain_warnings = crate::engine::api::take_statement_warnings();
+                let result =
+                    execute_explain(db, session, *target, resolved_format, false, registry);
+                let planning_warnings = crate::engine::api::take_statement_warnings();
+                for warning in explain_warnings {
+                    crate::engine::api::push_sql_warning(warning);
+                }
+                if result.is_ok() {
+                    for warning in planning_warnings {
+                        if warning.code() == 1003 {
+                            crate::engine::api::push_sql_warning(warning);
+                        }
+                    }
+                }
+                result
+            }
+        }
+        other => execute_qualified_command(db, session, other, registry),
+    }
+}
+
+#[inline(never)]
+fn execute_qualified_command(
+    db: &Arc<Database>,
+    session: &mut SessionContext,
+    statement: Statement,
+    registry: &SessionRegistry,
+) -> Result<QueryResponse, QueryError> {
     match statement {
         Statement::AlterSystemReloadHttpConfig => {
             crate::engine::http::authorize(db, &session.authorization_context(), "HTTP_ADMIN")?;
@@ -8384,6 +8881,7 @@ pub(super) fn execute_qualified_statement(
         Statement::ShowHttpStatus => {
             crate::engine::http::authorize(db, &session.authorization_context(), "HTTP_ADMIN")?;
             Ok(QueryResponse::ResultSet(ResultSet {
+                memory: Default::default(),
                 columns: vec![
                     Column {
                         name: "Variable_name".into(),
@@ -8616,22 +9114,11 @@ pub(super) fn execute_qualified_statement(
         Statement::RecycleBin(command) => execute_recyclebin(db, session, command),
         Statement::BackupAdmin { command } => crate::backup::sql::execute(db, &command),
         Statement::BinlogAdmin { sql } => {
-            if sql
-                .trim_start()
-                .get(..5)
-                .is_some_and(|s| s.eq_ignore_ascii_case("RESET"))
-            {
+            let (commit, lock_tables) = crate::binlog::admin_transaction_policy(&sql)?;
+            if commit {
                 implicit_commit_for_ddl(db, session)?;
             }
-            if sql
-                .trim()
-                .trim_end_matches(';')
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .eq_ignore_ascii_case("FLUSH TABLES WITH READ LOCK")
-            {
-                implicit_commit_for_ddl(db, session)?;
+            if lock_tables {
                 db.acquire_mdl(
                     session.connection_id as u64,
                     Some(session.connection_id as u64),
@@ -8841,6 +9328,16 @@ pub(super) fn execute_qualified_statement(
                 return Err(crate::error::messages::table_exists(&stmt.name));
             }
             warn_metadata_only_create_options(&stmt);
+            if let Some(input) = crate::replication::take_ctas_input() {
+                session.explicit_txn = true;
+                let result = create_and_load_ctas(db, session, &name, stmt, |txn| {
+                    input.load(db, txn, &name)
+                });
+                if result.is_err() {
+                    let _ = tx::rollback_session_txn(db, session);
+                }
+                return result;
+            }
             match db.create_table_with_partition(
                 &name,
                 stmt.columns,
@@ -8896,27 +9393,17 @@ pub(super) fn execute_qualified_statement(
             Ok(QueryResponse::Ok)
         }
         Statement::AlterTable(stmt) => {
-            let replacement_name = if stmt.partition_actions.is_empty()
-                && matches!(
-                    stmt.algorithm,
-                    AlterAlgorithm::Default | AlterAlgorithm::Inplace
-                ) {
-                match stmt.actions.as_slice() {
-                    [AlterAction::DropIndex(name), AlterAction::AddIndex(index)]
-                        if index.index_type.eq_ignore_ascii_case("BTREE") =>
-                    {
-                        Some(name.clone())
-                    }
-                    [AlterAction::DropPrimaryKey, AlterAction::AddIndex(index)]
-                        if index.index_type.eq_ignore_ascii_case("BTREE") =>
-                    {
-                        Some("PRIMARY".into())
-                    }
-                    _ => None,
+            for action in &stmt.actions {
+                if let AlterAction::Noop {
+                    order_column: Some(column),
+                    ..
+                } = action
+                {
+                    db.table(&qualify_table_name(session, &stmt.table))?
+                        .column_index(column)?;
                 }
-            } else {
-                None
-            };
+            }
+            let replacement_name = replacement_index_name(&stmt);
             for action in &stmt.partition_actions {
                 if let crate::parser::partition::PartitionAction::ExchangePartition {
                     table, ..
@@ -9006,6 +9493,11 @@ pub(super) fn execute_qualified_statement(
                     format!("Cannot alter reserved system table '{table_name}'"),
                 ));
             }
+            for action in &stmt.actions {
+                if let AlterAction::SetTableOptions { generic, .. } = action {
+                    warn_metadata_only_options(generic);
+                }
+            }
             let alter_has_zerofill = stmt.actions.iter().any(|action| match action {
                 AlterAction::AddColumn(def) | AlterAction::ModifyColumn(def) => def.zerofill,
                 AlterAction::ChangeColumn { new_def, .. } => new_def.zerofill,
@@ -9025,17 +9517,8 @@ pub(super) fn execute_qualified_statement(
             // Otherwise a cold metadata-only ALTER can persist zero columns.
             ensure_base_table(db, &table_name)?;
             let _alter_source = db.table(&table_name)?;
-            let replaces_scope = replacement_name.as_ref().is_some_and(|old_name| {
-                let Some(AlterAction::AddIndex(index)) = stmt.actions.get(1) else {
-                    return false;
-                };
-                let target_global = index.scope == crate::parser::IndexScope::Global;
-                _alter_source
-                    .indexes
-                    .iter()
-                    .find(|old| old.name.eq_ignore_ascii_case(old_name))
-                    .map_or(target_global, |old| old.is_global() != target_global)
-            });
+            let replaces_scope =
+                replaces_index_scope(&stmt, &_alter_source, replacement_name.as_deref());
             let safe_partition_change = Database::compound_generation_supported(&stmt)
                 || stmt.actions.is_empty()
                     && stmt.partition_actions.iter().all(|action| {
@@ -9096,6 +9579,10 @@ pub(super) fn execute_qualified_statement(
                 && !global_column_copy
                 && !global_metadata_only
                 && !index_metadata_only
+                && !matches!(
+                    stmt.actions.as_slice(),
+                    [AlterAction::RebuildVectorIndex { .. }]
+                )
                 && !replaces_scope
                 && has_global_indexes
             {
@@ -9172,7 +9659,7 @@ pub(super) fn execute_qualified_statement(
                     crate::engine::api::push_sql_warning(warning);
                 }
                 for action in &stmt.actions {
-                    if let AlterAction::Noop { warning } = action {
+                    if let AlterAction::Noop { warning, .. } = action {
                         push_alter_action_warning(warning);
                     }
                 }
@@ -9218,6 +9705,7 @@ pub(super) fn execute_qualified_statement(
                     })
                     .collect();
                 return Ok(QueryResponse::ResultSet(crate::engine::api::ResultSet {
+                    memory: Default::default(),
                     columns,
                     rows,
                 }));
@@ -9294,46 +9782,9 @@ pub(super) fn execute_qualified_statement(
             let online_type_copy = alter_plan.online_copy;
             let constraint_only = alter_plan.constraints;
 
-            let online_index_only = stmt.partition_actions.is_empty()
-                && stmt.algorithm != AlterAlgorithm::Copy
-                && matches!(stmt.lock, AlterLock::None | AlterLock::Default)
-                && stmt.actions.iter().all(|a| matches!(a, AlterAction::AddIndex(i) if Database::online_index_type_supported(&i.index_type)));
-            if !has_copy_required_action
-                && !online_index_only
-                && stmt.actions.len() + stmt.partition_actions.len() > 1
-            {
-                for action in &stmt.actions {
-                    if let AlterAction::AddIndex(index) = action {
-                        let primary = index
-                            .name
-                            .as_deref()
-                            .is_some_and(|name| name.eq_ignore_ascii_case("PRIMARY"));
-                        if index.unique || primary {
-                            let schema = create_index_schema_from_parts(
-                                db,
-                                &table_name,
-                                index.name.clone(),
-                                index.columns.clone(),
-                                index.column_prefix_lengths.clone(),
-                                index.column_descending.clone(),
-                                index.key_expressions.clone(),
-                                index.key_expression_multi_valued.clone(),
-                                index.unique,
-                                primary,
-                                index.included_columns.clone(),
-                                index.index_type.clone(),
-                                index.visible,
-                                index.comment.clone(),
-                                index.fulltext_parser.clone(),
-                                index.vector_options.clone(),
-                                false,
-                                index.predicate.clone(),
-                            )?;
-                            db.validate_add_index_existing_rows(&table_name, &schema)?;
-                        }
-                    }
-                }
-            }
+            // Shared and exclusive builds use the same private targets as
+            // LOCK=NONE. Validate membership and uniqueness once, in that
+            // builder, before publishing any of the batch.
             // Defer dependent-view invalidation until successful publication:
             // a failed conversion must leave both source and views usable.
             let (alter_db, alter_name) =
@@ -9436,7 +9887,7 @@ pub(super) fn execute_qualified_statement(
                     stmt.lock,
                 )?;
                 for action in &stmt.actions {
-                    if let AlterAction::Noop { warning } = action {
+                    if let AlterAction::Noop { warning, .. } = action {
                         push_alter_action_warning(warning);
                     }
                 }
@@ -9444,7 +9895,7 @@ pub(super) fn execute_qualified_statement(
                 // One candidate schema, one source scan, one index fan-out and
                 // one generation publish already completed above.
                 for action in &stmt.actions {
-                    if let AlterAction::Noop { warning } = action {
+                    if let AlterAction::Noop { warning, .. } = action {
                         push_alter_action_warning(warning);
                     }
                 }
@@ -9488,14 +9939,10 @@ pub(super) fn execute_qualified_statement(
                         &index.key_expressions,
                         &index.key_expression_multi_valued,
                     )?;
-                    let fulltext = index.index_type.eq_ignore_ascii_case("FULLTEXT").then(|| {
-                        let mut meta = crate::storage::FulltextMeta {
-                            parser: index.fulltext_parser.clone(),
-                            ..Default::default()
-                        };
-                        crate::storage::fulltext::snapshot_tokenizer_config_into(&mut meta);
-                        meta
-                    });
+                    let fulltext = index
+                        .index_type
+                        .eq_ignore_ascii_case("FULLTEXT")
+                        .then(|| crate::storage::FulltextMeta::from_parser(&index.fulltext_parser));
                     indexes.push(IndexSchema {
                         global: (index.scope == crate::parser::IndexScope::Global).then_some(
                             crate::storage::global_index::GlobalIndexMeta {
@@ -9620,10 +10067,15 @@ pub(super) fn execute_qualified_statement(
                             AlterAction::SetStorageProperties { pctfree, pctused } => {
                                 db.set_table_storage_properties(&table_name, pctfree, pctused)?;
                             }
+                            AlterAction::RebuildVectorIndex { name, partition } => {
+                                db.rebuild_vector_index(&table_name, &name, partition.as_deref())?;
+                            }
                             AlterAction::Rebuild => {
                                 unreachable!("rebuild uses the physical COPY plan")
                             }
-                            AlterAction::Noop { warning } => push_alter_action_warning(&warning),
+                            AlterAction::Noop { warning, .. } => {
+                                push_alter_action_warning(&warning)
+                            }
                             AlterAction::SetColumnVisibility { column, invisible } => {
                                 db.set_column_visibility(&table_name, &column, invisible)?;
                             }
@@ -9676,14 +10128,9 @@ pub(super) fn execute_qualified_statement(
                                 )?;
                                 let fulltext =
                                     index.index_type.eq_ignore_ascii_case("FULLTEXT").then(|| {
-                                        let mut meta = crate::storage::FulltextMeta {
-                                            parser: index.fulltext_parser.clone(),
-                                            ..Default::default()
-                                        };
-                                        crate::storage::fulltext::snapshot_tokenizer_config_into(
-                                            &mut meta,
-                                        );
-                                        meta
+                                        crate::storage::FulltextMeta::from_parser(
+                                            &index.fulltext_parser,
+                                        )
                                     });
                                 db.add_index_with_async_options(
                                     &table_name,
@@ -9955,6 +10402,7 @@ pub(super) fn execute_qualified_statement(
                     })
                     .collect();
                 return Ok(QueryResponse::ResultSet(crate::engine::api::ResultSet {
+                    memory: Default::default(),
                     columns,
                     rows: maintenance_rows,
                 }));
@@ -10074,18 +10522,15 @@ pub(super) fn execute_qualified_statement(
                     .iter()
                     .map(|name| qualify_persistent_table_name(session, name))
                     .collect::<Vec<_>>();
-                db.drop_tables(&qualified, if_exists)?;
-                for name in &persistent_names {
-                    let (drop_db, drop_name) =
-                        crate::storage::split_table_name(&session.current_database, name);
-                    let _ = db.invalidate_views_referencing(&drop_db, &drop_name);
-                }
-                // When this statement also names a temporary table, the whole
-                // `Statement::DropTable` is classified as temp-DDL, so the
-                // generic DDL binlog audit skips it. Emit a persistent-only DROP
-                // so the base-table removal still replicates (MySQL logs the
-                // temporary and base parts as separate events).
-                if !temp_names.is_empty() && crate::binlog::enabled() {
+                // Mixed drops have no outer binlog context. Stage the persistent
+                // subset with its dictionary transaction before removing names.
+                let mixed = if !temp_names.is_empty()
+                    && session.sql_log_bin
+                    && crate::binlog::enabled()
+                {
+                    // Fail before publication if the destination manifest is
+                    // unreadable. WAL staging itself need not rewrite it.
+                    crate::binlog::validate_persisted_format(db.data_dir())?;
                     let if_exists_clause = if if_exists { "IF EXISTS " } else { "" };
                     let list = persistent_names
                         .iter()
@@ -10098,11 +10543,30 @@ pub(super) fn execute_qualified_statement(
                         .join(", ");
                     let sql = format!("DROP TABLE {if_exists_clause}{list}");
                     let ctx = super::binlog_ctx_from_session(db, session);
-                    crate::binlog::record_ddl_autocommit_with(
+                    let guard = crate::binlog::enter_ddl_txn_context(
                         &session.current_database,
                         &sql,
                         &ctx,
-                    )?;
+                        &session.authenticated_as,
+                    );
+                    Some((guard, sql, ctx))
+                } else {
+                    None
+                };
+                db.drop_tables(&qualified, if_exists)?;
+                for name in &persistent_names {
+                    let (drop_db, drop_name) =
+                        crate::storage::split_table_name(&session.current_database, name);
+                    let _ = db.invalidate_views_referencing(&drop_db, &drop_name);
+                }
+                if let Some((_guard, sql, ctx)) = mixed {
+                    if !crate::binlog::current_ddl_transaction_staged() {
+                        crate::binlog::record_ddl_autocommit_with(
+                            &session.current_database,
+                            &sql,
+                            &ctx,
+                        )?;
+                    }
                 }
             }
             if !temp_names.is_empty() {
@@ -10203,14 +10667,9 @@ pub(super) fn execute_qualified_statement(
             let index_build_options = index_build_options_from_hints(&query_hints);
             // Standalone `CREATE FULLTEXT INDEX ... WITH PARSER ngram` must
             // persist the tokenizer, mirroring the inline / ALTER paths.
-            let fulltext = index_type.eq_ignore_ascii_case("FULLTEXT").then(|| {
-                let mut meta = crate::storage::FulltextMeta {
-                    parser: fulltext_parser.clone(),
-                    ..Default::default()
-                };
-                crate::storage::fulltext::snapshot_tokenizer_config_into(&mut meta);
-                meta
-            });
+            let fulltext = index_type
+                .eq_ignore_ascii_case("FULLTEXT")
+                .then(|| crate::storage::FulltextMeta::from_parser(&fulltext_parser));
             let column_directions = column_descending
                 .iter()
                 .map(|desc| {
@@ -10335,6 +10794,7 @@ pub(super) fn execute_qualified_statement(
                     ]);
                 }
                 return Ok(QueryResponse::ResultSet(crate::engine::api::ResultSet {
+                    memory: Default::default(),
                     columns: vec![
                         col("Table", ColumnType::VarString),
                         col("Op", ColumnType::VarString),
@@ -10371,6 +10831,7 @@ pub(super) fn execute_qualified_statement(
                             Value::String("Operation failed".to_string()),
                         ]);
                         crate::engine::api::ResultSet {
+                            memory: Default::default(),
                             columns: vec![
                                 col("Table", ColumnType::VarString),
                                 col("Op", ColumnType::VarString),
@@ -10389,20 +10850,52 @@ pub(super) fn execute_qualified_statement(
             }
             Ok(QueryResponse::ResultSet(combined.unwrap_or_else(|| {
                 crate::engine::api::ResultSet {
+                    memory: Default::default(),
                     columns: Vec::new(),
                     rows: Vec::new(),
                 }
             })))
         }
-        Statement::CheckTable { tables } => {
+        Statement::CheckTable {
+            tables, extended, ..
+        } => {
             // Validate LOB chains and each published physical B-tree. Report
             // structural failures in MySQL's four-column maintenance format.
             implicit_commit_for_ddl(db, session)?;
-            execute_table_maintenance_status(db, session, &tables, "check")
+            execute_table_maintenance_status(db, session, &tables, "check", extended)
         }
-        Statement::RepairTable { tables } => {
+        Statement::RepairZoneMap {
+            table,
+            target,
+            action,
+        } => {
             implicit_commit_for_ddl(db, session)?;
-            execute_table_maintenance_status(db, session, &tables, "repair")
+            if session.has_temp_table(&table) {
+                return Err(error(
+                    crate::error::catalog::ER_NOT_SUPPORTED_YET,
+                    "REPAIR ZONE MAP does not support temporary tables",
+                ));
+            }
+            let table = qualify_table_name(session, &table);
+            let row = db.repair_zone_map(&table, &target, action)?;
+            use crate::types::ColumnType::{LongLong, VarString};
+            Ok(QueryResponse::ResultSet(crate::engine::api::ResultSet {
+                memory: Default::default(),
+                columns: vec![
+                    col("Storage_id", LongLong),
+                    col("State", VarString),
+                    col("First_zone", LongLong),
+                    col("End_exclusive", LongLong),
+                    col("Next_zone", LongLong),
+                    col("Replaced", LongLong),
+                    col("Deferred", LongLong),
+                ],
+                rows: vec![row],
+            }))
+        }
+        Statement::RepairTable { tables, .. } => {
+            implicit_commit_for_ddl(db, session)?;
+            execute_table_maintenance_status(db, session, &tables, "repair", false)
         }
         Statement::OptimizeTable {
             tables,
@@ -10412,7 +10905,7 @@ pub(super) fn execute_qualified_statement(
             let _binlog = crate::binlog::SessionSqlLogBinGuard::new(
                 session.sql_log_bin && !no_write_to_binlog,
             );
-            execute_table_maintenance_status(db, session, &tables, "optimize")
+            execute_table_maintenance_status(db, session, &tables, "optimize", false)
         }
         Statement::ChecksumTable { tables, quick } => {
             // CHECKSUM TABLE — compute a CRC32 rollup over each row's
@@ -10729,120 +11222,10 @@ pub(super) fn execute_qualified_statement(
             reject_system_catalog_dml(db, session, &stmt.table)?;
             execute_load_data(db, session, stmt, registry)
         }
-        Statement::Select(stmt) => {
-            let mut stmt = stmt;
-            inline_single_use_with_in_select(db, &mut stmt)?;
-            // `sql_select_limit`: inject an implicit LIMIT when the user
-            // didn't supply one. `u64::MAX` is the registry's sentinel
-            // for "no cap" so we skip the rewrite in that common case
-            // to avoid touching the plan-cache key needlessly.
-            // Count the unlimited input, but return the effective client
-            // window, including an implicit session limit.
-            apply_sql_select_limit(session, &mut stmt);
-            let calc_window = if stmt.sql_calc_found_rows {
-                Some((stmt.limit.clone(), stmt.offset.clone()))
-            } else {
-                None
-            };
-            if calc_window.is_some() {
-                // MySQL 8.0.17 deprecation warning for the modifier itself.
-                crate::engine::api::push_statement_warning(
-                    crate::error::ConditionLevel::Warning,
-                    crate::error::catalog::ER_WARN_DEPRECATED_SYNTAX,
-                    "'SQL_CALC_FOUND_ROWS' is deprecated and will be \
-                     removed in a future release. Consider using two \
-                     separate queries instead",
-                );
-            }
-            // `max_execution_time`: install a statement deadline. Zero
-            // disables the timeout. Guard restores the previous slot on
-            // drop so nested SELECTs (subqueries, CTEs) inherit the
-            // outermost statement's deadline.
-            //
-            // P2-C2: `/*+ MAX_EXECUTION_TIME(N) */` hint overrides the
-            // session sysvar for this statement only. Picked from the
-            // hint list before the sysvar fallback. `ms=0` from the hint
-            // explicitly disables the cap (matches MySQL semantics).
-            let deadline_ms = select_deadline_ms(&stmt, session);
-            let _deadline = crate::engine::cancel::install_query_deadline(
-                std::time::Duration::from_millis(deadline_ms),
-            );
-            if stmt.projection.iter().any(|item| {
-                    matches!(item, SelectItem::Expr { expr, .. } if crate::engine::ai::sql::expr_has_ai(expr))
-                })
-                && !crate::engine::http::generic_ai()
-            {
-                return ai::project(db, session, stmt, registry);
-            }
-            refresh_select_stats(db, &stmt)?;
-            if let Some((user_limit, user_offset)) = calc_window {
-                execute_select_calc_found_rows(db, session, stmt, registry, user_limit, user_offset)
-            } else {
-                run_select_response(db, session, stmt, registry)
-            }
-        }
-        Statement::SetOperation(stmt) => {
-            execute_set_operation_dispatch(db, session, stmt, registry)
-        }
-        s @ Statement::WithCte(_) => {
-            // Keep the whole WITH inside the enclosing MDL scope, including
-            // native materialization and parallel fallback dispatch.
-            execute_with_cte(db, session, s, registry)
-        }
-        Statement::Explain {
-            target,
-            format,
-            analyze,
-        } => {
-            // NOTE(explain-mysql80-compat A1/A2): MySQL 8.0 renders
-            // `EXPLAIN ANALYZE` only as TREE and rejects explicit
-            // `FORMAT=TRADITIONAL`/`FORMAT=JSON` with error 1235. wodenbase is a
-            // deliberate *superset* here: explicit TRADITIONAL/JSON/TREE are
-            // all supported and carry real execution metrics. A bare ANALYZE
-            // defaults to TREE, matching the operator-oriented nature of the
-            // command. DML ANALYZE is also a documented write-executing wodenbase
-            // extension.
-            let resolved_format =
-                super::select::resolve_explain_format(format, analyze, session.explain_format);
-            let explain = Statement::Explain {
-                target,
-                format,
-                analyze,
-            };
-            let external_projection = crate::engine::ai::sql::statement_has_ai(&explain)
-                && ai::use_projection(session, &explain);
-            let Statement::Explain { target, .. } = explain else {
-                unreachable!()
-            };
-            if external_projection {
-                return ai::explain(db, session, *target, resolved_format, analyze, registry);
-            }
-            if analyze {
-                execute_explain(db, session, *target, resolved_format, true, registry)
-            } else {
-                // Plain EXPLAIN prepares and optimizes the target but does not
-                // execute it.  Constant evaluation used by planning must
-                // therefore not leak data-conversion warnings (for example
-                // INET_ATON('bad')) into the statement diagnostics.  Preserve
-                // warnings already published for the EXPLAIN text itself,
-                // including optimizer-hint diagnostics.
-                let explain_warnings = crate::engine::api::take_statement_warnings();
-                let result =
-                    execute_explain(db, session, *target, resolved_format, false, registry);
-                let planning_warnings = crate::engine::api::take_statement_warnings();
-                for warning in explain_warnings {
-                    crate::engine::api::push_sql_warning(warning);
-                }
-                if result.is_ok() {
-                    for warning in planning_warnings {
-                        if warning.code() == 1003 {
-                            crate::engine::api::push_sql_warning(warning);
-                        }
-                    }
-                }
-                result
-            }
-        }
+        Statement::Select(_)
+        | Statement::SetOperation(_)
+        | Statement::WithCte(_)
+        | Statement::Explain { .. } => unreachable!("queries dispatched before commands"),
         Statement::Update(stmt) => {
             if let Some(resp) = try_pfs_dml_update(session, &stmt)? {
                 return Ok(resp);
@@ -11006,6 +11389,7 @@ pub(super) fn execute_qualified_statement(
         Statement::ShowProcesslist { full } => {
             Ok(show_processlist_result(db, session, registry, full))
         }
+        Statement::ShowWbAuth(kind) => crate::engine::show::auth_admin::execute(db, session, &kind),
         Statement::ShowGrants => show_grants_result(db, session, None, &[]),
         Statement::ShowGrantsFor {
             account,
@@ -12096,12 +12480,6 @@ fn run_select_response(
     }
     let _row_lock_timeout = tx::select_lock_wait_timeout_guard(session, &stmt);
     if select_has_window_functions(&stmt) {
-        if stmt.for_update && !stmt.joins.is_empty() {
-            return Err(error(
-                crate::error::catalog::ER_NOT_SUPPORTED_YET,
-                "locking joins with window functions are not yet supported",
-            ));
-        }
         return execute_select_with_window(db, session, stmt, registry);
     }
     if can_use_read_only_select(session, &stmt) {
@@ -12131,10 +12509,11 @@ fn execute_select_calc_found_rows(
     stmt.sql_calc_found_rows = false;
     let _streaming = super::select::force_streaming_response_scope();
     let response = run_select_response(db, session, stmt, registry)?;
-    calc_found_rows_response(response, user_limit, user_offset)
+    calc_found_rows_response(db, response, user_limit, user_offset)
 }
 
 pub(super) fn calc_found_rows_response(
+    db: &Database,
     response: QueryResponse,
     user_limit: Option<crate::parser::LimitValue>,
     user_offset: Option<crate::parser::LimitValue>,
@@ -12145,20 +12524,28 @@ pub(super) fn calc_found_rows_response(
         QueryResponse::StreamingResultSet(rs) => (rs.columns, rs.cursor),
         QueryResponse::ResultSet(rs) => (
             rs.columns,
-            Box::new(crate::engine::api::VecResultCursor::new(rs.rows)),
+            Box::new(crate::engine::api::VecResultCursor::with_memory(
+                rs.rows, rs.memory,
+            )),
         ),
         QueryResponse::SharedResultSet(rs) => (
             rs.columns.to_vec(),
-            Box::new(crate::engine::api::VecResultCursor::new(rs.rows)),
+            Box::new(crate::engine::api::VecResultCursor::with_memory(
+                rs.rows, rs.memory,
+            )),
         ),
         other => return Ok(other),
     };
     let mut total = 0u64;
-    let mut window = Vec::new();
+    // FOUND_ROWS must be known before returning a cursor. The requested
+    // page can be unbounded, so keep it in the governed relation spool.
+    let mut window = super::cte::CteSpillBuilder::new(columns.clone(), db.data_dir().to_path_buf());
+    let mut kept = 0usize;
     let drained = (|| -> Result<(), QueryError> {
         while let Some(row) = cursor.next_row()? {
-            if total >= offset as u64 && window.len() < limit {
-                window.push(row);
+            if total >= offset as u64 && kept < limit {
+                window.push(row)?;
+                kept += 1;
             }
             total = total.saturating_add(1);
             if total % 1024 == 0 {
@@ -12172,6 +12559,6 @@ pub(super) fn calc_found_rows_response(
     Ok(QueryResponse::StreamingResultSet(StreamingResultSet {
         columns,
         found_rows: Some(total),
-        cursor: Box::new(crate::engine::api::VecResultCursor::new(window)),
+        cursor: super::cte::spooled_cursor(window.finish()?)?,
     }))
 }

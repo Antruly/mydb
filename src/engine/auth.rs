@@ -4,6 +4,7 @@ mod row_index;
 pub use cow::AuthCow;
 mod grants;
 mod schema_pattern;
+pub(crate) mod stats;
 pub use grants::{AuthRows, GrantStore};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -774,6 +775,7 @@ pub fn auth_cache_remember_password(
     if let Ok(mut cache) = auth_cache().lock() {
         // Optional acceleration: bounded eviction only forces a new full-auth.
         if cache.len() >= 4096 && !cache.contains_key(account) {
+            stats::Event::CredentialEviction.add(1);
             cache.pop_first();
         }
         let entries = cache.entry(account.clone()).or_default();
@@ -1354,6 +1356,15 @@ pub struct GrantEntry {
     pub origin: GrantOrigin,
 }
 
+impl GrantEntry {
+    pub(crate) fn model_id(&self) -> Option<u64> {
+        match &self.privilege {
+            Privilege::Dynamic(name) => ai_model_privilege_id(name),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum GrantOrigin {
     #[default]
@@ -1491,6 +1502,7 @@ struct AuthIndexes {
     indexed: bool,
     grants_by_grantee: imbl::HashMap<AccountKey, Arc<Vec<(usize, Arc<GrantEntry>)>>>,
     grant_revision: u64,
+    model_grant_counts: imbl::OrdMap<u64, usize>,
     grants_by_scope: imbl::HashMap<u64, Arc<Vec<(usize, Arc<GrantEntry>)>>>,
     role_revision: u64,
     default_revision: u64,
@@ -1757,6 +1769,7 @@ impl AuthCatalog {
             // The index is an optional acceleration structure. Under memory
             // pressure authorization falls back to the persisted vectors;
             // correctness never depends on an ungoverned allocation.
+            stats::Event::IndexFallback.add(1);
             self.indexes = empty_auth_indexes();
             return;
         };
@@ -1767,13 +1780,27 @@ impl AuthCatalog {
             before.filter(|b| b.indexes.indexed && b.indexes.grant_revision == b.grants.revision())
         {
             indexes.grants_by_grantee = before.indexes.grants_by_grantee.clone();
+            indexes.model_grant_counts = before.indexes.model_grant_counts.clone();
             let dirty: BTreeSet<_> = self.grants.changed_slots().collect();
             let mut affected: BTreeMap<AccountKey, Vec<(usize, Arc<GrantEntry>)>> = BTreeMap::new();
             for i in &dirty {
                 if let Some(old) = before.grants.get(*i) {
+                    if let Some(id) = old.model_id() {
+                        let n = indexes
+                            .model_grant_counts
+                            .get_mut(&id)
+                            .expect("indexed model grant");
+                        *n -= 1;
+                        if *n == 0 {
+                            indexes.model_grant_counts.remove(&id);
+                        }
+                    }
                     affected.entry(old.grantee.clone()).or_default();
                 }
                 if let Some(new) = self.grants.shared(*i) {
+                    if let Some(id) = new.model_id() {
+                        *indexes.model_grant_counts.entry(id).or_default() += 1;
+                    }
                     affected
                         .entry(new.grantee.clone())
                         .or_default()
@@ -1877,6 +1904,9 @@ impl AuthCatalog {
             }
         } else {
             for (i, g) in self.grants.shared_rows() {
+                if let Some(id) = g.model_id() {
+                    *indexes.model_grant_counts.entry(id).or_default() += 1;
+                }
                 Arc::make_mut(
                     indexes
                         .grants_by_scope
@@ -1909,6 +1939,18 @@ impl AuthCatalog {
             previous.map(|b| &b.indexes.restrictions_by_grantee),
             |e| &e.grantee,
         );
+        let model_bytes = indexes.model_grant_counts.len().saturating_mul(96);
+        if model_bytes > 0
+            && !indexes
+                ._charge
+                .as_mut()
+                .expect("charged indexes")
+                .try_grow_optional(model_bytes)
+        {
+            stats::Event::IndexFallback.add(1);
+            self.indexes = empty_auth_indexes();
+            return;
+        }
         self.indexes = Arc::new(indexes);
     }
 
@@ -1930,6 +1972,20 @@ impl AuthCatalog {
             }
         };
         GrantIter { mode }
+    }
+
+    pub(crate) fn model_grant_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        let indexed = self.indexes.indexed && self.indexes.grant_revision == self.grants.revision();
+        indexed
+            .then(|| self.indexes.model_grant_counts.keys().copied())
+            .into_iter()
+            .flatten()
+            .chain(
+                (!indexed)
+                    .then(|| self.grants.iter().filter_map(GrantEntry::model_id))
+                    .into_iter()
+                    .flatten(),
+            )
     }
 
     pub(crate) fn grant_positions_for(&self, account: &AccountKey) -> Vec<usize> {
@@ -2131,17 +2187,44 @@ impl AuthCatalog {
         self.epoch = self.epoch.saturating_add(1).max(1);
     }
 
-    pub fn match_account(&self, user: &str, host: &str) -> Option<&UserAccount> {
-        self.accounts
-            .values()
-            .filter(|acct| acct.key.user == user || acct.key.user.is_empty())
-            .filter(|acct| host_matches(&acct.key.host, host))
-            // MySQL sorts matching rows by Host specificity first, then puts
-            // a named user before an anonymous user only when Host is equal.
-            // Reversing those keys lets a broad `'name'@'%'` shadow the more
-            // specific anonymous `''@'localhost'` row and authenticates under
-            // the wrong security identity.
-            .max_by_key(|acct| (host_specificity(&acct.key.host), !acct.key.user.is_empty()))
+    pub fn match_account<'a>(&'a self, user: &str, host: &str) -> Option<&'a UserAccount> {
+        // account_id length-prefixes the username, so each user's rows
+        // form a contiguous range even when a component contains '@'.
+        let mut visited = 0;
+        let mut best = None;
+        let mut rank = None;
+        let mut consider = |acct: &'a UserAccount| {
+            visited += 1;
+            if (acct.key.user == user || acct.key.user.is_empty())
+                && host_matches(&acct.key.host, host)
+            {
+                let current = (host_specificity(&acct.key.host), !acct.key.user.is_empty());
+                // Keep the last equal key, as in the ordered scan.
+                if rank.is_none_or(|r| current >= r) {
+                    rank = Some(current);
+                    best = Some(acct);
+                }
+            }
+        };
+        if self.accounts.len() <= 32 {
+            self.accounts.values().for_each(&mut consider);
+        } else {
+            for name in std::iter::once(user).chain((!user.is_empty()).then_some("")) {
+                let prefix = format!("{}:{name}", name.len());
+                for (key, acct) in self.accounts.range::<_, str>((
+                    std::ops::Bound::Included(prefix.as_str()),
+                    std::ops::Bound::Unbounded,
+                )) {
+                    if !key.starts_with(&prefix) {
+                        break;
+                    }
+                    consider(acct);
+                }
+            }
+        }
+        stats::Event::Match.add(1);
+        stats::Event::Candidates.add(visited);
+        best
     }
 
     pub fn active_default_roles(&self, account: &AccountKey) -> BTreeSet<AccountKey> {
@@ -2166,22 +2249,32 @@ impl AuthCatalog {
     /// Roles granted directly to `account` (one hop, not the transitive
     /// closure). This is the set `SET ROLE ALL` may activate.
     pub fn roles_granted_directly(&self, account: &AccountKey) -> BTreeSet<AccountKey> {
-        if !self.indexes.indexed || self.indexes.role_revision != self.role_edges.revision() {
-            return self
-                .role_edges
-                .iter()
-                .filter(|edge| &edge.to_account == account)
-                .map(|edge| edge.from_role.clone())
-                .collect();
-        }
-        self.indexes
-            .roles_by_target
-            .get(account)
-            .into_iter()
-            .flat_map(|rows| rows.iter())
-            .map(|(_, row)| row.as_ref())
+        self.role_edges_for(account)
             .map(|e| e.from_role.clone())
             .collect()
+    }
+
+    pub(crate) fn role_edges_for<'a>(
+        &'a self,
+        account: &'a AccountKey,
+    ) -> impl Iterator<Item = &'a RoleEdge> {
+        let indexed =
+            self.indexes.indexed && self.indexes.role_revision == self.role_edges.revision();
+        indexed
+            .then(|| self.indexes.roles_by_target.get(account))
+            .flatten()
+            .into_iter()
+            .flat_map(|rows| rows.iter().map(|(_, row)| row.as_ref()))
+            .chain(
+                (!indexed)
+                    .then(|| {
+                        self.role_edges
+                            .iter()
+                            .filter(move |e| &e.to_account == account)
+                    })
+                    .into_iter()
+                    .flatten(),
+            )
     }
 
     /// Mandatory roles (from the `mandatory_roles` sysvar) that actually exist
@@ -2522,6 +2615,29 @@ impl AuthCatalog {
                 .is_some_and(|grants| grants.iter().any(|g| allows(g))))
     }
 
+    pub(crate) fn restrictions_for<'a>(
+        &'a self,
+        principal: &'a AccountKey,
+    ) -> impl Iterator<Item = &'a RestrictionEntry> {
+        let indexed = self.indexes.indexed
+            && self.indexes.restriction_revision == self.restrictions.revision();
+        indexed
+            .then(|| self.indexes.restrictions_by_grantee.get(principal))
+            .flatten()
+            .into_iter()
+            .flat_map(|rows| rows.iter().map(|(_, row)| row.as_ref()))
+            .chain(
+                (!indexed)
+                    .then(|| {
+                        self.restrictions
+                            .iter()
+                            .filter(move |r| &r.grantee == principal)
+                    })
+                    .into_iter()
+                    .flatten(),
+            )
+    }
+
     pub(crate) fn global_restrictions(
         &self,
         principals: &BTreeSet<AccountKey>,
@@ -2534,21 +2650,8 @@ impl AuthCatalog {
             }) {
                 continue;
             }
-            let rows: Box<dyn Iterator<Item = &RestrictionEntry> + '_> = if self.indexes.indexed
-                && self.indexes.restriction_revision == self.restrictions.revision()
-            {
-                Box::new(
-                    self.indexes
-                        .restrictions_by_grantee
-                        .get(principal)
-                        .into_iter()
-                        .flat_map(|v| v.iter())
-                        .map(|(_, r)| r.as_ref()),
-                )
-            } else {
-                Box::new(self.restrictions.iter().filter(|r| &r.grantee == principal))
-            };
-            let restrictions: BTreeSet<_> = rows
+            let restrictions: BTreeSet<_> = self
+                .restrictions_for(principal)
                 .filter(|r| privilege_implies(&r.privilege, privilege))
                 .map(|r| r.database.to_ascii_lowercase())
                 .collect();
@@ -2600,12 +2703,12 @@ impl AuthCatalog {
         }
         // Otherwise the authenticated principal (or any active role in its
         // closure) must hold an ADMIN OPTION edge on this specific role.
-        let mut principals = BTreeSet::new();
-        principals.insert(ctx.authenticated_as.clone());
-        principals.extend(self.effective_roles(ctx));
-        self.role_edges.iter().any(|edge| {
-            edge.admin_option && &edge.from_role == role && principals.contains(&edge.to_account)
-        })
+        let can_admin = |key: &AccountKey| {
+            self.role_edges_for(key)
+                .any(|edge| edge.admin_option && &edge.from_role == role)
+        };
+        can_admin(&ctx.authenticated_as)
+            || role_cache::with_roles(self, ctx, |roles| roles.iter().any(can_admin))
     }
 
     /// Whether an authorization ID is a MySQL system account. SYSTEM_USER is
@@ -2816,25 +2919,10 @@ impl AuthCatalog {
             // rejects this at REVOKE time).
             return false;
         };
-        if !self.indexes.indexed
-            || self.indexes.restriction_revision != self.restrictions.revision()
-        {
-            return self.restrictions.iter().any(|r| {
-                &r.grantee == grantee
-                    && privilege_implies(&r.privilege, &required.privilege)
-                    && r.database.eq_ignore_ascii_case(target_db)
-            });
-        }
-        self.indexes
-            .restrictions_by_grantee
-            .get(grantee)
-            .into_iter()
-            .flat_map(|rows| rows.iter())
-            .map(|(_, row)| row.as_ref())
-            .any(|r| {
-                privilege_implies(&r.privilege, &required.privilege)
-                    && r.database.eq_ignore_ascii_case(target_db)
-            })
+        self.restrictions_for(grantee).any(|r| {
+            privilege_implies(&r.privilege, &required.privilege)
+                && r.database.eq_ignore_ascii_case(target_db)
+        })
     }
 }
 
@@ -3640,13 +3728,8 @@ pub fn all_privileges_for_scope(scope: &PrivilegeScope) -> &'static [Privilege] 
     }
 }
 
-/// Default set of dynamic privileges shipped at bootstrap. Maps to MySQL 8.0's
-/// builtin dynamic privilege table — `mysql.global_grants` is seeded with
-/// these for `root@localhost` so a fresh install can perform replication / backup /
-/// sysvar admin / role admin work without re-granting. New dynamic privileges
-/// granted by users (via `GRANT custom_admin ON *.* TO u`) are also valid;
-/// this list only governs what `root` automatically holds and what `SUPER`
-/// implies (see `super_implied_dynamic_privileges`).
+/// Built-in dynamic names shared by bootstrap, grant validation and SHOW.
+/// Per-model identifiers are internal and are rendered as object grants.
 pub fn default_dynamic_privileges() -> &'static [Privilege] {
     static SET: std::sync::OnceLock<Vec<Privilege>> = std::sync::OnceLock::new();
     SET.get_or_init(|| {
@@ -4605,5 +4688,93 @@ mod policy_snapshot_scope_tests {
             assert_eq!(PolicySnapshot::capture(), base);
         }
         assert_eq!(PolicySnapshot::capture(), base);
+    }
+}
+
+#[cfg(test)]
+mod account_index_tests {
+    use super::*;
+
+    #[test]
+    fn name_range_matches_ordered_scan_for_named_anonymous_and_prefix_keys() {
+        let mut catalog = AuthCatalog::empty();
+        let mut add = |key: AccountKey| {
+            catalog.accounts.insert(
+                account_id(&key),
+                UserAccount::new(key, "caching_sha2_password".into(), String::new()),
+            );
+        };
+        for i in 0..64 {
+            add(AccountKey::new(format!("name_{i}"), "%"));
+        }
+        for user in ["", "a", "ab", "A", "a@b", "用户", "foo:bar"] {
+            for host in [
+                "%",
+                "localhost",
+                "10._.%",
+                "10.0.0.0/8",
+                "10.0.0.0/255.0.0.0",
+                "2001:db8::1",
+                "LAN",
+            ] {
+                add(AccountKey::new(user, host));
+            }
+        }
+        for user in [
+            "", "a", "ab", "A", "a@b", "用户", "foo:bar", "name_1", "no_match",
+        ] {
+            for host in [
+                "127.0.0.1",
+                "::1",
+                "10.2.4.5",
+                "LAN",
+                "remote",
+                "2001:0db8::1",
+            ] {
+                let expected = catalog
+                    .accounts
+                    .values()
+                    .filter(|a| a.key.user == user || a.key.user.is_empty())
+                    .filter(|a| host_matches(&a.key.host, host))
+                    .max_by_key(|a| (host_specificity(&a.key.host), !a.key.user.is_empty()));
+                assert_eq!(
+                    catalog.match_account(user, host).map(|a| &a.key),
+                    expected.map(|a| &a.key),
+                    "{user}@{host}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn model_reference_index_handles_swaps_edits_and_fallback() {
+        let mut a = AuthCatalog::empty();
+        for id in [1, 1, 2, 3] {
+            a.grants.push(GrantEntry {
+                grantor: AccountKey::new("owner", "%"),
+                grantee: AccountKey::new(format!("u{}", a.grants.len()), "%"),
+                scope: PrivilegeScope::Global,
+                privilege: Privilege::Dynamic(format!("AI_MODEL_{id}_USE")),
+                grant_option: false,
+                updated_ms: 0,
+                origin: GrantOrigin::Explicit,
+            });
+        }
+        let ids = |a: &AuthCatalog| a.model_grant_ids().collect::<BTreeSet<_>>();
+        assert_eq!(ids(&a), BTreeSet::from([1, 2, 3]));
+        a.rebuild_runtime_indexes();
+        let mut b = a.clone();
+        b.grants.begin_mutation();
+        b.grants.swap_remove(0);
+        b.grants[2].privilege = Privilege::Select;
+        assert_eq!(ids(&b), BTreeSet::from([1, 3]));
+        b.refresh_runtime_indexes(Some(&a));
+        assert_eq!(ids(&b), BTreeSet::from([1, 3]));
+        let mut c = b.clone();
+        c.grants.begin_mutation();
+        c.grants.swap_remove(1);
+        c.refresh_runtime_indexes(Some(&b));
+        assert_eq!(ids(&c), BTreeSet::from([3]));
+        assert_eq!(ids(&a), BTreeSet::from([1, 2, 3]));
     }
 }

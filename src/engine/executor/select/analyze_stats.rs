@@ -9,13 +9,79 @@
 //! the execution overlay and are used only to bind immutable plan instances
 //! (including execution clones) to those IDs.
 
+use super::super::graph::metrics::GraphRuntime;
 use crate::planner::{PhysicalPlan, PlanNodeId};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct FulltextStats {
+    pub path: &'static str,
+    pub statistics: &'static str,
+    pub candidates: u64,
+    pub scoring_terms: u64,
+    pub scored_postings: u64,
+    pub reserved_bytes: u64,
+    pub text_rows: u64,
+    pub rank_goal: u64,
+    pub rank_rows: u64,
+    pub spill_bytes: u64,
+}
+
+impl FulltextStats {
+    fn append_to(self, text: &mut String) {
+        if !self.path.is_empty() {
+            text.push_str(&format!(" ft_path={} ft_statistics={} ft_candidates={} ft_scoring_terms={} ft_scored_postings={} ft_reserved_bytes={} ft_text_rows={}",
+                self.path, self.statistics, self.candidates, self.scoring_terms,
+                self.scored_postings, self.reserved_bytes, self.text_rows));
+            if self.spill_bytes > 0 {
+                text.push_str(&format!(" ft_spill_bytes={}", self.spill_bytes));
+            }
+            if self.rank_goal > 0 {
+                text.push_str(&format!(
+                    " ft_rank_goal={} ft_rank_rows={}",
+                    self.rank_goal, self.rank_rows
+                ));
+            }
+        }
+    }
+    fn add(&mut self, other: Self) {
+        if !other.path.is_empty() {
+            self.path = other.path;
+            self.statistics = other.statistics;
+        }
+        self.candidates += other.candidates;
+        self.scoring_terms += other.scoring_terms;
+        self.scored_postings += other.scored_postings;
+        self.text_rows += other.text_rows;
+        self.rank_goal = self.rank_goal.max(other.rank_goal);
+        self.rank_rows += other.rank_rows;
+        self.spill_bytes += other.spill_bytes;
+        self.reserved_bytes = self.reserved_bytes.max(other.reserved_bytes);
+    }
+}
+
+pub(super) fn add_fulltext_stats(key: PlanNodeId, work: FulltextStats) {
+    STATS_COLLECTOR.with(|cell| {
+        if let Some(collector) = cell.borrow().as_ref() {
+            if let Ok(mut map) = collector.stats.lock() {
+                map.entry(key).or_default().fulltext.add(work);
+            }
+        }
+    });
+}
+
+#[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct FilteredVectorStats {
+    /// Total IVF list probes across partitions and searches, including repeats.
+    pub lists_probed: u64,
+    /// Largest admitted HNSW frontier across all passes and partitions.
+    pub max_ef: u64,
+    pub training_fallbacks: u64,
+    /// Secondary ordering forced exact completion before/after candidate search.
+    pub secondary_preflights: u64,
+    pub secondary_incomplete: u64,
     pub ann_candidates: u64,
     pub quality_rounds: u64,
     pub topk_updates: u64,
@@ -31,6 +97,45 @@ pub(crate) struct FilteredVectorStats {
     pub fallbacks: u64,
 }
 
+impl FilteredVectorStats {
+    fn merge(&mut self, other: Self) {
+        self.max_ef = self.max_ef.max(other.max_ef);
+        self.lists_probed = self.lists_probed.saturating_add(other.lists_probed);
+        self.training_fallbacks = self
+            .training_fallbacks
+            .saturating_add(other.training_fallbacks);
+        self.secondary_preflights = self
+            .secondary_preflights
+            .saturating_add(other.secondary_preflights);
+        self.secondary_incomplete = self
+            .secondary_incomplete
+            .saturating_add(other.secondary_incomplete);
+        self.ann_candidates = self.ann_candidates.saturating_add(other.ann_candidates);
+        self.quality_rounds = self.quality_rounds.saturating_add(other.quality_rounds);
+        self.topk_updates = self.topk_updates.saturating_add(other.topk_updates);
+        self.predicate_evaluations = self
+            .predicate_evaluations
+            .saturating_add(other.predicate_evaluations);
+        self.navigation_visits = self
+            .navigation_visits
+            .saturating_add(other.navigation_visits);
+        self.navigation_distances = self
+            .navigation_distances
+            .saturating_add(other.navigation_distances);
+        self.navigation_predicate_skips = self
+            .navigation_predicate_skips
+            .saturating_add(other.navigation_predicate_skips);
+        self.navigation_connectors = self
+            .navigation_connectors
+            .saturating_add(other.navigation_connectors);
+        self.reranks = self.reranks.saturating_add(other.reranks);
+        self.fused_reranks = self.fused_reranks.saturating_add(other.fused_reranks);
+        self.materialized = self.materialized.saturating_add(other.materialized);
+        self.batches = self.batches.saturating_add(other.batches);
+        self.fallbacks = self.fallbacks.saturating_add(other.fallbacks);
+    }
+}
+
 pub(super) fn add_filtered_vector_stats(plan: &PhysicalPlan, work: FilteredVectorStats) {
     let Some(key) = plan_key(plan) else {
         return;
@@ -39,19 +144,7 @@ pub(super) fn add_filtered_vector_stats(plan: &PhysicalPlan, work: FilteredVecto
         if let Some(collector) = cell.borrow().as_ref() {
             if let Ok(mut map) = collector.stats.lock() {
                 let entry = &mut map.entry(key).or_default().filtered_vector;
-                entry.ann_candidates += work.ann_candidates;
-                entry.quality_rounds += work.quality_rounds;
-                entry.topk_updates += work.topk_updates;
-                entry.predicate_evaluations += work.predicate_evaluations;
-                entry.navigation_visits += work.navigation_visits;
-                entry.navigation_distances += work.navigation_distances;
-                entry.navigation_predicate_skips += work.navigation_predicate_skips;
-                entry.navigation_connectors += work.navigation_connectors;
-                entry.reranks += work.reranks;
-                entry.fused_reranks += work.fused_reranks;
-                entry.materialized += work.materialized;
-                entry.batches += work.batches;
-                entry.fallbacks += work.fallbacks;
+                entry.merge(work);
             }
         }
     });
@@ -181,12 +274,8 @@ pub(crate) struct NodeStats {
     pub rowid_misses: u64,
     pub rowid_rows_fetched: u64,
     pub filtered_vector: FilteredVectorStats,
-    pub rrf_branches: u8,
-    pub rrf_input_rows: [u64; 8],
-    pub rrf_unique_rows: [u64; 8],
-    pub rrf_union_rows: u64,
-    pub rrf_overlap_rows: u64,
-    pub rrf_fusion_ns: u128,
+    pub fulltext: FulltextStats,
+    pub rrf: RrfWork,
     pub source: StatsSource,
     /// Sum, over all loops, of the active time needed to produce the first
     /// iterator result.  EOF is the first result for an empty loop.
@@ -289,6 +378,7 @@ pub(crate) struct NodeStats {
     /// Populated for partitioned scan nodes from the storage-layer visit
     /// counter; zero means either non-partitioned or not applicable.
     pub partitions: u64,
+    pub(super) zone_evidence: ZoneEvidence,
     pub zone_metadata_ns: u64,
     pub zone_candidate_ns: u64,
     pub zone_heap_scan_ns: u64,
@@ -301,6 +391,7 @@ pub(crate) struct NodeStats {
 
 #[derive(Debug, Default)]
 pub(super) struct NodeStatsMap {
+    graphs: HashMap<PlanNodeId, GraphRuntime>,
     stats: HashMap<PlanNodeId, NodeStats>,
     address_to_id: HashMap<usize, AddressBinding>,
     query_io: NodeIoStats,
@@ -311,6 +402,13 @@ pub(super) struct NodeStatsMap {
 }
 
 impl NodeStatsMap {
+    pub(super) fn graph(&self, plan: &PhysicalPlan) -> Option<&GraphRuntime> {
+        let binding = self.address_to_id.get(&plan_address(plan))?;
+        if binding.kind != std::mem::discriminant(plan) {
+            return None;
+        }
+        self.graphs.get(&binding.id)
+    }
     pub(super) fn query_io(&self) -> NodeIoStats {
         self.query_io
     }
@@ -550,6 +648,7 @@ impl ExecutionOverlay {
 
 #[derive(Debug)]
 pub(crate) struct StatsCollector {
+    graphs: Mutex<HashMap<PlanNodeId, GraphRuntime>>,
     stats: Mutex<HashMap<PlanNodeId, NodeStats>>,
     overlay: Mutex<ExecutionOverlay>,
     query_io: Arc<crate::storage::QueryBufferStats>,
@@ -570,6 +669,7 @@ impl StatsCollector {
             Self::TRACE_BASE_BYTES,
         )?;
         Ok(Self {
+            graphs: Mutex::default(),
             stats: Mutex::new(HashMap::with_capacity(64)),
             overlay: Mutex::new(ExecutionOverlay::default()),
             query_io: Arc::new(crate::storage::QueryBufferStats::default()),
@@ -598,6 +698,7 @@ impl StatsCollector {
             .filter(|value| value.io_is_self)
             .fold(0u64, |sum, value| sum.saturating_add(value.physical_reads));
         NodeStatsMap {
+            graphs: self.graphs.lock().map(|m| m.clone()).unwrap_or_default(),
             stats,
             address_to_id: self
                 .overlay
@@ -722,6 +823,16 @@ pub(crate) fn current_collector_handle() -> Option<CollectorHandle> {
 
 pub(super) fn current_range_scan_plan_key() -> Option<PlanNodeId> {
     RANGE_SCAN_PLAN_KEY.with(Cell::get)
+}
+
+pub(in crate::engine::executor) fn record_graph(key: PlanNodeId, trace: GraphRuntime) {
+    STATS_COLLECTOR.with(|cell| {
+        if let Some(collector) = cell.borrow().as_ref() {
+            if let Ok(mut graphs) = collector.graphs.lock() {
+                graphs.entry(key).or_default().merge(trace);
+            }
+        }
+    });
 }
 
 pub(super) fn plan_key(plan: &PhysicalPlan) -> Option<PlanNodeId> {
@@ -1451,31 +1562,84 @@ pub(crate) fn add_peak_memory(plan: &PhysicalPlan, bytes: u64) {
     });
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct RrfWork {
+    pub branches: u8,
+    pub input: [u64; 8],
+    pub unique: [u64; 8],
+    pub elapsed_ns: [u64; 8],
+    pub source_ns: [u64; 8],
+    pub disabled: u8,
+    pub zero_limit: u8,
+    pub zero_window: bool,
+    pub union: u64,
+    pub overlap: u64,
+    pub fusion_ns: u128,
+}
+
+impl RrfWork {
+    fn merge(&mut self, other: &Self) {
+        if other.branches == 0 {
+            return;
+        }
+        self.branches = self.branches.max(other.branches);
+        self.disabled |= other.disabled;
+        self.zero_limit |= other.zero_limit;
+        self.zero_window |= other.zero_window;
+        for i in 0..usize::from(other.branches) {
+            self.input[i] = self.input[i].saturating_add(other.input[i]);
+            self.unique[i] = self.unique[i].saturating_add(other.unique[i]);
+            self.elapsed_ns[i] = self.elapsed_ns[i].saturating_add(other.elapsed_ns[i]);
+            self.source_ns[i] = self.source_ns[i].saturating_add(other.source_ns[i]);
+        }
+        self.union = self.union.saturating_add(other.union);
+        self.overlap = self.overlap.saturating_add(other.overlap);
+        self.fusion_ns = self.fusion_ns.saturating_add(other.fusion_ns);
+    }
+
+    fn status(&self, i: usize) -> &'static str {
+        if self.zero_window {
+            "zero_window"
+        } else if self.disabled & (1 << i) != 0 {
+            "zero_weight"
+        } else if self.zero_limit & (1 << i) != 0 {
+            "zero_limit"
+        } else if self.input[i] == 0 {
+            "empty"
+        } else {
+            "executed"
+        }
+    }
+
+    pub(super) fn json(&self) -> serde_json::Value {
+        let n = usize::from(self.branches);
+        let branches = (0..n)
+            .map(|i| {
+                serde_json::json!({
+                    "branch_id": i+1, "status":self.status(i),
+                    "duplicate_rows":self.input[i].saturating_sub(self.unique[i]),
+                    "source_ms":self.source_ns[i] as f64/1e6,
+                    "elapsed_ms":self.elapsed_ns[i] as f64/1e6,
+                })
+            })
+            .collect::<Vec<_>>();
+        serde_json::json!({
+            "input_rows": &self.input[..n], "unique_rows": &self.unique[..n],
+            "union_rows": self.union, "overlap_rows": self.overlap,
+            "fusion_ms": self.fusion_ns as f64/1e6, "branches": branches,
+        })
+    }
+}
+
 /// Publish completed fusion work only; no partial candidates become results.
-pub(super) fn add_rrf_work(
-    plan: &PhysicalPlan,
-    branches: usize,
-    input: [u64; 8],
-    unique: [u64; 8],
-    union: u64,
-    overlap: u64,
-    fusion_ns: u128,
-) {
+pub(super) fn add_rrf_work(plan: &PhysicalPlan, work: &RrfWork) {
     let Some(key) = plan_key(plan) else {
         return;
     };
     STATS_COLLECTOR.with(|cell| {
         if let Some(collector) = cell.borrow().as_ref().cloned() {
             if let Ok(mut map) = collector.stats.lock() {
-                let entry = map.entry(key).or_default();
-                entry.rrf_branches = branches as u8;
-                for i in 0..branches {
-                    entry.rrf_input_rows[i] = entry.rrf_input_rows[i].saturating_add(input[i]);
-                    entry.rrf_unique_rows[i] = entry.rrf_unique_rows[i].saturating_add(unique[i]);
-                }
-                entry.rrf_union_rows = entry.rrf_union_rows.saturating_add(union);
-                entry.rrf_overlap_rows = entry.rrf_overlap_rows.saturating_add(overlap);
-                entry.rrf_fusion_ns = entry.rrf_fusion_ns.saturating_add(fusion_ns);
+                map.entry(key).or_default().rrf.merge(work);
             }
         }
     });
@@ -1575,8 +1739,56 @@ pub(super) fn add_partitions_key(key: PlanNodeId, partitions: u64) {
     });
 }
 
+/// Leaf rejections can overlap across branches of a disjunction. Metadata
+/// exclusions count physical zones, and fallbacks count physical heaps.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct ZoneEvidence {
+    pub bounds_rejects: u64,
+    pub null_rejects: u64,
+    pub member_rejects: u64,
+    pub unknown_zones: u64,
+    pub snapshot_zones: u64,
+    pub memory_fallbacks: u64,
+    pub untrusted_fallbacks: u64,
+    pub unsupported_fallbacks: u64,
+    pub read_fallbacks: u64,
+}
+
+impl ZoneEvidence {
+    fn merge(&mut self, other: Self) {
+        self.bounds_rejects = self.bounds_rejects.saturating_add(other.bounds_rejects);
+        self.null_rejects = self.null_rejects.saturating_add(other.null_rejects);
+        self.member_rejects = self.member_rejects.saturating_add(other.member_rejects);
+        self.unknown_zones = self.unknown_zones.saturating_add(other.unknown_zones);
+        self.snapshot_zones = self.snapshot_zones.saturating_add(other.snapshot_zones);
+        self.memory_fallbacks = self.memory_fallbacks.saturating_add(other.memory_fallbacks);
+        self.untrusted_fallbacks = self
+            .untrusted_fallbacks
+            .saturating_add(other.untrusted_fallbacks);
+        self.unsupported_fallbacks = self
+            .unsupported_fallbacks
+            .saturating_add(other.unsupported_fallbacks);
+        self.read_fallbacks = self.read_fallbacks.saturating_add(other.read_fallbacks);
+    }
+
+    pub(super) fn metrics(&self) -> [(&'static str, u64); 9] {
+        [
+            ("zone_bounds_rejects", self.bounds_rejects),
+            ("zone_null_rejects", self.null_rejects),
+            ("zone_member_rejects", self.member_rejects),
+            ("zone_unknown_zones", self.unknown_zones),
+            ("zone_snapshot_zones", self.snapshot_zones),
+            ("zone_memory_fallbacks", self.memory_fallbacks),
+            ("zone_untrusted_fallbacks", self.untrusted_fallbacks),
+            ("zone_unsupported_fallbacks", self.unsupported_fallbacks),
+            ("zone_read_fallbacks", self.read_fallbacks),
+        ]
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct ZoneMapRuntimeStats {
+    pub evidence: ZoneEvidence,
     pub metadata_ns: u64,
     pub candidate_ns: u64,
     pub heap_scan_ns: u64,
@@ -1592,6 +1804,7 @@ pub(super) fn add_zone_map_runtime_key(key: PlanNodeId, stats: ZoneMapRuntimeSta
         if let Some(collector) = cell.borrow().as_ref().cloned() {
             if let Ok(mut map) = collector.stats.lock() {
                 let entry = map.entry(key).or_default();
+                entry.zone_evidence.merge(stats.evidence);
                 entry.zone_metadata_ns = entry.zone_metadata_ns.saturating_add(stats.metadata_ns);
                 entry.zone_candidate_ns =
                     entry.zone_candidate_ns.saturating_add(stats.candidate_ns);
@@ -1812,46 +2025,8 @@ pub(super) fn mirror_key(from_key: PlanNodeId, to_key: PlanNodeId) {
             if let Ok(mut map) = collector.stats.lock() {
                 if let Some(stats) = map.get(&from_key).copied() {
                     let entry = map.entry(to_key).or_default();
-                    entry.filtered_vector.predicate_evaluations = entry
-                        .filtered_vector
-                        .predicate_evaluations
-                        .saturating_add(stats.filtered_vector.predicate_evaluations);
-                    entry.filtered_vector.navigation_visits = entry
-                        .filtered_vector
-                        .navigation_visits
-                        .saturating_add(stats.filtered_vector.navigation_visits);
-                    entry.filtered_vector.navigation_distances = entry
-                        .filtered_vector
-                        .navigation_distances
-                        .saturating_add(stats.filtered_vector.navigation_distances);
-                    entry.filtered_vector.navigation_predicate_skips = entry
-                        .filtered_vector
-                        .navigation_predicate_skips
-                        .saturating_add(stats.filtered_vector.navigation_predicate_skips);
-                    entry.filtered_vector.navigation_connectors = entry
-                        .filtered_vector
-                        .navigation_connectors
-                        .saturating_add(stats.filtered_vector.navigation_connectors);
-                    entry.filtered_vector.reranks = entry
-                        .filtered_vector
-                        .reranks
-                        .saturating_add(stats.filtered_vector.reranks);
-                    entry.filtered_vector.fused_reranks = entry
-                        .filtered_vector
-                        .fused_reranks
-                        .saturating_add(stats.filtered_vector.fused_reranks);
-                    entry.filtered_vector.materialized = entry
-                        .filtered_vector
-                        .materialized
-                        .saturating_add(stats.filtered_vector.materialized);
-                    entry.filtered_vector.batches = entry
-                        .filtered_vector
-                        .batches
-                        .saturating_add(stats.filtered_vector.batches);
-                    entry.filtered_vector.fallbacks = entry
-                        .filtered_vector
-                        .fallbacks
-                        .saturating_add(stats.filtered_vector.fallbacks);
+                    entry.fulltext.add(stats.fulltext);
+                    entry.filtered_vector.merge(stats.filtered_vector);
                     entry.source = StatsSource::Mirrored;
                     entry.first_row_ns = entry.first_row_ns.saturating_add(stats.first_row_ns);
                     entry.time_ns = entry.time_ns.saturating_add(stats.time_ns);
@@ -1931,19 +2106,7 @@ pub(super) fn mirror_key(from_key: PlanNodeId, to_key: PlanNodeId) {
                         .saturating_add(stats.candidate_batches);
                     entry.candidate_window_peak =
                         entry.candidate_window_peak.max(stats.candidate_window_peak);
-                    entry.rrf_branches = entry.rrf_branches.max(stats.rrf_branches);
-                    for i in 0..8 {
-                        entry.rrf_input_rows[i] =
-                            entry.rrf_input_rows[i].saturating_add(stats.rrf_input_rows[i]);
-                        entry.rrf_unique_rows[i] =
-                            entry.rrf_unique_rows[i].saturating_add(stats.rrf_unique_rows[i]);
-                    }
-                    entry.rrf_union_rows =
-                        entry.rrf_union_rows.saturating_add(stats.rrf_union_rows);
-                    entry.rrf_overlap_rows = entry
-                        .rrf_overlap_rows
-                        .saturating_add(stats.rrf_overlap_rows);
-                    entry.rrf_fusion_ns = entry.rrf_fusion_ns.saturating_add(stats.rrf_fusion_ns);
+                    entry.rrf.merge(&stats.rrf);
                     if stats.peak_memory_bytes > entry.peak_memory_bytes {
                         entry.peak_memory_bytes = stats.peak_memory_bytes;
                     }
@@ -1975,6 +2138,7 @@ pub(super) fn mirror_key(from_key: PlanNodeId, to_key: PlanNodeId) {
                         .sort_merge_passes
                         .saturating_add(stats.sort_merge_passes);
                     entry.partitions = entry.partitions.saturating_add(stats.partitions);
+                    entry.zone_evidence.merge(stats.zone_evidence);
                     entry.zone_metadata_ns = entry
                         .zone_metadata_ns
                         .saturating_add(stats.zone_metadata_ns);
@@ -2101,10 +2265,14 @@ fn format_per_loop(value: f64) -> String {
 pub(super) fn format_tree_suffix(stats: Option<NodeStats>) -> String {
     match stats {
         None => String::from(" (never executed)"),
-        Some(s) if s.source == StatsSource::Included => match s.included_in {
-            Some(owner) => format!(" (included in operator #{})", owner.0),
-            None => String::from(" (included in fused operator)"),
-        },
+        Some(s) if s.source == StatsSource::Included => {
+            let mut suffix = match s.included_in {
+                Some(owner) => format!(" (included in operator #{})", owner.0),
+                None => String::from(" (included in fused operator)"),
+            };
+            s.fulltext.append_to(&mut suffix);
+            suffix
+        }
         Some(s) if s.loops == 0 => String::from(" (never executed)"),
         Some(s) => {
             let loops = s.loops as f64;
@@ -2142,6 +2310,7 @@ pub(super) fn format_tree_suffix(stats: Option<NodeStats>) -> String {
                     " cache_hit_rate={hit_rate:.2}% io_scope={io_scope}"
                 ));
             }
+            s.fulltext.append_to(&mut suffix);
             if s.index_entries_examined > 0 {
                 suffix.push_str(&format!(
                     " index_entries_examined={}",
@@ -2211,6 +2380,12 @@ pub(super) fn format_tree_suffix(stats: Option<NodeStats>) -> String {
                     "vector_navigation_connectors",
                     s.filtered_vector.navigation_connectors,
                 ),
+                ("vector_lists_probed", s.filtered_vector.lists_probed),
+                ("vector_max_ef", s.filtered_vector.max_ef),
+                (
+                    "vector_training_fallbacks",
+                    s.filtered_vector.training_fallbacks,
+                ),
                 ("vector_heap_reranks", s.filtered_vector.reranks),
                 ("vector_fused_reranks", s.filtered_vector.fused_reranks),
                 ("vector_ann_candidates", s.filtered_vector.ann_candidates),
@@ -2219,6 +2394,14 @@ pub(super) fn format_tree_suffix(stats: Option<NodeStats>) -> String {
                 ("vector_materialized", s.filtered_vector.materialized),
                 ("vector_batches", s.filtered_vector.batches),
                 ("vector_exact_fallbacks", s.filtered_vector.fallbacks),
+                (
+                    "vector_secondary_preflights",
+                    s.filtered_vector.secondary_preflights,
+                ),
+                (
+                    "vector_secondary_incomplete",
+                    s.filtered_vector.secondary_incomplete,
+                ),
                 ("mrr_windows", s.mrr_windows),
                 ("mrr_rids", s.mrr_rids),
                 ("mrr_unique_pages", s.mrr_unique_pages),
@@ -2240,16 +2423,26 @@ pub(super) fn format_tree_suffix(stats: Option<NodeStats>) -> String {
             if s.peak_memory_bytes > 0 {
                 suffix.push_str(&format!(" peak_mem={}", s.peak_memory_bytes));
             }
-            if s.rrf_branches > 0 {
-                let n = usize::from(s.rrf_branches);
+            if s.rrf.branches > 0 {
+                let work = &s.rrf;
+                let n = usize::from(work.branches);
                 suffix.push_str(&format!(
                     " rrf_inputs={:?} rrf_unique={:?} rrf_union={} rrf_overlap={} fusion_ms={:.3}",
-                    &s.rrf_input_rows[..n],
-                    &s.rrf_unique_rows[..n],
-                    s.rrf_union_rows,
-                    s.rrf_overlap_rows,
-                    s.rrf_fusion_ns as f64 / 1_000_000.0
+                    &work.input[..n],
+                    &work.unique[..n],
+                    work.union,
+                    work.overlap,
+                    work.fusion_ns as f64 / 1e6
                 ));
+                for i in 0..n {
+                    suffix.push_str(&format!(
+                        " branch_{}={} elapsed_ms={:.3} source_ms={:.3}",
+                        i + 1,
+                        work.status(i),
+                        work.elapsed_ns[i] as f64 / 1e6,
+                        work.source_ns[i] as f64 / 1e6
+                    ));
+                }
             }
             if s.spill_bytes > 0 {
                 suffix.push_str(&format!(" spill_bytes={}", s.spill_bytes));
@@ -2308,8 +2501,11 @@ pub(super) fn format_tree_suffix(stats: Option<NodeStats>) -> String {
                 ("zone_skipped", s.zone_pages_skipped),
                 ("zone_fallbacks", s.zone_fallbacks),
                 ("zone_workers", s.zone_workers),
-            ] {
-                if value > 0 {
+            ]
+            .into_iter()
+            .chain(s.zone_evidence.metrics())
+            {
+                if value > 0 || (name == "zone_pages" && s.zone_pages_skipped > 0) {
                     suffix.push_str(&format!(" {name}={value}"));
                 }
             }

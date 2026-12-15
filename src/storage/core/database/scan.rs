@@ -650,7 +650,7 @@ impl Database {
         if validate_generation {
             self.check_primary_read_view(table, txn)?;
         }
-        let examined = crate::engine::perf_events::RowsExaminedBatch::new();
+        let examined = crate::engine::perf_events::RowsExaminedBatch::for_table(&table, true);
         let scan_policy = self.scan_cache_policy_for_table(table)?;
         // The caller owns this immutable catalog snapshot through deferred
         // MVCC reads too. Cloning it here would copy all histogram/index and
@@ -744,7 +744,7 @@ impl Database {
         let deferred=&mut scratch.deferred;
         let charge=&mut scratch.charge;
         deferred.clear();
-        let examined=crate::engine::perf_events::RowsExaminedBatch::new();
+        let examined=crate::engine::perf_events::RowsExaminedBatch::for_table(&table, true);
         {
             let heap=heap.read();
             heap.with_lob(|| heap.scan_root_headers_range(page_lo,page_hi,policy,|row_id,header| {
@@ -789,7 +789,7 @@ impl Database {
         F: for<'a> FnMut(PayloadStreamHit<'a>) -> Result<(), QueryError> + ?Sized,
     {
         let scan_policy = self.scan_cache_policy_for_table(table_schema)?;
-        let examined = crate::engine::perf_events::RowsExaminedBatch::new();
+        let examined = crate::engine::perf_events::RowsExaminedBatch::for_table(table_schema, true);
         let mut deferred: Vec<RowId> = Vec::new();
         let mut visit_err: Option<QueryError> = None;
         let mut vis_cache = ScanVisibilityCache::new();
@@ -869,7 +869,7 @@ impl Database {
     /// its predicate scratch. Both callbacks receive the same pinned row
     /// payload and historical versions retain the value-mode fallback.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn scan_rows_payloads_predicate_first_storage_streaming_range(
+    pub(crate) fn scan_rows_payloads_predicate_first_storage_streaming_range<P, V>(
         &self,
         table: &TableSchema,
         storage_id: u64,
@@ -880,12 +880,16 @@ impl Database {
         page_lo: u64,
         page_hi: u64,
         scratch: &mut DirectScanScratch,
-        predicate: &mut dyn for<'a> FnMut(PayloadStreamHit<'a>) -> Result<bool, QueryError>,
-        visit: &mut dyn for<'a> FnMut(PayloadStreamHit<'a>) -> Result<(), QueryError>,
-    ) -> Result<(), QueryError> {
+        predicate: &mut P,
+        visit: &mut V,
+    ) -> Result<(), QueryError>
+    where
+        P: for<'a> FnMut(PayloadStreamHit<'a>) -> Result<bool, QueryError>,
+        V: for<'a> FnMut(PayloadStreamHit<'a>) -> Result<(), QueryError>,
+    {
         self.check_primary_read_view(table, txn)?;
         let scan_policy = self.scan_cache_policy_for_table(table)?;
-        let examined = crate::engine::perf_events::RowsExaminedBatch::new();
+        let examined = crate::engine::perf_events::RowsExaminedBatch::for_table(&table, true);
         // The caller owns this immutable catalog snapshot through deferred
         // MVCC reads too. Cloning it here would copy all histogram/index and
         // conditional-domain statistics once per scan morsel.
@@ -1011,7 +1015,7 @@ impl Database {
             )
         })?;
         self.check_primary_read_view(&table, txn)?;
-        let examined = crate::engine::perf_events::RowsExaminedBatch::new();
+        let examined = crate::engine::perf_events::RowsExaminedBatch::for_table(&table, true);
         // Partitioned tables: fall back to a per-partition scan with a
         // simple predicate+visit shape. The page range is ignored
         // (partitions don't share a page-numbering space).
@@ -1154,9 +1158,11 @@ impl Database {
         row_ids: Vec<RowId>,
     ) -> Result<Vec<StoredRow>, QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let examined = crate::engine::perf_events::RowsExaminedBatch::for_table(&table, false);
         let mut rows = Vec::with_capacity(row_ids.len());
         for row_id in row_ids {
             self.ensure_writable()?;
+            examined.add(1);
             let Some(row) = Self::read_mvcc_row_with_handle(heap, row_id)? else {
                 continue;
             };
@@ -1175,10 +1181,18 @@ impl Database {
         candidates: Option<Vec<RowId>>,
     ) -> Result<Vec<StoredRow>, QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let examined = if candidates.is_none() {
+            crate::engine::perf_events::RowsExaminedBatch::for_table(&table, true)
+        } else {
+            crate::engine::perf_events::RowsExaminedBatch::for_table(&table, false)
+        };
         let mut rows: Vec<StoredRow> = match candidates {
             Some(ids) => ids
                 .into_iter()
-                .filter_map(|row_id| self.dml_candidate_row(table, row_id, txn).transpose())
+                .filter_map(|row_id| {
+                    examined.add(1);
+                    self.dml_candidate_row(table, row_id, txn).transpose()
+                })
                 .collect::<Result<Vec<_>, _>>()?,
             // Full-scan fallback must visit every partition storage for a
             // partitioned table (rows never live in `table.id`'s own heap),
@@ -1193,6 +1207,7 @@ impl Database {
                     })?;
                     for row in scanned {
                         if let Some(candidate) = self.dml_candidate_from_mvcc(row, txn)? {
+                            examined.add(1);
                             out.push(candidate);
                         }
                     }
@@ -1230,10 +1245,16 @@ impl Database {
         candidates: Option<Vec<crate::storage::DmlRowRef>>,
     ) -> Result<Vec<crate::storage::DmlStoredRow>, QueryError> {
         self.check_primary_read_view(table, txn)?;
+        let examined = if candidates.is_none() {
+            crate::engine::perf_events::RowsExaminedBatch::for_table(&table, true)
+        } else {
+            crate::engine::perf_events::RowsExaminedBatch::for_table(&table, false)
+        };
         let mut rows = Vec::new();
         match candidates {
             Some(candidates) => {
                 for row_ref in candidates {
+                    examined.add(1);
                     if let Some(row) = self.dml_candidate_row_at_for_write(table, row_ref, txn)? {
                         rows.push(row);
                     }
@@ -1248,6 +1269,7 @@ impl Database {
                     })?;
                     for row in scanned {
                         if let Some(mut candidate) = self.dml_candidate_from_mvcc(row, txn)? {
+                            examined.add(1);
                             Self::pad_full_row_to_schema(&mut candidate.values, table);
                             rows.push(crate::storage::DmlStoredRow {
                                 row_ref: crate::storage::DmlRowRef {
@@ -1300,6 +1322,7 @@ impl Database {
         F: FnMut(crate::storage::DmlStoredRow) -> Result<bool, QueryError>,
     {
         self.check_primary_read_view(table, txn)?;
+        let examined = crate::engine::perf_events::RowsExaminedBatch::for_table(&table, true);
         let storage_ids = partition_storage_ids_for_scan(table);
         let scan_policy = self.scan_cache_policy_for_storage_ids(&storage_ids)?;
         for storage_id in storage_ids {
@@ -1314,6 +1337,7 @@ impl Database {
                     }
                     if self.row_version_visible_cached(&mut vis_cache, row.header, txn)? {
                         if !row.header.is_deleted() {
+                            examined.add(1);
                             let mut values = row.values;
                             Self::pad_full_row_to_schema(&mut values, table);
                             let candidate = crate::storage::DmlStoredRow {
@@ -1598,7 +1622,7 @@ impl Database {
             )
         })?;
         self.check_primary_read_view(&table, txn)?;
-        let examined = crate::engine::perf_events::RowsExaminedBatch::new();
+        let examined = crate::engine::perf_events::RowsExaminedBatch::for_table(&table, true);
         if table.is_partitioned() {
             return self.scan_partitioned_rows_columns_streaming_until(
                 &table,

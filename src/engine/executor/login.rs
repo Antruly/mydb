@@ -10,7 +10,7 @@ use crate::types::QueryError;
 
 pub(super) struct LoginAccount {
     pub account: UserAccount,
-    active_roles: BTreeSet<AccountKey>,
+    active_roles: auth::AuthCow<BTreeSet<AccountKey>>,
     epoch: u64,
     is_system_user: bool,
     is_connection_admin: bool,
@@ -23,14 +23,14 @@ impl LoginAccount {
                 .match_account(username, host)
                 .cloned()
                 .ok_or_else(|| access_denied(username, host))?;
+            let active_roles = auth::AuthCow::from(auth.login_active_roles(&account.key));
             Ok(Self {
-                active_roles: auth.login_active_roles(&account.key),
                 epoch: auth.epoch,
                 is_system_user: auth.account_is_system_user(&account.key),
                 is_connection_admin: auth.account_has_privilege(
                     &AuthorizationContext {
                         authenticated_as: account.key.clone(),
-                        active_roles: auth.login_active_roles(&account.key).into(),
+                        active_roles: active_roles.clone(),
                         epoch: auth.epoch,
                     },
                     &auth::RequiredPrivilege {
@@ -39,6 +39,7 @@ impl LoginAccount {
                     },
                     false,
                 ),
+                active_roles,
                 account,
             })
         })?
@@ -106,7 +107,7 @@ impl LoginAccount {
         Ok(AuthOutcome {
             context: AuthorizationContext {
                 authenticated_as: account.key.clone(),
-                active_roles: self.active_roles.into(),
+                active_roles: self.active_roles,
                 epoch: self.epoch,
             },
             password_expired,

@@ -23,6 +23,16 @@ def _unsigned(value: int, name: str, maximum: int = 2**64 - 1) -> int:
     return value
 
 
+def _branch_limits(value):
+    limits = value if isinstance(value, (list, tuple)) else (value, value)
+    if len(limits) != 2:
+        raise ValueError("branch_limit must be an integer or a lexical/dense pair")
+    for count in limits:
+        if _unsigned(count, "branch_limit", 10000) == 0:
+            raise ValueError("retrieval windows must be positive")
+    return tuple(limits)
+
+
 @dataclass(frozen=True)
 class Principal:
     tenant_id: int
@@ -51,6 +61,13 @@ class Candidate:
     rerank_score: Optional[float] = None
     metadata: Optional[dict] = None
 
+    @property
+    def sources(self) -> Optional[Tuple[str, ...]]:
+        """Return contributing branch names when details were requested."""
+        if self.rrf_details is None:
+            return None
+        return tuple(hit["name"] for hit in self.rrf_details if hit["rank"] is not None)
+
 
 @dataclass(frozen=True)
 class SearchResult:
@@ -59,6 +76,11 @@ class SearchResult:
     at_fusion_limit: bool
     insufficient_candidates: bool
     query_model_version: str
+    attempts: int = 1
+
+    @property
+    def returned_count(self) -> int:
+        return len(self.candidates)
 
 
 class EvidenceUnavailable(RuntimeError):
@@ -92,10 +114,10 @@ class HybridRetriever:
                  rank_constant=60, details=False) -> SearchResult:
         if not isinstance(query, str) or not isinstance(model_version, str) or not model_version:
             raise ValueError("query and a nonempty model_version are required")
-        _unsigned(branch_limit, "branch_limit", 10000)
+        lexical_limit, dense_limit = _branch_limits(branch_limit)
         _unsigned(fusion_limit, "fusion_limit", 10000)
         _unsigned(rank_constant, "rank_constant", 2**32 - 1)
-        if branch_limit == 0 or fusion_limit == 0:
+        if fusion_limit == 0:
             raise ValueError("retrieval windows must be positive")
         if not isinstance(details, bool):
             raise ValueError("details must be a boolean")
@@ -128,8 +150,8 @@ class HybridRetriever:
           ON d.tenant_id=s.tenant_id AND d.chunk_id=s.chunk_id
         ORDER BY s.rrf_score DESC,s.best_rank,s.tenant_id,s.chunk_id"""
         tenant, principal = self.principal.tenant_id, self.principal.principal_id
-        rows = self._rows(sql, (tenant, principal, query, query, branch_limit,
-                               tenant, principal, model_version, json.dumps(vector), branch_limit,
+        rows = self._rows(sql, (tenant, principal, query, query, lexical_limit,
+                               tenant, principal, model_version, json.dumps(vector), dense_limit,
                                rank_constant, *weights, fusion_limit))
         candidates = []
         for row in rows:
@@ -144,12 +166,38 @@ class HybridRetriever:
 
     def search(self, query: str, vector: Sequence[float], model_version: str, limit=20,
                per_document=2, rerank: Optional[Callable[[str, Sequence[Candidate]], Sequence[float]]] = None,
-               **options) -> SearchResult:
+               max_refills=0, max_window=10000, **options) -> SearchResult:
+        """Optionally widen both retrieval stages before a single external rerank.
+
+        Each attempt replaces the previous results, retaining one statement's
+        eligibility, document bodies and scores even under READ COMMITTED.
+        """
+        _unsigned(max_refills, "max_refills", 14)
+        _unsigned(max_window, "max_window", 10000)
         _unsigned(limit, "limit", 1000)
         _unsigned(per_document, "per_document", 1000)
         if not limit or not per_document:
             raise ValueError("limit and per_document must be positive")
-        result = self.retrieve(query, vector, model_version, **options)
+        windows = (*_branch_limits(options.get("branch_limit", 100)),
+                   _unsigned(options.get("fusion_limit", 100), "fusion_limit", 10000))
+        if max(windows) > max_window:
+            raise ValueError("max_window must cover the initial retrieval windows")
+        for attempt in range(max_refills + 1):
+            options.update(branch_limit=windows[:2], fusion_limit=windows[2])
+            result = self.retrieve(query, vector, model_version, **options)
+            if attempt == max_refills or not result.candidates:
+                break
+            # Reordering cannot change the total number eligible under a cap.
+            capacity = {}
+            for candidate in result.candidates:
+                key = (candidate.tenant_id, candidate.document_id)
+                capacity[key] = min(per_document, capacity.get(key, 0) + 1)
+            if sum(capacity.values()) >= limit:
+                break
+            next_windows = tuple(min(2 * n, max_window) for n in windows)
+            if next_windows == windows:
+                break
+            windows = next_windows
         candidates = list(result.candidates)
         if rerank is not None and candidates:
             scores = [float(score) for score in rerank(query, tuple(candidates))]
@@ -167,7 +215,8 @@ class HybridRetriever:
             selected.append(candidate)
             if len(selected) == limit:
                 break
-        return replace(result, candidates=tuple(selected), insufficient_candidates=len(selected) < limit)
+        return replace(result, candidates=tuple(selected), attempts=attempt + 1,
+                       insufficient_candidates=len(selected) < limit)
 
     def fetch_evidence(self, candidates: Sequence[Candidate]) -> Tuple[Candidate, ...]:
         if not candidates:

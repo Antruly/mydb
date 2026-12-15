@@ -10,37 +10,62 @@ enum Kind {
     Input,
 }
 
-type Scope<'a> = HashMap<&'a str, Kind>;
+#[derive(Clone, Default)]
+struct Scope<'a> {
+    names: HashMap<&'a str, Kind>,
+    seed: Option<(&'a str, &'a [crate::parser::SelectItem])>,
+}
 
 fn declare<'a>(scope: &mut Scope<'a>, name: &'a str, kind: Kind) -> Result<(), String> {
-    if scope.get(name).is_some_and(|previous| *previous != kind) {
+    if scope
+        .names
+        .get(name)
+        .is_some_and(|previous| *previous != kind)
+    {
         return Err(format!("Incompatible uses of GQL variable '{name}'"));
     }
-    scope.insert(name, kind);
+    scope.names.insert(name, kind);
     Ok(())
 }
 
 fn validate_expr(scope: &Scope<'_>, expr: &Expression) -> Result<(), String> {
-    let need = |name: &str, kinds: &[Kind]| match scope.get(name) {
+    let need = |name: &str, kinds: &[Kind]| match scope.names.get(name) {
         None => Err(format!("Unbound GQL variable '{name}'")),
         Some(kind) if kinds.is_empty() || kinds.contains(kind) => Ok(()),
         _ => Err(format!("Invalid type for GQL variable '{name}'")),
     };
     match expr {
-        Expression::CountDistinct(expr) => validate_expr(scope, expr),
+        Expression::Reduce(_, expr) | Expression::CountDistinct(expr) => validate_expr(scope, expr),
         Expression::Count(arg) => arg
             .as_ref()
             .map_or(Ok(()), |expr| validate_expr(scope, expr)),
         Expression::Atom(_) => Ok(()),
+        Expression::PerInputLimit(limit) => validate_expr(scope, limit),
+        Expression::Coalesce(items) => items.iter().try_for_each(|e| validate_expr(scope, e)),
         Expression::Record(fields) => fields
             .iter()
             .try_for_each(|(_, value)| validate_expr(scope, value)),
         Expression::Variable(name) => need(name, &[]),
-        Expression::Property(name, _) => need(name, &[Kind::Node, Kind::Edge, Kind::Input]),
+        Expression::Property(name, key) => {
+            if let Some((var, columns)) = scope.seed {
+                if name == var
+                    && !columns
+                        .iter()
+                        .any(|c| syntax::seed_column(c) == Some(key.as_str()))
+                {
+                    return Err(format!("Unknown TABLE seed column '{name}.{key}'"));
+                }
+            }
+            need(name, &[Kind::Node, Kind::Edge, Kind::Input])
+        }
+        Expression::PathElementId(name, index, _) => {
+            need(name, &[Kind::Path])?;
+            validate_expr(scope, index)
+        }
         Expression::HasLabel(name, _) | Expression::ElementId(name) => {
             need(name, &[Kind::Node, Kind::Edge])
         }
-        Expression::PathLength(name) => need(name, &[Kind::Path]),
+        Expression::PathCost(name) | Expression::PathLength(name) => need(name, &[Kind::Path]),
         Expression::Cast(expr, _) | Expression::Not(expr) | Expression::IsNull(expr, _) => {
             validate_expr(scope, expr)
         }
@@ -76,7 +101,7 @@ fn element<'a>(
     }
     if insert {
         if let Some(variable) = &element.variable {
-            if scope.contains_key(variable.as_str())
+            if scope.names.contains_key(variable.as_str())
                 && (kind == Kind::Edge
                     || !element.labels.is_empty()
                     || !element.properties.is_empty())
@@ -92,6 +117,12 @@ fn element<'a>(
 fn pattern<'a>(scope: &mut Scope<'a>, pattern: &'a Pattern, insert: bool) -> Result<(), String> {
     element(scope, &pattern.start, Kind::Node, insert)?;
     for step in &pattern.steps {
+        if insert {
+            // The destination must exist before the edge can be constructed.
+            element(scope, &step.node, Kind::Node, true)?;
+            element(scope, &step.edge, Kind::Edge, true)?;
+            continue;
+        }
         if step.quantified {
             let mut inner = scope.clone();
             element(&mut inner, &step.edge, Kind::Edge, false)?;
@@ -110,14 +141,31 @@ fn pattern<'a>(scope: &mut Scope<'a>, pattern: &'a Pattern, insert: bool) -> Res
 }
 
 pub(super) fn validate(program: &Program) -> Result<(), String> {
-    let mut scope = Scope::new();
+    let mut scope = Scope::default();
     for clause in &program.clauses {
         match clause {
+            Clause::ForTable(name, slot) => {
+                let Some(crate::parser::Expr::Subquery(seed)) = program.atoms.get(*slot) else {
+                    return Err("Invalid GRAPH_TABLE seed SELECT".into());
+                };
+                if !scope.names.is_empty() {
+                    return Err("TABLE seed must be the first input".into());
+                }
+                scope.seed = Some((name, &seed.projection));
+                declare(&mut scope, name, Kind::Input)?;
+            }
+            Clause::ForJson(name, input) => {
+                validate_expr(&scope, input)?;
+                if scope.names.contains_key(name.as_str()) {
+                    return Err(format!("Duplicate GQL binding '{name}'"));
+                }
+                declare(&mut scope, name, Kind::Input)?;
+            }
             Clause::For(name, values) => {
                 for expr in values {
                     validate_expr(&scope, expr)?;
                 }
-                if scope.contains_key(name.as_str()) {
+                if scope.names.contains_key(name.as_str()) {
                     return Err(format!("Duplicate GQL binding '{name}'"));
                 }
                 declare(&mut scope, name, Kind::Input)?;
@@ -133,6 +181,15 @@ pub(super) fn validate(program: &Program) -> Result<(), String> {
                 if let Some(expr) = predicate {
                     validate_expr(&scope, expr)?;
                 }
+            }
+            Clause::Merge(node) => element(&mut scope, node, Kind::Node, true)?,
+            Clause::MergeEdge { from, to, edge, .. } => {
+                for name in [from, to] {
+                    if scope.names.get(name.as_str()) != Some(&Kind::Node) {
+                        return Err(format!("Edge MERGE requires a bound node '{name}'"));
+                    }
+                }
+                element(&mut scope, edge, Kind::Edge, true)?;
             }
             Clause::Insert(patterns) => {
                 for item in patterns {
@@ -171,23 +228,34 @@ pub(super) fn validate(program: &Program) -> Result<(), String> {
             {
                 continue;
             }
-            if projection.items.iter().any(|(item, _)| {
-                matches!(item, Expression::Count(_) | Expression::CountDistinct(_))
-            }) && !projection.items.iter().any(|(item, _)| item == expression)
+            if (expression.is_aggregate()
+                || projection.items.iter().any(|(item, _)| item.is_aggregate()))
+                && !projection.items.iter().any(|(item, _)| item == expression)
             {
                 return Err("Grouped ORDER BY requires a projected expression or alias".into());
             }
             validate_expr(&scope, expression)?;
         }
+        if matches!(projection.limit, Some(Expression::PerInputLimit(_))) {
+            let inputs = program.clauses.split_first();
+            if !matches!(inputs,Some((Clause::For(..)|Clause::ForTable(..)|Clause::ForJson(..),rest))
+                if !rest.is_empty() && rest.iter().all(|c|matches!(c,Clause::Match{..})))
+                || projection.order.is_empty()
+                || projection.distinct
+                || projection.items.iter().any(|(e, _)| e.is_aggregate())
+            {
+                return Err("LIMIT PER INPUT requires one FOR, read-only MATCH and an ordered non-aggregate RETURN without DISTINCT".into());
+            }
+        }
         if let Some(limit) = &projection.limit {
-            validate_expr(&Scope::new(), limit)?;
+            validate_expr(&Scope::default(), limit)?;
         }
     }
     Ok(())
 }
 
 fn validate_mutation(scope: &Scope<'_>, name: &str) -> Result<(), String> {
-    if matches!(scope.get(name), Some(Kind::Node | Kind::Edge)) {
+    if matches!(scope.names.get(name), Some(Kind::Node | Kind::Edge)) {
         Ok(())
     } else {
         Err(format!(

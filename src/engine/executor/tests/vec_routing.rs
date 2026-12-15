@@ -297,6 +297,7 @@ fn query_result(engine: &StorageQueryEngine, sql: &str) -> ResultSet {
                 rows.push(row);
             }
             ResultSet {
+                memory: Default::default(),
                 columns: result.columns,
                 rows,
             }

@@ -28,6 +28,10 @@ Creates the supported forms of regular, unique, full-text, spatial, functional, 
 
 - `WHERE` creates a [partial index](../../partial-indexes.md): only rows whose predicate is TRUE are stored. UNIQUE applies within that membership. Primary keys and foreign-key supporting indexes must remain complete; query hints cannot bypass the membership proof.
 - Vector indexes use `CREATE INDEX name ON table_name(vector_column) USING HNSW` or `USING IVF`; metric, build/search parameters, and quantization use `WITH (...)`, immediately after `USING`. The same options apply to inline `CREATE TABLE` indexes and `ALTER TABLE ... ADD INDEX`. COMMENT is descriptive text. See [vector indexes](../../vector-indexes.md).
+- Functional indexes preserve their creation-time expression settings, including time zone and `default_week_format`. Inserts, uniqueness checks, removal of old keys and rebuilds all use those settings. Queries with different settings may use a scan. This requires catalog version 80. For a database using an older catalog, export logically with the matching binary, check for conflicting keys under the intended settings, and import into a fresh directory. Keep the original directory for rollback.
+- A multi-valued key requires a matching element even when earlier columns are ordinary keys. Empty arrays and SQL NULL can have no entry. Scalar probes also exclude full-text, spatial and vector access methods. Locking reads honor table index hints when choosing candidates.
+- A prefix on a nonbinary text collation cannot generally implement full-string equality. For example, two strings can compare equal even though their first characters have different weights. Equality probes use a safe leading portion or fall back to another access path. The stored prefix still defines uniqueness. Binary prefix equality and supported LIKE bounds remain available.
+- For composite keys, a finite IN list can be followed by consecutive equality probes. The planner keeps the original predicate and avoids expanding independent lists into a Cartesian product. Global trees also support eligible row-constructor IN and range predicates. For small mixed-direction limits on dense numeric prefixes, a covering scan can enumerate prefix groups in one direction and read each group in the other. Declaring DESC still produces the compatibility warning because physical keys remain ascending.
 - Regular/unique indexes are persisted as B-trees. USING HASH is normalized to BTREE without a warning, matching the native single-engine compatibility behavior; it does not create a hash access structure.
 - `LOCAL` explicitly selects the default index scope. On a partitioned table, each physical leaf has its own local index. `GLOBAL` creates one BTREE across all leaves of a persistent partitioned table.
 - A global `UNIQUE` index checks keys across all partitions and can omit the partitioning columns. Inline `PRIMARY KEY (...) GLOBAL` applies the same rule to primary keys. Local unique keys still require the columns used by the partitioning function.
@@ -38,14 +42,19 @@ Creates the supported forms of regular, unique, full-text, spatial, functional, 
 - `DROP PARTITION` and `TRUNCATE PARTITION` remove retired members from queries and unique checks at publication. Background cleanup scans index pages in batches to remove retired entries. The scan can reach the entire tree even when the retired partition contains few rows. A retired member's keys can be reused before cleanup completes.
 - `SHOW CREATE TABLE` includes `GLOBAL`, and `SHOW INDEX` and `information_schema.STATISTICS` retain the standard `BTREE` method. `information_schema.WB_INDEXES` reports one row per index with its scope, file generation, publication state, member counts, and pending cleanup jobs.
 - `EXPLAIN` identifies global access and the effective partition count. Equality, `IN`, and range predicates use one tree. Covering scans read all-visible leaf entries directly and consult the owning heap when visibility or values require it. Index Merge combines local and global results by full row address and can spill sorted address sets. Index nested-loop joins can probe a global index. Eligible range scans can divide the global tree into parallel leaf ranges and collect them in forward or reverse index order.
-- FULLTEXT, SPATIAL, and HNSW/IVF only accept the column types and options implemented by their respective modules.
+- FULLTEXT requires text columns with a common effective collation. Explicit key directions return 1221. Use `WITH (...)` after the column list or after `WITH PARSER ngram` or `WITH PARSER mixed` to set [per-index tokenizer options](../../fulltext-search.md#per-index-configuration). SHOW CREATE TABLE includes the frozen configuration.
 - BTREE, FULLTEXT, SPATIAL, HNSW and IVF indexes are built online by default; setting `WB_DDL_ASYNC` is not required. Prepare and publish briefly exclude writers while allowing readers; `INSERT`, `UPDATE`, and `DELETE` are allowed during scanning, bulk construction and main catch-up. Vector graphs and their initial durable images are built privately outside writer exclusion, including partitioned, typed, quantized and partial forms.
 - `CREATE INDEX ... ALGORITHM=INPLACE LOCK=NONE` explicitly selects the online build; `LOCK=SHARED/EXCLUSIVE` selects a blocking build. `ALGORITHM=INSTANT/COPY` returns 1846 on CREATE INDEX — use ALTER TABLE for COPY.
 - Index-only `ALTER TABLE ... ADD INDEX` uses the same path, including atomic batches across the supported index families and primary keys. `LOCK=NONE` allows DML during the build; SHARED allows readers and blocks writers, and EXCLUSIVE excludes both. Mixed physical/column actions require a separately supported atomic plan.
 - The statement returns success only after waiting for the full index publication. A unique index does not prematurely enforce the new constraint on concurrent DML before publication; if duplicate values are found during validation, the creation fails while already committed business writes are preserved. Nullable unique keys allow multiple `NULL`s.
-- Incremental logs count toward the memory budget. Physical key capture has a 64 MiB limit per index; vector graphs have additional governed committed-change capture. Exceeding a capture or final-tail budget aborts the candidate build. Long transactions may delay preparation, publication or failure cleanup.
+- Incremental logs count toward the memory budget. Each physical index can capture up to 64 MiB of logical changes per log segment, including entries already written to temporary storage. This counts in-memory entry sizes and their owned key buffers before coalescing. Capture spills at 8 MiB of resident entries or earlier under memory pressure. Rotation starts a new segment while the builder replays the previous one. Vector graphs have additional governed committed-change capture. Exceeding a capture or final-tail budget aborts the candidate build. Long transactions may delay preparation, publication or failure cleanup.
 - Online builds expose cancellable job IDs in `information_schema.WB_DDL_JOBS`; terminal results remain in bounded in-memory history. Catch-up fails explicitly if its bounded publication attempts cannot converge.
 - Index definitions, statistics, and visibility enter the catalog; optimizer hints can explicitly select or exclude indexes.
+
+The native `information_schema.WB_INDEXES` view exposes `PREDICATE_SQL` (NULL
+for complete indexes) and `INCLUDED_COLUMNS_JSON` (an ordered JSON array).
+The MySQL SHOW INDEX column layout is unchanged. Supply ALGORITHM and LOCK at
+most once each.
 
 ## Index Keys and Options
 
@@ -56,6 +65,7 @@ Creates the supported forms of regular, unique, full-text, spatial, functional, 
 <index-option> ::= 'COMMENT' <string-literal>
                  | 'KEY_BLOCK_SIZE' [ '=' ] <unsigned-integer>
                  | 'WITH PARSER' <identifier>
+                 | 'WITH' '(' <name> '=' <value> { ',' <name> '=' <value> } ')'
                  | 'VISIBLE' | 'INVISIBLE'
 <index-definition> ::= [ 'UNIQUE' | 'FULLTEXT' | 'SPATIAL' ]
                        ( 'INDEX' | 'KEY' ) [ <identifier> ]
@@ -72,6 +82,8 @@ BTREE supports ordinary/unique keys. FULLTEXT uses supported text columns, SPATI
 Requires INDEX on the target; CREATE INDEX is a DDL implicit-commit boundary. Primary/unique validation, temporary-table rules and foreign-key index dependencies still apply. Unknown index methods/options fail. Hash spelling is a B-tree compatibility alias, not a new physical algorithm. Query FORCE INDEX does not override semantic exclusions such as time-zone-sensitive functional key access.
 
 Cancellation or unique validation failure discards the candidate index, not concurrent business transactions already committed during the build. Build files and existing generations coexist temporarily; budget disk space and inspect the job's error before retrying.
+
+If an operating-system sharing or permission restriction temporarily prevents deletion of a failed candidate, the catalog removes the unpublished index and durably records its files for background and startup cleanup. Retrying the same index name uses a distinct index identity. Buffer-cache invalidation, WAL, or catalog failures still surface as storage errors and can require database recovery.
 
 ## Examples
 

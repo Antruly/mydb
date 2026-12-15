@@ -1,0 +1,8 @@
+{
+  "version": "3.11.0",
+  "image": "percona/pmm-server:3.11.0",
+  "architecture": "amd64",
+  "archive_url": "https://downloads.percona.com/downloads/pmm3/3.11.0/docker/pmm-server-3.11.0.docker",
+  "checksum_url": "https://downloads.percona.com/downloads/pmm3/3.11.0/docker/pmm-server-3.11.0.sha256sum",
+  "archive_sha256": "48fd1e95f3c1923af24bb04eb7c628b24258e9efb75efe70a9d02bb313548eb3"
+}

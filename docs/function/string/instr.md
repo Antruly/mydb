@@ -31,6 +31,10 @@ Result: 6
 
 ## Notes
 
+Nonempty text searches follow the resolved collation. Under
+`utf8mb4_0900_ai_ci`, `INSTR('élan','e')` returns 1. MySQL 8.0.46 can
+return 0 for this search when the encoded lengths differ.
+
 - See [text and binary semantics](README.md#text-and-binary-semantics) for encoding, indexing and result-size limits.
 
 ## Related Functions

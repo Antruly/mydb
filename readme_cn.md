@@ -8,7 +8,7 @@
 
 支持事务与分析混合负载，内置 AI 检索能力。
 
-[English](README.md) · [简体中文](readme_cn.md)
+[官网](https://wodenbase.com) · [English](README.md) · [简体中文](readme_cn.md)
 
 <p>
   <a href="https://discord.gg/9GQBxkDRr" target="_blank" rel="noopener noreferrer"><img src="assets/community/discord.svg" alt="加入 wodenbase Discord 社区" width="224" height="40"></a>
@@ -16,104 +16,86 @@
   <a href="https://docs.qq.com/doc/DZEtOQVdIVXJsVU10" target="_blank" rel="noopener noreferrer"><img src="assets/community/wechat-zh.svg" alt="查看二维码，扫码加入 wodenbase 微信群" width="224" height="40"></a>
 </p>
 
-[构建与下载](#快速开始) · [中国加速下载](#快速开始) · [为什么选择 wodenbase](docs/why-wodenbase.md) · [性能评测](#性能评测) · [测试验证](#测试验证) · [快速开始](#快速开始) · [为 AI 智能体而构建](#为-ai-智能体而构建) · [文档](docs/README.md) · [MySQL 兼容性](docs/mysql80-compatibility.md)
+[下载与快速开始](#快速开始) · [为什么选择 wodenbase](docs/why-wodenbase.md) · [性能评测](#性能评测) · [测试验证](#测试验证) · [为 AI 智能体而构建](#为-ai-智能体而构建) · [MySQL 兼容性](#mysql-兼容性) · [文档](docs/README.md)
 
 </div>
 
 ---
 
-wodenbase 是使用 Rust 构建的通用数据库，面向 **HTAP（混合事务与分析处理）、AI 智能体和 MySQL 兼容性**。
-它为混合负载而设计，可在同一份业务数据上同时执行事务读写与分析查询。
-内置的全文检索、向量检索和外部模型调用，让这些工作流可以通过熟悉的 SQL 进一步扩展。
+wodenbase 是使用 Rust 构建的通用数据库，面向 **HTAP（混合事务与分析处理）和 AI 智能体**。
+它兼容 **MySQL 语法与协议**，并扩展了 PostgreSQL 风格的序列、`RETURNING`、部分索引等高级功能，
+旨在成为 **MySQL 数据库替换升级的最佳选择**。
 
-应用可以复用 MySQL 客户端和驱动，原生 REST 和 MCP 接口则让服务与智能体直接访问同一个引擎。
-自动 Zone Maps、在线模式变更和可直接查询的备份，减少了访问调优、数据结构演进以及历史数据检查所需的工作。
-
-当前源码构建的 wodenbase 版本为 1.0.9，详见 [1.0.9 发布说明](docs/release-notes-1.0.9.md)。
-使用更名前的配置或数据前，请阅读[当前源码变更](docs/current-source.md)及[更名迁移清单](docs/wodenbase-renaming.md#migration-checklist)。[历史 MyDB 1.0.8 发布说明](docs/release-notes-1.0.8.md)描述的是更名前的版本。
-
-当前检出的产品文档以源码为准，包含 1.0.4 之后的功能与存储格式变更。
-参见[当前源码变更](docs/current-source.md)；运行发布包时，请使用对应 Git 标签的文档。
-部分索引、自动扫描裁剪与历史读取分别见[部分索引](docs/partial-indexes.md)、
-[Zone Maps](docs/zone-maps.md)和[时间旅行](docs/time-travel.md)。
+当前源码构建 wodenbase **1.1.0**，新增能力与升级步骤见 [1.1.0 发布说明](docs/release-notes-1.1.0.md)。
 
 | 核心优势 | 带来的能力 |
 | --- | --- |
-| **为 AI 智能体而构建** | 原生向量、RRF 混合检索、SQL 模型调用以及 REST/MCP 访问，将智能体与业务数据连接起来。 |
+| **为 AI 智能体而构建** | 原生向量与[属性图存储和检索](docs/graph-rag.md)、RRF 混合检索、SQL 模型调用以及 REST/MCP 访问，将智能体与业务数据连接起来。 |
 | **高性能 HTAP** | 在同一数据集上同时执行事务读写和分析查询，支持并行执行、向量化和自动 Zone Maps。 |
 | **兼容 MySQL** | 复用 MySQL 客户端、JDBC 驱动、常用 SQL 和 ROW/FULL binlog 集成。 |
 
-请阅读[为什么选择 wodenbase](docs/why-wodenbase.md)，了解这些优势背后的应用收益、设计选择和已发布的验证依据。
-各能力的支持范围见对应参考文档。
+应用收益、设计选择和已发布的验证依据见[为什么选择 wodenbase](docs/why-wodenbase.md)。
 
 ## 性能评测
-以下性能数据及 CI 记录来自历史 MyDB 构建，不代表本次更名后的重新测量。
 
+### 点查询吞吐量
 
+**16 核 CPU 上超过 100 万 QPS**——sysbench 测试：
 
-**16 核 CPU 上超过 100 万 QPS**——2026 年 11 月 16 日 sysbench 测试：
-
-| 负载 | MyDB QPS | P95 延迟 |
+| 负载 | wodenbase QPS | P95 延迟 |
 | --- | ---: | ---: |
 | `oltp_point_select` | **1,327,407.37** | **0.55 ms** |
 
-2026 年 11 月 16 日的 MyDB 快照在一台 16 核 CPU 虚拟机上运行，10 张表共 1 亿行数据，
-另一台主机通过内网运行 300 个客户端线程，使用 sysbench 的 `special` 访问分布进行了一次 300 秒测试。
-测试未记录到错误或重连。配置、方法和完整结果见[完整基准报告](docs/sysbench-100m-300clients-2026-11-16.md)。
+16 核虚拟机，10 张表共 1 亿行，300 个远程客户端，单次运行 300 秒。
+完整结果与测试条件见[完整基准报告](docs/sysbench-100m-300clients-2026-11-16.md)。
 
 ### 智能索引：无需手动建索引即可减少全表扫描
 
-不断变化的过滤条件和智能体生成的 SQL，让查询模式难以提前预测。
-wodenbase 默认在持久化用户表上启用自动 **Zone Maps（分段地图）**。
-块级摘要让符合条件的扫描跳过不可能满足查询条件的数据块，减少为每一种过滤模式手动建立 B-tree 索引的需要。
-串行、并行和向量化扫描都会保留最终查询条件检查；摘要缺失或不可信时会回退到普通扫描。
+持久化用户表默认启用自动 **Zone Maps（分段地图）**，利用块级摘要跳过不可能匹配过滤条件的数据，减少为每一种查询模式手动建索引的需要。
+摘要缺失或不可信时会回退到普通扫描。
 
 在 **TPC-H SF=10 的 1,500 万行订单数据**上，两库均未创建用户索引，
-MyDB 1.0.3 与 MySQL 8.0.46 的查询结果如下：
+wodenbase 与 MySQL 的查询结果如下：
 
-| 查询条件 | MyDB 耗时中位数（毫秒） | MySQL 耗时中位数（毫秒） | 加速倍数 |
+| 查询条件 | wodenbase 耗时中位数（毫秒） | MySQL 耗时中位数（毫秒） | 加速倍数 |
 | --- | ---: | ---: | ---: |
 | 订单编号（有序字段） | **1.206** | 7,577.824 | **6,281.8 倍** |
 | 客户编号（分散字段） | **32.466** | 7,678.232 | **236.5 倍** |
 
-测试采用单线程、热缓存，每类查询随机选取 5 个编号，每个编号执行 3 次，取全部 15 次执行的耗时中位数；
-加速倍数为 MySQL 耗时除以 MyDB 耗时。表结构、SQL、扫描页数、磁盘占用和完整测试条件见
+单线程、热缓存，取耗时中位数。完整结果与测试条件见
 [无索引查询对比测试](docs/zone-map-no-index-benchmark.md)。
 
-收益取决于数据布局和选择性。机制与回退行为见[功能概览](docs/feature-overview.md)。
+收益取决于数据布局和选择性，详情见[功能概览](docs/feature-overview.md)。
 
-**MyDB 1.0.5 与 MySQL 8.0.46 对比 · 2026 年 12 月 1 日**
+### MySQL 性能对比
 
-| 负载 | MyDB | MySQL | MyDB 吞吐量倍数或加速比 |
+| 负载 | wodenbase | MySQL | wodenbase 吞吐量倍数或加速比 |
 | --- | --- | --- | --- |
-| 点查询 · 1 亿行，20 个客户端 | 362,229 次查询/秒 | 209,711 次查询/秒 | **1.73 倍吞吐量** |
-| 只读事务 · 1 亿行，20 个客户端 | 15,422 个事务/秒 | 7,951 个事务/秒 | **1.94 倍吞吐量** |
-| 基于 TPC-C 的 New-Order · 10 个仓库，20 个终端 | 136,094.80 笔提交/分钟 | 117,943.00 笔提交/分钟 | **1.15 倍吞吐量** |
-| 基于 TPC-H 的分析 · SF=10，22/22 条查询结果一致 | 51.334 s | 1,216.016 s | **23.69 倍加速** |
-| 基于 TPC-DS 的分析 · SF=10，87/99 个查询文件结果一致 | 98.098 s | 4,614.178 s | **47.04 倍子集加速** |
-| 批量导入 · TPC-H SF=10，`LOAD DATA LOCAL INFILE` | 35.617 s | 370.317 s | **10.40 倍加速** |
+| 点查询 · 1 亿行，20 个客户端 | 407,052 次查询/秒 | 209,711 次查询/秒 | **1.94 倍吞吐量** |
+| 只读事务 · 1 亿行，20 个客户端 | 16,839 个事务/秒 | 7,951 个事务/秒 | **2.12 倍吞吐量** |
+| 基于 TPC-C 的 New-Order · 10 个仓库，20 个终端 | 151,238.40 笔提交/分钟 | 117,943.00 笔提交/分钟 | **1.28 倍吞吐量** |
+| 基于 TPC-H 的分析 · SF=10，22/22 条查询结果一致 | 51.031 s | 1,216.016 s | **23.83 倍加速** |
+| 基于 TPC-DS 的分析 · SF=10，85/99 个查询文件通过结果核验 | 107.243 s | 4,594.374 s | **42.84 倍子集加速** |
+| 批量导入 · TPC-H SF=10，`LOAD DATA LOCAL INFILE` | 25.346 s | 370.317 s | **14.61 倍加速** |
 
-两款数据库在同一台 16 vCPU 主机上运行，各使用 10 GiB 内存上限和持久化提交。
-分析耗时仅汇总结果一致的查询。基于 TPC 的结果未经审计。
-两个数据规模的比较、读写事务和 TPC-C 结果、逐条查询耗时和测试条件见
-[详细对比](docs/performance-comparison.md)。
+完整结果、测试方法和条件见[详细对比](docs/performance-comparison.md)。
 
-**Cohere 100 万向量 HNSW**，2026 年 11 月 24 日：768 维 FLOAT32，余弦距离 Top-100，关闭 MyDB 查询候选缓存。
+### 向量检索
 
-| 数据库内存限制 | MyDB，16 个客户端 | PostgreSQL 18.6 + pgvector 0.8.7 | MyDB 吞吐量 |
+**Cohere 100 万向量 HNSW**：768 维 FLOAT32，余弦距离 Top-100，关闭 wodenbase 查询候选缓存。
+
+| 数据库内存限制 | wodenbase，16 个客户端 | PostgreSQL + pgvector | wodenbase 吞吐量 |
 | --- | ---: | ---: | ---: |
 | 32 GiB | 5,121 次查询/秒 | 2,142 次查询/秒 | **2.39 倍** |
 | 2 GiB | 458 次查询/秒 | 139 次查询/秒 | **3.29 倍** |
 
-两套引擎使用相同的 16 vCPU 主机和持久化提交。32 GiB 下 Recall@100 为 94.741% / 94.395%，
-2 GiB 下为 95.331% / 94.341%。索引构建耗时、延迟、测试配置和各轮结果见
+同一台 16 vCPU 主机，持久化提交。Recall@100（wodenbase / PostgreSQL）：
+32 GiB 为 94.741% / 94.395%，2 GiB 为 95.331% / 94.341%。完整结果与测试条件见
 [Cohere 100 万向量基准测试](docs/vector-cohere-1m-hnsw-benchmark-2026-11-24.md)。
 
 ## 测试验证
 
 **超过 12,000 项自动化回归测试和 100 万次模糊测试输入执行。**
-以下主 CI 与 Safety CI 结果来自 2026 年 11 月 17 日的提交
-[`1316cbf4`](https://github.com/yzsind/wodenbase/commit/1316cbf40cad563a3c3da0c86cfa3233e820cebf)。
 
 | 测试领域 | 已验证范围与结果 | 依据 |
 | --- | --- | --- |
@@ -126,32 +108,34 @@ MyDB 1.0.3 与 MySQL 8.0.46 的查询结果如下：
 这些测试使用本地进程，并注入网络或 I/O 故障。测试范围和复现方法见
 [Jepsen](tests/jepsen/README.md) 和[模糊测试](tests/fuzz/README.md)指南。
 
-这些数量是某一时点的快照，不代表行覆盖率或分支覆盖率。函数用例已包含在回归套件中；模糊测试执行次数不等于独立测试用例数。
-这次短时模糊测试未包含 `sql_execution_differential`，该目标在
-[11 月 17 日前身仓库的另一次定时运行](https://github.com/yzsind/mydb-archive/actions/runs/43998686452)中失败。
+这些数量对应上述运行记录：函数用例已包含在回归套件中，模糊测试按输入执行次数统计。
+覆盖范围、未纳入的差分测试目标及其独立运行记录，见[测试范围与历史 CI 记录](tests/fuzz/README.md#published-ci-snapshot)。
 
 ## 快速开始
 
-下列链接保留历史 MyDB 1.0.8 发布包的实际名称和格式，不包含本次 wodenbase 更名。请从当前源码构建，或使用 `scripts/package_release.py` 生成本机发布包。
+下载 [wodenbase 1.1.0](https://github.com/yzsind/wodenbase/releases/tag/v1.1.0)。发布包包含 `wodenbase`、`wodenbase-cli`、`wodenbase-backup` 和许可材料；Linux 发布包还包含 systemd 安装脚本。请使用 `SHA256SUMS` 校验下载文件。
 
-[历史 MyDB 1.0.8 发布页](https://github.com/yzsind/wodenbase/releases/tag/v1.0.8)。
+如需自行构建，请按照[从源码构建](#从源码构建)操作。
 
-| 平台或文件 | GitHub | 中国加速下载|
+| 平台或文件 | GitHub | 中国加速下载 |
 | --- | --- | --- |
-| macOS Apple Silicon | [tar.gz](https://github.com/yzsind/wodenbase/releases/download/v1.0.8/mydb-1.0.8-macos-arm64.tar.gz) | [tar.gz](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.8/mydb-1.0.8-macos-arm64.tar.gz) |
-| Linux x86_64 (glibc 2.17+) | [tar.gz](https://github.com/yzsind/wodenbase/releases/download/v1.0.8/mydb-1.0.8-linux-x86_64.tar.gz) | [tar.gz](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.8/mydb-1.0.8-linux-x86_64.tar.gz) |
-| Linux ARM64 (glibc 2.17+) | [tar.gz](https://github.com/yzsind/wodenbase/releases/download/v1.0.8/mydb-1.0.8-linux-arm64.tar.gz) | [tar.gz](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.8/mydb-1.0.8-linux-arm64.tar.gz) |
-| Windows x64 | [zip](https://github.com/yzsind/wodenbase/releases/download/v1.0.8/mydb-1.0.8-windows-x86_64.zip) | [zip](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.8/mydb-1.0.8-windows-x86_64.zip) |
-| SHA-256 校验和 | [SHA256SUMS](https://github.com/yzsind/wodenbase/releases/download/v1.0.8/SHA256SUMS) | [SHA256SUMS](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.0.8/SHA256SUMS) |
+| macOS Apple Silicon | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.1.0/wodenbase-1.1.0-macos-arm64.tar.gz) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.0/wodenbase-1.1.0-macos-arm64.tar.gz) |
+| Linux x86_64 (glibc 2.17+) | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.1.0/wodenbase-1.1.0-linux-x86_64.tar.gz) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.0/wodenbase-1.1.0-linux-x86_64.tar.gz) |
+| Linux ARM64 (glibc 2.17+) | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.1.0/wodenbase-1.1.0-linux-arm64.tar.gz) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.0/wodenbase-1.1.0-linux-arm64.tar.gz) |
+| Windows x64 | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.1.0/wodenbase-1.1.0-windows-x86_64.zip) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.0/wodenbase-1.1.0-windows-x86_64.zip) |
+| 构建信息 | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.1.0/wodenbase-1.1.0-build-info.json) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.0/wodenbase-1.1.0-build-info.json) |
+| SHA-256 校验和 | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.1.0/SHA256SUMS) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.0/SHA256SUMS) |
 
-### 运行本机构建的 wodenbase
+### 运行下载的二进制程序
 
-构建当前源码或解压新生成的 wodenbase 发布包，在可执行文件所在目录打开终端。macOS 或 Linux 上使用以下命令启动：
+解压发布包，在可执行文件所在目录打开终端。macOS 或 Linux 上使用以下命令启动：
 
 ```bash
-chmod +x ./wodenbase
 ./wodenbase --data-dir ./data
 ```
+
+在 WSL 上，建议将数据目录放在发行版的 Linux 文件系统中，例如 `--data-dir "$HOME/wodenbase-data"`。
+`/mnt/c` 等 Windows 挂载盘需要有效的 Linux 文件权限控制，详见 [WSL 指南](docs/wsl.md)。
 
 Windows 上在 PowerShell 中运行对应命令：
 
@@ -159,47 +143,10 @@ Windows 上在 PowerShell 中运行对应命令：
 .\wodenbase.exe --data-dir ./data
 ```
 
-服务器监听所有 IPv4 接口（`0.0.0.0:8738`），并将数据存放在 `./data`。
-无需 Rust 工具链或配置文件。安装 MySQL 8.0 客户端后，在另一个终端连接：
+服务器监听 `0.0.0.0:8738`，并将数据存放在 `./data`。无需 Rust 工具链或配置文件。
+接下来可[连接并尝试 SQL](#连接并尝试-sql)。
 
-```bash
-mysql -h127.0.0.1 -P8738 -uroot -proot test
-```
-
-新的数据目录包含 `test` 数据库和本地 `root` 账户，密码为 `root`。
-运行 `SELECT 1;` 检查连接。输入 `quit` 退出客户端，然后在服务器终端按 **Ctrl+C** 停止服务。
-使用同一数据目录重新启动即可再次打开已有数据。
-
-### Linux systemd 服务
-
-从当前源码生成的 Linux 发布包包含 Bash 安装脚本，可将包内的 wodenbase 安装为服务：
-
-```bash
-sudo bash ./install-systemd.sh
-```
-
-脚本创建专用的 `wodenbase` 账户、含随机初始 root 密码的私有配置和服务单元。
-检查配置后，执行 `sudo systemctl start wodenbase` 启动；如需开机启动，执行
-`sudo systemctl enable wodenbase`。源码构建的二进制也可配合仓库中的
-`scripts/install-systemd.sh` 使用，详见 [systemd 安装指南](docs/systemd.md)。
-
-使用 `sudo bash ./install-systemd.sh --uninstall` 卸载，配置、数据和服务账户会保留。
-从旧 MyDB 服务迁移时，需按[迁移清单](docs/wodenbase-renaming.md#migration-checklist)
-准备新数据目录并逻辑导入；安装脚本不转换旧数据。
-
-### 原生 Rust 客户端
-
-在源码仓库中构建独立客户端：
-
-```bash
-cargo build --release --locked --manifest-path clients/wodenbase-cli/Cargo.toml
-./clients/wodenbase-cli/target/release/wodenbase-cli -h127.0.0.1 -P8738 -uroot -p test
-```
-
-客户端支持交互编辑和补全、SQL 脚本、表格/TSV/纵向输出、TLS 和查询取消。
-详见[客户端手册](docs/wodenbase-cli.md)。
-
-### 从源码构建并连接
+### 从源码构建
 
 通过 rustup 安装 Rust，并准备原生 C/C++ 工具链、Perl 和 MySQL 8.0 客户端。
 Cargo 使用仓库 `rust-toolchain.toml` 固定的 Rust 1.95.0；以下 shell 命令适用于 macOS 和 Linux。
@@ -210,19 +157,25 @@ git clone https://github.com/yzsind/wodenbase.git wodenbase
 cd wodenbase
 cargo build --release --locked --bin wodenbase
 
-WB_DATA_DIR=/tmp/mydb/data \
+WB_DATA_DIR=/tmp/wodenbase/data \
   ./target/release/wodenbase --port 8738
 ```
 
-服务器就绪后，在另一个终端连接：
+使用 `scripts/package_release.py` 可生成本机发布包。
+
+### 连接并尝试 SQL
+
+启动服务器后，使用 MySQL 8.0 客户端在另一个终端连接：
 
 ```bash
 mysql -h127.0.0.1 -P8738 -uroot -proot test
 ```
 
-新的数据目录会创建密码为 `root` 的 `root@localhost` 账户和 `test` 数据库。
-该账户仅接受回环地址连接。`WB_ROOT_PASSWORD` 在首次启动时设置初始密码，不会更改现有账户。
-默认协议端口为 `8738`，可通过 `--port` 修改。
+新的数据目录会创建 `test` 数据库和密码为 `root` 的 `root@localhost` 账户，该账户仅接受回环地址连接。
+`WB_ROOT_PASSWORD` 在首次启动时设置初始密码，不会更改现有账户。
+忘记密码时，参见[离线 root 密码恢复](docs/password-recovery.md)。
+
+运行 `SELECT 1;` 检查连接。默认端口为 `8738`，可通过 `--port` 修改。
 
 尝试写入、聚合和窗口函数：
 
@@ -246,9 +199,39 @@ GROUP BY region
 ORDER BY revenue_rank, region;
 ```
 
+输入 `quit` 退出客户端，再在服务器终端按 **Ctrl+C** 停止服务。
+使用同一数据目录重启即可打开已有数据。
+
+### Linux systemd 服务
+
+Linux 发布包包含 Bash 安装脚本，无需 Rust 工具链即可将包内的二进制程序安装为服务：
+
+```bash
+sudo bash ./install-systemd.sh
+```
+
+脚本创建专用服务账户、含随机初始 root 密码的私有配置和服务单元。
+执行 `sudo systemctl start wodenbase` 手动启动；如需开机启动，执行
+`sudo systemctl enable wodenbase`。源码构建、早期发布包、已有数据、安装路径和服务管理，
+详见 [systemd 安装指南](docs/systemd.md)。
+
+使用 `sudo bash ./install-systemd.sh --uninstall` 卸载，配置、数据和服务账户会保留，便于后续重新安装。
+
+### 原生 Rust 客户端
+
+在源码仓库中构建独立客户端：
+
+```bash
+cargo build --release --locked --manifest-path clients/wodenbase-cli/Cargo.toml
+./clients/wodenbase-cli/target/release/wodenbase-cli -h127.0.0.1 -P8738 -uroot -p test
+```
+
+客户端支持交互编辑和补全、SQL 脚本、表格/TSV/纵向输出、TLS 和查询取消。
+详见[客户端手册](docs/wodenbase-cli.md)。
+
 ### Docker
 
-先从当前源码构建镜像，再使用新配置启动。示例使用本地标签 `wodenbase:local`，历史 Docker Hub 镜像仍使用其原有配置和存储格式（先停止占用 `8738` 端口的本地实例）：
+使用已发布镜像时，可按 [Docker Hub 快速开始](docs/dockerhub.md#quick-start)操作。下面的命令从当前源码构建本地镜像，标签为 `wodenbase:local`。请先停止占用 `8738` 端口的本地实例。
 
 ```bash
 docker build -t wodenbase:local .
@@ -271,28 +254,28 @@ docker exec -it wodenbase mysql -h127.0.0.1 -P8738 -uroot -p --ssl
 
 ### 平台与发行范围
 
-支持的操作系统包括 macOS（arm64 和 Intel）、Linux（x86_64 和 aarch64），
-以及在本地 NTFS 上以前台方式运行的 Windows 11。
-验证详情、Windows 限制和发行范围见[硬件与操作系统要求](docs/hardware-and-os-requirements.md)。
+预编译安装包覆盖 macOS Apple Silicon、Linux x86_64、Linux ARM64 和 Windows x64，Intel Mac 也支持原生源码构建。
+Windows 11 和 Windows Server 2022 已完成本地 NTFS 上的前台运行验证。
+运行库、CPU 要求与平台验证详情见[硬件与操作系统要求](docs/hardware-and-os-requirements.md)。
 
 ## 架构
 
-![wodenbase 中文产品架构：MySQL、REST SQL 与 MCP 接入；SQL 与 GQL 引擎、混合检索、AI 模型调用和属性图；原生存储、事务与统一内存管理；备份恢复及复制](assets/wodenbase-architecture-zh.svg)
+![wodenbase 架构：MySQL、REST SQL 与 MCP 接入；SQL/GQL、HTAP、AI、向量与图检索；原生存储、事务、内存管理、备份及复制](assets/wodenbase-architecture-zh.svg)
 
-## REST SQL
+## REST SQL 与 MCP
 
-可选的 [REST SQL API](docs/rest-api.md) 通过 HTTPS 接受参数化 SQL，支持持久事务和 NDJSON 流式输出，
-并与 MySQL 共用账户及权限。账户通过经过 TLS 认证的 MySQL 连接，使用 SQL 管理自己的 API 密钥。
+可选的 [REST SQL API](docs/rest-api.md) 提供参数化 SQL 和 NDJSON 流式输出。
+[MCP Server](docs/mcp.md) 提供数据库与表发现、表结构与计划检查、SQL 执行和会话管理工具。
 
-可选的 [MCP Server](docs/mcp.md) 为智能体提供原生工具，用于发现数据库和表、检查表结构与查询计划、
-执行参数化 SQL 以及管理会话。REST 和 MCP 共用 HTTP 监听端口，支持批处理、通过持久会话使用事务、超时和取消。
-API 密钥继承所属账户的当前权限和配额，因此应用无需另外构建 SQL 网关或 MCP 适配器即可使用这些接口。
-两个接口都需要显式启用，默认使用 HTTPS。
+两个接口共用 HTTP 监听端口及 MySQL 账户和权限，支持批处理、通过持久会话使用事务、超时和取消。
+API 密钥继承所属账户的当前权限和配额，通过经过 TLS 认证的 MySQL 连接管理。
+两个接口均需显式启用，默认使用 HTTPS。
 
 ## 为 AI 智能体而构建
 
-智能体的数据需求会随任务变化：添加列、构建索引、写入嵌入向量，再将检索结果与业务数据连接。
-wodenbase 将事务数据、检索和通过 SQL 访问外部模型的能力结合起来，支持检索增强生成（RAG）、知识库和持久化智能体记忆。
+智能体的数据需求会随任务变化：添加列、构建索引、写入嵌入向量、存储实体关系，再将检索结果与业务数据连接。
+wodenbase 将事务数据、原生向量与属性图存储和检索、通过 SQL 访问外部模型的能力结合起来，
+支持检索增强生成（RAG）、GraphRAG、知识库和持久化智能体记忆。
 
 ### 在 SQL 中调用模型：生成文本和嵌入向量
 
@@ -301,8 +284,8 @@ wodenbase 将事务数据、检索和通过 SQL 访问外部模型的能力结�
 - **本地和远程服务**：通过 SQL 连接对象和模型对象配置 Ollama、OpenAI Responses、兼容 Chat Completions 的服务以及兼容 Embeddings 的服务、DashScope 多模态嵌入和 vLLM Chat Embeddings。模型权重和推理运行在 wodenbase 外部。
 - **结构化结果**：配置的部署支持时，可请求符合 JSON Schema 的生成输出；wodenbase 在本地解析并验证结果。`_DETAIL` 函数提供模型修订版本、服务方报告的 token 用量、耗时和明确的调用错误。
 
-普通过滤、连接、排序和 `LIMIT` 会在最终 SELECT 投影中的模型调用之前执行，
-因此应用可以先选定需要补充信息的行，再联系模型。调用也支持单条 `SET @variable = AI_...` 赋值。
+AI 函数可用于查询、变量赋值、DML 和显式事务。对于符合条件、仅在最终投影中调用 AI 的自动提交查询，
+过滤、连接、排序和 `LIMIT` 会先选定行，再调用模型。过滤或排序中的模型调用可能处理最终结果之外的行。
 配置方法和支持的 SQL 上下文见 [LLM 与嵌入调用](docs/ai.md)和 [AI 函数参考](docs/function/ai/README.md)。
 
 ### 在线 DDL：随任务演进的表结构
@@ -321,6 +304,40 @@ wodenbase 的堆表将行存储与索引分离，因此添加主键无需将堆�
 [在线列类型变更](docs/online-column-type-change.md)和
 [DDL 兼容性边界](docs/mysql80-compatibility.md#table-ddl)。
 
+### 原生属性图：面向 GraphRAG 的数据与检索
+
+wodenbase 原生存储节点、边、标签和属性，通过同一 MySQL 连接使用 GQL 模式匹配、图更新和有界路径遍历。
+属性索引、唯一键合并，以及按跳数或权重排序的路径查询，支持知识图谱、实体关联与 GraphRAG。
+`GRAPH_TABLE` 将图结果直接用于 SQL 连接与混合检索；向量检索、图扩展与文档查询可以共享同一个 SQL 事务。
+
+在已关闭二进制日志的 `test` 数据库会话中，创建三个关联文档，从 `intro` 出发检索两跳以内的文档：
+
+```sql
+USE test;
+
+CREATE GRAPH agent_knowledge ANY PROPERTY GRAPH;
+SESSION SET GRAPH agent_knowledge;
+CREATE UNIQUE GRAPH INDEX document_key
+ON agent_knowledge NODE LABEL Document (key STRING);
+
+INSERT (intro:Document {key: 'intro'}),
+       (search:Document {key: 'search'}),
+       (rag:Document {key: 'graphrag'}),
+       (intro)-[:LINKS_TO]->(search),
+       (search)-[:LINKS_TO]->(rag);
+
+MATCH p = TRAIL (:Document {key: 'intro'})-[:LINKS_TO]->{1,2}(related:Document)
+RETURN CAST(related.key AS STRING) AS document_key,
+       PATH_LENGTH(p) AS hops
+ORDER BY hops, document_key;
+
+SESSION RESET GRAPH;
+```
+
+查询返回 `search`（1 跳）和 `graphrag`（2 跳）。语法与操作详见
+[属性图与 GraphRAG](docs/graph-rag.md)和[图查询指南](docs/graph-queries.md)。
+[单语句示例](examples/graph-rag/table-seeds.sql)演示了 SQL 向量检索与图遍历的结合。
+
 ### 原生向量：从存储到大规模相似性检索
 
 - **原生 `VECTOR(n, datatype)` 类型**：FLOAT32（默认）、FLOAT16、BFLOAT16、INT8 和 BINARY 保留各自的原生数据表示。数值向量支持 L2、余弦和点积距离；BINARY 支持 Hamming 和 Jaccard。维度上限随数据类型而异，从 FLOAT32 的 16,383 维到 BINARY 的 524,256 位。
@@ -330,13 +347,13 @@ wodenbase 的堆表将行存储与索引分离，因此添加主键无需将堆�
 
 结合 JSONB、全文检索和结构化查询，这些能力可用于语义搜索、知识检索和智能体记忆。
 可先阅读[向量数据与相似性搜索指南](docs/vector-search.md)，
-再通过[向量类型与索引](docs/vector-indexes.md)了解选项、训练、限制和恢复，以及[向量函数参考](docs/function/vector/README.md)。
-当前实现为 HNSW / IVF；索引驻留磁盘并不意味着实现了完整的 DiskANN。
+再通过[向量类型与索引](docs/vector-indexes.md)了解 HNSW/IVF 存储选项、训练、限制和恢复，以及[向量函数参考](docs/function/vector/README.md)。
 
-### 混合检索：关键词相关性与语义相似性
+### 混合检索：图、全文、向量与标量检索
 
-wodenbase 将 [BM25 全文检索](docs/fulltext-search.md)、布尔检索和 `ngram` 解析器与原生向量检索结合起来。
-SQL `RRF` 表达式通过倒数排名融合，将两到八个独立排序列表合并，支持配置权重和可选的分支得分解释。
+wodenbase 将 [BM25 与 BM25F 全文检索](docs/fulltext-search.md)、布尔检索、查询扩展，以及词语、`ngram` 和混合分词，与原生向量检索结合。分词检查、评分解释和高亮帮助应用调优关键词相关性。
+SQL `RRF` 表达式通过倒数排名融合，将两到八个独立排序列表合并，可在同一条 SQL 中融合通过 `GRAPH_TABLE` 执行的图检索、全文检索、向量相似性检索和标量排名，支持配置权重和可选的分支得分解释。
+详见[图检索分支指南](docs/hybrid-search.md#fuse-a-live-graph-branch)和[完整四路融合 SQL 示例](examples/graph-rag/fused.sql)。
 其结果可以继续用于普通连接、CTE、聚合和窗口函数。
 
 应用可以在每个检索分支的候选数量限制之前应用租户、授权、删除状态和模型版本过滤，
@@ -350,11 +367,10 @@ SQL `RRF` 表达式通过倒数排名融合，将两到八个独立排序列表�
 - **模型权限**：`AI_ADMIN` 管理 AI 对象；`AI_USE` 可按模型授权，独立于表读取权限。
 - **加密凭据**：API 密钥以加密 Secret 存储。SQL 元数据视图不会暴露解密后的密钥；Secret DDL 要求 TLS。
 - **有界执行**：并发、队列、内存、请求速率和输出预算共同约束模型调用。截止时间和 `KILL` 可取消本地等待，可选的节点策略限制出站目标。
-- **可观测性**：`SHOW AI MODELS`、`information_schema.WB_AI_RUNTIME_STATUS` 和 `_DETAIL` 结果提供配置与执行信息。`EXPLAIN` 显示外部阶段但不调用服务方；`EXPLAIN ANALYZE` 会实际执行。
+- **可观测性**：`SHOW AI MODELS` 和 `information_schema.WB_AI_RUNTIME_STATUS` 提供配置与运行时状态。`EXPLAIN` 显示外部阶段但不调用服务方；`EXPLAIN ANALYZE` 会实际执行。
 
-模型调用要求在显式事务之外使用自动提交，不能用于 DML、谓词或持久化模式表达式。
-生成结果需要通过后续的普通写入保存；回滚或取消无法撤销服务方已经收到的工作。
-详见[执行边界](docs/ai.md#execution-boundaries)和[管理指南](docs/ai.md#administration-and-visibility)。
+数据库回滚或取消无法撤销外部服务方已经收到的请求。
+详见[管理指南](docs/ai.md#administration-and-visibility)。
 
 ### 尝试向量检索和 RETURNING
 
@@ -390,6 +406,8 @@ HNSW 提供近似最近邻搜索，较大集合上的召回率和性能取决于
 [向量函数](docs/function/vector/README.md)和
 [INSERT RETURNING](docs/statement/dml/insert.md)。
 
+### 尝试模型调用
+
 按照 [Ollama 配置](docs/ai.md#configure-ollama)完成 `test.local_chat` 和 `test.local_embed` 的配置与授权后，
 可通过同一 SQL 连接尝试模型调用：
 
@@ -406,31 +424,33 @@ SELECT VECTOR_DIM(@query_embedding) AS embedding_dimensions;
 
 ## 高性能 HTAP
 
-wodenbase 面向 HTAP 混合负载设计：在同一份数据上，事务点查、插入和更新可以与连接、聚合和窗口查询同时运行。
-MVCC 和锁提供事务语义，优化器为不同查询形态选择执行路径。
-并行执行、数据跳过和统一内存预算，为混合负载中的分析工作提供支持。
+wodenbase 在同一份数据上同时执行事务点查、插入和更新，以及连接、聚合和窗口查询。
+执行与存储路径共同支持 HTAP 混合负载：
 
 | 设计 | 能力 |
 | --- | --- |
 | **事务存储** | 堆表、B-tree、MVCC、行锁、WAL、undo 和崩溃恢复，支持 SAVEPOINT 和 XA 两阶段提交。 |
-| **基于代价的优化器** | 根据统计信息和代价模型选择访问路径、连接顺序和连接算法。 |
+| **基于代价的优化器** | 根据统计信息和代价模型选择访问路径、连接顺序和连接算法，并对符合条件的子查询去相关。 |
 | **并行哈希连接** | 在复杂分析 SQL 中利用多核执行连接、扫描和聚合。 |
 | **向量化执行与 SIMD** | 批量处理数据，在适用路径上减少逐行分派和计算开销。 |
 | **自动减少扫描** | 结合 Zone Maps、分区裁剪、谓词下推、投影裁剪和覆盖索引。 |
 | **统一内存管理** | 协调缓冲池、缓存和执行器预算；排序与哈希连接算子支持溢写磁盘。 |
 
-查询能力包括 CTE、递归 CTE、子查询去相关、集合操作、窗口函数，以及 `ROLLUP` / `CUBE` / `GROUPING SETS`。
-详见[优化器与算子](docs/optimizer-and-operators.md)和 [MVCC 与锁](docs/mvcc-and-locking.md)。
+`SHOW WB MEMORY`、`SHOW WB MEMORY SESSIONS` 和 `SHOW ENGINE WB STATUS` 提供内存及引擎诊断信息。
+执行路径、并发行为与资源预算，详见[优化器与算子](docs/optimizer-and-operators.md)、
+[MVCC 与锁](docs/mvcc-and-locking.md)和[内存配置](docs/configuration-resources.md)。
 
-## 兼容 MySQL
+## MySQL 兼容性
 
-**复用应用已经熟悉的连接方式和 SQL。**
+wodenbase 兼容 MySQL 几乎所有核心功能与 SQL 语法。
+大部分应用无需修改业务代码，即可沿用现有 SQL、MySQL 客户端和驱动接入。
 
 - **客户端与驱动**：支持 MySQL 经典协议，可使用 MySQL CLI、Connector/J 等客户端；支持预处理语句、二进制结果集和只读服务端游标。
-- **核心 SQL**：覆盖常用 DDL、DML、事务、查询、函数和权限管理。具体应用是否无需修改，应根据实际 SQL 和事务语义验证。
-- **binlog 生态**：wodenbase 可以作为 MySQL binlog 源或复制接收端，基于受支持 binlog 事件构建的下游同步工具可以从中读取数据。仅支持 **ROW/FULL** 行镜像，不支持 SBR/MIXED 和 MINIMAL。
+- **核心 SQL**：覆盖 DDL、DML、事务、CTE 与递归 CTE、子查询、集合操作、窗口与标量函数、存储程序、触发器和权限管理。
+- **binlog 生态**：wodenbase 可以作为 MySQL binlog 源或复制接收端，基于受支持 binlog 事件构建的下游同步工具可以从中读取数据。
 
-完整覆盖范围、事务差异和不支持的功能见 [MySQL 8.0 兼容性矩阵](docs/mysql80-compatibility.md)。
+详细覆盖范围、事务差异及使用条件见 [MySQL 8.0 兼容性矩阵](docs/mysql80-compatibility.md)。
+未支持的 SQL 或协议功能会返回明确错误。
 
 ## MySQL 之外的实用扩展
 
@@ -445,6 +465,7 @@ MVCC 和锁提供事务语义，优化器为不同查询形态选择执行路径
 | **`generate_series()`** | 生成整数、小数和日期时间序列，用于时间轴、缺口填充和数据生成。 |
 | **TABLESAMPLE** | 通过行/页采样、百分比或精确行数以及可重复采样探索数据。 |
 | **B-tree INCLUDE** | 在不加入搜索键的情况下覆盖查询列。 |
+| **部分索引** | 只索引满足 WHERE 条件的行，支持条件唯一性及受支持的检索索引。 |
 | **`CREATE OR REPLACE` 例程** | 替换存储过程和函数定义，同时保留例程授权。 |
 | **SQL ROWID** | 直接定位堆行；物理地址可能被复用。 |
 
@@ -467,21 +488,10 @@ wodenbase 将恢复能力与直接 SQL 检查结合起来，让运维人员和�
 回收站默认以保留七天为目标，受过期和磁盘压力回收影响；触发器、外键、行策略和授权不会随表恢复。
 WAL 归档需要在全量备份之外单独启用。原生角色切换需要从外部隔离旧主库。
 
-统一内存计量、查询预算、缓存回收和支持溢写的算子，有助于管理这些负载的资源使用。
-`SHOW WB MEMORY`、`SHOW WB MEMORY SESSIONS` 和 `SHOW ENGINE WB STATUS` 提供内存及引擎诊断信息。
-资源与并发行为见[内存配置](docs/configuration-resources.md)和 [MVCC 与锁](docs/mvcc-and-locking.md)。
-
-## 兼容性边界
-
-- **MySQL 兼容性有明确范围**：支持经典协议，不支持 X Protocol；原生存储引擎不兼容 InnoDB 文件格式或插件 ABI。
-- **事务语义存在差异**：默认隔离级别为 `READ COMMITTED`；`REPEATABLE READ` 有意采用 MVCC 快照隔离，不使用 InnoDB 的间隙锁/临键锁，以避免范围锁竞争、插入阻塞及相关死锁模式。`SERIALIZABLE` 使用表级共享锁防止范围内插入。设计与语义边界见 [MVCC 与锁](docs/mvcc-and-locking.md#snapshot-lifecycle-and-isolation-levels)。
-- **复制有前提条件**：MySQL → wodenbase 复制内置于每个服务器构建中，要求源端使用 ROW/FULL binlog；原生物理复制采用受控的手动角色切换，不提供自动选主。
-- **时间旅行存在窗口限制**：表级 `FOR SYSTEM_TIME AS OF` 依赖 undo 保留设置，默认保留窗口为 `0`；跨越表结构 DDL 边界的查询会被明确拒绝。
-
-未实现的 SQL 或协议能力会返回清晰错误，不会静默失败。
-详细范围由[兼容性矩阵](docs/mysql80-compatibility.md)、源码和测试共同定义。
-
 ## 文档
+
+源码构建与已有数据升级参见[当前源码变更](docs/current-source.md)和[版本迁移指南](docs/changing-versions.md)。
+运行下载的发布包时，请使用对应 Git 标签的文档。
 
 | 入口 | 内容 |
 | --- | --- |
@@ -490,6 +500,8 @@ WAL 归档需要在全量备份之外单独启用。原生角色切换需要从�
 | [功能概览](docs/feature-overview.md) | 能力图谱与实现边界 |
 | [AI 模型调用](docs/ai.md) / [混合搜索](docs/hybrid-search.md) | 模型配置、嵌入、生成、权限和检索融合 |
 | [SQL 语句](docs/statement/README.md) / [函数](docs/function/README.md) | 语法、语义和使用示例 |
+| [部分索引](docs/partial-indexes.md) / [Zone Maps](docs/zone-maps.md) | 带过滤条件的索引与自动扫描剪枝 |
+| [时间旅行](docs/time-travel.md) | 历史查询、保留窗口和表结构边界 |
 | [配置指南](docs/configuration.md) / [配置模板](wodenbase.cnf.example) | 启动选项、环境变量和运行时设置 |
 | [数据目录与恢复](docs/storage-format.md) | 文件作用、格式兼容性、持久性和崩溃恢复 |
 
@@ -501,3 +513,5 @@ WAL 归档需要在全量备份之外单独启用。原生角色切换需要从�
 按照[问题反馈指南](docs/reporting-issues.md)，提供准确的 wodenbase 版本、操作系统、相关日志，以及可复现的步骤和脚本。
 
 wodenbase 采用 [Apache License 2.0](LICENSE) 许可证。
+
+友情链接 [LINUX DO 社区](https://linux.do/)，感谢社区提供交流与反馈的空间。

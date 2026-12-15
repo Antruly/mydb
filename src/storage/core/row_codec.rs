@@ -267,22 +267,28 @@ impl CompiledDirectRowEncoder {
         })
     }
 
-    pub(crate) fn begin_row(
-        &self,
+    pub(crate) fn prefix_bytes(&self) -> usize {
+        self.prefix.len()
+    }
+
+    pub(crate) fn begin_row<'a>(
+        &'a self,
+        out: &'a mut Vec<u8>,
         txn_id: u64,
         variable_bytes_hint: usize,
-    ) -> DirectRowPayloadBuilder<'_> {
-        let mut out = Vec::with_capacity(self.prefix.len().saturating_add(variable_bytes_hint));
+    ) -> DirectRowPayloadBuilder<'a> {
+        let start = out.len();
+        out.reserve(self.prefix.len().saturating_add(variable_bytes_hint));
         let header_delta = if txn_id == 0 {
             // Zero transaction IDs omit the optional eight-byte field in the
             // canonical format. Keep the reserved undo slot in both forms.
             out.extend_from_slice(&self.prefix[..2]);
-            out[1] &= !FLAG_HAS_LAST_TXN_ID;
+            out[start + 1] &= !FLAG_HAS_LAST_TXN_ID;
             out.extend_from_slice(&self.prefix[10..]);
             8
         } else {
             out.extend_from_slice(&self.prefix);
-            out[2..10].copy_from_slice(&txn_id.to_le_bytes());
+            out[start + 2..start + 10].copy_from_slice(&txn_id.to_le_bytes());
             0
         };
         let payload_base = out.len();
@@ -290,9 +296,9 @@ impl CompiledDirectRowEncoder {
             program: self,
             out,
             next_column: 0,
-            null_bitmap_start: self.null_bitmap_start - header_delta,
-            fixed_start: self.fixed_start - header_delta,
-            dir_start: self.dir_start - header_delta,
+            null_bitmap_start: start + self.null_bitmap_start - header_delta,
+            fixed_start: start + self.fixed_start - header_delta,
+            dir_start: start + self.dir_start - header_delta,
             payload_base,
         }
     }
@@ -300,7 +306,7 @@ impl CompiledDirectRowEncoder {
 
 pub(crate) struct DirectRowPayloadBuilder<'a> {
     program: &'a CompiledDirectRowEncoder,
-    out: Vec<u8>,
+    out: &'a mut Vec<u8>,
     next_column: usize,
     null_bitmap_start: usize,
     fixed_start: usize,
@@ -444,7 +450,7 @@ impl DirectRowPayloadBuilder<'_> {
         let offset = (self.out.len() - self.payload_base) as u32;
         self.out.extend_from_slice(value);
         write_dir_entry(
-            &mut self.out,
+            self.out,
             self.dir_start,
             var_ord,
             offset,
@@ -467,7 +473,7 @@ impl DirectRowPayloadBuilder<'_> {
             self.out[self.null_bitmap_start + (idx >> 3)] |= 1u8 << (idx & 7);
             if let Some(var_ord) = layout.var_ords[idx] {
                 let offset = (self.out.len() - self.payload_base) as u32;
-                write_dir_entry(&mut self.out, self.dir_start, var_ord, offset, 0)?;
+                write_dir_entry(self.out, self.dir_start, var_ord, offset, 0)?;
             }
         } else if let Some(fixed_off) = layout.fixed_offsets[idx] {
             let width = fixed_width_for_kind(&column.kind).expect("fixed offset has fixed kind");
@@ -479,7 +485,7 @@ impl DirectRowPayloadBuilder<'_> {
         } else {
             let var_ord = layout.var_ords[idx].expect("variable column has directory ordinal");
             let offset = (self.out.len() - self.payload_base) as u32;
-            encode_var_for_kind(&column.kind, value, &mut self.out)?;
+            encode_var_for_kind(&column.kind, value, self.out)?;
             let len = (self.out.len() - self.payload_base)
                 .checked_sub(offset as usize)
                 .ok_or_else(|| {
@@ -488,20 +494,20 @@ impl DirectRowPayloadBuilder<'_> {
                         "row is too large",
                     )
                 })?;
-            write_dir_entry(&mut self.out, self.dir_start, var_ord, offset, len as u32)?;
+            write_dir_entry(self.out, self.dir_start, var_ord, offset, len as u32)?;
         }
         self.next_column += 1;
         Ok(())
     }
 
-    pub(crate) fn finish(self) -> Result<Vec<u8>, QueryError> {
+    pub(crate) fn finish(self) -> Result<(), QueryError> {
         if self.next_column != self.program.layout.columns.len() {
             return Err(error(
                 crate::error::catalog::ER_GET_ERRNO,
                 "direct row encoder received too few fields",
             ));
         }
-        Ok(self.out)
+        Ok(())
     }
 }
 
@@ -807,6 +813,30 @@ fn write_mvcc_header(out: &mut Vec<u8>, header: RowHeader, has_external: bool) {
 /// `HeapFile::scan_mvcc_payloads_range_until_with_policy`.
 #[inline(always)]
 pub(crate) fn peek_mvcc_header(input: &[u8]) -> Option<(RowHeader, usize, bool)> {
+    // Fresh and updated rows reserve both fixed-width slots. Keep this
+    // visibility probe out of the general Result/slice-reader path: its
+    // large tuple copies otherwise spill on every row of a payload scan.
+    if input.len() >= 18 {
+        let flags = input[1];
+        if flags & (FLAG_HAS_LAST_TXN_ID | FLAG_HAS_UNDO_PTR)
+            == FLAG_HAS_LAST_TXN_ID | FLAG_HAS_UNDO_PTR
+            && flags
+                & !(PUBLIC_FLAG_MASK | FLAG_HAS_LAST_TXN_ID | FLAG_HAS_UNDO_PTR | FLAG_HAS_EXTERNAL)
+                == 0
+        {
+            let last_txn_id = u64::from_le_bytes(input[2..10].try_into().unwrap());
+            let undo = u64::from_le_bytes(input[10..18].try_into().unwrap());
+            return Some((
+                RowHeader {
+                    flags: flags & PUBLIC_FLAG_MASK,
+                    last_txn_id,
+                    undo_ptr: (undo != 0).then_some(undo),
+                },
+                18,
+                flags & FLAG_HAS_EXTERNAL != 0,
+            ));
+        }
+    }
     read_mvcc_header(input).ok()
 }
 
@@ -960,6 +990,28 @@ pub(crate) fn heap_payload_live_logical_state(input: &[u8]) -> Option<bool> {
 #[cfg(test)]
 mod heap_payload_header_fast_path_tests {
     use super::*;
+
+    #[test]
+    fn payload_header_peek_matches_oracle_for_flags_and_truncation() {
+        for flags in 0..=u8::MAX {
+            for writer in [0u64, 42, u64::MAX] {
+                for undo in [0u64, 7, u64::MAX] {
+                    let mut input = vec![MVCC_ROW_VERSION, flags];
+                    input.extend_from_slice(&writer.to_le_bytes());
+                    input.extend_from_slice(&undo.to_le_bytes());
+                    input.extend_from_slice(&[0; 14]);
+                    for len in 0..=input.len() {
+                        let payload = &input[..len];
+                        assert_eq!(
+                            peek_mvcc_header(payload),
+                            read_mvcc_header(payload).ok(),
+                            "flags={flags:#x}, len={len}, writer={writer}, undo={undo}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn fixed_header_fast_path_matches_full_decoder() {
@@ -3602,6 +3654,64 @@ impl<'a> RowDecodeSink for ValueVecSink<'a> {
 }
 
 impl RowDecodePlan {
+    /// A single temporal predicate needs no generic projection loop or value
+    /// scratch. Retain the same row envelope checks and typed decode kernels;
+    /// prefix/unknown layouts leave the sink untouched for the full decoder.
+    #[inline]
+    pub(crate) fn decode_single_temporal_into_sink<S: RowDecodeSink>(
+        &self,
+        input: &[u8],
+        layout_id: u32,
+        sink: &mut S,
+        has_external: bool,
+    ) -> Result<bool, QueryError> {
+        let Some(fast) = self.fast_for_layout(layout_id) else {
+            return Ok(false);
+        };
+        let [step] = fast.steps.as_slice() else {
+            return Ok(false);
+        };
+        if !fast.covers_full_projection
+            || !matches!(step.op_tag, OP_DATE | OP_TIMESTAMP | OP_TIME | OP_DATETIME)
+        {
+            return Ok(false);
+        }
+        let (count, pos) = if fast.stored_column_count < 128
+            && input.first().copied() == Some(fast.stored_column_count as u8)
+        {
+            (fast.stored_column_count, 1)
+        } else {
+            let mut pos = 0;
+            (read_varint(input, &mut pos)? as usize, pos)
+        };
+        if count != fast.stored_column_count {
+            return Ok(false);
+        }
+        let section = row_value_section!(
+            input,
+            pos,
+            count,
+            fast.fixed_len,
+            fast.var_count,
+            has_external
+        );
+        let dest = step.dest as usize;
+        if step.nullable && column_is_null(input, section.null_bitmap_start, step.null_idx as usize)
+        {
+            sink.put_null(dest);
+        } else {
+            let offset = section.fixed_start + step.src_loc as usize;
+            put_fixed_through_sink(
+                sink,
+                dest,
+                step.op_tag,
+                step.scale_or_fsp,
+                &input[offset..offset + step.src_width as usize],
+            )?;
+        }
+        Ok(true)
+    }
+
     pub(crate) fn empty() -> Self {
         Self {
             out_len: 0,
@@ -7120,6 +7230,114 @@ mod row_codec_tests {
     }
 
     #[test]
+    fn single_temporal_projection_matches_full_decoder_and_checks_envelopes() {
+        for (kind, value) in [
+            (ColumnKind::Date, Value::Date(-1)),
+            (ColumnKind::Date, Value::Date(ZERO_DATE_SENTINEL)),
+            (
+                ColumnKind::Date,
+                Value::Date(crate::types::encode_tagged_date(2020, 0, 15).unwrap()),
+            ),
+            (ColumnKind::Time { fsp: 6 }, Value::Time(-1)),
+            (
+                ColumnKind::DateTime { fsp: 6 },
+                Value::DateTime(1_577_836_800_000_001),
+            ),
+            (
+                ColumnKind::Timestamp { fsp: 3 },
+                Value::Timestamp(1_577_836_800_123_456),
+            ),
+        ] {
+            let mut codec = test_row_codec_from_columns(vec![
+                ColumnCodec { kind },
+                ColumnCodec {
+                    kind: ColumnKind::VarString,
+                },
+            ]);
+            let mut old_layout = codec.layouts[0].clone();
+            old_layout.layout_id = 2;
+            codec.layouts.push(old_layout);
+            let plan = RowDecodePlan::compile_with_codec(&[0], &codec);
+            for value in [value, Value::Null] {
+                for external in [false, true] {
+                    let mut input = Vec::new();
+                    let lob = external.then_some(LobRef {
+                        first_page_id: 7,
+                        last_page_id: 9,
+                        total_len: 300,
+                        generation: 11,
+                    });
+                    encode_row_schema_into_ext(
+                        &[value.clone(), Value::String("payload".into())],
+                        &codec,
+                        &[None, lob],
+                        &mut input,
+                    )
+                    .unwrap();
+                    let mut expected = vec![Value::Null];
+                    assert!(decode_row_into_sink_fast(
+                        &input,
+                        &codec,
+                        1,
+                        &plan,
+                        &mut ValueVecSink(&mut expected),
+                        external
+                    )
+                    .unwrap());
+                    for layout in [1, 2] {
+                        let mut actual = vec![Value::Int(99)];
+                        assert!(plan
+                            .decode_single_temporal_into_sink(
+                                &input,
+                                layout,
+                                &mut ValueVecSink(&mut actual),
+                                external
+                            )
+                            .unwrap());
+                        assert_eq!(actual, expected);
+                    }
+                    let envelope_len =
+                        2 + usize::from(external) + codec.layouts[0].value_layout.fixed_len + 2;
+                    for len in 0..envelope_len {
+                        let mut actual = vec![Value::Int(99)];
+                        assert!(
+                            plan.decode_single_temporal_into_sink(
+                                &input[..len],
+                                1,
+                                &mut ValueVecSink(&mut actual),
+                                external
+                            )
+                            .is_err(),
+                            "len={len}"
+                        );
+                        assert_eq!(
+                            actual,
+                            vec![Value::Int(99)],
+                            "failed decoding must not publish a value"
+                        );
+                    }
+                }
+            }
+            let mut actual = vec![Value::Int(99)];
+            assert!(
+                !plan
+                    .decode_single_temporal_into_sink(
+                        &[1],
+                        1,
+                        &mut ValueVecSink(&mut actual),
+                        false
+                    )
+                    .unwrap(),
+                "prefix rows require the complete default-aware decoder"
+            );
+            assert!(!plan
+                .decode_single_temporal_into_sink(&[], 99, &mut ValueVecSink(&mut actual), false)
+                .unwrap());
+            assert_eq!(actual, vec![Value::Int(99)]);
+        }
+    }
+
+    #[test]
     fn temporal_fixed_sinks_preserve_every_fsp_zero_and_tagged_components() {
         for fsp in 0..=6 {
             for kind in [
@@ -8178,11 +8396,14 @@ mod row_codec_tests {
         let program = CompiledDirectRowEncoder::compile(&c).unwrap();
         for values in cases {
             let expected = encode_visible_row_payload(&values, &c, 42).unwrap();
-            let mut direct = program.begin_row(42, 64);
+            let mut output = vec![0xa5; 19];
+            let mut direct = program.begin_row(&mut output, 42, 64);
             for value in &values {
                 direct.push_value(value).unwrap();
             }
-            assert_eq!(direct.finish().unwrap(), expected);
+            direct.finish().unwrap();
+            assert_eq!(&output[..19], &[0xa5; 19]);
+            assert_eq!(&output[19..], expected);
         }
     }
 
@@ -8205,12 +8426,14 @@ mod row_codec_tests {
             for txn in [0, 1, 42, u64::MAX] {
                 let expected = encode_visible_row_payload(&values, &c, txn).unwrap();
                 assert!(estimate_value_section_len(&values, &c, &[]) >= expected.len());
-                let mut direct = program.begin_row(txn, 0);
+                let mut output = vec![0xa5; 19];
+                let mut direct = program.begin_row(&mut output, txn, 0);
                 for value in &values {
                     direct.push_value(value).unwrap();
                 }
+                direct.finish().unwrap();
                 assert_eq!(
-                    direct.finish().unwrap(),
+                    &output[19..],
                     expected,
                     "count={count} txn={txn}"
                 );
@@ -8262,7 +8485,8 @@ mod row_codec_tests {
                 Value::String(String::from_utf8(right.to_vec()).unwrap()),
             ];
             let expected = encode_visible_row_payload(&values, &c, 99).unwrap();
-            let mut direct = program.begin_row(99, left.len() + right.len());
+            let mut output = vec![0xa5; 19];
+            let mut direct = program.begin_row(&mut output, 99, left.len() + right.len());
             direct.push_i64(signed).unwrap();
             direct.push_u64(unsigned).unwrap();
             direct.push_decimal_compact(decimal, 2).unwrap();
@@ -8271,7 +8495,9 @@ mod row_codec_tests {
             direct.push_date_days(days).unwrap();
             direct.push_string_bytes(left).unwrap();
             direct.push_string_bytes(right).unwrap();
-            assert_eq!(direct.finish().unwrap(), expected);
+            direct.finish().unwrap();
+            assert_eq!(&output[..19], &[0xa5; 19]);
+            assert_eq!(&output[19..], expected);
         }
     }
 

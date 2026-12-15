@@ -1312,6 +1312,18 @@ pub async fn start<E: QueryEngine>(
         process_started: false,
         request: None,
     };
+    let memory = state.memory(4096)?;
+    let request = Arc::new(RequestState {
+        id: id.clone(),
+        key_id: session.key_id.clone(),
+        session: Arc::downgrade(&session),
+        state: Mutex::new(
+            json!({"request_id":id,"state":"accepted","execution_outcome":"not_started"}),
+        ),
+        completed: AtomicU64::new(0),
+        completion_queue: state.completed_requests.clone(),
+        _memory: Mutex::new(memory),
+    });
     let (mode, in_transaction, token) = {
         let mut context = session.context.lock();
         if session.closed.load(Ordering::Acquire) {
@@ -1328,6 +1340,12 @@ pub async fn start<E: QueryEngine>(
         if session.closed.load(Ordering::Acquire) {
             return Err(Failure::not_found());
         }
+        // Publish only after the cancellation generation has been captured,
+        // and before the SQL is visible in PROCESSLIST. Synchronize with
+        // RequestState::cancel so mark_busy cannot clear an accepted kill.
+        let _publishing = request.state.lock();
+        state.register_request(request.clone())?;
+        guard.request = Some(request.clone());
         if let Some(first) = items.first() {
             session.handle.mark_busy(
                 "Query",
@@ -1345,20 +1363,6 @@ pub async fn start<E: QueryEngine>(
             token,
         )
     };
-    let memory = state.memory(4096)?;
-    let request = Arc::new(RequestState {
-        id: id.clone(),
-        key_id: session.key_id.clone(),
-        session: Arc::downgrade(&session),
-        state: Mutex::new(
-            json!({"request_id":id,"state":"accepted","execution_outcome":"not_started"}),
-        ),
-        completed: AtomicU64::new(0),
-        completion_queue: state.completed_requests.clone(),
-        _memory: Mutex::new(memory),
-    });
-    state.register_request(request.clone())?;
-    guard.request = Some(request.clone());
     // Admission waits run on the reactor. Open transactions retain their
     // scheduling permit so COMMIT/ROLLBACK can always make progress.
     let source: Vec<_> = items.iter().map(|item| item.sql.clone()).collect();

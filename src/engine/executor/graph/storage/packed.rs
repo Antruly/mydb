@@ -7,13 +7,7 @@ use serde::{Deserialize, Serialize};
 
 const WIDTH: u64 = 1024;
 
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Descriptor {
-    pub(super) version: u16,
-    pub(super) generation: u64,
-    pub(super) state: ObjectState,
-    pub(super) spec: ReadProjection,
-}
+pub(super) type Descriptor = AccessDescriptor<ReadProjection>;
 
 #[derive(Serialize, Deserialize)]
 struct Fragment {
@@ -80,6 +74,10 @@ fn encode<T: Serialize>(value: T) -> Result<Value, QueryError> {
     Ok(json(data))
 }
 
+pub(super) fn decode_descriptor(value: &Value, generation: u64) -> Result<Descriptor, QueryError> {
+    Descriptor::decode(Json::Object(payload(value)?), generation).map_err(invalid)
+}
+
 fn decode<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, QueryError> {
     let Value::Json(bytes) = value else {
         return Err(invalid("Missing graph projection data"));
@@ -110,13 +108,9 @@ impl GraphStore<'_> {
             let key = IndexKey(smallvec![KeyPart::UInt(DEFINITION)]);
             for rid in self.prefix("g_out", key, self.txn)? {
                 if let Some(row) = self.read_at(rid, self.txn)? {
-                    let data: Descriptor = decode(&row.values[PAYLOAD])?;
-                    if data.version != crate::storage::format_versions::GRAPH_STORAGE_VERSION {
-                        return Err(invalid("Unsupported graph projection format"));
-                    }
-                    if data.generation == self.table.active_generation
-                        && data.state == ObjectState::Public
-                    {
+                    let data =
+                        decode_descriptor(&row.values[PAYLOAD], self.table.active_generation)?;
+                    if data.state == ObjectState::Public {
                         defs.push((uint(&row.values[ID])?, data));
                     }
                 }
@@ -129,23 +123,6 @@ impl GraphStore<'_> {
         };
         self.packed.definitions = Some(defs.clone());
         Ok(defs)
-    }
-
-    pub(in crate::engine::executor::graph) fn drop_projection(
-        &mut self,
-        name: &str,
-    ) -> Result<(), QueryError> {
-        self.db
-            .acquire_table_exclusive(self.txn.txn_id, self.table.id)?;
-        let view = self.current();
-        let rows = self.rows_for_key(DEFINITION, 0, token(name)?, view)?;
-        let entry = rows
-            .first()
-            .ok_or_else(|| invalid("Graph projection does not exist"))?;
-        let owner = uint(&entry.values[ID])?;
-        while self.cleanup_object_rows(owner, false, 256)? != 0 {}
-        self.delete_row(entry.row_id)?;
-        Ok(())
     }
 
     fn reserve_projection(&mut self, bytes: usize) -> bool {

@@ -37,6 +37,10 @@ wxenbase
 
 ## Notes
 
+For multibyte text, the position immediately after the last character
+can append the replacement when it still falls inside the original byte
+length. For example, `INSERT('中文',3,1,'z')` returns `'中文z'`.
+
 - See [text and binary semantics](README.md#text-and-binary-semantics) for encoding, indexing and result-size limits.
 
 ## Related Functions

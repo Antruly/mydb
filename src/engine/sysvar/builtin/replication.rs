@@ -362,10 +362,15 @@ pub(crate) fn register(reg: &mut Registry) {
         },
     ));
 
-    // slave / replica counter knobs — advisory.
+    for name in ["slave_parallel_workers", "replica_parallel_workers"] {
+        reg.register(SysVar::const_read_only(
+            SysVarDef::new(name, Scope::Global, DataType::UInt { min: 1, max: 16 })
+                .without_persistence()
+                .with_doc("Logical replica worker limit per channel at startup."),
+            SysVarValue::UInt(crate::replication::configured_workers() as u64),
+        ));
+    }
     for name in &[
-        "slave_parallel_workers",
-        "replica_parallel_workers",
         "slave_pending_jobs_size_max",
         "replica_pending_jobs_size_max",
         "slave_max_allowed_packet",
