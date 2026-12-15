@@ -2941,20 +2941,6 @@ fn integer_affine_group_offset(expr: &Expr, base: &str) -> Option<i128> {
     }
 }
 
-/// Resolve an unqualified ORDER BY identifier that names a SELECT output column
-/// into that projection's expression — MySQL resolves an `ORDER BY name` against
-/// the select list's output column names (explicit alias *or* the implicit name
-/// of a bare/qualified column) before the FROM tables. e.g. TPC-DS q72's
-/// `ORDER BY ... d_week_seq` over `SELECT d1.d_week_seq ... FROM date_dim d1,
-/// date_dim d2, date_dim d3` must bind to the output column `d1.d_week_seq`, not
-/// be reported `1052 ambiguous` against the three `date_dim` copies; q58's
-/// `ORDER BY item_id` likewise binds to `ss_items.item_id`, not the three CTEs.
-///
-/// Conservative precedence (matching `resolve_group_by_refs`): a uniquely
-/// resolvable FROM column wins, so this only rewrites identifiers that are
-/// otherwise ambiguous or absent in the FROM scope — currently-unambiguous
-/// queries are untouched. Only rewrites when exactly one output column carries
-/// the name; a duplicated output name is left for normal (ambiguous) resolution.
 /// Wildcard widths are only known after binding. Expand the original list
 /// once so resolved constant expressions cannot be mistaken for ordinals on
 /// a second planning pass.
@@ -3052,6 +3038,94 @@ pub(crate) fn resolve_wildcard_order_ordinals(
     Ok(())
 }
 
+// None marks a name shared by different outputs. Explicit expressions are
+// borrowed. Wildcards contribute only the columns requested by bare sort keys.
+type OrderByOutputs<'a> = HashMap<String, Option<std::borrow::Cow<'a, Expr>>>;
+
+fn order_by_outputs<'a>(
+    projection: &'a [SelectItem],
+    order_by: &[OrderBy],
+    wildcard_scope: Option<&ColumnScope<'_>>,
+    grouped: bool,
+) -> OrderByOutputs<'a> {
+    let mut output = OrderByOutputs::new();
+    let mut aggregate_outputs = HashMap::new();
+    if grouped {
+        for item in projection {
+            if let SelectItem::Expr {
+                expr,
+                alias: Some(alias),
+            } = item
+            {
+                if expr_has_aggregate(expr) {
+                    aggregate_outputs
+                        .entry(alias.to_ascii_lowercase())
+                        .and_modify(|slot: &mut Option<&Expr>| {
+                            if slot.is_some_and(|old| !expr_semantically_eq(old, expr)) {
+                                *slot = None;
+                            }
+                        })
+                        .or_insert(Some(expr));
+                }
+            }
+        }
+    }
+    fn add<'a>(output: &mut OrderByOutputs<'a>, name: String, expr: std::borrow::Cow<'a, Expr>) {
+        output
+            .entry(name.to_ascii_lowercase())
+            .and_modify(|slot| {
+                if slot
+                    .as_ref()
+                    .is_some_and(|old| !expr_semantically_eq(old, &expr))
+                {
+                    *slot = None;
+                }
+            })
+            .or_insert(Some(expr));
+    }
+    for item in projection {
+        if let SelectItem::Expr { expr, alias } = item {
+            let name = alias
+                .clone()
+                .unwrap_or_else(|| crate::engine::expr::expr_name(expr))
+                .to_ascii_lowercase();
+            add(&mut output, name, std::borrow::Cow::Borrowed(expr));
+        } else if let Some(scope) = wildcard_scope {
+            for table in scope.tables.iter().filter(|table| table.visible) {
+                if matches!(item, SelectItem::QualifiedWildcard(q) if !table.matches_name(q)) {
+                    continue;
+                }
+                for name in &table.wildcard_columns {
+                    // Bare ORDER names prefer the output. Other names keep
+                    // FROM resolution, without expanding the actual wildcard.
+                    if !order_by.iter().any(|order| !order.names_bound && matches!(&order.expr, Expr::Identifier(requested) if name.eq_ignore_ascii_case(requested))) {
+                        continue;
+                    }
+                    add(
+                        &mut output,
+                        name.clone(),
+                        std::borrow::Cow::Owned(Expr::CompoundIdentifier(vec![
+                            table.alias.as_ref().unwrap_or(&table.name).clone(),
+                            name.clone(),
+                        ])),
+                    );
+                }
+            }
+        }
+    }
+    for (name, expr) in aggregate_outputs {
+        output.insert(name, expr.map(std::borrow::Cow::Borrowed));
+    }
+    output
+}
+
+fn ambiguous_order_column(name: &str) -> QueryError {
+    error(
+        crate::error::catalog::ER_NON_UNIQ_ERROR,
+        format!("Column '{name}' in order clause is ambiguous"),
+    )
+}
+
 /// Bind ORDER BY names once, before execution paths choose their sort keys.
 /// A bare name prefers the output; names inside an expression prefer FROM.
 pub(crate) fn resolve_order_by_output_refs(
@@ -3076,79 +3150,12 @@ pub(crate) fn resolve_order_by_output_refs(
     } else {
         None
     };
-    let mut output: HashMap<String, Option<std::borrow::Cow<'_, Expr>>> = HashMap::new();
-    let grouped = !select.group_by.is_empty() || select_has_aggregate(db, select);
-    let mut aggregate_outputs = HashMap::new();
-    if grouped {
-        for item in &select.projection {
-            if let SelectItem::Expr {
-                expr,
-                alias: Some(alias),
-            } = item
-            {
-                if expr_has_aggregate(expr) {
-                    aggregate_outputs
-                        .entry(alias.to_ascii_lowercase())
-                        .and_modify(|slot: &mut Option<&Expr>| {
-                            if slot.is_some_and(|old| !expr_semantically_eq(old, expr)) {
-                                *slot = None;
-                            }
-                        })
-                        .or_insert(Some(expr));
-                }
-            }
-        }
-    }
-    fn add<'a>(
-        output: &mut HashMap<String, Option<std::borrow::Cow<'a, Expr>>>,
-        name: String,
-        expr: std::borrow::Cow<'a, Expr>,
-    ) {
-        output
-            .entry(name.to_ascii_lowercase())
-            .and_modify(|slot| {
-                if slot
-                    .as_ref()
-                    .is_some_and(|old| !expr_semantically_eq(old, &expr))
-                {
-                    *slot = None;
-                }
-            })
-            .or_insert(Some(expr));
-    }
-    for item in &select.projection {
-        if let SelectItem::Expr { expr, alias } = item {
-            let name = alias
-                .clone()
-                .unwrap_or_else(|| crate::engine::expr::expr_name(expr))
-                .to_ascii_lowercase();
-            add(&mut output, name, std::borrow::Cow::Borrowed(expr));
-        } else if let Some(scope) = &wildcard_scope {
-            for table in scope.tables.iter().filter(|table| table.visible) {
-                if matches!(item, SelectItem::QualifiedWildcard(q) if !table.matches_name(q)) {
-                    continue;
-                }
-                for name in &table.wildcard_columns {
-                    // Bare ORDER names prefer the output. Other names keep
-                    // FROM resolution, without expanding the actual wildcard.
-                    if !select.order_by.iter().any(|order| !order.names_bound && matches!(&order.expr, Expr::Identifier(requested) if name.eq_ignore_ascii_case(requested))) {
-                        continue;
-                    }
-                    add(
-                        &mut output,
-                        name.clone(),
-                        std::borrow::Cow::Owned(Expr::CompoundIdentifier(vec![
-                            table.alias.as_ref().unwrap_or(&table.name).clone(),
-                            name.clone(),
-                        ])),
-                    );
-                }
-            }
-        }
-    }
-    for (name, expr) in aggregate_outputs {
-        output.insert(name, expr.map(std::borrow::Cow::Borrowed));
-    }
+    let output = order_by_outputs(
+        &select.projection,
+        &select.order_by,
+        wildcard_scope.as_ref(),
+        !select.group_by.is_empty() || select_has_aggregate(db, select),
+    );
     let needs = select.order_by.iter().filter(|order| !order.names_bound).any(|order| {
         crate::parser::visit::any_expr_matching(
             &order.expr,
@@ -3163,12 +3170,6 @@ pub(crate) fn resolve_order_by_output_refs(
         return Ok(());
     }
     let scope = wildcard_scope.or_else(|| build_column_scope(db, select, None).ok());
-    let ambiguous = |name: &str| {
-        error(
-            crate::error::catalog::ER_NON_UNIQ_ERROR,
-            format!("Column '{name}' in order clause is ambiguous"),
-        )
-    };
     let mut expansion_charge: Option<crate::engine::executor::mem_budget::ControlledMemoryCharge> =
         None;
     let mut clone_target = |target: &Expr| -> Result<Expr, QueryError> {
@@ -3193,7 +3194,11 @@ pub(crate) fn resolve_order_by_output_refs(
         }
         if let Expr::Identifier(name) = &order.expr {
             if let Some(target) = output.get(&name.to_ascii_lowercase()) {
-                order.expr = clone_target(target.as_ref().ok_or_else(|| ambiguous(name))?)?;
+                order.expr = clone_target(
+                    target
+                        .as_ref()
+                        .ok_or_else(|| ambiguous_order_column(name))?,
+                )?;
             }
             order.names_bound = true;
             continue;
@@ -3204,11 +3209,15 @@ pub(crate) fn resolve_order_by_output_refs(
                     .as_ref()
                     .map_or(0, |scope| scope.column_matches(None, name, true));
                 if matches > 1 {
-                    return Err(ambiguous(name));
+                    return Err(ambiguous_order_column(name));
                 }
                 if matches == 0 {
                     if let Some(target) = output.get(&name.to_ascii_lowercase()) {
-                        *node = clone_target(target.as_ref().ok_or_else(|| ambiguous(name))?)?;
+                        *node = clone_target(
+                            target
+                                .as_ref()
+                                .ok_or_else(|| ambiguous_order_column(name))?,
+                        )?;
                     }
                 }
                 // The source expression of an alias belongs to the SELECT
@@ -5290,6 +5299,20 @@ fn validate_select_column_references_inner(
     select: &Select,
     outer: Option<&ColumnScope<'_>>,
 ) -> Result<(), QueryError> {
+    // Expression subqueries do not pass through the parent's FROM/JOIN
+    // normalization. Resolve their merged columns before inspecting ORDER BY
+    // and retain the caller's correlation scope during validation.
+    let mut normalized;
+    let select = if outer.is_some()
+        && !select.order_by.is_empty()
+        && select_has_join_using_natural(select)
+    {
+        normalized = select.clone();
+        resolve_join_using_natural(db, &mut normalized)?;
+        &normalized
+    } else {
+        select
+    };
     let scope = build_column_scope(db, select, outer)?;
     validate_select_in_column_scope(db, select, &scope)
 }
@@ -5572,8 +5595,49 @@ fn validate_select_in_column_scope(
     // MySQL permits hidden sort keys when ONLY_FULL_GROUP_BY is disabled.
     // Name resolution remains mandatory in either mode, including nested scopes.
     let check_distinct_order = select.distinct && crate::engine::expr::session_only_full_group_by();
+    // Describing a derived table or preparing a statement can validate a
+    // block before its executable ORDER BY has been bound. Resolve bare keys
+    // against this block's already validated projection, using its live CTE
+    // and LATERAL scope. Leave the AST untouched for execution.
+    let mut outputs = None;
+    let mut expression_aliases = None;
     for (index, order_by) in select.order_by.iter().enumerate() {
-        validate_expr_columns(db, &order_by.expr, &scope, Some(&aliases), true)?;
+        if !order_by.names_bound {
+            if let Expr::Identifier(name) = &order_by.expr {
+                let outputs = outputs.get_or_insert_with(|| {
+                    order_by_outputs(
+                        &select.projection,
+                        &select.order_by,
+                        Some(scope),
+                        !select.group_by.is_empty()
+                            || has_aggregate_select_items(&select.projection),
+                    )
+                });
+                match outputs.get(&name.to_ascii_lowercase()) {
+                    // A projected expression is also a valid DISTINCT key.
+                    Some(Some(_)) => continue,
+                    Some(None) => return Err(ambiguous_order_column(name)),
+                    None => {}
+                }
+            }
+        }
+        // Inside a sort expression an alias cannot hide ambiguous input
+        // columns. Only expose aliases absent from the local FROM scope.
+        let visible_aliases = if !order_by.names_bound
+            && !aliases.is_empty()
+            && !matches!(order_by.expr, Expr::Identifier(_))
+        {
+            &*expression_aliases.get_or_insert_with(|| {
+                aliases
+                    .iter()
+                    .filter(|name| scope.column_matches(None, name, true) == 0)
+                    .cloned()
+                    .collect::<HashSet<_>>()
+            })
+        } else {
+            &aliases
+        };
+        validate_expr_columns(db, &order_by.expr, scope, Some(visible_aliases), true)?;
         if check_distinct_order && !distinct_order_is_selected(db, &order_by.expr, select, scope) {
             return Err(error(
                 crate::error::catalog::ER_FIELD_IN_ORDER_NOT_SELECT,
