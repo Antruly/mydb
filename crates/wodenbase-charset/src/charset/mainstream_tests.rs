@@ -1,6 +1,77 @@
 use super::*;
 
 #[test]
+fn mysql80_uca52_weights_cover_expansions_supplementary_and_implicit_scalars() {
+    for collation in [
+        "utf8mb4_unicode_520_ci",
+        "utf8mb3_unicode_520_ci",
+        "utf16_unicode_520_ci",
+        "ucs2_unicode_520_ci",
+        "utf32_unicode_520_ci",
+        "gb18030_unicode_520_ci",
+    ] {
+        let info = resolve_collation(collation).unwrap();
+        assert!(info.is_compiled);
+        assert_eq!(info.pad_key, Some(PadKeyMode::Wide(0x020a)));
+        for (text, expected) in [
+            ("a", vec![0x12, 0x0f]),
+            ("é", vec![0x12, 0x6b]),
+            ("ß", vec![0x14, 0x10, 0x14, 0x10]),
+            ("😀", vec![0xfb, 0xc3, 0xf6, 0x00]),
+            ("😁", vec![0xfb, 0xc3, 0xf6, 0x01]),
+            ("가", vec![0xfb, 0xc1, 0xac, 0x00]),
+            (" ", vec![0x02, 0x0a]),
+            ("\u{034f}", vec![]),
+            ("\u{10ffff}", vec![0xfb, 0xe1, 0xff, 0xff]),
+        ] {
+            assert_eq!(
+                weight_string(text, Some(collation)),
+                expected,
+                "{collation}: {text:?}"
+            );
+        }
+        // MySQL limits the otherwise longer U+FDFA expansion to eight elements.
+        assert_eq!(
+            weight_string("\u{fdfa}", Some(collation)),
+            [
+                0x18, 0xfc, 0x19, 0x2b, 0x19, 0x4f, 0x02, 0x0a, 0x18, 0xad, 0x19, 0x2b, 0x19, 0x2b,
+                0x19, 0x3d
+            ]
+        );
+        for (a, b) in [("é", "E"), ("ß", "ss"), ("x\0", "x"), ("a ", "A")] {
+            assert_eq!(
+                compare_strings_for_info(info, a, b),
+                Ordering::Equal,
+                "{collation}"
+            );
+            assert_eq!(
+                collation_key(collation, a),
+                collation_key(collation, b),
+                "{collation}"
+            );
+        }
+        assert_ne!(compare_strings_for_info(info, "😀", "😁"), Ordering::Equal);
+        let samples = [
+            "", "\0", "\t", " ", "a", "a\t", "a ", "a  !", "a!", "ß", "ss", "中文", "😀", "😁",
+        ];
+        for a in samples {
+            for b in samples {
+                assert_eq!(
+                    collation_key(collation, a).cmp(&collation_key(collation, b)),
+                    compare_strings_for_info(info, a, b),
+                    "{collation}: {a:?}, {b:?}"
+                );
+            }
+        }
+    }
+    // Adding a new UCA family must preserve the published legacy weights.
+    assert_eq!(
+        weight_string("😀😁", Some("utf8mb4_unicode_ci")),
+        [0xff, 0xfd, 0xff, 0xfd]
+    );
+}
+
+#[test]
 fn mysql80_latin1_binary_order_uses_latin1_codes() {
     assert_eq!(compare_strings("latin1_bin", "€", "À"), Ordering::Less);
     assert_eq!(weight_string("€À", Some("latin1_bin")), [0x80, 0xc0]);
@@ -181,11 +252,11 @@ fn mysql80_legacy_case_maps_preserve_the_declared_repertoire() {
 
 #[test]
 fn untrusted_collation_entrypoints_return_errors_without_defaults() {
-    for name in ["missing", "utf8mb4_0900_as_cs", "utf8mb4_unicode_520_ci"] {
+    for name in ["missing", "utf8mb4_de_pb_0900_as_cs", "utf8mb4_turkish_ci"] {
         assert!(try_compare_strings(name, "a", "A").is_err());
         assert!(try_collation_key(name, "a").is_err());
     }
-    for id in [278, 65535] {
+    for id in [279, 65535] {
         assert!(try_collation_key_by_id(id, "a").is_err());
     }
 }
@@ -395,4 +466,63 @@ fn mysql80_bulk_ascii_paths_reject_or_decode_high_bytes_at_scan_boundaries() {
         assert!(validate_text_for_charset("latin1", &format!("{prefix}中")).is_err());
         assert!(validate_text_for_charset("latin1", &format!("{prefix}€")).is_ok());
     }
+}
+
+#[test]
+fn base_uca9_as_cs_three_levels_match_mysql_and_all_key_writers() {
+    let info = resolve_collation("utf8mb4_0900_as_cs").unwrap();
+    for (text, expected) in [
+        ("a", "1c470000002000000002"),
+        ("A", "1c470000002000000008"),
+        ("á", "1c47000000200024000000020002"),
+        ("a\u{301}", "1c47000000200024000000020002"),
+        ("😀", "15fb0000002000000002"),
+        ("中", "fb40ce2d0000002000000002"),
+        ("\0", "00000000"),
+        ("", "00000000"),
+    ] {
+        let bytes = weight_string(text, Some(info.name));
+        assert_eq!(
+            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            expected
+        );
+        assert_eq!(collation_key(info.name, text), bytes);
+        let mut written = vec![99];
+        collation_key_for_info_into(info, text, &mut written);
+        assert_eq!(written, bytes);
+        assert_eq!(collation_key_unicode(info, text), bytes);
+        if text.is_ascii() {
+            assert_eq!(collation_key_ascii(info, text), bytes);
+            let (len, zeros) = ascii_collation_sort_key_size(info.id, text);
+            assert_eq!(
+                (len, zeros),
+                (bytes.len(), bytes.iter().filter(|b| **b == 0).count())
+            );
+        }
+        for limit in 0..=bytes.len() + 1 {
+            let mut prefix = Vec::new();
+            collation_key_prefix_by_id_into(info.id, text, limit, &mut prefix);
+            assert_eq!(prefix, bytes[..limit.min(bytes.len())]);
+        }
+    }
+    let values = [
+        "", "\0", "\u{301}", "a", "A", "á", "a\u{301}", "a ", "äb", "b", "中", "😀", "Å", "Å",
+    ];
+    for a in values {
+        for b in values {
+            let cmp = collation_key(info.name, a).cmp(&collation_key(info.name, b));
+            assert_eq!(compare_strings_for_info(info, a, b), cmp, "{a:?}/{b:?}");
+            assert_eq!(strings_equal_for_info(info, a, b), cmp.is_eq());
+        }
+        assert_eq!(
+            string_equals_empty_for_info(info, a),
+            strings_equal_for_info(info, a, "")
+        );
+    }
+    assert!(!strings_equal_for_info(info, "a", "A"));
+    assert!(!strings_equal_for_info(info, "a", "á"));
+    assert!(strings_equal_for_info(info, "á", "a\u{301}"));
+    assert!(!strings_equal_for_info(info, "a", "a "));
+    assert!(like_chars_equal_for_info(info, 'Å', 'Å'));
+    assert!(!like_chars_equal_for_info(info, 'a', 'A'));
 }

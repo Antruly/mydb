@@ -6,8 +6,8 @@
 //! FLUSH HOSTS leaves failed-login locks alone; FLUSH PRIVILEGES resets them.
 //! FLUSH STATUS resets Aborted_connects and Aborted_clients.
 //! FLUSH TABLES invokes db.flush_dirty_data for buffer pool and WAL flush.
-//! FLUSH TABLES t1,t2 validates names; missing tables return 1146.
-//! FLUSH TABLES WITH READ LOCK currently returns 1235; global read locks are unsupported.
+//! FLUSH TABLES t1,t2 also accepts missing table names.
+//! Bare FLUSH TABLES WITH READ LOCK establishes a real global read fence.
 //! FLUSH TABLES FOR EXPORT currently returns 1235.
 //! FLUSH QUERY CACHE is accepted with warning 1287 because MySQL 8.0 removed query cache.
 
@@ -77,7 +77,7 @@ fn flush_status_resets_abort_counters() {
 }
 
 // ---------------------------------------------------------------------------
-// FLUSH TABLES — bare form succeeds; table list validates existence
+// FLUSH TABLES — bare and named forms succeed, including absent names
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -102,9 +102,7 @@ fn flush_tables_with_existing_table_succeeds() {
     exec(&engine, &mut session, "CREATE TABLE t (id INT PRIMARY KEY)").unwrap();
     exec(&engine, &mut session, "INSERT INTO t VALUES (1), (2)").unwrap();
 
-    // The table exists — FLUSH TABLES with an explicit list flushes only
-    // those tables (here we still funnel through the global flush path,
-    // but the existence check should pass).
+    // Named FLUSH TABLES uses the same global dirty-page flush as the bare form.
     assert!(matches!(
         exec(&engine, &mut session, "FLUSH TABLES t").unwrap(),
         QueryResponse::Ok
@@ -112,25 +110,24 @@ fn flush_tables_with_existing_table_succeeds() {
 }
 
 #[test]
-fn flush_tables_with_unknown_table_raises_1146() {
+fn flush_tables_with_unknown_table_succeeds() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open_test_engine(dir.path());
     let mut session = SessionContext::default();
 
-    let err = exec(&engine, &mut session, "FLUSH TABLES no_such_table").unwrap_err();
-    assert_eq!(err.code(), 1146);
-    assert!(
-        err.message()
-            .to_ascii_lowercase()
-            .contains("does not exist")
-            || err.message().to_ascii_lowercase().contains("doesn't exist"),
-        "expected 'doesn't exist' message; got: {}",
-        err.message()
-    );
+    assert!(matches!(
+        exec(&engine, &mut session, "FLUSH TABLES no_such_table").unwrap(),
+        QueryResponse::Ok
+    ));
+    let QueryResponse::ResultSet(warnings) = exec(&engine, &mut session, "SHOW WARNINGS").unwrap()
+    else {
+        panic!("warnings")
+    };
+    assert!(warnings.rows.is_empty());
 }
 
 #[test]
-fn flush_tables_multiple_tables_validates_each() {
+fn flush_tables_multiple_tables_accepts_absent_names() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open_test_engine(dir.path());
     let mut session = SessionContext::default();
@@ -142,9 +139,10 @@ fn flush_tables_multiple_tables_validates_each() {
         QueryResponse::Ok
     ));
 
-    // Comma-separated list with one bad name → still 1146.
-    let err = exec(&engine, &mut session, "FLUSH TABLES a, bogus").unwrap_err();
-    assert_eq!(err.code(), 1146);
+    assert!(matches!(
+        exec(&engine, &mut session, "FLUSH TABLES a, bogus").unwrap(),
+        QueryResponse::Ok
+    ));
 }
 
 // ---------------------------------------------------------------------------

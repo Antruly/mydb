@@ -8089,6 +8089,56 @@ impl Database {
                 .flatten()
                 .any(|expr| expr.referenced_columns.iter().any(|c| c == &col_lower))
         }) {
+            // Widening a variable-length domain preserves existing values and
+            // keys. Admit it only when every functional descriptor retains its
+            // persisted type/collation/nullability; other conversions still
+            // require a separately supported index rebuild.
+            let wider = match (&old.data_type, &new_schema.data_type) {
+                (DataTypeKind::VarChar { len: a }, DataTypeKind::VarChar { len: b })
+                | (DataTypeKind::VarBinary { len: a }, DataTypeKind::VarBinary { len: b }) => {
+                    !optional_len_decreases(*a, *b)
+                }
+                _ => false,
+            };
+            if wider
+                && old.unsigned == new_schema.unsigned
+                && old.charset == new_schema.charset
+                && old.collation == new_schema.collation
+                && old.nullable == new_schema.nullable
+                && old.generated_expr == new_schema.generated_expr
+                && old.generated_stored == new_schema.generated_stored
+                && !column_change_requires_copy(old, new_schema)
+            {
+                let mut candidate = table.clone();
+                apply_column_def_preserving_identity(
+                    &mut candidate.columns[pos],
+                    new_schema.clone(),
+                );
+                candidate.build_column_index();
+                candidate.compile_pending_index_expressions()?;
+                if table
+                    .indexes
+                    .iter()
+                    .zip(&candidate.indexes)
+                    .all(|(before, after)| {
+                        before
+                            .key_expressions
+                            .iter()
+                            .zip(&after.key_expressions)
+                            .all(|(before, after)| match (before, after) {
+                                (Some(a), Some(b)) => {
+                                    a.data_type == b.data_type
+                                        && a.collation_id == b.collation_id
+                                        && a.nullable == b.nullable
+                                }
+                                (None, None) => true,
+                                _ => false,
+                            })
+                    })
+                {
+                    return Ok(());
+                }
+            }
             return Err(error(crate::error::catalog::ER_DEPENDENT_BY_PARTITION_FUNC,
                 format!(
                     "column '{}' has a functional index dependency; cannot change its declared type",

@@ -2975,7 +2975,12 @@ where
                     }
                     let examined_before =
                         crate::engine::prepared_counters::examined(self.context.status.as_ref());
+                    let emit_literal_warnings = std::mem::replace(
+                        &mut self.context.emit_quoted_literal_parse_warnings,
+                        false,
+                    );
                     let execute_result = self.handle_stmt_execute(&packet.payload[1..]).await;
+                    self.context.emit_quoted_literal_parse_warnings = emit_literal_warnings;
                     if let Some(statement_id) = statement_id {
                         if let Some(started) = execute_started {
                             self.record_prepared_execute(
@@ -5717,6 +5722,7 @@ where
             .saturating_add(prepared.memory_bytes);
         self.prepared.insert(statement_id, prepared);
         self.publish_prepared_memory();
+        crate::engine::expr::warn_raw_quoted_literals(&effective_sql);
         crate::engine::executor::warn_successful_source_syntax_with_mode(&effective_sql, mode_bits);
         self.context
             .set_warnings(crate::engine::api::take_statement_warnings());
@@ -10098,7 +10104,8 @@ fn decode_session_sql(session: &SessionContext, bytes: &[u8]) -> Result<String, 
             // Expand executable comment delimiters before collecting adjacent
             // literals, including suffixes inside an active comment body.
             let mut expanded = None;
-            if has_quoted_charset_introducer(bytes) && memchr::memmem::find(bytes, b"/*!").is_some()
+            if (decoded.is_err() || has_quoted_charset_introducer(bytes))
+                && memchr::memmem::find(bytes, b"/*!").is_some()
             {
                 for segment in crate::sql_lex::segments_client_bytes(
                     bytes,
@@ -10142,6 +10149,7 @@ fn decode_session_sql(session: &SessionContext, bytes: &[u8]) -> Result<String, 
             }
             let mut sql = String::new();
             let mut pending_hex = None;
+            let mut quoted_suffix = None::<String>;
             for segment in crate::sql_lex::segments_client_bytes(
                 bytes,
                 mode,
@@ -10182,6 +10190,7 @@ fn decode_session_sql(session: &SessionContext, bytes: &[u8]) -> Result<String, 
                         && raw.iter().all(u8::is_ascii_whitespace))
                 {
                     pending_hex = None;
+                    quoted_suffix = None;
                 }
                 let introducer = matches!(segment.kind, crate::sql_lex::SqlSegmentKind::Quoted { quote }
                     if quote == b'\'' || (quote == b'"' && !mode.ansi_quotes))
@@ -10195,36 +10204,76 @@ fn decode_session_sql(session: &SessionContext, bytes: &[u8]) -> Result<String, 
                             .strip_prefix('_')
                             .is_some_and(|name| crate::charset::resolve_charset(name).is_ok())
                     };
-                if !introducer && !concatenating {
+                // Decide for the whole adjacent-literal chain before emitting
+                // its first fragment, so a valid prefix cannot hide raw suffixes.
+                let raw_chain = if string_literal && !concatenating {
+                    let source = if introducer {
+                        sql.trim_end()
+                            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            .next()
+                            .unwrap_or("")
+                            .trim_start_matches('_')
+                    } else {
+                        charset
+                    };
+                    let mut invalid = false;
+                    if !source.eq_ignore_ascii_case("binary") {
+                        for next in crate::sql_lex::segments_client_bytes(
+                            &bytes[segment.range.start..],
+                            mode,
+                            crate::parser::MYSQL_VERSION_ID,
+                            charset,
+                        ) {
+                            let Ok(next) = next else { break };
+                            let part = &bytes[segment.range.start + next.range.start
+                                ..segment.range.start + next.range.end];
+                            match next.kind {
+                                crate::sql_lex::SqlSegmentKind::Quoted { quote }
+                                    if quote == b'\'' || (quote == b'"' && !mode.ansi_quotes) =>
+                                {
+                                    invalid |= crate::charset::decode_literal_bytes(
+                                        source,
+                                        &unescape_client_literal(
+                                            part,
+                                            charset,
+                                            mode.no_backslash_escapes,
+                                        ),
+                                    )
+                                    .is_err();
+                                }
+                                crate::sql_lex::SqlSegmentKind::Code
+                                    if part.iter().all(u8::is_ascii_whitespace) => {}
+                                crate::sql_lex::SqlSegmentKind::LineComment
+                                | crate::sql_lex::SqlSegmentKind::BlockComment => {}
+                                _ => break,
+                            }
+                        }
+                    }
+                    invalid
+                } else {
+                    false
+                };
+                if !introducer && !concatenating && !raw_chain {
                     if string_literal && multibyte_sql {
                         let quote = raw[0];
                         let literal =
                             unescape_client_literal(raw, charset, mode.no_backslash_escapes);
-                        let text = decode_client_sql_bytes(session, &literal)?;
-                        sql.push(quote as char);
-                        for ch in text.chars() {
-                            if ch == quote as char || (ch == '\\' && !mode.no_backslash_escapes) {
+                        if let Ok(text) = decode_client_sql_bytes(session, &literal) {
+                            sql.push(quote as char);
+                            for ch in text.chars() {
+                                if ch == quote as char || (ch == '\\' && !mode.no_backslash_escapes)
+                                {
+                                    sql.push(ch);
+                                }
                                 sql.push(ch);
                             }
-                            sql.push(ch);
+                            sql.push(quote as char);
+                            continue;
                         }
-                        sql.push(quote as char);
-                        continue;
                     }
                     if let Ok(text) = decode_client_sql_bytes(session, raw) {
                         sql.push_str(&text);
                         continue;
-                    }
-                    if string_literal
-                        && !session.character_set_client.eq_ignore_ascii_case("binary")
-                    {
-                        return Err(error(
-                            crate::error::catalog::ER_TRUNCATED_WRONG_VALUE_FOR_FIELD,
-                            format!(
-                                "Invalid string literal for character set '{}'; use an explicit binary literal for raw bytes",
-                                session.character_set_client
-                            ),
-                        ));
                     }
                 }
                 match segment.kind {
@@ -10233,6 +10282,45 @@ fn decode_session_sql(session: &SessionContext, bytes: &[u8]) -> Result<String, 
                     {
                         // The parser accepts UTF-8 source; represent raw literal
                         // octets as a hex literal without transcoding their value.
+                        if !concatenating
+                            && !session.character_set_client.eq_ignore_ascii_case("binary")
+                        {
+                            let literal =
+                                unescape_client_literal(raw, charset, mode.no_backslash_escapes);
+                            let token = sql
+                                .trim_end()
+                                .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                                .next()
+                                .unwrap_or("");
+                            let source = if introducer { &token[1..] } else { charset };
+                            if raw_chain
+                                || crate::charset::decode_literal_bytes(source, &literal).is_err()
+                            {
+                                let collation = if introducer {
+                                    crate::charset::default_collation_for_charset(source)?
+                                } else {
+                                    &session.collation_connection
+                                };
+                                let prefix = "CONVERT_USING(X'";
+                                let warn =
+                                    crate::charset::decode_literal_bytes(source, &literal).is_err();
+                                let suffix = format!(
+                                    ", '{}', TRUE, '{}'{})",
+                                    source,
+                                    collation,
+                                    if warn {
+                                        format!(", {}", literal.len())
+                                    } else {
+                                        ", FALSE".to_string()
+                                    }
+                                );
+                                if introducer {
+                                    sql.truncate(sql.trim_end().len() - token.len());
+                                }
+                                sql.push_str(prefix);
+                                quoted_suffix = Some(suffix);
+                            }
+                        }
                         if concatenating {
                             sql.truncate(pending_hex.expect("adjacent raw literal"));
                         } else {
@@ -10240,10 +10328,15 @@ fn decode_session_sql(session: &SessionContext, bytes: &[u8]) -> Result<String, 
                             // literal it is a string in numeric context
                             // (`_binary'12' + 0 = 12`) and a byte-wise operand
                             // of `&`, `|`, `^`, `~`, `<<` and `>>`.
-                            if introducer && !sql.ends_with(char::is_whitespace) {
+                            if introducer
+                                && quoted_suffix.is_none()
+                                && !sql.ends_with(char::is_whitespace)
+                            {
                                 sql.push(' ');
                             }
-                            sql.push_str("X'");
+                            if quoted_suffix.is_none() {
+                                sql.push_str("X'");
+                            }
                         }
                         for byte in unescape_client_literal(raw, charset, mode.no_backslash_escapes)
                         {
@@ -10253,6 +10346,9 @@ fn decode_session_sql(session: &SessionContext, bytes: &[u8]) -> Result<String, 
                         }
                         pending_hex = Some(sql.len());
                         sql.push('\'');
+                        if let Some(suffix) = &quoted_suffix {
+                            sql.push_str(suffix);
+                        }
                     }
                     crate::sql_lex::SqlSegmentKind::ExecutableComment {
                         active: true,
@@ -18021,10 +18117,14 @@ mod release_audit_sql_tests {
             decode_session_sql(&session, b"SELECT '\xff'").unwrap(),
             "SELECT X'ff'"
         );
-    }
-
-    #[test]
-    fn issue_36_blocking_classifier_visits_table_sources() {
+        assert!(decode_session_sql(&session, b"SELECT /*!80000 '\xff' */")
+            .unwrap()
+            .contains("X'ff'"));
+        assert!(
+            decode_session_sql(&session, b"INSERT INTO t VALUES ('\xff' 'a')")
+                .unwrap()
+                .contains("X'ff61'")
+        );
         for sql in [
             "SELECT SLEEP(1) FROM t LIMIT 1",
             "SELECT GET_LOCK('issue36',1) FROM t LIMIT 1",
@@ -18119,17 +18219,20 @@ mod release_audit_sql_tests {
         assert!(decode_session_sql(&session, b"SELECT \xff").is_err());
         assert!(decode_session_sql(&session, b"SELECT `\xff`").is_err());
         assert_eq!(
-            decode_session_sql(&session, b"SELECT '\xff'")
-                .unwrap_err()
-                .code(),
-            1366
+            decode_session_sql(&session, b"SELECT '\xff'").unwrap(),
+            "SELECT CONVERT_USING(X'ff', 'utf8mb4', TRUE, 'utf8mb4_0900_ai_ci', 1)"
         );
-        assert_eq!(
-            decode_session_sql(&session, b"SELECT /*!80000 '\xff' */")
-                .unwrap_err()
-                .code(),
-            1366
-        );
+        assert!(decode_session_sql(&session, b"SELECT /*!80000 '\xff' */")
+            .unwrap()
+            .contains("CONVERT_USING(X'ff'"));
+        for sql in [
+            &b"SELECT 'a' '\xff'"[..],
+            &b"SELECT _utf8mb4'a' /*gap*/ '\xff'"[..],
+        ] {
+            let decoded = decode_session_sql(&session, sql).unwrap();
+            assert!(decoded.contains("CONVERT_USING(X'61ff'"), "{decoded}");
+            crate::parser::parse_statement(&decoded).unwrap();
+        }
         for sql in [
             &b"-- Host: \xfc\nSELECT 1"[..],
             &b"/* \xfc */ SELECT 1"[..],

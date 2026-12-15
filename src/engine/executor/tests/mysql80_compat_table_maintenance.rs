@@ -18,6 +18,114 @@ use super::*;
 const EXPECTED_COLUMNS: &[&str] = &["Table", "Op", "Msg_type", "Msg_text"];
 
 #[test]
+fn alter_table_rename_optional_to_preserves_rows_indexes_and_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    exec(
+        &engine,
+        &mut session,
+        "CREATE TABLE rename_old(id INT PRIMARY KEY, v VARCHAR(20), UNIQUE KEY uq_v(v))",
+    )
+    .unwrap();
+    exec(
+        &engine,
+        &mut session,
+        "INSERT INTO rename_old VALUES(1,'kept')",
+    )
+    .unwrap();
+    exec(
+        &engine,
+        &mut session,
+        "ALTER TABLE test.rename_old RENAME test.rename_new",
+    )
+    .unwrap();
+    assert_eq!(
+        exec(&engine, &mut session, "SELECT * FROM rename_old")
+            .unwrap_err()
+            .code(),
+        1146
+    );
+    let QueryResponse::ResultSet(rows) =
+        exec(&engine, &mut session, "SELECT v FROM rename_new WHERE id=1").unwrap()
+    else {
+        panic!("result set")
+    };
+    assert_eq!(rows.rows[0][0].to_display_string(), "kept");
+    assert_eq!(
+        exec(
+            &engine,
+            &mut session,
+            "INSERT INTO rename_new VALUES(2,'kept')"
+        )
+        .unwrap_err()
+        .code(),
+        1062
+    );
+    exec(
+        &engine,
+        &mut session,
+        "CREATE TABLE rename_conflict(id INT)",
+    )
+    .unwrap();
+    assert_eq!(
+        exec(
+            &engine,
+            &mut session,
+            "ALTER TABLE rename_new RENAME rename_conflict"
+        )
+        .unwrap_err()
+        .code(),
+        1050
+    );
+    exec(
+        &engine,
+        &mut session,
+        "ALTER TABLE rename_new RENAME rename_final",
+    )
+    .unwrap();
+    exec(&engine, &mut session, "SELECT * FROM rename_final").unwrap();
+}
+
+#[test]
+fn flush_local_tables_executes_with_present_or_absent_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    exec(
+        &engine,
+        &mut session,
+        "CREATE TABLE flush_local(id INT PRIMARY KEY)",
+    )
+    .unwrap();
+    exec(&engine, &mut session, "INSERT INTO flush_local VALUES(1)").unwrap();
+    for modifier in ["LOCAL", "NO_WRITE_TO_BINLOG"] {
+        exec(&engine, &mut session, &format!("FLUSH {modifier} TABLES")).unwrap();
+        exec(
+            &engine,
+            &mut session,
+            &format!("FLUSH {modifier} TABLES flush_local"),
+        )
+        .unwrap();
+        assert!(matches!(
+            exec(
+                &engine,
+                &mut session,
+                &format!("FLUSH {modifier} TABLES missing_flush_local")
+            )
+            .unwrap(),
+            QueryResponse::Ok
+        ));
+    }
+    let QueryResponse::ResultSet(rows) =
+        exec(&engine, &mut session, "SELECT id FROM flush_local").unwrap()
+    else {
+        panic!("result set")
+    };
+    assert_eq!(rows.rows[0][0].to_display_string(), "1");
+}
+
+#[test]
 fn check_table_returns_status_ok_for_existing_table() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open_test_engine(dir.path());
