@@ -7135,9 +7135,30 @@ impl TableConversionError {
 fn convert_table_with_joins(
     table: &TableWithJoins,
 ) -> Result<(TableRef, Option<SubQuery>, bool, Vec<Join>), TableConversionError> {
-    let (base, derived, base_lateral) = convert_table_factor(&table.relation)?;
+    // MySQL wraps each left prefix of a join chain in parentheses in
+    // SHOW CREATE VIEW. This is already our left-associative order. Turning
+    // that prefix into SELECT * loses the owners of duplicate column names.
+    // Keep right operands and explicitly aliased groups scoped as before.
+    let mut prefix = table;
+    let mut suffixes = Vec::new();
+    while let TableFactor::NestedJoin {
+        table_with_joins,
+        alias: None,
+    } = &prefix.relation
+    {
+        if table_with_joins.joins.is_empty() {
+            break;
+        }
+        suffixes.push(&prefix.joins);
+        prefix = table_with_joins;
+    }
+    let (base, derived, base_lateral) = convert_table_factor(&prefix.relation)?;
     let mut joins = Vec::new();
-    for join in &table.joins {
+    for join in prefix
+        .joins
+        .iter()
+        .chain(suffixes.into_iter().rev().flatten())
+    {
         let (table, join_derived, lateral) = convert_table_factor(&join.relation)?;
         let (join_type, condition, using_columns, natural, straight) =
             convert_join_operator(&join.join_operator)?;

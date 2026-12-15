@@ -906,16 +906,36 @@ fn expand_views_in_expr_checked(
     }
 }
 
-pub(super) fn view_query_from_query(query: crate::parser::QueryExpr) -> Select {
-    if let crate::parser::QueryExpr::WithCte(mut with) = query {
+pub(super) struct ViewInput {
+    select: Select,
+    single_cte: bool,
+}
+
+pub(super) fn view_query_from_query(query: crate::parser::QueryExpr) -> ViewInput {
+    let mut single_cte = false;
+    let query = if let crate::parser::QueryExpr::WithCte(mut with) = query {
+        // Inlining erases the distinction between WITH and a derived table.
+        // Remember only an unambiguous single reference for presentation.
+        single_cte = !with.recursive
+            && matches!(with.ctes.as_slice(), [cte]
+            if cte.columns.is_empty() && cte.query.as_select().is_some()
+            && with.body.as_select().is_some_and(|body| body.derived.is_none()
+                && body.joins.is_empty() && matches!(body.from.as_slice(), [t]
+                    if t.name==cte.name && t.alias.is_none())));
         crate::engine::executor::cte::inline_single_use_ctes(&mut with.ctes, &mut with.body);
-        return if with.ctes.is_empty() {
-            wrap_view_query(with.body)
+        if with.ctes.is_empty() {
+            with.body
         } else {
-            wrap_view_query(crate::parser::QueryExpr::WithCte(with))
-        };
+            single_cte = false;
+            crate::parser::QueryExpr::WithCte(with)
+        }
+    } else {
+        query
+    };
+    ViewInput {
+        select: wrap_view_query(query),
+        single_cte,
     }
-    wrap_view_query(query)
 }
 
 fn wrap_view_query(query: crate::parser::QueryExpr) -> Select {
@@ -1134,7 +1154,17 @@ fn revalidate_views(
                 .map(|column| column.name.clone())
                 .collect();
             let validation = stored_view_query(&view).and_then(|select| {
-                validate_view_definition(db, &context, &name, select, &columns, &view.algorithm)
+                validate_view_definition(
+                    db,
+                    &context,
+                    &name,
+                    ViewInput {
+                        select,
+                        single_cte: view.definition_normalized.starts_with("with `"),
+                    },
+                    &columns,
+                    &view.algorithm,
+                )
             });
             let Ok(valid) = validation else {
                 next.push(name);
@@ -1175,10 +1205,14 @@ pub(super) fn validate_view_definition(
     db: &Arc<Database>,
     session: &SessionContext,
     view_name: &str,
-    mut select: Select,
+    input: ViewInput,
     explicit_columns: &[String],
     algorithm: &str,
 ) -> Result<ViewValidation, QueryError> {
+    let ViewInput {
+        mut select,
+        single_cte,
+    } = input;
     // Validate the parsed query; source text is only for presentation.
     reject_unsupported_view_exprs(&select)?;
     reject_view_temp_table_refs(session, &select)?;
@@ -1381,6 +1415,7 @@ pub(super) fn validate_view_definition(
             db,
             &session.current_database,
             &original_select,
+            single_cte,
         )
         .unwrap_or_default()
     };
