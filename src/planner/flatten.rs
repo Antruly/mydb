@@ -87,6 +87,14 @@ fn flatten_enabled() -> bool {
 /// removes a boundary when the inner projection can be substituted column by
 /// column and the inner block cannot change cardinality or duplicate rows.
 fn inline_plain_derived(db: &Database, select: &mut Select) -> usize {
+    // Removing a plain derived boundary is only needed to expose the grouped
+    // aggregate shape above it. A plain SELECT over a derived table is already
+    // handled by the existing derived-aware planner/executor; inlining it here
+    // changes output names and column scope without enabling any grouped
+    // aggregate collapse. Keep those shapes untouched.
+    if !select_needs_plain_inline(select) {
+        return 0;
+    }
     let mut applied = 0usize;
     if let Some(inner) = select.derived.as_mut().and_then(SubQuery::as_select_mut) {
         applied += inline_plain_derived(db, inner);
@@ -1118,6 +1126,14 @@ fn contains_nondeterministic(expr: &Expr) -> bool {
         | Expr::WindowFunction { .. } => true,
         _ => false,
     }
+}
+
+fn select_needs_plain_inline(select: &Select) -> bool {
+    // The plain wrapper is only an enabler for the grouped aggregate merge.
+    // An ungrouped aggregate (e.g. `SELECT COUNT(*) FROM (SELECT ...) d`) or a
+    // plain derived projection already has its own planner/executor path;
+    // inlining it changes spill behavior, output names and column scope.
+    !select.group_by.is_empty()
 }
 
 fn contains_aggregate(expr: &Expr) -> bool {
