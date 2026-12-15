@@ -49,6 +49,10 @@ fn main() -> std::io::Result<()> {
 
 fn run_main(args: Vec<String>) -> std::io::Result<()> {
     let startup_started = Instant::now();
+    // Keep the full launch vector: the upstream startup parser expects the
+    // first option in `args` (the command dispatch below only consumes it for
+    // the admin/backup subcommands).
+    let launch_args = args.clone();
     let mut args = args.into_iter();
     let first_arg = args.next();
     if first_arg.as_deref() == Some("admin") {
@@ -68,7 +72,7 @@ fn run_main(args: Vec<String>) -> std::io::Result<()> {
         }
         return Ok(());
     }
-    let args = args.collect::<Vec<_>>();
+    let args = launch_args;
     wodenbase::util::system_memory::configure_allocator_page_policy();
     wodenbase::engine::initialize_server_status_clock();
     // Snapshot argv / exe path up front so a later `RESTART` can re-exec
