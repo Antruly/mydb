@@ -878,7 +878,12 @@ fn visit_filtered_row_ids(
     let visit = std::cell::RefCell::new(visit);
     let evaluated = std::cell::Cell::new(0u64);
     let result = run_plan_scan_with_partition_pruning(table, filter, || {
-        for sid in db.scan_storage_ids(&table.schema) {
+        let ids = db.scan_storage_ids(&table.schema);
+        let probe = filter
+            .as_ref()
+            .filter(|_| matches!(access, PhysicalPlan::ZoneMapScan { .. }) && !txn.dirty_read)
+            .and_then(|expr| db.zone_map_probe(&table.schema, expr, Some(&ids), true));
+        for sid in ids {
             crate::engine::executor::partition_router::with_pruned_partitions(vec![sid], || {
                 let heap = db.cached_heap_handle(sid)?;
                 let mut filter_rows = |rows: Vec<(RowId, Vec<Value>)>| -> Result<(), QueryError> {
@@ -942,27 +947,15 @@ fn visit_filtered_row_ids(
                         visit_scalar_access_ids(db, txn, table, access, filter, &mut candidates)?;
                     }
                     _ => {
-                        let ranges = if matches!(access, PhysicalPlan::ZoneMapScan { .. }) {
-                            filter.as_ref().and_then(|e| {
-                                db.zone_map_candidate_ranges_for_storage_for_plan(
-                                    txn,
-                                    &table.schema,
-                                    sid,
-                                    e,
-                                )
-                            })
-                        } else {
-                            None
+                        let ranges = match probe
+                            .as_ref()
+                            .and_then(|p| db.zone_map_ranges_for_probe(txn, p, sid))
+                        {
+                            Some(ranges) => ranges,
+                            None => crate::storage::ZoneMapRanges::full(
+                                db.heap_page_count_for_storage(sid)?,
+                            ),
                         };
-                        let ranges: Vec<_> = match ranges {
-                            Some(ranges) => ranges.into_iter().collect(),
-                            None => vec![(0, db.heap_page_count_for_storage(sid)?)],
-                        };
-                        let _ranges_charge = VectorQueryCharge::try_new_recoverable(
-                            ranges
-                                .capacity()
-                                .saturating_mul(std::mem::size_of::<(u64, u64)>()),
-                        )?;
                         if let Some(predicate) = storage_compiled {
                             // Keep one visibility and decode context per
                             // bounded morsel and publish only identities.

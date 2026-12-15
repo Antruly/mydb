@@ -1290,9 +1290,9 @@ impl Database {
         self.refresh_table_stats_with_zone_errors(table_key, is_explicit_analyze, false)
     }
 
-    /// OPTIMIZE requires a completed Zone Map refresh. Share ANALYZE's fused
-    /// statistics/zone scan, but propagate a failed fallback rebuild instead
-    /// of reporting successful physical maintenance with an incomplete map.
+    /// OPTIMIZE requires a completed Zone Map refresh. The paged builder
+    /// runs after publication of statistics. Propagate failures to OPTIMIZE
+    /// and retain explicit ANALYZE diagnostics on the affected heap.
     fn refresh_table_stats_with_zone_errors(
         &self,
         table_key: &str,

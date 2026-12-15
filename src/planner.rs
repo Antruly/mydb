@@ -13924,9 +13924,10 @@ fn choose_scan_checked(
                     );
                     // Borrowed summary evaluation touches logical records;
                     // a warm page is not another disk read per sampled zone.
-                    let metadata_cpu = estimate.zones_examined as f64
+                    let metadata_cpu = estimate.execution_zones as f64
                         * zone_consts.cpu_operator_cost()
-                        + estimate.metadata_read_bytes as f64 * zone_consts.cpu_byte_decode_cost();
+                        + estimate.execution_metadata_bytes as f64
+                            * zone_consts.cpu_byte_decode_cost();
                     let metadata_io =
                         estimate.metadata_cache_misses as f64 * zone_consts.rnd_page_cost();
                     let startup_overhead = metadata_cpu + metadata_io + range_jumps;

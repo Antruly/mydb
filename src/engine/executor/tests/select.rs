@@ -17816,7 +17816,15 @@ fn exact_join_domain_prunes_zones_without_losing_sparse_keys_or_null_semantics()
     if let crate::planner::RuntimeFilter::KeySet { null_safe, .. } = &mut domain {
         null_safe[0] = true;
     }
-    assert!(runtime_filter_zone_ranges(db, txn, &table, &domain).is_none());
+    // The first zone contains the NULL at id=0. A NULL-safe projection
+    // must retain it in addition to every range matching 17 and 19.
+    let with_null = runtime_filter_zone_ranges(db, txn, &table, &domain).unwrap();
+    assert_eq!(with_null[0].0, 0);
+    assert!(ranges[0].0 > 0);
+    assert!(ranges.iter().all(|&(lo, hi)| with_null
+        .iter()
+        .any(|&(start, end)| start <= lo && end >= hi)));
+    assert!(with_null.iter().map(|(lo, hi)| hi - lo).sum::<u64>() < pages);
     if let crate::planner::RuntimeFilter::KeySet {
         null_safe, values, ..
     } = &mut domain

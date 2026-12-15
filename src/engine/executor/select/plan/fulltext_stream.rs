@@ -469,6 +469,7 @@ impl PrefixCandidates {
 }
 
 pub(super) struct FulltextScanStream {
+    pub(super) zone_ids_charge: ScopedCharge,
     db: Arc<Database>,
     txn: TxnView,
     table: PlanTable,
@@ -558,6 +559,7 @@ impl FulltextScanStream {
             filter: filter.clone(),
             projected_columns: projected_columns.cloned(),
             runtimes,
+            zone_ids_charge: ScopedCharge::new(0),
             candidates: candidates.into_iter(),
             prefix: None,
             ranked: None,

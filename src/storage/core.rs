@@ -3092,6 +3092,12 @@ pub(crate) struct QueryBufferStats {
 
 #[derive(Debug, Default)]
 pub(crate) struct ZoneOperatorStats {
+    pub(crate) dynamic_input_pages: AtomicU64,
+    pub(crate) dynamic_output_pages: AtomicU64,
+    pub(crate) dynamic_output_tasks: AtomicU64,
+    pub(crate) dynamic_candidate_pages: AtomicU64,
+    pub(crate) dispatched_pages: AtomicU64,
+
     pub(crate) bounds_rejects: AtomicU64,
     pub(crate) null_rejects: AtomicU64,
     pub(crate) member_rejects: AtomicU64,

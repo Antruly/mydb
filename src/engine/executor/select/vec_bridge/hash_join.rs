@@ -869,6 +869,22 @@ impl HashJoinBatchOperator<'_> {
             keys
         };
 
+        let attach_zone_values = |bloom: &mut BloomFilter| {
+            bloom.retain_zone_values(rows, self.build_keys.len(), |r, c| {
+                let column = payload.columns.get(self.build_keys[c])?;
+                if column.is_null(r) {
+                    return Some(crate::types::Value::Null);
+                }
+                // Restrict the extra owned projection to native integer lanes.
+                let _ = column.as_i64_slice()?;
+                match column.value_at(r) {
+                    value @ (crate::types::Value::Int(_) | crate::types::Value::UInt(_)) => {
+                        Some(value)
+                    }
+                    _ => None,
+                }
+            });
+        };
         if let Some(filter) = vec_hash_join::build_exact_int_runtime_filter_for_probes(
             payload,
             &self.build_keys,
@@ -932,6 +948,7 @@ impl HashJoinBatchOperator<'_> {
                         );
                     }
                 }
+                attach_zone_values(&mut bloom);
                 if self.probe.install_runtime_filter(RuntimeFilter::BloomKey {
                     keys: keys.clone(),
                     null_safe: self.null_safe.clone(),
@@ -1047,6 +1064,7 @@ impl HashJoinBatchOperator<'_> {
                     inserted += 1;
                 }
             }
+            attach_zone_values(&mut bloom);
             (bloom, inserted)
         };
         if inserted == 0 {

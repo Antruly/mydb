@@ -26,16 +26,53 @@ pub(crate) fn runtime_filter_zone_probe<'a>(
         | RuntimeFilter::KeySet {
             keys, null_safe, ..
         } => (keys, null_safe),
-        RuntimeFilter::BloomKey { .. } => return None,
+        RuntimeFilter::BloomKey {
+            keys,
+            null_safe,
+            filter,
+            ..
+        } => {
+            filter.zone_values()?;
+            (keys, null_safe)
+        }
     };
-    if keys.len() != 1 || null_safe.iter().any(|safe| *safe) {
+    if keys.is_empty() || keys.len() > 8 {
         return None;
     }
     let columns = runtime_filter_schema_indices(runtime_filter, table)?;
-    let [column] = columns.as_slice() else {
-        return None;
-    };
-    let column = &table.schema.columns[*column];
+    let mut predicate = None;
+    // Each projection is a necessary condition, never a replacement for
+    // the tuple comparison. Unsupported components contribute no proof.
+    for (position, &index) in columns.iter().enumerate() {
+        let Some(term) = runtime_zone_term(
+            &table.schema.columns[index],
+            runtime_filter,
+            position,
+            keys.len(),
+            null_safe.get(position).copied().unwrap_or(false),
+        ) else {
+            continue;
+        };
+        predicate = Some(match predicate {
+            Some(left) => Expr::Binary {
+                left: Box::new(left),
+                op: crate::parser::BinaryOp::And,
+                right: Box::new(term),
+            },
+            None => term,
+        });
+    }
+    db.zone_map_probe(&table.schema, &predicate?, None, true)
+}
+
+fn runtime_zone_term(
+    column: &crate::storage::schema::ColumnSchema,
+    runtime_filter: &RuntimeFilter,
+    position: usize,
+    arity: usize,
+    null_safe: bool,
+) -> Option<Expr> {
+    let mut include_null = false;
     let decimal = matches!(
         column.data_type,
         crate::storage::DataTypeKind::Decimal { .. }
@@ -57,7 +94,8 @@ pub(crate) fn runtime_filter_zone_probe<'a>(
     let mut exact = Vec::new();
     let mut bounds: Option<(i128, i128)> = None;
     match runtime_filter {
-        RuntimeFilter::ExactIntKey { filter, .. } if !decimal => {
+        RuntimeFilter::ExactIntKey { filter, .. } if !decimal && arity == 1 => {
+            include_null = null_safe && filter.build_has_null.unwrap_or(true);
             let (lo, hi) = filter.bounds()?;
             if hi - lo + 1 > filter.len() as i128 && filter.len() <= MAX_DISCRETE {
                 let mut keys = Vec::with_capacity(filter.len());
@@ -69,15 +107,22 @@ pub(crate) fn runtime_filter_zone_probe<'a>(
                 bounds = Some((lo, hi));
             }
         }
-        RuntimeFilter::KeySet { values, .. } => {
+        RuntimeFilter::KeySet { .. } | RuntimeFilter::BloomKey { .. } => {
+            let values = match runtime_filter {
+                RuntimeFilter::KeySet { values, .. } => values.as_slice(),
+                RuntimeFilter::BloomKey { filter, .. } => filter.zone_values()?,
+                _ => return None,
+            };
             if decimal && values.len() > MAX_DISCRETE {
                 return None;
             }
             for row in values.iter() {
-                let [value] = row.as_slice() else {
+                if row.len() != arity {
                     return None;
-                };
+                }
+                let value = row.get(position)?;
                 if matches!(value, Value::Null) {
+                    include_null |= null_safe;
                     continue;
                 }
                 if decimal {
@@ -109,6 +154,7 @@ pub(crate) fn runtime_filter_zone_probe<'a>(
         }
         _ => return None,
     }
+    let null_test = include_null.then(|| Expr::IsNull(expr.clone()));
     let predicate = if let Some((lo, hi)) = bounds {
         Expr::Between {
             expr,
@@ -123,9 +169,16 @@ pub(crate) fn runtime_filter_zone_probe<'a>(
             negated: false,
         }
     } else {
-        return None;
+        return null_test;
     };
-    db.zone_map_probe(&table.schema, &predicate, None, true)
+    Some(match null_test {
+        Some(test) => Expr::Binary {
+            left: Box::new(predicate),
+            op: crate::parser::BinaryOp::Or,
+            right: Box::new(test),
+        },
+        None => predicate,
+    })
 }
 
 // A bare RowId has no storage identity. Only a scan task can safely
@@ -274,66 +327,58 @@ pub(in crate::engine::executor::select) fn scan_plan_table(
     let compiled_filter = filter
         .as_ref()
         .and_then(|expr| CompiledPredicate::compile(expr, &table.schema));
-    let qualified = db.storage_key_for_table(&table.schema);
-    let stored_rows = run_plan_scan_with_partition_pruning(table, filter, || {
-        if table.schema.is_partitioned() {
-            let mut rows = Vec::new();
-            scan_partition_ranges(
-                db,
-                txn,
-                &table.schema,
-                filter.as_ref().filter(|_| use_zone_map),
-                |storage_id, lo, hi| {
-                    rows.extend(db.scan_rows_storage_range(
-                        &table.schema,
-                        storage_id,
-                        txn,
-                        lo,
-                        hi,
-                    )?);
-                    Ok(())
-                },
-            )?;
-            return Ok(rows);
-        }
-        if let Some(ranges) = use_zone_map
-            .then(|| filter.as_ref())
-            .flatten()
-            .and_then(|expr| db.zone_map_candidate_ranges_for_plan(txn, &table.schema, expr))
-        {
-            let mut rows = Vec::new();
-            for (lo, hi) in ranges {
-                rows.extend(db.scan_rows_range(&qualified, txn, lo, hi)?);
+    let mut consume = |stored_rows: Vec<crate::storage::StoredRow>| -> Result<(), QueryError> {
+        for stored in stored_rows {
+            crate::engine::cancel::check_cancelled()?;
+            if let Some(compiled) = compiled_filter.as_ref() {
+                if !compiled.eval(&stored.values)? {
+                    continue;
+                }
             }
-            Ok(rows)
-        } else {
-            db.scan_rows(&qualified, txn)
-        }
-    })?;
-    for stored in stored_rows {
-        crate::engine::cancel::check_cancelled()?;
-        if let Some(compiled) = compiled_filter.as_ref() {
-            if !compiled.eval(&stored.values)? {
+            if all_fast && !runtime_filters_admit_values(&bloom_fast_indices, &stored.values) {
+                HASH_JOIN_BLOOM_PROBE_FILTERED.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
+            let row = stored_row_to_plan_row(table, stored.values)?;
+            if !all_fast && !runtime_filters_admit(runtime_filters, &row)? {
+                HASH_JOIN_BLOOM_PROBE_FILTERED.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let keep = match (filter, compiled_filter.as_ref()) {
+                (Some(expr), None) => eval_plan_bool_with_db(db, txn, expr, &row, &mut eval_ctx)?,
+                _ => true,
+            };
+            if keep {
+                out.push(row);
+            }
         }
-        if all_fast && !runtime_filters_admit_values(&bloom_fast_indices, &stored.values) {
-            HASH_JOIN_BLOOM_PROBE_FILTERED.fetch_add(1, Ordering::Relaxed);
-            continue;
+
+        Ok(())
+    };
+    run_plan_scan_with_partition_pruning(table, filter, || {
+        if !use_zone_map && !table.schema.is_partitioned() {
+            return consume(db.scan_rows(&db.storage_key_for_table(&table.schema), txn)?);
         }
-        let row = stored_row_to_plan_row(table, stored.values)?;
-        if !all_fast && !runtime_filters_admit(runtime_filters, &row)? {
-            HASH_JOIN_BLOOM_PROBE_FILTERED.fetch_add(1, Ordering::Relaxed);
-            continue;
-        }
-        let keep = match (filter, compiled_filter.as_ref()) {
-            (Some(expr), None) => eval_plan_bool_with_db(db, txn, expr, &row, &mut eval_ctx)?,
-            _ => true,
-        };
-        if keep {
-            out.push(row);
-        }
-    }
+        scan_partition_ranges(
+            db,
+            txn,
+            &table.schema,
+            filter.as_ref().filter(|_| use_zone_map),
+            |sid, lo, hi| {
+                for page in (lo..hi).step_by(32) {
+                    crate::engine::cancel::check_cancelled()?;
+                    consume(db.scan_rows_storage_range(
+                        &table.schema,
+                        sid,
+                        txn,
+                        page,
+                        page.saturating_add(32).min(hi),
+                    )?)?;
+                }
+                Ok(())
+            },
+        )
+    })?;
     Ok(out)
 }
 
@@ -747,10 +792,7 @@ pub(super) fn compile_runtime_filter_probe(
             Expr::CompoundIdentifier(parts) => parts.last()?.as_str(),
             _ => return None,
         };
-        let schema_idx = schema
-            .columns
-            .iter()
-            .position(|c| c.name.eq_ignore_ascii_case(col_name))?;
+        let schema_idx = schema.column_index(col_name).ok()?;
         fixed_width &= runtime_filter_fixed_width_type(&schema.columns[schema_idx].data_type);
         let value_idx = match projection {
             Some(projection) => projection.iter().position(|&p| p == schema_idx)?,
@@ -803,11 +845,7 @@ pub(crate) fn runtime_filter_schema_indices(
     keys.iter()
         .map(|expr| {
             let column = super::hash_join::runtime_filter_simple_column_for_table(expr, table)?;
-            table
-                .schema
-                .columns
-                .iter()
-                .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
+            table.schema.column_index(column).ok()
         })
         .collect()
 }
@@ -6319,6 +6357,7 @@ pub(super) fn open_fulltext_scan(
     } else if restrict_count == 0 {
         crate::engine::status_counters::record_fulltext_aware_full_scan();
     }
+    let mut zone_ids_charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
     let base_candidates = match base_access.filter(|_| heap_rows.is_none()) {
         Some(crate::planner::FulltextBaseAccess::Lookup { index, key, exact }) => Some(if *exact {
             db.lookup_index_visible(&table.schema, index, key.clone(), txn)?
@@ -6332,30 +6371,40 @@ pub(super) fn open_fulltext_scan(
             db.range_index_bounds_visible(&table.schema, index, low.clone(), high.clone(), txn)?,
         ),
         Some(crate::planner::FulltextBaseAccess::ZoneMap { filter }) => {
-            let ids = if let Some(ranges) =
-                db.zone_map_candidate_ranges_for_plan(txn, &table.schema, filter)
-            {
-                let mut ids = Vec::new();
-                for (page_lo, page_hi) in ranges {
-                    ids.extend(
-                        db.scan_rows_storage_range(
-                            &table.schema,
-                            table.schema.id,
-                            txn,
-                            page_lo,
-                            page_hi,
-                        )?
-                        .into_iter()
-                        .map(|row| row.row_id),
-                    );
-                }
-                ids
-            } else {
-                db.scan_rows(&db.storage_key_for_table(&table.schema), txn)?
-                    .into_iter()
-                    .map(|row| row.row_id)
-                    .collect()
+            let ranges = match db.zone_map_candidate_ranges_for_plan(txn, &table.schema, filter) {
+                Some(ranges) => ranges,
+                None => crate::storage::ZoneMapRanges::full(
+                    db.heap_page_count_for_storage(table.schema.id)?,
+                ),
             };
+            let mut ids = Vec::new();
+            for (lo, hi) in ranges {
+                db.scan_rows_columns_storage_streaming_range_with_ids(
+                    &table.schema,
+                    table.schema.id,
+                    txn,
+                    &[],
+                    lo,
+                    hi,
+                    |id, _| {
+                        if ids.len() == ids.capacity() {
+                            crate::engine::cancel::check_cancelled()?;
+                            let extra = ids.capacity().max(256);
+                            zone_ids_charge.add_non_spillable(
+                                extra.saturating_mul(std::mem::size_of::<RowId>()),
+                            )?;
+                            ids.try_reserve_exact(extra).map_err(|_| {
+                                error(
+                                    crate::error::catalog::ER_OUTOFMEMORY,
+                                    "fulltext zone candidate allocation failed",
+                                )
+                            })?;
+                        }
+                        ids.push(id);
+                        Ok(())
+                    },
+                )?;
+            }
             Some(ids)
         }
         None => None,
@@ -6374,8 +6423,9 @@ pub(super) fn open_fulltext_scan(
             });
         }
         if let Some(index_candidates) = base_candidates {
-            let keep: AhHashSet<RowId> = index_candidates.into_iter().collect();
-            base.retain(|row_id| keep.contains(row_id));
+            let mut keep = index_candidates;
+            keep.sort_unstable();
+            base.retain(|row_id| keep.binary_search(row_id).is_ok());
         }
         base
     } else if let Some(index_candidates) = base_candidates {
@@ -6451,6 +6501,7 @@ pub(super) fn open_fulltext_scan(
         candidates,
         heap_documents,
     )?;
+    stream.zone_ids_charge = zone_ids_charge;
     if let Some(rank) = rank {
         stream.apply_rank(rank, plan_key);
     }
