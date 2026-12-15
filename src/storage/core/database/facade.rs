@@ -819,6 +819,8 @@ impl Database {
             ),
             imported_gtids: Default::default(),
             temp_tables: RwLock::new(Default::default()),
+            #[cfg(windows)]
+            closed_temp_files: Default::default(),
             txns: parking_lot::RwLock::new(txns),
             unique_reservations: lock_manager.unique_reservation_filter(),
             lock_log_presence: lock_manager.lock_log_presence(),

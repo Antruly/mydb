@@ -3,7 +3,7 @@
 //! MySQL does not echo the original `CREATE VIEW ... AS <text>` source. It
 //! re-prints a *canonical* form of the view body: identifiers backtick-quoted,
 //! table references qualified to `` `db`.`tbl` ``, `*` expanded to the explicit
-//! column list, every projection given an `AS `alias``, and keywords uppercased.
+//! column list, every projection given an `AS `alias``, and lowercase SQL keywords (except projection `AS`).
 //!
 //! A fully faithful re-printer for every view-eligible construct (correlated
 //! subqueries, window functions, `MATCH ... AGAINST` and `GROUP_CONCAT`
@@ -24,20 +24,35 @@ use crate::parser::{
 };
 use crate::storage::split_table_name;
 use crate::storage::Database;
-use std::sync::Arc;
 
 /// Produce the MySQL-style canonical view body, or `None` if the body uses a
 /// construct this normalizer does not faithfully reproduce (the caller then
 /// falls back to the original source text). `default_database` is the schema
 /// the view lives in; unqualified table names are qualified against it.
 pub(crate) fn normalize_view_body(
-    db: &Arc<Database>,
+    db: &Database,
     default_database: &str,
     select: &Select,
 ) -> Option<String> {
     let mut out = String::new();
     render_select(db, default_database, select, &mut out).ok()?;
     Some(out)
+}
+
+/// Re-render presentation from the immutable semantic query, including views
+/// saved by earlier binaries. Never rewrite the catalog or reparse source SQL.
+pub(crate) fn stored_view_body(db: &Database, view: &crate::storage::ViewSchema) -> String {
+    let _mode = crate::parser::ParserSqlModeGuard::activate(0);
+    view.query
+        .as_ref()
+        .and_then(|query| normalize_view_body(db, &view.database, query.select()))
+        .or_else(|| {
+            // Missing dependencies prevent rebinding presentation, but SHOW
+            // must still describe an invalid view using its captured definition.
+            (view.invalid && !view.definition_normalized.is_empty())
+                .then(|| view.definition_normalized.clone())
+        })
+        .unwrap_or_else(|| view.sql.clone())
 }
 
 /// Backtick-quote one identifier, escaping embedded backticks.
@@ -52,7 +67,7 @@ fn qualified_relation(default_database: &str, name: &str) -> String {
 }
 
 fn render_select(
-    db: &Arc<Database>,
+    db: &Database,
     default_database: &str,
     select: &Select,
     out: &mut String,
@@ -109,31 +124,36 @@ fn render_select(
 
     if let Some(sel) = &select.selection {
         out.push_str(" where ");
-        out.push_str(&render_expr(db, default_database, sel)?);
+        out.push_str(&render_expr(db, default_database, select, sel)?);
     }
     if !select.group_by.is_empty() {
         out.push_str(" group by ");
         let parts: Result<Vec<String>, ()> = select
             .group_by
             .iter()
-            .map(|expr| render_expr(db, default_database, expr))
+            .map(|expr| render_expr(db, default_database, select, expr))
             .collect();
         out.push_str(&parts?.join(","));
     }
     if let Some(having) = &select.having {
         out.push_str(" having ");
-        out.push_str(&render_expr(db, default_database, having)?);
+        out.push_str(&render_expr(db, default_database, select, having)?);
     }
     if !select.order_by.is_empty() {
         out.push_str(" order by ");
-        out.push_str(&render_order_by(db, default_database, &select.order_by)?);
+        out.push_str(&render_order_by(
+            db,
+            default_database,
+            select,
+            &select.order_by,
+        )?);
     }
     render_limit(select, out)?;
     Ok(())
 }
 
 fn render_projection(
-    db: &Arc<Database>,
+    db: &Database,
     default_database: &str,
     select: &Select,
     out: &mut String,
@@ -152,7 +172,7 @@ fn render_projection(
                 expand_wildcard(db, default_database, select, Some(qualifier), &mut parts)?;
             }
             SelectItem::Expr { expr, alias } => {
-                let rendered = render_expr(db, default_database, expr)?;
+                let rendered = render_expr(db, default_database, select, expr)?;
                 // MySQL always emits an explicit `AS `alias``; the alias is the
                 // user alias when present, otherwise the bare column name for a
                 // direct column reference.
@@ -181,7 +201,7 @@ fn render_projection(
 /// Collect `(alias_or_name, base_table_name)` for every relation in scope, in
 /// FROM/JOIN order. Returns `Err` if any relation is not a known base table.
 fn scope_relations(
-    db: &Arc<Database>,
+    db: &Database,
     default_database: &str,
     select: &Select,
 ) -> Result<Vec<(String, String)>, ()> {
@@ -212,7 +232,7 @@ fn scope_relations(
 }
 
 fn expand_wildcard(
-    db: &Arc<Database>,
+    db: &Database,
     default_database: &str,
     select: &Select,
     qualifier: Option<&str>,
@@ -227,7 +247,16 @@ fn expand_wildcard(
         }
         if let Some(view) = db.view_definition(default_database, base) {
             for col in &view.columns {
-                parts.push(format!("{}.{}", q(visible), q(&col.name)));
+                parts.push(format!(
+                    "{} AS {}",
+                    render_column(
+                        db,
+                        default_database,
+                        select,
+                        &[visible.clone(), col.name.clone()]
+                    )?,
+                    q(&col.name)
+                ));
             }
             continue;
         }
@@ -235,20 +264,38 @@ fn expand_wildcard(
         if let Some(system) = crate::engine::information_schema::find_system_table(&database, &name)
         {
             for col in system.columns {
-                parts.push(format!("{}.{}", q(visible), q(col.name)));
+                parts.push(format!(
+                    "{} AS {}",
+                    render_column(
+                        db,
+                        default_database,
+                        select,
+                        &[visible.clone(), col.name.to_string()]
+                    )?,
+                    q(col.name)
+                ));
             }
             continue;
         }
         let table = db.table_required(default_database, base).map_err(|_| ())?;
         for (_, col) in table.iter_select_columns() {
-            parts.push(format!("{}.{}", q(visible), q(&col.name)));
+            parts.push(format!(
+                "{} AS {}",
+                render_column(
+                    db,
+                    default_database,
+                    select,
+                    &[visible.clone(), col.name.clone()]
+                )?,
+                q(&col.name)
+            ));
         }
     }
     Ok(())
 }
 
 fn render_from(
-    db: &Arc<Database>,
+    db: &Database,
     default_database: &str,
     select: &Select,
     out: &mut String,
@@ -263,7 +310,7 @@ fn render_from(
     }
     // Explicit JOINs.
     for join in &select.joins {
-        render_join(db, default_database, join, out)?;
+        render_join(db, default_database, select, join, out)?;
     }
     Ok(())
 }
@@ -308,8 +355,9 @@ fn render_table_ref(default_database: &str, t: &TableRef, out: &mut String) {
 }
 
 fn render_join(
-    db: &Arc<Database>,
+    db: &Database,
     default_database: &str,
+    select: &Select,
     join: &Join,
     out: &mut String,
 ) -> Result<(), ()> {
@@ -334,14 +382,15 @@ fn render_join(
         out.push(')');
     } else if let Some(cond) = &join.condition {
         out.push_str(" on ");
-        out.push_str(&render_expr(db, default_database, cond)?);
+        out.push_str(&render_expr(db, default_database, select, cond)?);
     }
     Ok(())
 }
 
 fn render_order_by(
-    db: &Arc<Database>,
+    db: &Database,
     default_database: &str,
+    select: &Select,
     items: &[OrderBy],
 ) -> Result<String, ()> {
     let mut parts = Vec::with_capacity(items.len());
@@ -351,7 +400,7 @@ fn render_order_by(
             // so we never emit a non-round-trippable view body.
             return Err(());
         }
-        let mut s = render_expr(db, default_database, &item.expr)?;
+        let mut s = render_expr(db, default_database, select, &item.expr)?;
         if !item.asc {
             s.push_str(" desc");
         }
@@ -377,14 +426,95 @@ fn render_limit(select: &Select, out: &mut String) -> Result<(), ()> {
     Ok(())
 }
 
+/// Bind column presentation to its relation without changing the stored query.
+fn render_column(
+    db: &Database,
+    database: &str,
+    select: &Select,
+    parts: &[String],
+) -> Result<String, ()> {
+    let column = parts.last().ok_or(())?;
+    if parts.len() == 1
+        && select.projection.iter().any(|item| {
+            let SelectItem::Expr {
+                expr,
+                alias: Some(alias),
+            } = item
+            else {
+                return false;
+            };
+            alias.eq_ignore_ascii_case(column)
+                && !match expr {
+                    Expr::Identifier(name) => name.eq_ignore_ascii_case(column),
+                    Expr::CompoundIdentifier(names) => names
+                        .last()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(column)),
+                    _ => false,
+                }
+        })
+    {
+        // ORDER BY/HAVING can bind a projection alias before a base column.
+        // Keep the original body rather than changing its binding in a dump.
+        return Err(());
+    }
+
+    if parts.len() == 3 {
+        return Ok(parts.iter().map(|p| q(p)).collect::<Vec<_>>().join("."));
+    }
+    let mut found = None;
+    for (visible, base) in scope_relations(db, database, select)? {
+        if parts.len() == 2 && !parts[0].eq_ignore_ascii_case(&visible) {
+            continue;
+        }
+        let (schema, table_name) = split_table_name(database, &base);
+        let exists = if let Some(view) = db.view_definition(database, &base) {
+            view.columns
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(column))
+        } else if let Some(system) =
+            crate::engine::information_schema::find_system_table(&schema, &table_name)
+        {
+            system
+                .columns
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(column))
+        } else {
+            db.table_required(database, &base)
+                .map_err(|_| ())?
+                .iter_select_columns()
+                .any(|(_, c)| c.name.eq_ignore_ascii_case(column))
+        };
+        if exists {
+            if found.is_some() {
+                return Err(());
+            }
+            found = Some(if visible.eq_ignore_ascii_case(&table_name) {
+                format!("{}.{}.{}", q(&schema), q(&table_name), q(column))
+            } else {
+                format!("{}.{}", q(&visible), q(column))
+            });
+        }
+    }
+    // ORDER BY / HAVING may refer to a projection alias. Correlated and other
+    // unresolved references retain the conservative source-text fallback.
+    found.or_else(|| (parts.len() == 1 && select.projection.iter().any(|item| matches!(item, SelectItem::Expr { alias: Some(alias), .. } if alias.eq_ignore_ascii_case(column)))).then(|| q(column))).ok_or(())
+}
+
 /// Render an expression to canonical SQL, refusing constructs that the printer
 /// cannot reproduce faithfully (placeholders, internal lowered functions,
 /// subqueries, window functions, …). Returns `Err(())` to trigger fallback.
-fn render_expr(db: &Arc<Database>, default_database: &str, expr: &Expr) -> Result<String, ()> {
+fn render_expr(
+    db: &Database,
+    default_database: &str,
+    select: &Select,
+    expr: &Expr,
+) -> Result<String, ()> {
     Ok(match expr {
         Expr::Wildcard => "*".to_string(),
-        Expr::Identifier(name) => q(name),
-        Expr::CompoundIdentifier(parts) => parts.iter().map(|p| q(p)).collect::<Vec<_>>().join("."),
+        Expr::Identifier(name) => {
+            render_column(db, default_database, select, std::slice::from_ref(name))?
+        }
+        Expr::CompoundIdentifier(parts) => render_column(db, default_database, select, parts)?,
         Expr::Literal(lit) => crate::parser::literal_to_sql_pub(lit),
         Expr::UserVariable(name) => format!("@{name}"),
         Expr::DefaultQualified(parts) => format!(
@@ -398,9 +528,9 @@ fn render_expr(db: &Arc<Database>, default_database: &str, expr: &Expr) -> Resul
         Expr::Default(Some(name)) => format!("default({})", q(name)),
         Expr::Default(None) => "default".to_string(),
         Expr::Unary { op, expr } => match op {
-            UnaryOp::Not => format!("(not {})", render_expr(db, default_database, expr)?),
-            UnaryOp::Neg => format!("-({})", render_expr(db, default_database, expr)?),
-            UnaryOp::BitNot => format!("~({})", render_expr(db, default_database, expr)?),
+            UnaryOp::Not => format!("(not {})", render_expr(db, default_database, select, expr)?),
+            UnaryOp::Neg => format!("-({})", render_expr(db, default_database, select, expr)?),
+            UnaryOp::BitNot => format!("~({})", render_expr(db, default_database, select, expr)?),
         },
         Expr::Binary {
             left,
@@ -408,17 +538,23 @@ fn render_expr(db: &Arc<Database>, default_database: &str, expr: &Expr) -> Resul
             right,
         } => format!(
             "concat({}, {})",
-            render_expr(db, default_database, left)?,
-            render_expr(db, default_database, right)?
+            render_expr(db, default_database, select, left)?,
+            render_expr(db, default_database, select, right)?
         ),
         Expr::Binary { left, op, right } => format!(
             "({} {} {})",
-            render_expr(db, default_database, left)?,
+            render_expr(db, default_database, select, left)?,
             crate::parser::binary_op_sql_pub(*op),
-            render_expr(db, default_database, right)?
+            render_expr(db, default_database, select, right)?
         ),
-        Expr::IsNull(e) => format!("({} is null)", render_expr(db, default_database, e)?),
-        Expr::IsNotNull(e) => format!("({} is not null)", render_expr(db, default_database, e)?),
+        Expr::IsNull(e) => format!(
+            "({} is null)",
+            render_expr(db, default_database, select, e)?
+        ),
+        Expr::IsNotNull(e) => format!(
+            "({} is not null)",
+            render_expr(db, default_database, select, e)?
+        ),
         Expr::InList {
             expr,
             list,
@@ -426,11 +562,11 @@ fn render_expr(db: &Arc<Database>, default_database: &str, expr: &Expr) -> Resul
         } => {
             let items: Result<Vec<String>, ()> = list
                 .iter()
-                .map(|expr| render_expr(db, default_database, expr))
+                .map(|expr| render_expr(db, default_database, select, expr))
                 .collect();
             format!(
                 "({} {}in ({}))",
-                render_expr(db, default_database, expr)?,
+                render_expr(db, default_database, select, expr)?,
                 if *negated { "not " } else { "" },
                 items?.join(",")
             )
@@ -442,10 +578,10 @@ fn render_expr(db: &Arc<Database>, default_database: &str, expr: &Expr) -> Resul
             negated,
         } => format!(
             "({} {}between {} and {})",
-            render_expr(db, default_database, expr)?,
+            render_expr(db, default_database, select, expr)?,
             if *negated { "not " } else { "" },
-            render_expr(db, default_database, low)?,
-            render_expr(db, default_database, high)?
+            render_expr(db, default_database, select, low)?,
+            render_expr(db, default_database, select, high)?
         ),
         Expr::Like {
             expr,
@@ -455,9 +591,9 @@ fn render_expr(db: &Arc<Database>, default_database: &str, expr: &Expr) -> Resul
         } => {
             let mut s = format!(
                 "({} {}like {}",
-                render_expr(db, default_database, expr)?,
+                render_expr(db, default_database, select, expr)?,
                 if *negated { "not " } else { "" },
-                render_expr(db, default_database, pattern)?
+                render_expr(db, default_database, select, pattern)?
             );
             s.push_str(" escape ");
             s.push_str(&crate::parser::literal_to_sql_pub(
@@ -477,17 +613,17 @@ fn render_expr(db: &Arc<Database>, default_database: &str, expr: &Expr) -> Resul
             let mut s = String::from("(case");
             if let Some(op) = operand {
                 s.push(' ');
-                s.push_str(&render_expr(db, default_database, op)?);
+                s.push_str(&render_expr(db, default_database, select, op)?);
             }
             for (cond, res) in conditions.iter().zip(results.iter()) {
                 s.push_str(" when ");
-                s.push_str(&render_expr(db, default_database, cond)?);
+                s.push_str(&render_expr(db, default_database, select, cond)?);
                 s.push_str(" then ");
-                s.push_str(&render_expr(db, default_database, res)?);
+                s.push_str(&render_expr(db, default_database, select, res)?);
             }
             if let Some(e) = else_result {
                 s.push_str(" else ");
-                s.push_str(&render_expr(db, default_database, e)?);
+                s.push_str(&render_expr(db, default_database, select, e)?);
             }
             s.push_str(" end)");
             s
@@ -515,13 +651,13 @@ fn render_expr(db: &Arc<Database>, default_database: &str, expr: &Expr) -> Resul
                 }
                 return Ok(format!(
                     "TRIM({direction} {} FROM {})",
-                    render_expr(db, default_database, &args[1])?,
-                    render_expr(db, default_database, &args[0])?,
+                    render_expr(db, default_database, select, &args[1])?,
+                    render_expr(db, default_database, select, &args[0])?,
                 ));
             }
             let rendered: Result<Vec<String>, ()> = args
                 .iter()
-                .map(|expr| render_expr(db, default_database, expr))
+                .map(|expr| render_expr(db, default_database, select, expr))
                 .collect();
             format!(
                 "{}({}{})",
@@ -549,7 +685,7 @@ fn render_expr(db: &Arc<Database>, default_database: &str, expr: &Expr) -> Resul
             render_select(db, default_database, subquery, &mut sql)?;
             format!(
                 "({} {}in ({sql}))",
-                render_expr(db, default_database, expr)?,
+                render_expr(db, default_database, select, expr)?,
                 if *negated { "not " } else { "" }
             )
         }

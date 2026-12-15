@@ -1158,7 +1158,7 @@ pub(super) fn close_temp_tables(
     session.dropped_temp_table_not_rollbackable = false;
     let mut first_error = None;
     for internal_key in internal_keys {
-        if let Err(error) = db.drop_temp_table(&internal_key) {
+        if let Err(error) = db.close_temp_table(&internal_key) {
             first_error.get_or_insert(error);
         }
     }

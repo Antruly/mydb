@@ -332,8 +332,9 @@ impl PersistedVariables {
         })
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if let Some(db) = db {
-            db.log_persisted_system_file(&self.path, &payload)
-                .map_err(|err| io::Error::other(err.to_string()))?;
+            return db
+                .publish_system_file(&self.path, &self.path.with_extension("cnf.tmp"), &payload)
+                .map_err(|err| io::Error::other(err.to_string()));
         }
         // Crash-atomic: write to <file>.tmp, fsync data + parent dir, rename
         // over the target so a torn write never leaves a half-written file.

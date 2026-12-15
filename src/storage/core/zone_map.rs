@@ -3879,7 +3879,7 @@ mod zone_map_worker_budget_tests {
     #[test]
     fn zone_map_unimplemented_collations_decline_without_pruning_or_allocation() {
         let info = crate::charset::collations().iter()
-            .find(|info| info.name == "utf8mb4_0900_as_cs").unwrap();
+            .find(|info| info.name == "utf8mb4_de_pb_0900_as_cs").unwrap();
         assert!(crate::charset::resolve_collation(info.name).is_err());
         assert!(!info.is_compiled);
         let mut scratch = Vec::new();

@@ -4242,11 +4242,16 @@ fn check_constraints_rows(
 
 fn views_rows(db: &Database) -> Vec<Vec<Value>> {
     let vis = Visibility::compute(db);
-    let mut rows: Vec<Vec<Value>> = db
+    // Release the catalog guard before the renderer resolves relation columns.
+    let views: Vec<_> = db
         .catalog()
         .views
         .values()
         .filter(|view| vis.table_visible(&view.database, &view.name))
+        .cloned()
+        .collect();
+    let mut rows: Vec<Vec<Value>> = views
+        .iter()
         .map(|view| {
             let show_definition =
                 vis.has_table_privilege(Privilege::ShowView, &view.database, &view.name);
@@ -4254,14 +4259,10 @@ fn views_rows(db: &Database) -> Vec<Vec<Value>> {
                 s("def"),
                 s(&view.database),
                 s(&view.name),
-                // VIEW_DEFINITION echoes MySQL's canonical body; fall back to
-                // raw text for pre-normalization / non-renderable views.
                 if show_definition {
-                    s(if view.definition_normalized.is_empty() {
-                        &view.sql
-                    } else {
-                        &view.definition_normalized
-                    })
+                    s(&crate::engine::executor::view_normalize::stored_view_body(
+                        db, view,
+                    ))
                 } else {
                     s("")
                 },

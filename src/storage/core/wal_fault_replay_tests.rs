@@ -88,6 +88,24 @@ fn wal_fault_replica_recovery_defers_incomplete_paged_graph() {
         .unwrap()
         .materialize()
         .unwrap();
+    // No completion record can arrive in this prefix. An index request
+    // must finish from the MVCC heap without waiting or opening the graph.
+    assert!(matches!(
+        db.acquire_vector_read(table.id),
+        Err(err) if vector::persistence::is_maintenance_pending(&err)
+    ));
+    for sql in [
+        "SELECT id FROM vec_prefix FORCE INDEX(ann) ORDER BY L2_DISTANCE(v,'[1,2]') LIMIT 1",
+        "SELECT id FROM vec_prefix FORCE INDEX(ann) WHERE id > 0 ORDER BY L2_DISTANCE(v,'[1,2]') LIMIT 1",
+    ] {
+        let crate::engine::api::QueryResponse::ResultSet(result) =
+            engine.execute(sql).unwrap().materialize().unwrap()
+        else {
+            panic!("expected a result set for {sql}");
+        };
+        assert_eq!(result.rows, vec![vec![Value::Int(1)]], "{sql}");
+        assert!(db.vector_indexes.read().is_empty());
+    }
     // Keep the fixture healthy for orderly drop; source recovery still owns
     // validation/repair of its own graph, independently of this replica gate.
     redo_page_update(dir.path(), &path, 0, lsn + 2, &encode_vector_meta(&saved)).unwrap();

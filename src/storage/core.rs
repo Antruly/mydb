@@ -447,6 +447,8 @@ pub(crate) fn is_temp_table_id(table_id: u64) -> bool {
 }
 
 pub(crate) struct TempTableSnapshot {
+    #[cfg(windows)]
+    _delete_access: Vec<std::fs::File>,
     // Owns quota accounting and removes partial snapshots on every error path.
     _directory: crate::engine::executor::select::grace::SpillTmpDir,
     _session_charges: Vec<Arc<crate::storage::temp_quota::ByteReservation>>,
@@ -1095,6 +1097,8 @@ pub struct Database {
     auth_snapshot: arc_swap::ArcSwap<crate::engine::auth::AuthCatalog>,
     pub(crate) imported_gtids: crate::gtid::ImportedGtidState,
     temp_tables: RwLock<BTreeMap<String, Arc<TableSchema>>>,
+    #[cfg(windows)]
+    closed_temp_files: parking_lot::Mutex<Vec<PathBuf>>,
     // parking_lot::RwLock: the transaction manager guards every row-lock
     // acquire/release, unique-key check, MVCC visibility lookup and commit.
     // Under high-concurrency write workloads this lock is taken millions of

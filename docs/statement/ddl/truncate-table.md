@@ -12,6 +12,7 @@ Quickly empties a table and resets state tied to the table lifecycle.
 
 ## Behavior and Limitations
 
+- For session temporary tables on Windows, a reader denying delete sharing can prevent truncation. Close the reader and retry. A sharing conflict detected before truncation leaves the rows and indexes intact.
 - Requires the `DROP` privilege on the table and acquires the exclusive metadata lock; `ALTER` alone is not a substitute.
 - Unlike DELETE without WHERE, it does not return rows one by one and offers no RETURNING; auto-increment state is handled per the table-rebuild semantics.
 - States that do not permit truncation, such as foreign key references, return an explicit error.

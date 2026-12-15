@@ -155,6 +155,8 @@ impl BinlogSourceManager {
         }
         let purged = crate::gtid::GtidSet::parse(&prior).render();
         let names: HashSet<_> = removed.iter().map(|i| i.name.as_str()).collect();
+        #[cfg(windows)]
+        self.check_history_targets()?;
         let staged = self.manifest_path.with_extension("purge");
         let publish = (|| {
             self.sync_manifest_target(&state.active_file)?;

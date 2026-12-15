@@ -50,7 +50,7 @@ pub fn atomic_write_sync(path: &Path, tmp: &Path, bytes: &[u8]) -> IoResult<()> 
         file.write_all(bytes)?;
         crate::platform::fs::sync_standard_before_atomic_rename_at(&file, &staging)?;
         drop(file);
-        fs::rename(&staging, path)?;
+        crate::platform::fs::publish_staged(&staging, path)?;
         if let Some(parent) = path.parent() {
             crate::platform::fs::sync_path(parent)?;
         }

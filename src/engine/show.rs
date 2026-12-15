@@ -1052,7 +1052,7 @@ pub(crate) fn show_create_table(
             columns: show_create_view_columns(),
             rows: vec![vec![
                 Value::String(view.name.clone()),
-                Value::String(create_view_sql(&view)),
+                Value::String(create_view_sql(db, &view)),
                 Value::String(view.character_set_client.clone()),
                 Value::String(view.collation_connection.clone()),
             ]],
@@ -1855,7 +1855,7 @@ pub(crate) fn show_create_view_columns() -> Vec<Column> {
     ]
 }
 
-pub(crate) fn create_view_sql(view: &ViewSchema) -> String {
+pub(crate) fn create_view_sql(db: &Database, view: &ViewSchema) -> String {
     let mut header = String::from("CREATE ");
     header.push_str("ALGORITHM=");
     header.push_str(&view.algorithm);
@@ -1882,14 +1882,9 @@ pub(crate) fn create_view_sql(view: &ViewSchema) -> String {
         header.push(')');
     }
     header.push_str(" AS ");
-    // Echo the MySQL-style canonical body; fall back to the user's raw text
-    // for views written before normalization, or bodies the normalizer could
-    // not faithfully render (it stores an empty string in that case).
-    if view.definition_normalized.is_empty() {
-        header.push_str(&view.sql);
-    } else {
-        header.push_str(&view.definition_normalized);
-    }
+    header.push_str(&crate::engine::executor::view_normalize::stored_view_body(
+        db, view,
+    ));
     if let Some(opt) = &view.check_option {
         header.push_str(" WITH ");
         header.push_str(opt);

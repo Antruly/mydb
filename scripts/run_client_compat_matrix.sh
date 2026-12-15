@@ -17,7 +17,7 @@
 #   PyMySQL            — Python pure-protocol smoke
 #   mysqlclient        — Python libmysqlclient smoke
 #   mysql2 (Node.js)   — Node.js driver smoke
-#   JDBC (Java)        — connection smoke + full DDL/DML/transaction/procedure examples
+#   JDBC (Java)        — connection smoke + SQL/procedure and property graph examples
 #   ODBC               — isql -v + SELECT 1
 #   Hibernate/SQLAlchemy/Django/Prisma — covered indirectly via the
 #     low-level driver they bind to (PyMySQL/mysqlclient/JDBC/mysql2).
@@ -252,9 +252,11 @@ fi
 # --- JDBC ---------------------------------------------------------
 if need_tool java && need_tool javac; then
   if [ -n "${WB_CONNECTOR_J_JAR:-}" ] && [ -f "$WB_CONNECTOR_J_JAR" ] \
-       && [ -f "$EXAMPLES_DIR/java/JdbcSelectOne.java" ] && [ -f "$EXAMPLES_DIR/java/JdbcDemo.java" ]; then
+       && [ -f "$EXAMPLES_DIR/java/JdbcSelectOne.java" ] && [ -f "$EXAMPLES_DIR/java/JdbcDemo.java" ] \
+       && [ -f "$EXAMPLES_DIR/java/JdbcGraphDemo.java" ]; then
     if javac -encoding UTF-8 -cp "$WB_CONNECTOR_J_JAR" -d "$TMP_DIR/java-build" \
-         "$EXAMPLES_DIR/java/JdbcSelectOne.java" "$EXAMPLES_DIR/java/JdbcDemo.java" >"$TMP_DIR/jdbc-build.log" 2>&1; then
+         "$EXAMPLES_DIR/java/JdbcSelectOne.java" "$EXAMPLES_DIR/java/JdbcDemo.java" \
+         "$EXAMPLES_DIR/java/JdbcGraphDemo.java" >"$TMP_DIR/jdbc-build.log" 2>&1; then
       if java -cp "$TMP_DIR/java-build:$WB_CONNECTOR_J_JAR" \
            JdbcSelectOne "$HOST" "$PORT" "$USER" "$PASSWORD" "$DB" \
            >"$TMP_DIR/jdbc-run.log" 2>&1; then
@@ -268,6 +270,13 @@ if need_tool java && need_tool javac; then
         report_pass "JDBC complete examples"
       else
         report_fail "JDBC complete examples" "$TMP_DIR/jdbc-demo.log"
+      fi
+      if WB_HOST="$HOST" WB_PORT="$PORT" WB_USER="$USER" WB_PASSWORD="$PASSWORD" WB_DB="$DB" \
+           WB_GRAPH_KEEP_DATA=false java -cp "$TMP_DIR/java-build:$WB_CONNECTOR_J_JAR" JdbcGraphDemo \
+           >"$TMP_DIR/jdbc-graph-demo.log" 2>&1; then
+        report_pass "JDBC property graph examples"
+      else
+        report_fail "JDBC property graph examples" "$TMP_DIR/jdbc-graph-demo.log"
       fi
     else
       report_fail "JDBC (Connector/J) compile" "$TMP_DIR/jdbc-build.log"

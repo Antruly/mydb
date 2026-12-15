@@ -615,6 +615,67 @@ pub(crate) fn is_link(metadata: &std::fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
+/// Release a session-private name before deleting the old generation.
+/// Windows can keep a successfully deleted name pending until the last
+/// shared reader closes. Stale scratch files are swept at database open.
+pub(crate) fn retire_temporary_file(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    let retired = {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = path.with_file_name(format!(
+            ".retired-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::rename(path, &name) {
+            Ok(()) => name,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    };
+    #[cfg(not(windows))]
+    let retired = path;
+    match std::fs::remove_file(retired) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// An open destination can block rename even with FILE_SHARE_DELETE.
+/// Detect existing readers before publishing a durable intent. This is
+/// advisory only, so the actual rename must still handle a racing opener.
+#[cfg(windows)]
+pub(crate) fn check_replaceable(path: &Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::DELETE;
+    match std::fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(0)
+        .open(path)
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Retry only the namespace switch, never the transaction that staged it.
+/// A short reader may race the preflight. Keep the delay bounded because
+/// publication can own the binlog commit gate.
+pub(crate) fn publish_staged(staging: &Path, path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    for ms in [1, 2, 4] {
+        match std::fs::rename(staging, path) {
+            Err(err) if matches!(err.raw_os_error(), Some(5 | 32)) => {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            result => return result,
+        }
+    }
+    std::fs::rename(staging, path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

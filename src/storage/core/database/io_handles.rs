@@ -928,26 +928,107 @@ impl Database {
         )
     }
 
-    pub(crate) fn log_persisted_system_file(&self, path: &Path, bytes: &[u8]) -> Result<(), QueryError> {
+    /// The caller serializes updates to this configuration file. Stage first,
+    /// then force both the undo and redo images before changing the name.
+    /// Recovery undoes a crash between replacement and the commit decision.
+    pub(crate) fn publish_system_file(
+        &self,
+        path: &Path,
+        staging: &Path,
+        bytes: &[u8],
+    ) -> Result<(), QueryError> {
+        let parent = path.parent().expect("system file parent");
+        fs::create_dir_all(parent).map_err(io_err)?;
+        let mut file = fs::File::create(staging).map_err(io_err)?;
+        let result = (|| {
+            file.write_all(bytes).map_err(io_err)?;
+            crate::platform::fs::sync_standard_before_atomic_rename_at(&file, staging)
+                .map_err(io_err)?;
+            drop(file);
+            self.install_system_file(path, staging, bytes)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(staging);
+        }
+        result
+    }
+
+    fn install_system_file(
+        &self,
+        path: &Path,
+        staging: &Path,
+        bytes: &[u8],
+    ) -> Result<(), QueryError> {
         let before = match fs::read(path) {
             Ok(bytes) => Some(bytes),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             Err(err) => return Err(io_err(err)),
         };
-        let txn = self.begin_txn()?;
+        #[cfg(windows)]
+        crate::platform::fs::check_replaceable(path).map_err(io_err)?;
+        let relative = self.relative_path(path);
+        let id = self.begin_txn()?.txn_id;
+        let mut logged = false;
+        let mut replaced = false;
         let write = (|| {
-            if let Some(before) = before {
-                self.append_wal(txn.txn_id, WalPayload::FileDelete { path: self.relative_path(path), before })?;
+            if txn_wal_buffering_active(&self.log, id) {
+                self.flush_txn_wal_buffer(id, None)?;
             }
-            self.append_wal(txn.txn_id, WalPayload::FileCreate {
-                path: self.relative_path(path), after: bytes.to_vec(),
-            })
+            if let Some(old) = &before {
+                self.append_wal(id, WalPayload::FileDelete {
+                    path: relative.clone(), before: old.clone(),
+                })?;
+                logged = true;
+            }
+            let lsn = self.append_wal(id, WalPayload::FileCreate {
+                path: relative.clone(), after: bytes.to_vec(),
+            })?;
+            logged = true;
+            if lsn != 0 {
+                LogManager::sync_durable_to(&self.log, lsn)?;
+            }
+            crate::platform::fs::publish_staged(staging, path).map_err(io_err)?;
+            replaced = true;
+            crate::platform::fs::sync_path(path.parent().unwrap()).map_err(io_err)
         })();
-        if let Err(err) = write {
-            let _ = self.rollback_txn(txn.txn_id);
-            return Err(err);
+        if let Err(cause) = write {
+            let undo = (|| -> Result<(), QueryError> {
+                if logged {
+                    // Physical replicas may already have applied the forward
+                    // images. EndTxn alone cannot undo those file operations.
+                    let action = match &before {
+                        Some(old) => crate::wal::FileCompensation::Restore(old.clone()),
+                        None => crate::wal::FileCompensation::Delete,
+                    };
+                    let lsn = self.append_wal(id, WalPayload::FileClr {
+                        path: relative, undo_next_lsn: 0, action,
+                    })?;
+                    if lsn != 0 {
+                        LogManager::sync_durable_to(&self.log, lsn)?;
+                    }
+                }
+                if replaced {
+                    if let Some(old) = before {
+                        crate::util::file::write_staged_file(path, staging, &old, true)
+                            .map_err(io_err)?;
+                    } else {
+                        fs::remove_file(path).map_err(io_err)?;
+                        crate::platform::fs::sync_path(path.parent().unwrap()).map_err(io_err)?;
+                    }
+                }
+                self.rollback_txn(id)
+            })();
+            if let Err(err) = undo {
+                self.quarantine_mvcc(format!("configuration rollback requires recovery: {err}"));
+                return Err(err);
+            }
+            return Err(cause);
         }
-        self.commit_txn(txn.txn_id).map(|_| ())
+        // A failed commit barrier can leave the decision in doubt. Never
+        // overwrite a potentially committed image with a speculative undo.
+        self.commit_txn(id).map(|_| ()).inspect_err(|err| {
+            self.quarantine_mvcc(format!("configuration commit requires recovery: {err}"));
+        })
     }
 
     fn create_logged_file(
@@ -2161,11 +2242,13 @@ impl Database {
         })
     }
 
+    // Temporary DDL and open_index_handle must agree even on case-sensitive
+    // volumes. The handle cache already folds ASCII case before opening.
     fn index_path(&self, table_id: u64, index_name: &str) -> PathBuf {
         if is_temp_table_id(table_id) {
             return crate::storage::naming::temp_indexes_dir(&self.data_dir).join(format!(
                 "{table_id}_{}.{}",
-                sanitize_name(index_name),
+                sanitize_name(&normalize_name_cow(index_name)),
                 if self.spatial_index_named(table_id, index_name) {
                     "rtree"
                 } else {
@@ -2265,7 +2348,7 @@ impl Database {
         if is_temp_table_id(table_id) {
             return crate::storage::naming::temp_indexes_dir(&self.data_dir).join(format!(
                 "{table_id}_{}.{}",
-                sanitize_name(index_name),
+                sanitize_name(&normalize_name_cow(index_name)),
                 if table
                     .indexes
                     .iter()
