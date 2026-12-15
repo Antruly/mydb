@@ -199,6 +199,9 @@ fn begin_statement_diagnostics(db: &Database, session: &mut SessionContext, sql:
     // Model that common ingestion boundary before parsing so DDL, DML,
     // prepared execution and expressions share the diagnostic.
     warn_statement_digest_charset_conversion(sql);
+    if session.emit_quoted_literal_parse_warnings {
+        crate::engine::expr::warn_raw_quoted_literals(sql);
+    }
     // SELECT reads the previous diagnostic counters, then replaces the
     // diagnostics area at completion like other non-diagnostic statements.
     preserve_warnings

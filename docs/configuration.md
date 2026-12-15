@@ -34,6 +34,13 @@ engine initialization, and binary log initialization diagnostics. The default is
 The `engine_init` timing covers database initialization and is distinct from
 the total server startup time. This option does not control runtime query logs.
 
+On Unix, the single-use binlog recovery handoff checks file contents with
+streaming SHA-256 fingerprints as well as file metadata. Same-size writes
+within one filesystem timestamp tick cannot reuse stale validation. These
+checks use a fixed buffer and read retained binlog and WAL history during
+startup; their I/O grows with retained history. They do not change persistent
+formats or bypass the normal recovery checks when a file changes.
+
 Normal disk protection messages (reserve allocation/release and write resumption)
 are omitted. Low disk space that pauses ordinary writes and reserve allocation
 failures still produce diagnostics. Startup warnings and errors remain visible

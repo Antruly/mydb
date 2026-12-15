@@ -7,6 +7,11 @@ edges and self-loops have distinct identities. Graph names are
 case-insensitive ASCII identifiers up to 51 bytes. Labels and property names
 are case-sensitive.
 
+For a runnable MySQL Connector/J example covering parameterized node and edge
+writes, GQL and `GRAPH_TABLE` reads, commit/rollback, savepoints, and visibility
+across two connections, see the
+[Java property graph example](../examples/README.md#java-property-graph-example).
+
 ```sql
 CREATE GRAPH knowledge ANY PROPERTY GRAPH;
 SESSION SET GRAPH knowledge;
@@ -400,7 +405,7 @@ resolve against the exact input key bytes in the named namespace. Set
 can provide an additional label with
 `"label_column": {"column": 2, "values": {"vip": "VIP", "regular": "Regular"}}`.
 
-Property types include `string`, `int64`, `uint64`, `float64`, and
+Property types include `string`, `int64`, `u_int64`, `float64`, and
 `boolean`. Boolean fields accept `true`, `false`, `1`, and `0`. Set
 `"empty_as_null": true` on a property to map an empty field to null.
 An encoded element must fit in one heap page. Index types are `Int64`

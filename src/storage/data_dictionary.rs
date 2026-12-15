@@ -2943,7 +2943,7 @@ mod tests {
 
     #[test]
     fn mainstream_catalog_rejects_invalid_or_unimplemented_collations() {
-        for name in ["missing", "utf8mb4_0900_as_cs"] {
+        for name in ["missing", "utf8mb4_de_pb_0900_as_cs"] {
             let mut set = catalog_to_dd_rows(&sample_catalog()).unwrap();
             table_header_from_dd_row(&set.tables[0]).unwrap();
             set.tables[0][6] = sv(name);

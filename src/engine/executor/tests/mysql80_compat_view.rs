@@ -177,7 +177,7 @@ fn normalize_quotes_identifiers_and_qualifies_table() {
     assert!(ddl.contains("`id` AS `id`"), "{ddl}");
     assert!(ddl.contains("`v` AS `v`"), "{ddl}");
     assert!(ddl.contains("from `test`.`t`"), "{ddl}");
-    assert!(ddl.contains("where (`v` > 0)"), "{ddl}");
+    assert!(ddl.contains("where (`test`.`t`.`v` > 0)"), "{ddl}");
 }
 
 #[test]
@@ -224,7 +224,7 @@ fn normalize_is_views_definition_matches() {
 
     let def = view_definition_is(&engine, &mut session, "v1");
     // IS.views.VIEW_DEFINITION carries the same canonical body (no header).
-    assert!(def.contains("`id` AS `id`"), "{def}");
+    assert_eq!(def, "select `test`.`t`.`id` AS `id` from `test`.`t`");
     assert!(def.contains("from `test`.`t`"), "{def}");
     assert!(!def.to_ascii_uppercase().contains("CREATE"), "{def}");
 }
@@ -1029,4 +1029,114 @@ fn audit_union_view_preserves_wildcard_aliases_and_nested_views() {
         rs.rows,
         vec![vec![Value::Int(1), Value::String("x".into())]; 2]
     );
+}
+
+#[test]
+fn normalize_preserves_shadowing_projection_alias_on_restore() {
+    let root = std::path::Path::new("/tmp/mydb/view-alias-restore/tests");
+    std::fs::create_dir_all(root).unwrap();
+    let dir = tempfile::tempdir_in(root).unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for sql in [
+        "CREATE TABLE alias_t(id INT)",
+        "INSERT INTO alias_t VALUES(1),(2)",
+        "CREATE VIEW alias_v AS SELECT -id AS id FROM alias_t ORDER BY id",
+    ] {
+        exec(&engine, &mut session, sql).unwrap();
+    }
+    let body = view_definition_is(&engine, &mut session, "alias_v");
+    exec(
+        &engine,
+        &mut session,
+        &format!("CREATE VIEW alias_restored AS {body}"),
+    )
+    .unwrap();
+    for name in ["alias_v", "alias_restored"] {
+        let QueryResponse::ResultSet(rs) =
+            exec(&engine, &mut session, &format!("SELECT * FROM {name}")).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            rs.rows,
+            vec![vec![Value::Int(-2)], vec![Value::Int(-1)]],
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn saved_view_presentation_is_refreshed_from_semantic_query() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let engine = open_strict_test_engine(dir.path());
+        let mut session = SessionContext::default();
+        exec(
+            &engine,
+            &mut session,
+            "CREATE TABLE old_view_t(id INT PRIMARY KEY)",
+        )
+        .unwrap();
+        exec(
+            &engine,
+            &mut session,
+            "INSERT INTO old_view_t VALUES(2),(1)",
+        )
+        .unwrap();
+        exec(
+            &engine,
+            &mut session,
+            "CREATE VIEW old_view_v AS SELECT id FROM old_view_t",
+        )
+        .unwrap();
+        let db = engine.db_for_tests();
+        let v = db.view_definition("test", "old_view_v").unwrap();
+        // Persist the earlier renderer's output through the real catalog API.
+        db.create_view(
+            &v.database,
+            &v.name,
+            &v.sql,
+            true,
+            false,
+            v.columns,
+            v.dependencies,
+            v.routine_dependencies,
+            v.algorithm,
+            v.definer_user,
+            v.definer_host,
+            v.security_type,
+            v.check_option,
+            v.is_updatable,
+            v.character_set_client,
+            v.collation_connection,
+            "select `id` AS `id` from `test`.`old_view_t`".into(),
+            v.query.unwrap(),
+        )
+        .unwrap();
+        let expected = "select `test`.`old_view_t`.`id` AS `id` from `test`.`old_view_t`";
+        assert_eq!(
+            view_definition_is(&engine, &mut session, "old_view_v"),
+            expected
+        );
+        assert!(show_create_view(&engine, &mut session, "old_view_v").ends_with(expected));
+        assert!(db
+            .view_definition("test", "old_view_v")
+            .unwrap()
+            .definition_normalized
+            .starts_with("select `id`"));
+    }
+    let engine = open_strict_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    assert!(view_definition_is(&engine, &mut session, "old_view_v")
+        .contains("`test`.`old_view_t`.`id`"));
+    let QueryResponse::ResultSet(rs) = exec(
+        &engine,
+        &mut session,
+        "SELECT * FROM old_view_v ORDER BY id",
+    )
+    .unwrap() else {
+        panic!("result set")
+    };
+    assert_eq!(rs.rows, vec![vec![Value::Int(1)], vec![Value::Int(2)]]);
 }

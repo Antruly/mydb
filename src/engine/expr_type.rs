@@ -2448,7 +2448,7 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                         input
                     }
                 }
-                "CONVERT_USING" | "CHAR_USING" if matches!(args.len(), 2 | 3) => {
+                "CONVERT_USING" | "CHAR_USING" if matches!(args.len(), 2..=5) => {
                     // Octet consumers must bind the target encoding before
                     // constant folding erases the conversion's syntax.
                     let mut descriptor = ExprType::from_column_type(

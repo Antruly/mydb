@@ -325,7 +325,7 @@ fn issue_31_unimplemented_uca_collations_are_explicitly_rejected() {
     let (_dir, engine) = fixture();
     for collation in [
         "utf8mb4_0900_as_ci",
-        "utf8mb4_0900_as_cs",
+        "utf8mb4_de_pb_0900_as_cs",
         "utf8mb4_de_pb_0900_ai_ci",
         "utf8mb4_is_0900_ai_ci",
     ] {

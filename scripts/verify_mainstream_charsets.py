@@ -203,7 +203,9 @@ def main():
         for charset,collation in [('latin1','latin1_bin'),('latin1','latin1_swedish_ci'),
                                   ('gbk','gbk_chinese_ci'),('gb18030','gb18030_chinese_ci'),
                                   ('utf8mb4','utf8mb4_bin'),('utf8mb3','utf8mb3_general_ci'),
-                                  ('utf8mb4','utf8mb4_unicode_ci'),('ascii','ascii_general_ci')]:
+                                  ('utf8mb4','utf8mb4_unicode_ci'),
+                                  ('utf8mb4','utf8mb4_unicode_520_ci'),
+                                  ('gb18030','gb18030_unicode_520_ci'),('ascii','ascii_general_ci')]:
             for connection in [oracle,candidate]:
                 execute(connection,'DROP TABLE IF EXISTS pad_values')
                 execute(connection,f'CREATE TABLE pad_values(id INT PRIMARY KEY,s VARCHAR(40) CHARACTER SET {charset} COLLATE {collation},KEY ix(s),KEY px(s(2)))')

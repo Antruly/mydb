@@ -2085,6 +2085,18 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
         .unwrap_or_else(|_| std::borrow::Cow::Borrowed(sql));
     let normalized = normalize_admin_spacing(cleaned.trim().trim_end_matches(';').trim(), mode)?;
     let upper = normalized.to_ascii_uppercase();
+    // FLUSH TABLES is local maintenance and is never added to the binary
+    // log. Accept its explicit local spelling through the same real flush
+    // path, including named tables, rather than treating it as generic SQL.
+    for prefix in ["FLUSH NO_WRITE_TO_BINLOG ", "FLUSH LOCAL "] {
+        if upper.starts_with(prefix) {
+            let tail = &normalized[prefix.len()..];
+            let upper_tail = &upper[prefix.len()..];
+            if upper_tail == "TABLES" || upper_tail.starts_with("TABLES ") {
+                return parse_manual_mysql_admin_statement(&format!("FLUSH {tail}"));
+            }
+        }
+    }
     if let Some(raw_job_id) = upper.strip_prefix("CANCEL DDL JOB ") {
         return Some(match raw_job_id.parse::<u64>() {
             Ok(job_id) => Statement::CancelDdlJob(job_id),

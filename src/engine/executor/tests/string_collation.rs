@@ -1,7 +1,7 @@
-//! String search function/collation matrix; oracle is local MySQL 9.6
-//! with utf8mb4/utf8mb4_0900_ai_ci connections on 2026-06-12.
-//! LIKE/LOCATE/INSTR/POSITION/FIND_IN_SET/FIELD/STRCMP and equality
-//! share the same default case- and accent-insensitive collation.
+//! String function/collation matrix. Substring search is differentially
+//! verified against MySQL 8.0.46 with utf8mb4_0900_ai_ci.
+//! LOCATE/INSTR/POSITION compare equal encoded-byte-width windows;
+//! equality and LIKE retain their separate collation contracts.
 //! If either operand is binary through BINARY/VARBINARY/BLOB,
 //! use byte semantics instead.
 use super::support::query_one_row as one_row;
@@ -338,10 +338,7 @@ fn like_null_operands_yield_null() {
     );
 }
 
-/// Differential oracle: MySQL 9.6 with utf8mb4_0900_ai_ci.
-/// LOCATE('É','resume')=2, LOCATE('e','résumé')=2, INSTR('abcd','BC')=2,
-/// LOCATE('BC','abcd',3)=0, FIND_IN_SET('É','e,f')=1, FIELD('é','a','e')=2,
-/// STRCMP('abc','ABC')=0, STRCMP('é','e')=0。
+/// Differential oracle: MySQL 8.0.46, utf8mb4_0900_ai_ci.
 #[test]
 fn search_functions_follow_default_collation() {
     let dir = tempfile::tempdir().unwrap();
@@ -356,8 +353,16 @@ fn search_functions_follow_default_collation() {
     assert_eq!(row[0], Value::Int(2), "LOCATE ci");
     assert_eq!(row[1], Value::Int(2), "INSTR ci");
     assert_eq!(row[2], Value::Int(2), "POSITION ci");
-    assert_eq!(row[3], Value::Int(2), "LOCATE accent fold (needle)");
-    assert_eq!(row[4], Value::Int(2), "LOCATE accent fold (haystack)");
+    assert_eq!(
+        row[3],
+        Value::Int(0),
+        "LOCATE uses the encoded needle width"
+    );
+    assert_eq!(
+        row[4],
+        Value::Int(0),
+        "LOCATE does not widen its byte window"
+    );
     assert_eq!(row[5], Value::Int(0), "start past match");
     assert_eq!(row[6], Value::Int(5), "start offset with ci");
 
@@ -368,8 +373,8 @@ fn search_functions_follow_default_collation() {
     );
     assert_eq!(
         row,
-        vec![Value::Int(1), Value::Int(1), Value::Int(1), Value::Int(0)],
-        "substring search must use UCA expansion weights and bounded empty-needle positions"
+        vec![Value::Int(1), Value::Int(1), Value::Int(0), Value::Int(0)],
+        "expansions match only within equal encoded-byte widths"
     );
 
     engine
@@ -1045,4 +1050,87 @@ fn like_multisegment_ci_matches_q13_shape() {
         "SELECT id FROM c WHERE t NOT LIKE '%special%requests%' ORDER BY id",
     );
     assert_eq!(rows, vec![vec![Value::Int(3)]]);
+}
+
+#[test]
+fn mysql80_substring_windows_use_haystack_collation_in_all_forms() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    assert_eq!(
+        one_row(
+            &engine,
+            "SELECT LOCATE('a','á'), INSTR('á','a'), POSITION('a' IN 'á'), \
+         LOCATE('á','á'), LOCATE('á','á'), LOCATE('Å','Å'), \
+         LOCATE('a' COLLATE utf8mb4_0900_as_cs,'A'), \
+         LOCATE('a','A' COLLATE utf8mb4_0900_as_cs), \
+         LOCATE('á' COLLATE utf8mb4_0900_as_cs,'á'), \
+         LOCATE('á','á' COLLATE utf8mb4_0900_as_cs), \
+         LOCATE(NULL,'a'), INSTR(NULL,'a'), POSITION(NULL IN 'a')"
+        ),
+        vec![
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(1),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(1),
+            Value::Int(0),
+            Value::Int(1),
+            Value::Int(0),
+            Value::Null,
+            Value::Null,
+            Value::Null
+        ]
+    );
+    engine
+        .execute("CREATE TABLE byte_search(id INT PRIMARY KEY, s VARCHAR(40))")
+        .unwrap();
+    engine
+        .execute("INSERT INTO byte_search VALUES (1,'á'),(2,'á'),(3,'Å'),(4,NULL),(5,'a')")
+        .unwrap();
+    assert_eq!(
+        all_rows(
+            &engine,
+            "SELECT id,LOCATE('a',s),INSTR(s,'a'),POSITION('a' IN s),LOCATE('á',s) \
+         FROM byte_search ORDER BY id"
+        ),
+        vec![
+            vec![
+                Value::Int(1),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(1)
+            ],
+            vec![
+                Value::Int(2),
+                Value::Int(1),
+                Value::Int(1),
+                Value::Int(1),
+                Value::Int(1)
+            ],
+            vec![
+                Value::Int(3),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0)
+            ],
+            vec![
+                Value::Int(4),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null
+            ],
+            vec![
+                Value::Int(5),
+                Value::Int(1),
+                Value::Int(1),
+                Value::Int(1),
+                Value::Int(0)
+            ]
+        ]
+    );
 }

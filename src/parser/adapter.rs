@@ -87,6 +87,7 @@ pub(super) use column_types::{
     TypeSuffix,
 };
 
+mod alter;
 mod literals;
 
 mod locks;
