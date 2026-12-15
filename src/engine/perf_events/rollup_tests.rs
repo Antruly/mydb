@@ -47,6 +47,7 @@ fn record_sample(session: &SessionContext, sql: &str) {
             lock_wait_ms: 1.0,
             ..Default::default()
         },
+        Default::default(),
         &Ok(QueryResponse::Ok),
     );
 }

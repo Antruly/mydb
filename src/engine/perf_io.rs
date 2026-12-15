@@ -5,7 +5,7 @@ use crate::types::Value;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -49,6 +49,7 @@ impl Metric {
 #[derive(Debug)]
 pub(crate) struct Entry {
     key: Key,
+    retired: AtomicBool,
     metrics: Mutex<[Metric; 4]>,
     setup: AtomicU64, // fetch/read, insert/write, update/misc, delete
     _charge: ControlledMemoryCharge,
@@ -58,7 +59,7 @@ fn shards() -> &'static [Shard; SHARDS] {
     static STATE: OnceLock<[Shard; SHARDS]> = OnceLock::new();
     STATE.get_or_init(|| std::array::from_fn(|_| Mutex::new(BTreeMap::new())))
 }
-pub(crate) fn entry(key: Key) -> Option<Arc<Entry>> {
+fn entry(key: Key) -> Option<Arc<Entry>> {
     if !super::perf_setup::enabled() {
         return None;
     }
@@ -80,6 +81,7 @@ pub(crate) fn entry(key: Key) -> Option<Arc<Entry>> {
     };
     let entry = Arc::new(Entry {
         key: key.clone(),
+        retired: AtomicBool::new(false),
         metrics: Mutex::new([Metric::default(); 4]),
         setup: AtomicU64::new(0),
         _charge: charge,
@@ -98,11 +100,85 @@ pub(crate) fn file(path: &std::path::Path) -> Option<Arc<Entry>> {
 }
 struct TableCache {
     slots: [Option<(Arc<Entry>, u64, bool)>; 64],
+    native: [Option<Arc<Entry>>; 64],
+    catalog: (u64, u64),
     _charge: ControlledMemoryCharge,
 }
 thread_local! {
     static TABLE_CACHE: std::cell::RefCell<Option<TableCache>> = const { std::cell::RefCell::new(None) };
 }
+fn table_slot(id: u64, kind: u8, index: &str) -> usize {
+    // Spread indexes of the same table across slots. Full keys are checked
+    // on every hit, including when two names share a prefix or suffix.
+    let suffix = index.as_bytes().last().copied().unwrap_or(0) as usize;
+    (id as usize ^ (kind as usize * 17) ^ index.len().wrapping_mul(7) ^ suffix) & 63
+}
+
+fn init_cache() -> Option<TableCache> {
+    let charge = ControlledMemoryCharge::try_observation(std::mem::size_of::<TableCache>())?;
+    Some(TableCache {
+        slots: std::array::from_fn(|_| None),
+        native: std::array::from_fn(|_| None),
+        catalog: (0, 0),
+        _charge: charge,
+    })
+}
+
+/// Native lock and index callers have only a storage id. Cache positive
+/// resolutions within a committed catalog epoch of one database instance.
+/// A busy catalog is never waited on and a failed lookup is never cached.
+pub(crate) fn native(
+    database_id: u64,
+    epoch: u64,
+    id: u64,
+    index: Option<&str>,
+    resolve: impl FnOnce() -> Option<(String, String)>,
+) -> Option<Arc<Entry>> {
+    if !super::perf_setup::enabled() {
+        return None;
+    }
+    let kind = if index.is_some() { 1 } else { 3 };
+    let index = index.unwrap_or("");
+    // Keep lock and index observations of the same tables from evicting
+    // one another when their index names have similar hashes.
+    let slot = (table_slot(id, kind, index) & 31) + if kind == 3 { 32 } else { 0 };
+    let lookup = || {
+        let (schema, name) = resolve()?;
+        entry(Key {
+            identity: id,
+            kind,
+            schema,
+            name,
+            index: index.to_owned(),
+        })
+    };
+    TABLE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.is_none() {
+            *cache = init_cache();
+        }
+        let Some(cache) = cache.as_mut() else {
+            return lookup();
+        };
+        if cache.catalog != (database_id, epoch) {
+            cache.native.fill(None);
+            cache.catalog = (database_id, epoch);
+        }
+        if let Some(entry) = &cache.native[slot] {
+            if entry.key.identity == id
+                && entry.key.kind == kind
+                && entry.key.index == index
+                && !entry.retired.load(Ordering::Acquire)
+            {
+                return Some(Arc::clone(entry));
+            }
+        }
+        let entry = lookup()?;
+        cache.native[slot] = Some(Arc::clone(&entry));
+        Some(entry)
+    })
+}
+
 pub(crate) fn table(
     table: &crate::storage::TableSchema,
     index: Option<&str>,
@@ -119,21 +195,16 @@ pub(crate) fn table(
         0
     };
     let index = index.unwrap_or("");
-    let slot = (table.id as usize ^ (kind as usize * 17)) & 63;
+    let slot = table_slot(table.id, kind, index);
     let generation = super::perf_setup::object_generation();
     TABLE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.is_none() {
-            let Some(charge) =
-                ControlledMemoryCharge::try_observation(std::mem::size_of::<TableCache>())
-            else {
+            let Some(admitted) = init_cache() else {
                 LOST.fetch_add(1, Ordering::Relaxed);
                 return None;
             };
-            *cache = Some(TableCache {
-                slots: std::array::from_fn(|_| None),
-                _charge: charge,
-            });
+            *cache = Some(admitted);
         }
         let slots = &mut cache.as_mut().unwrap().slots;
         if let Some((entry, version, enabled)) = &slots[slot] {
@@ -143,6 +214,7 @@ pub(crate) fn table(
                 && entry.key.schema == table.database
                 && entry.key.name == table.name
                 && entry.key.index == index
+                && !entry.retired.load(Ordering::Acquire)
             {
                 return enabled.then(|| Arc::clone(entry));
             }
@@ -337,9 +409,14 @@ pub(crate) fn snapshot(
         if !live {
             let mut hash = std::collections::hash_map::DefaultHasher::new();
             entry.key.hash(&mut hash);
-            shards()[hash.finish() as usize % SHARDS]
-                .lock()
-                .remove(&entry.key);
+            let mut shard = shards()[hash.finish() as usize % SHARDS].lock();
+            if shard
+                .get(&entry.key)
+                .is_some_and(|live| Arc::ptr_eq(live, entry))
+            {
+                entry.retired.store(true, Ordering::Release);
+                shard.remove(&entry.key);
+            }
         }
         live
     });
@@ -506,4 +583,29 @@ pub(crate) fn rows(
                 .collect()
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_observations_follow_catalog_scope_and_exact_index() {
+        let lookup = |db, epoch, index: Option<&str>, name: &str| {
+            native(db, epoch, 42, index, || Some(("test".into(), name.into()))).unwrap()
+        };
+        let first = lookup(1, 1, Some("ab"), "original");
+        let hit = native(1, 1, 42, Some("ab"), || panic!("unexpected catalog lookup")).unwrap();
+        assert!(Arc::ptr_eq(&first, &hit));
+        let collision = lookup(1, 1, Some("cb"), "original");
+        assert_eq!(collision.key.index, "cb");
+        let renamed = lookup(1, 2, Some("cb"), "renamed");
+        assert_eq!(renamed.key.name, "renamed");
+        let another = lookup(2, 2, Some("cb"), "another");
+        assert_eq!(another.key.name, "another");
+        assert!(native(2, 3, 42, None, || None).is_none());
+        let lock = lookup(2, 3, None, "available");
+        assert_eq!(lock.key.name, "available");
+        assert_eq!(lock.key.kind, 3);
+    }
 }

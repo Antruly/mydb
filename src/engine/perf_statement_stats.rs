@@ -57,26 +57,41 @@ impl StatementWork {
     pub(crate) fn get(&self, field: WorkField) -> u64 {
         self.values[field as usize]
     }
+    #[inline]
     pub(crate) fn accumulate(&mut self, other: &Self) {
-        for (i, (value, extra)) in self.values.iter_mut().zip(other.values).enumerate() {
-            if i == WorkField::MaxControlledMemory as usize
-                || i == WorkField::MaxTotalMemory as usize
-            {
-                *value = (*value).max(extra);
-            } else {
-                *value = value.saturating_add(extra);
-            }
+        // The summary adds flags as counts. Keep the two peak fields out of
+        // the additive loops so the common operation has no per-field branch.
+        const FIRST: usize = WorkField::MaxControlledMemory as usize;
+        const LAST: usize = WorkField::MaxTotalMemory as usize;
+        const { assert!(LAST == FIRST + 1) };
+        for i in 0..FIRST {
+            self.values[i] = self.values[i].saturating_add(other.values[i]);
+        }
+        for i in FIRST..=LAST {
+            self.values[i] = self.values[i].max(other.values[i]);
+        }
+        for i in LAST + 1..WORK_FIELDS {
+            self.values[i] = self.values[i].saturating_add(other.values[i]);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn merge_field(&mut self, index: usize, extra: u64) {
+        let value = &mut self.values[index];
+        if index == WorkField::NoIndexUsed as usize
+            || index == WorkField::NoGoodIndexUsed as usize
+            || index == WorkField::MaxControlledMemory as usize
+            || index == WorkField::MaxTotalMemory as usize
+        {
+            *value = (*value).max(extra);
+        } else {
+            *value = value.saturating_add(extra);
         }
     }
 
     pub(crate) fn merge(&mut self, other: &Self) {
-        for (i, (value, extra)) in self.values.iter_mut().zip(other.values).enumerate() {
-            if matches!(i, x if x == WorkField::NoIndexUsed as usize || x == WorkField::NoGoodIndexUsed as usize || x == WorkField::MaxControlledMemory as usize || x == WorkField::MaxTotalMemory as usize)
-            {
-                *value = (*value).max(extra);
-            } else {
-                *value = value.saturating_add(extra);
-            }
+        for (i, &extra) in other.values.iter().enumerate() {
+            self.merge_field(i, extra);
         }
     }
 }

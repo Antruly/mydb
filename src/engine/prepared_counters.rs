@@ -17,19 +17,20 @@ pub(crate) struct PreparedCounters {
     pub work: [AtomicU64; super::perf_statement_stats::WORK_FIELDS],
 }
 pub(crate) fn examined(status: Option<&Arc<SessionStatus>>) -> u64 {
-    status.map_or(0, |status| {
-        status.snapshot().value(SessionCounter::RowsRead)
-    })
+    status.map_or(0, |status| status.value(SessionCounter::RowsRead))
 }
 impl PreparedCounters {
     pub(crate) fn record_work(&self, work: &super::perf_statement_stats::StatementWork) {
         use super::perf_statement_stats::WorkField;
         for (index, value) in work.values.iter().copied().enumerate() {
+            if value == 0 {
+                continue;
+            }
             if index == WorkField::MaxControlledMemory as usize
                 || index == WorkField::MaxTotalMemory as usize
             {
                 self.work[index].fetch_max(value, Ordering::Relaxed);
-            } else if value != 0 {
+            } else {
                 self.work[index]
                     .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
                         Some(old.saturating_add(value))

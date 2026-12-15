@@ -1190,7 +1190,6 @@ pub(crate) struct QueryLogMetadata {
     pub(crate) wake_purge: bool,
     pub(crate) lock_wait_count: u64,
     pub(crate) lock_wait_ms: f64,
-    pub(crate) work: crate::engine::perf_statement_stats::StatementWork,
     /// P1-D3 — rows actually inspected by storage (sequential scans,
     /// index range scans, etc.), distinct from rows the client saw.
     /// Filled in by the dispatcher right before slow-log emission by
