@@ -9152,7 +9152,15 @@ fn execute_qualified_command(
             } else {
                 (default_charset.as_deref(), default_collation.as_deref())
             };
+            let existed = if_not_exists && db.database_exists(&name);
             db.create_database_with_options(&name, if_not_exists, charset, collation)?;
+            if existed && session.sysvars.sql_notes {
+                crate::engine::api::push_statement_warning(
+                    crate::error::ConditionLevel::Note,
+                    crate::error::catalog::ER_DB_CREATE_EXISTS,
+                    format!("Can't create database '{name}'; database exists"),
+                );
+            }
             Ok(QueryResponse::OkAffected { affected_rows: 1 })
         }
         Statement::AlterDatabase {
@@ -11668,7 +11676,7 @@ fn execute_qualified_command(
             Ok(QueryResponse::Ok)
         }
         Statement::FlushTables {
-            tables,
+            tables: _,
             with_read_lock,
             for_export,
         } => {
@@ -11688,18 +11696,8 @@ fn execute_qualified_command(
                      backup snapshot instead",
                 ));
             }
-            // Validate each named table exists before issuing the flush —
-            // matches MySQL which raises 1146 ER_NO_SUCH_TABLE on unknown
-            // names. The bare form (no list) flushes everything dirty.
-            if !tables.is_empty() {
-                for tbl in &tables {
-                    let (db_name, table_name) =
-                        crate::storage::split_table_name(&session.current_database, tbl);
-                    if db.view_definition(&db_name, &table_name).is_none() {
-                        db.table_in_database(&db_name, &table_name)?;
-                    }
-                }
-            }
+            // MySQL permits names absent from the table cache/catalog. Our
+            // dirty-page flush is global for both named and unnamed forms.
             db.flush_dirty_data()?;
             crate::engine::status_counters::record_flush_tables();
             Ok(QueryResponse::Ok)

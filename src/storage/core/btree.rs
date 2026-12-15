@@ -1991,7 +1991,7 @@ mod raw_internal_route_tests {
 
     #[test]
     fn generic_collated_keys_reject_unknown_and_unimplemented_metadata() {
-        for id in [u16::MAX, 278] {
+        for id in [u16::MAX, 279] {
             let key = IndexKey::from(vec![KeyPart::CollatedString {
                 collation_id: id,
                 value: "a".into(),

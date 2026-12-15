@@ -114,6 +114,7 @@ pub(in crate::parser) fn parse_sql(
         super::literals::normalize(&mut tokens);
     }
     normalize_charset_set_binary(&mut tokens);
+    super::alter::normalize_rename(&mut tokens);
     super::literals::concatenate(&mut tokens);
     validate_complexity(&tokens)?;
     lower_table_queries(&mut tokens);
@@ -150,6 +151,7 @@ fn parse_ordinary_sql(
         super::literals::normalize(&mut tokens);
     }
     normalize_charset_set_binary(&mut tokens);
+    super::alter::normalize_rename(&mut tokens);
     super::literals::concatenate(&mut tokens);
     validate_complexity(&tokens)?;
     lower_table_queries(&mut tokens);

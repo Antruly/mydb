@@ -1,5 +1,101 @@
 use super::*;
 
+#[test]
+fn uca52_collation_enforces_unicode_keys_and_survives_restart() {
+    let root = std::path::Path::new("/tmp/mydb/uca52-collation/tests");
+    std::fs::create_dir_all(root).unwrap();
+    let dir = tempfile::tempdir_in(root).unwrap();
+    let engine = StorageQueryEngine::open(dir.path()).unwrap();
+    let mut session = SessionContext::default();
+    for sql in [
+        "CREATE TABLE uca52_names(id INT PRIMARY KEY,name VARCHAR(80) NOT NULL UNIQUE) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_520_ci",
+        "INSERT INTO uca52_names VALUES(1,'é'),(2,'😀'),(3,'😁'),(4,'a'),(5,'a!')",
+    ] {
+        engine.execute_with_session(&mut session, sql).unwrap();
+    }
+    for sql in [
+        "INSERT INTO uca52_names VALUES(6,'E')",
+        "INSERT INTO uca52_names VALUES(6,'A ')",
+    ] {
+        assert_eq!(
+            engine
+                .execute_with_session(&mut session, sql)
+                .unwrap_err()
+                .code(),
+            1062
+        );
+    }
+    assert_eq!(
+        one_row(&engine, &mut session, "SELECT HEX(WEIGHT_STRING('😀' COLLATE utf8mb4_unicode_520_ci)), '😀' COLLATE utf8mb4_unicode_520_ci = '😁', CAST(NULL AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_520_ci"),
+        vec![Value::String("FBC3F600".into()), Value::Int(0), Value::Null]
+    );
+    let read = |engine: &StorageQueryEngine, session: &mut SessionContext, sql: &str| {
+        let QueryResponse::ResultSet(rows) = engine.execute_with_session(session, sql).unwrap()
+        else {
+            panic!("expected rows")
+        };
+        rows.rows
+    };
+    let expected = vec![4, 5, 1, 2, 3]
+        .into_iter()
+        .map(|id| vec![Value::Int(id)])
+        .collect::<Vec<_>>();
+    assert_eq!(
+        read(
+            &engine,
+            &mut session,
+            "SELECT id FROM uca52_names ORDER BY name"
+        ),
+        expected
+    );
+    assert_eq!(
+        one_row(
+            &engine,
+            &mut session,
+            "SELECT id FROM uca52_names WHERE name='E'"
+        ),
+        vec![Value::Int(1)]
+    );
+    engine.execute_with_session(&mut session, "BEGIN").unwrap();
+    engine
+        .execute_with_session(
+            &mut session,
+            "UPDATE uca52_names SET name='changed' WHERE id=2",
+        )
+        .unwrap();
+    engine
+        .execute_with_session(&mut session, "ROLLBACK")
+        .unwrap();
+    assert_eq!(
+        one_row(
+            &engine,
+            &mut session,
+            "SELECT id FROM uca52_names WHERE name='😀'"
+        ),
+        vec![Value::Int(2)]
+    );
+    drop(session);
+    drop(engine);
+    let engine = StorageQueryEngine::open(dir.path()).unwrap();
+    let mut session = SessionContext::default();
+    assert_eq!(
+        read(
+            &engine,
+            &mut session,
+            "SELECT id FROM uca52_names ORDER BY name"
+        ),
+        expected
+    );
+    assert_eq!(
+        one_row(
+            &engine,
+            &mut session,
+            "SELECT id FROM uca52_names WHERE name='😁'"
+        ),
+        vec![Value::Int(3)]
+    );
+}
+
 fn one_row(engine: &StorageQueryEngine, session: &mut SessionContext, sql: &str) -> Vec<Value> {
     let QueryResponse::ResultSet(result) = engine.execute_with_session(session, sql).unwrap()
     else {
@@ -1565,4 +1661,191 @@ fn audit1123_cached_text_shape_keeps_non_utf8_binary_derivation() {
             assert_eq!(result.rows, vec![vec![Value::Int(1); 3]], "{charset}");
         }
     }
+}
+
+#[test]
+fn uca9_as_cs_indexes_grouping_like_and_restart_match_mysql() {
+    let root = std::path::Path::new("/tmp/mydb/uca9-as-cs/tests");
+    std::fs::create_dir_all(root).unwrap();
+    let dir = tempfile::tempdir_in(root).unwrap();
+    let engine = StorageQueryEngine::open(dir.path()).unwrap();
+    let mut session = SessionContext::default();
+    for sql in [
+        "CREATE TABLE sensitive(id INT PRIMARY KEY,s VARCHAR(80) NOT NULL UNIQUE) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_as_cs",
+        "INSERT INTO sensitive VALUES(1,'a'),(2,'A'),(3,'á'),(4,'a '),(5,'😀'),(6,'😁')",
+    ] { engine.execute_with_session(&mut session, sql).unwrap(); }
+    assert_eq!(
+        engine
+            .execute_with_session(&mut session, "INSERT INTO sensitive VALUES(7,'á')")
+            .unwrap_err()
+            .code(),
+        1062
+    );
+    assert_eq!(
+        one_row(
+            &engine,
+            &mut session,
+            "SELECT COUNT(*),COUNT(DISTINCT s) FROM sensitive"
+        ),
+        vec![Value::Int(6), Value::Int(6)]
+    );
+    assert_eq!(
+        one_row(
+            &engine,
+            &mut session,
+            "SELECT id FROM sensitive WHERE s='á'"
+        ),
+        vec![Value::Int(3)]
+    );
+    assert_eq!(
+        one_row(
+            &engine,
+            &mut session,
+            "SELECT COUNT(*) FROM sensitive WHERE s LIKE 'a%'"
+        ),
+        vec![Value::Int(2)]
+    );
+    assert_eq!(one_row(&engine,&mut session,"SELECT 'á' COLLATE utf8mb4_0900_as_cs = 'á','Å' COLLATE utf8mb4_0900_as_cs LIKE 'Å',LOCATE('Å','Å' COLLATE utf8mb4_0900_as_cs),LOCATE('á','á' COLLATE utf8mb4_0900_as_cs),HEX(WEIGHT_STRING('A' COLLATE utf8mb4_0900_as_cs))"),vec![Value::Int(1),Value::Int(1),Value::Int(0),Value::Int(0),Value::String("1C470000002000000008".into())]);
+    engine.execute_with_session(&mut session, "BEGIN").unwrap();
+    engine
+        .execute_with_session(&mut session, "UPDATE sensitive SET s='changed' WHERE id=3")
+        .unwrap();
+    engine
+        .execute_with_session(&mut session, "ROLLBACK")
+        .unwrap();
+    drop(session);
+    drop(engine);
+    let engine = StorageQueryEngine::open(dir.path()).unwrap();
+    let mut session = SessionContext::default();
+    assert_eq!(
+        one_row(
+            &engine,
+            &mut session,
+            "SELECT id FROM sensitive FORCE INDEX(s) WHERE s='á'"
+        ),
+        vec![Value::Int(3)]
+    );
+    assert_eq!(
+        one_row(
+            &engine,
+            &mut session,
+            "SELECT COUNT(*) FROM sensitive a JOIN sensitive b ON a.s=b.s"
+        ),
+        vec![Value::Int(6)]
+    );
+}
+
+#[test]
+fn raw_quoted_literals_keep_text_metadata_bytes_and_lexical_warnings() {
+    let root = std::path::Path::new("/tmp/mydb/raw-quoted-literals/tests");
+    std::fs::create_dir_all(root).unwrap();
+    let dir = tempfile::tempdir_in(root).unwrap();
+    let engine = StorageQueryEngine::open(dir.path()).unwrap();
+    let mut session = SessionContext::default();
+    let raw = "CONVERT_USING(X'ff', 'utf8mb4', TRUE, 'utf8mb4_0900_ai_ci')";
+    assert_eq!(
+        one_row(
+            &engine,
+            &mut session,
+            &format!("SELECT HEX({raw}),CHARSET({raw}),COLLATION({raw}),COERCIBILITY({raw})")
+        ),
+        vec![
+            Value::String("FF".into()),
+            Value::String("utf8mb4".into()),
+            Value::String("utf8mb4_0900_ai_ci".into()),
+            Value::Int(4)
+        ]
+    );
+    assert_eq!(session.warning_count(), 4);
+    assert_eq!(
+        one_row(
+            &engine,
+            &mut session,
+            &format!("SELECT HEX(CONCAT('a',{raw}))")
+        ),
+        vec![Value::String("61FF".into())]
+    );
+    assert_eq!(session.warning_count(), 1);
+    assert_eq!(
+        one_row(
+            &engine,
+            &mut session,
+            &format!("SELECT HEX(CONCAT(NULL,{raw}))")
+        ),
+        vec![Value::Null]
+    );
+    assert_eq!(session.warning_count(), 1);
+    assert_eq!(
+        one_row(
+            &engine,
+            &mut session,
+            "SELECT HEX(CONVERT_USING(X'61ff','utf8mb4',TRUE,'utf8mb4_0900_ai_ci',FALSE))"
+        ),
+        vec![Value::String("61FF".into())]
+    );
+    assert_eq!(session.warning_count(), 0);
+    assert_eq!(
+        one_row(
+            &engine,
+            &mut session,
+            "SELECT HEX(CONVERT_USING(X'c3a9','utf8mb4',TRUE,'utf8mb4_0900_ai_ci',1))"
+        ),
+        vec![Value::String("C3A9".into())]
+    );
+    assert_eq!(session.warning_count(), 1);
+    one_row(
+        &engine,
+        &mut session,
+        "SELECT 1 /* CONVERT_USING(X'ff','utf8mb4',TRUE,'utf8mb4_0900_ai_ci') */",
+    );
+    assert_eq!(session.warning_count(), 0);
+    assert_eq!(
+        engine
+            .execute_with_session(&mut session, "SELECT _utf8mb4 X'FF'")
+            .unwrap_err()
+            .code(),
+        1300
+    );
+}
+
+#[test]
+fn create_database_if_not_exists_keeps_defaults_and_reports_note() {
+    let root = std::path::Path::new("/tmp/mydb/create-database-note/tests");
+    std::fs::create_dir_all(root).unwrap();
+    let dir = tempfile::tempdir_in(root).unwrap();
+    let engine = StorageQueryEngine::open(dir.path()).unwrap();
+    let mut session = SessionContext::default();
+    engine
+        .execute_with_session(
+            &mut session,
+            "CREATE DATABASE db_note COLLATE utf8mb4_general_ci",
+        )
+        .unwrap();
+    engine
+        .execute_with_session(
+            &mut session,
+            "CREATE DATABASE IF NOT EXISTS db_note COLLATE utf8mb4_0900_as_cs",
+        )
+        .unwrap();
+    assert_eq!(session.warning_count(), 1);
+    let note = one_row(&engine, &mut session, "SHOW WARNINGS");
+    assert_eq!(
+        &note[..2],
+        &[Value::String("Note".into()), Value::Int(1007)]
+    );
+    assert_eq!(one_row(&engine,&mut session,"SELECT DEFAULT_COLLATION_NAME FROM information_schema.schemata WHERE SCHEMA_NAME='db_note'"),vec![Value::String("utf8mb4_general_ci".into())]);
+    engine
+        .execute_with_session(&mut session, "SET sql_notes=0")
+        .unwrap();
+    engine
+        .execute_with_session(&mut session, "CREATE DATABASE IF NOT EXISTS db_note")
+        .unwrap();
+    assert_eq!(session.warning_count(), 0);
+    assert_eq!(
+        engine
+            .execute_with_session(&mut session, "CREATE DATABASE db_note")
+            .unwrap_err()
+            .code(),
+        1007
+    );
 }

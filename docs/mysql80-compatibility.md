@@ -357,10 +357,13 @@ for syntax and operational limits.
 | GEOMETRY family | ◑ | SRID+WKB, common functions, and spatial indexes work; see GIS boundaries |
 | VECTOR(n) | ➕ | MySQL 8.0.46 Community Server has no equivalent type |
 
-The UCA 9.0 collations implemented for SQL use are `utf8mb4_0900_ai_ci` and `utf8mb4_0900_bin`. Other registered `utf8mb4_*0900*` variants, including accent-sensitive and locale-tailored variants, return error 1235 when selected by name or handshake ID and are not marked compiled in collation metadata. They do not silently fall back to approximate Unicode comparisons.
+The UCA 9.0 collations implemented for SQL use are `utf8mb4_0900_ai_ci`, base `utf8mb4_0900_as_cs` (primary/accent/case levels), and `utf8mb4_0900_bin`. Other registered `utf8mb4_*0900*` variants, including locale-tailored variants, return error 1235 when selected by name or handshake ID and are not marked compiled in collation metadata. They do not silently fall back to approximate Unicode comparisons.
 
-UCA 5.2 (`*_unicode_520_ci`), unimplemented locale-tailored legacy UCA
-variants and `latin1_general_cs` are also rejected with 1235 instead of using approximate weights. Use an
+Base UCA 5.2 (`*_unicode_520_ci`) collations use Unicode 5.2 primary weights,
+MySQL's eight-element expansion limit, supplementary and implicit weights,
+and PAD SPACE semantics, including comparisons, indexes and `WEIGHT_STRING`.
+Unimplemented locale-tailored legacy UCA variants and `latin1_general_cs`
+are rejected with 1235 instead of using approximate weights. Use an
 implemented Unicode collation or an explicitly selected binary collation
 such as `gbk_bin` when only byte ordering is required. A conversion or
 introducer that selects an unimplemented default collation is also rejected;
@@ -379,18 +382,27 @@ alias for the native wodenbase engine.
 
 ### Expressions and Operators
 
+`LOCATE` / `INSTR` / `POSITION` use the haystack's collation and compare
+windows with the needle's encoded byte length, following MySQL 8.0.46.
+Consequently `LOCATE('a','á') = 0`, `LOCATE('á','á') = 1` under the default
+AI/CI collation, and `LOCATE('ss','ß') = 1` because both operands occupy two
+UTF-8 bytes. Equality, LIKE and full-text term keys retain their own contracts.
+
 - ➕ The parser also accepts standalone `OFFSET`, optional derived-table aliases,
   `VALUES` rows without `ROW`, leading empty statements, and plural `EXTRACT`
   units. These forms have defined semantics and are retained as extensions.
 - Derived output names may repeat. Positional results and unambiguous
   projections remain usable; referencing an ambiguous derived column returns
   error 1052 instead of rejecting the whole derived table with 1060.
-- Invalid client-encoded text literals return an encoding error instead of
-  silently becoming binary values or dropping invalid bytes. Use `_binary`
-  literals or hex literals for raw octets. Inert comments do not require valid
+- Quoted literals preserve raw client-charset octets for binary destinations;
+  invalid text units produce warning 1300, and strict text-column assignment
+  rejects invalid data. Invalid identifiers and explicit invalid hexadecimal
+  charset introducers remain errors. Inert comments do not require valid
   client-charset encoding. NUL in a line comment is a syntax error.
-  PyMySQL text-protocol callers should enable `binary_prefix=True` when binding
-  `bytes` or `bytearray` parameters so the driver emits `_binary` literals.
+  PyMySQL and mysqlclient defaults can store arbitrary BLOB bytes. Setting
+  `binary_prefix=True` makes the binary intent explicit and avoids treating
+  those bytes as a text literal. SQLAlchemy also accepts this optional setting
+  as `?charset=utf8mb4&binary_prefix=true` in its MySQL connection URL.
 - `CAST`/typed `CONVERT` reject column-only target types such as `TEXT`,
   `VARCHAR`, `VARBINARY`, and `BLOB`; use `SIGNED`, `CHAR`, or `BINARY` as
   appropriate. `INT`, `INTEGER`, and `BIGINT` remain native aliases of the
@@ -725,6 +737,16 @@ Query hints (`/*+ ... */` and table-level `USE/FORCE/IGNORE INDEX`) are covered 
 - ❌ PG-style `SET TIME ZONE` is rejected with a hint toward the MySQL spelling.
 - `init_connect` supports a dynamic GLOBAL string, startup configuration, and persistence; new logins run multiple SQL statements in order under the user's privileges and discard result sets, while administrators (`CONNECTION_ADMIN` / `SUPER`) and password-expired accounts are skipped. On failure the first command returns 1184, after which the connection is closed and uncommitted transactions cleaned up; RESET_CONNECTION/CHANGE_USER do not rerun it. SQL capabilities reuse the ordinary executor — see [startup configuration](configuration.md).
 - ❌ `lower_case_table_names` is fixed read-only at `1`; `0` / `2` are not supported.
+  For portable Prisma migrations to Linux MySQL mode 0, use explicit lowercase
+  physical names (for example, `@@map("item")`) from the initial migration.
+  A migration naming `item` cannot target a distinct case-sensitive `Item` table.
+  Existing histories can add a separate name-normalization migration, ordered
+  before the unapplied additive migration: `RENAME TABLE Item TO tmp_item,
+  tmp_item TO item` works with both naming policies. Keep applied migration
+  contents/checksums unchanged and update the Prisma mapping. If the failed
+  migration changed no schema, mark only that failed migration rolled back
+  before retrying deployment. Verify shadow replay, foreign keys and retained
+  data; the server does not rewrite migration history.
 - Unknown variables return 1193 by default (an explicit `WB_SYSVAR_UNKNOWN=warn` enables the compatibility warning mode); `SET STATEMENT FOR` is supported.
 
 ### Privilege Gating
@@ -1264,6 +1286,17 @@ well as exposed virtual `mysql` tables. Privilege-table read locks block authori
 catalog mutations until unlock. Full-database export does not imply support for
 restoring raw system privilege-table DDL/DML: use account/role DDL and GRANT/REVOKE
 for those catalogs; unsupported direct catalog writes remain explicit errors.
+
+For mydumper releases that create `MEMORY` placeholders for view dependencies,
+select `--table-engine-for-view-dependency=InnoDB`; `MEMORY` is unsupported.
+Common view definitions qualify bound source columns with their schema/table
+or alias, matching MySQL presentation. Complex view shapes that use the original
+SQL fallback can still have different definition text/checksums even when
+the restored view executes correctly. SHOW CREATE VIEW and information_schema
+re-render common definitions from the stored semantic query, including views
+created by earlier binaries, without rewriting the catalog or reparsing SQL.
+Invalid views with missing dependencies retain their saved canonical fallback
+when rebinding cannot resolve the source. Verify restored definitions and row data alongside the tool's checksum diagnostics.
 
 - **Multiple statements per packet**: a single `COM_QUERY` under `CLIENT_MULTI_STATEMENTS` can mix session state, DDL, and DML; autocommit DML each forms its own GTID/XID, explicit transactions are aggregated and published once, and DDL writes an independent QUERY_EVENT at implicit-commit boundaries; the first error stops processing and subsequent statements are not logged.
 - **Semisynchronous transport**: semi-sync binlog dumps require an uncompressed connection. A compressed semi-sync dump returns error 1235 before sending events; it never silently degrades ACK handling. Ordinary compressed SQL and asynchronous binlog dumps remain supported.

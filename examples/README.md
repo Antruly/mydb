@@ -11,6 +11,7 @@ failure.
 | Language | Source | Client dependencies | Run command |
 | --- | --- | --- | --- |
 | Java | [java/JdbcDemo.java](java/JdbcDemo.java) | JDK 8+, Connector/J jar | `bash examples/run_java_demo.sh` |
+| Java property graph | [java/JdbcGraphDemo.java](java/JdbcGraphDemo.java) | JDK 8+, Connector/J jar | `bash examples/run_java_graph_demo.sh` |
 | Python | [python/demo.py](python/demo.py) | Python 3.9+, PyMySQL 1.1.2 | `bash examples/run_client_demo.sh python` |
 | Go | [go/main.go](go/main.go) | Go 1.24+, go-sql-driver/mysql 1.10.0 | `bash examples/run_client_demo.sh go` |
 | C++ | [cpp/demo.cpp](cpp/demo.cpp) | C++17 compiler, MySQL 8+ C client headers and libmysqlclient | `bash examples/run_client_demo.sh cpp` |
@@ -102,7 +103,8 @@ WB_PORT=4837 WB_CLIENT_DEMOS=1 bash scripts/run_client_compat_matrix.sh
 [java/JdbcDemo.java](java/JdbcDemo.java) is a complete runnable example with result
 checks. [java/JdbcSelectOne.java](java/JdbcSelectOne.java) is a minimal connection
 probe that executes only `SELECT 1`. When `WB_CONNECTOR_J_JAR` is set,
-`scripts/run_client_compat_matrix.sh` compiles and runs both programs.
+`scripts/run_client_compat_matrix.sh` also compiles and runs these programs and
+the [property graph example](#java-property-graph-example).
 
 ### Coverage
 
@@ -197,3 +199,83 @@ JDBC sends the entire `CREATE PROCEDURE ... BEGIN ... END` as a single statement
 do not send the mysql CLI's `DELIMITER` command. The call consumes all result sets
 and update counts through `execute` / `getMoreResults` before reading OUT/INOUT
 parameters through `getBigDecimal` / `getInt`.
+
+## Java Property Graph Example
+
+[java/JdbcGraphDemo.java](java/JdbcGraphDemo.java) uses the same MySQL Connector/J
+connection for GQL, SQL `GRAPH_TABLE`, and JDBC transaction control. It creates
+an isolated `jdbc_graph_demo_<random UUID>` database containing a `social` graph
+and a unique INT64 `Person.id` index. The account needs database creation and
+deletion, graph DDL/read/write privileges, and permission to set
+`SESSION sql_log_bin=0`. Only the writer connection's binlog setting is changed.
+Graph DDL runs in autocommit before the data transaction.
+
+Start the local server as described above, then run:
+
+```bash
+export WB_CONNECTOR_J_JAR=/absolute/path/mysql-connector-j-8.4.0.jar
+WB_PORT=4837 bash examples/run_java_graph_demo.sh
+WB_PORT=4837 WB_JDBC_SERVER_PREPARED=false bash examples/run_java_graph_demo.sh
+```
+
+The script uses the connection environment variables documented for the Java
+examples. It requires TLS (`sslMode=REQUIRED`) by default and checks that both
+connections are encrypted. For remote connections, use `WB_JDBC_URL` with
+`sslMode=VERIFY_IDENTITY` and trusted certificates. Positional `?` parameters
+bind node business keys, Unicode names, NULL properties, edge endpoints, and
+floating-point weights. `INSERT ... RETURN ELEMENT_ID(...)` reads the new opaque
+element IDs; application relationships use business keys instead. For standalone
+GQL reads and writes with `RETURN`, use `PreparedStatement.execute()`, check its
+boolean result, and then call `getResultSet()`. Connector/J's SQL classifier
+rejects `executeQuery()` for GQL `MATCH` and `INSERT ... RETURN`. Ordinary SQL
+`SELECT ... FROM GRAPH_TABLE(...)` can also use `executeQuery()`.
+
+Each run checks:
+
+- Three nodes and two directed edges, with parameterized writes and typed reads.
+- GQL one-hop and bounded two-hop traversal, plus equivalent SQL `GRAPH_TABLE`
+  results: Bob at one hop, Carol at two hops.
+- BIGINT/VARCHAR metadata, quotes and Unicode in names, NULL, and edge weights.
+- READ COMMITTED visibility through a second connection before and after commit.
+- Savepoint rollback and full rollback of new nodes, edges, and property updates.
+
+Successful output ends with `PASS all JDBC graph examples`. A failed check or
+SQL exception exits nonzero. Temporary classes stay under
+`/tmp/mydb/jdbc-graph-demo/` and are deleted on exit. The graph is explicitly
+dropped before its database on success or ordinary exceptions. Forced
+termination or connection loss may leave the printed database behind.
+
+To keep a successful run for [logical export and restore](../docs/graph-queries.md#copy-a-logical-graph):
+
+```bash
+WB_PORT=4837 WB_GRAPH_KEEP_DATA=true bash examples/run_java_graph_demo.sh
+```
+
+Use the database name printed by that run in place of `jdbc_graph_demo_UUID`:
+
+```bash
+python3 -m venv /tmp/mydb/jdbc-graph-demo/venv
+/tmp/mydb/jdbc-graph-demo/venv/bin/python -m pip install mysql-connector-python
+mkdir -p /tmp/mydb/jdbc-graph-demo/archive
+/tmp/mydb/jdbc-graph-demo/venv/bin/python scripts/graph_snapshot.py export \
+  /tmp/mydb/jdbc-graph-demo/archive/social.json \
+  --port 4837 --database jdbc_graph_demo_UUID --graph social
+/tmp/mydb/jdbc-graph-demo/venv/bin/python scripts/graph_snapshot.py verify \
+  /tmp/mydb/jdbc-graph-demo/archive/social.json
+/tmp/mydb/jdbc-graph-demo/venv/bin/python scripts/graph_snapshot.py restore \
+  /tmp/mydb/jdbc-graph-demo/archive/social.json \
+  --port 4837 --database jdbc_graph_demo_UUID --graph social_copy
+```
+
+The archive script reads `MYSQL_USER` and `MYSQL_PASSWORD` (default `root`/`root`)
+instead of `WB_USER`/`WB_PASSWORD`. It connects to `127.0.0.1`, requires a new
+output path and target graph, and defaults to a 64 MiB archive limit. The script
+does not disable session binlogging: use a local instance with `log_bin=OFF`
+(the default) for restore. Element IDs are reassigned on restore. This archive
+is separate from the manifest and delimited files accepted by the
+[offline importer](../docs/graph-rag.md#offline-graph-import).
+
+After inspecting the retained data, explicitly drop `social_copy` (if restored)
+and `social`, then drop the printed database. `WB_GRAPH_KEEP_DATA` accepts only
+`true` or `false`, defaults to `false`, and retains data only after a successful
+example run.

@@ -5003,8 +5003,9 @@ fn classify_like_plan(
     // per (cached) plan so the CI wrapper costs nothing per row.
     let info = collation.unwrap_or_else(|| crate::charset::default_collation_info());
     let is_ci = !info.binary && !info.case_sensitive;
-    if is_ci {
-        if escape.is_none()
+    if is_ci || info.id == crate::charset::UTF8MB4_0900_AS_CS_ID {
+        if is_ci
+            && escape.is_none()
             && pattern.is_ascii()
             && !crate::charset::has_uca_ascii_ignorables(pattern)
         {

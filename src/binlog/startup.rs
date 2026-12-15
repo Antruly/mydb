@@ -3,10 +3,18 @@
 use super::*;
 
 #[derive(Debug, PartialEq, Eq)]
-struct Generation(BTreeMap<std::ffi::OsString, [u64; 7]>);
+struct FileGeneration {
+    metadata: [u64; 7],
+    digest: Option<[u8; 32]>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Generation(BTreeMap<std::ffi::OsString, FileGeneration>);
 
 #[cfg(unix)]
 fn generation(dir: &Path) -> Option<Generation> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
     use std::os::unix::fs::MetadataExt;
     let stamp = |m: fs::Metadata| {
         [
@@ -20,14 +28,43 @@ fn generation(dir: &Path) -> Option<Generation> {
         ]
     };
     let mut entries = BTreeMap::new();
-    entries.insert(".".into(), stamp(fs::metadata(dir).ok()?));
+    entries.insert(
+        ".".into(),
+        FileGeneration {
+            metadata: stamp(fs::metadata(dir).ok()?),
+            digest: None,
+        },
+    );
+    let mut buffer = [0u8; 16 * 1024];
     for entry in fs::read_dir(dir).ok()? {
         let entry = entry.ok()?;
         let m = entry.metadata().ok()?;
         if !m.is_file() {
             return None;
         }
-        entries.insert(entry.file_name(), stamp(m));
+        // Linux timestamps can share a coarse clock tick across same-size
+        // writes. Bind the recovery handoff to contents as well as metadata;
+        // otherwise a stale proof can bypass the normal corruption checks.
+        let metadata = stamp(m);
+        let mut file = fs::File::open(entry.path()).ok()?;
+        let mut digest = Sha256::new();
+        loop {
+            let count = file.read(&mut buffer).ok()?;
+            if count == 0 {
+                break;
+            }
+            digest.update(&buffer[..count]);
+        }
+        if stamp(file.metadata().ok()?) != metadata {
+            return None;
+        }
+        entries.insert(
+            entry.file_name(),
+            FileGeneration {
+                metadata,
+                digest: Some(digest.finalize().into()),
+            },
+        );
     }
     Some(Generation(entries))
 }
