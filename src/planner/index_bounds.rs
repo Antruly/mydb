@@ -41,17 +41,15 @@ pub(crate) fn equality_fixes_order_value(
     if matches!(target, ParamTarget::JsonScalar) {
         return false;
     }
-    let target = if matches!(target, ParamTarget::Bytes) {
-        ParamTarget::String
-    } else {
-        target
-    };
     super::index_in_lookup_preserves_comparison(target, std::slice::from_ref(value))
 }
 /// Whether a known operand stays in DECIMAL's exact comparison domain.
 /// None denotes an unbound template parameter, not proof of a safe key.
-pub(super) fn exact_decimal_comparison(value: &ConstraintValue) -> Option<bool> {
-    fn exact(value: &Value) -> bool {
+pub(super) fn exact_decimal_comparison(
+    target: ParamTarget,
+    value: &ConstraintValue,
+) -> Option<bool> {
+    let exact = |value: &Value| {
         matches!(
             value,
             Value::Null
@@ -61,8 +59,8 @@ pub(super) fn exact_decimal_comparison(value: &ConstraintValue) -> Option<bool> 
                 | Value::DecimalCompact(..)
                 | Value::Decimal128(..)
                 | Value::DecimalWide(_)
-        )
-    }
+        ) && KeyPart::for_target(value.clone(), target).is_ok()
+    };
     match value {
         ConstraintValue::Concrete(value) => Some(exact(value)),
         ConstraintValue::Param(index) => super::PLANNING_PARAMS
@@ -89,12 +87,56 @@ impl ConstraintValue {
             Self::Statement(value) => Some(KeyPart::Statement { value, target }),
         }
     }
-    // The read planner retains its existing failed-conversion sentinel. Write
-    // candidate selection instead keeps an absent bound and a residual filter.
-    pub(super) fn into_key_part(self, target: ParamTarget) -> KeyPart {
-        self.try_into_key_part(target).unwrap_or(KeyPart::Null)
+}
+
+/// Character truncation and collation equivalence do not commute. For
+/// example, UCA can equate "ss" and "ß" while their first characters have
+/// different weights. A residual can remove false positives, never recover
+/// missed keys. Binary prefixes and NULL probes retain their usual path.
+pub(super) fn prefix_equality_preserved(
+    index: &IndexSchema,
+    pos: usize,
+    target: ParamTarget,
+    value: &ConstraintValue,
+) -> bool {
+    if index.column_prefix_len(pos).is_none()
+        || matches!(value, ConstraintValue::Concrete(Value::Null))
+    {
+        return true;
+    }
+    match target {
+        ParamTarget::CollatedString { collation_id }
+        | ParamTarget::CollatedCharString { collation_id } => {
+            crate::charset::resolve_collation_id_checked(collation_id).is_ok_and(|info| info.binary)
+        }
+        ParamTarget::CharString | ParamTarget::String => {
+            crate::charset::default_collation_info().binary
+        }
+        _ => true,
     }
 }
+
+#[inline]
+pub(crate) fn constraint_key_part_for_index(
+    value: &ConstraintValue,
+    target: ParamTarget,
+    index: &IndexSchema,
+    pos: usize,
+) -> Option<KeyPart> {
+    if !prefix_equality_preserved(index, pos, target, value) {
+        return None;
+    }
+    let part = value.clone().try_into_key_part(target)?;
+    // The storage boundary applies prefix widths after deferred binding.
+    Some(
+        if index.column_prefix_lengths.is_empty() || part.is_deferred() {
+            part
+        } else {
+            index.apply_prefix_to_key_part(pos, part)
+        },
+    )
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ColumnRange {
     pub(crate) low: Option<(ConstraintValue, bool)>,
@@ -150,6 +192,9 @@ pub(crate) fn like_prefix_key_parts(
         Value::String(prefix.to_string())
     };
     let low = index.apply_prefix_to_key_part(pos, KeyPart::for_target(value, target).ok()?);
+    if let Some(bounds) = low.like_order_bounds() {
+        return Some(bounds);
+    }
     let high_value = match &low {
         KeyPart::Bytes(bytes) => {
             let mut next = bytes.clone();
@@ -468,6 +513,9 @@ pub(crate) fn build_range_bounds(
             key: IndexKey::from(high_parts),
             inclusive: false,
         })
+    } else if prefix_parts.is_some() {
+        // An empty or maximal encoded prefix has no finite upper endpoint.
+        None
     } else {
         range.high.as_ref().and_then(|(value, inclusive)| {
             high_parts.push(convert(value.clone(), range_target)?);
@@ -477,6 +525,11 @@ pub(crate) fn build_range_bounds(
             })
         })
     };
+    if (range.low.is_some() && low.is_none())
+        || (range.high.is_some() && high.is_none() && prefix_parts.is_none())
+    {
+        return None;
+    }
     if !parts.is_empty() {
         let prefix = IndexBound {
             key: IndexKey::from(parts.to_vec()),
@@ -499,7 +552,7 @@ pub(crate) fn build_range_bounds(
 pub(crate) fn concrete_comparison_preserved(target: ParamTarget, value: &ConstraintValue) -> bool {
     match (target, value) {
         (ParamTarget::Decimal { .. }, ConstraintValue::Param(_)) => {
-            exact_decimal_comparison(value).unwrap_or(true)
+            exact_decimal_comparison(target, value).unwrap_or(true)
         }
         (_, ConstraintValue::Param(index)) => crate::engine::params::current_param(*index)
             .or_else(|| {
@@ -516,4 +569,185 @@ pub(crate) fn concrete_comparison_preserved(target: ParamTarget, value: &Constra
         | (ParamTarget::UInt, ConstraintValue::Concrete(Value::UInt(_))) => true,
         _ => super::index_in_lookup_preserves_comparison(target, std::slice::from_ref(value)),
     }
+}
+
+/// Recognize a warning-free, canonical DATE constant without evaluating an
+/// arbitrary expression or capturing a live prepared value in a cached plan.
+pub(crate) fn typed_calendar_day(expr: &Expr) -> Option<i32> {
+    use crate::parser::Literal;
+    match expr {
+        Expr::BoundValue(Value::Date(days))
+            if (MIN_CALENDAR_DAY..=MAX_CALENDAR_DAY).contains(days) =>
+        {
+            Some(*days)
+        }
+        Expr::Function {
+            name,
+            args,
+            distinct: false,
+        } => match args.as_slice() {
+            [Expr::Literal(Literal::String(text)), Expr::Literal(Literal::String(target))]
+                if (name.eq_ignore_ascii_case("CAST") && target.eq_ignore_ascii_case("DATE"))
+                    || (name.eq_ignore_ascii_case("STR_TO_DATE") && target == "%Y-%m-%d") =>
+            {
+                canonical_calendar_day(text)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+const MICROS_PER_DAY: i64 = 86_400_000_000;
+const MIN_CALENDAR_DAY: i32 = crate::types::MIN_DATETIME_MICROS.div_euclid(MICROS_PER_DAY) as i32;
+const MAX_CALENDAR_DAY: i32 = crate::types::MAX_DATETIME_MICROS.div_euclid(MICROS_PER_DAY) as i32;
+
+fn canonical_calendar_day(text: &str) -> Option<i32> {
+    if text.len() != 10 {
+        return None;
+    }
+    let day = crate::engine::expr::parse_datetime_text_fast(text)?;
+    Some(day.and_utc().timestamp().div_euclid(86_400) as i32)
+}
+
+pub(crate) struct CalendarDayBounds<'a> {
+    pub(crate) column: &'a crate::storage::ColumnSchema,
+    pub(crate) low: Option<(Value, bool)>,
+    pub(crate) high: Option<(Value, bool)>,
+    /// Formatting a zero sentinel emits a warning even though it cannot pass.
+    pub(crate) warning_zero: Option<Value>,
+}
+
+impl CalendarDayBounds<'_> {
+    /// The index orders tagged and zero values below the calendar lane.
+    /// Return disjoint inputs for Index Merge so both lanes reach the
+    /// residual, including values that may produce warnings.
+    pub(super) fn btree_split(self) -> Option<(Expr, Expr)> {
+        let (low, inclusive) = self.low?;
+        let min_calendar = match &low {
+            Value::Date(_) => Value::Date(MIN_CALENDAR_DAY),
+            Value::DateTime(_) => Value::DateTime(crate::types::MIN_DATETIME_MICROS),
+            _ => return None,
+        };
+        let comparison = |op, value| Expr::Binary {
+            left: Box::new(Expr::Identifier(self.column.name.clone())),
+            op,
+            right: Box::new(Expr::BoundValue(value)),
+        };
+        let low = comparison(
+            if inclusive {
+                BinaryOp::GtEq
+            } else {
+                BinaryOp::Gt
+            },
+            low,
+        );
+        let calendar = match self.high {
+            Some((high, inclusive)) => Expr::Binary {
+                left: Box::new(low),
+                op: BinaryOp::And,
+                right: Box::new(comparison(
+                    if inclusive {
+                        BinaryOp::LtEq
+                    } else {
+                        BinaryOp::Lt
+                    },
+                    high,
+                )),
+            },
+            None => low,
+        };
+        Some((calendar, comparison(BinaryOp::Lt, min_calendar)))
+    }
+}
+
+/// Produce necessary bounds for the valid calendar lane. The caller must
+/// retain the original predicate and allow special temporal values through.
+pub(crate) fn calendar_day_bounds<'a>(
+    table: &'a TableSchema,
+    expr: &Expr,
+) -> Option<CalendarDayBounds<'a>> {
+    use crate::parser::Literal;
+    use crate::storage::DataTypeKind;
+    let Expr::Binary { left, op, right } = expr else {
+        return None;
+    };
+    if !matches!(
+        op,
+        BinaryOp::Eq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq
+    ) {
+        return None;
+    }
+    let analyze = |function: &Expr, bound: &Expr, op: BinaryOp| {
+        let Expr::Function {
+            name,
+            args,
+            distinct: false,
+        } = function
+        else {
+            return None;
+        };
+        let (column, formatted) = match args.as_slice() {
+            [column] if name.eq_ignore_ascii_case("DATE") => (column, false),
+            [column, Expr::Literal(Literal::String(format))]
+                if name.eq_ignore_ascii_case("DATE_FORMAT") && format == "%Y-%m-%d" =>
+            {
+                (column, true)
+            }
+            _ => return None,
+        };
+        // This receives an already scoped scan predicate. Locate the column
+        // in that scan's schema; synthetic relations do not enumerate these
+        // storage access paths.
+        let column = &table.columns[table.column_index(expr_column_name(column)?).ok()?];
+        let day = typed_calendar_day(bound).or_else(|| {
+            let Expr::Literal(Literal::String(text)) = bound else {
+                return None;
+            };
+            if formatted {
+                let collation = crate::engine::expr::aggregate_expr_collations(
+                    [function, bound].into_iter(),
+                    table,
+                    "comparison",
+                )
+                .ok()?
+                .unwrap_or_else(crate::engine::expr::connection_collation_id);
+                if !crate::charset::resolve_collation_id(collation)?.binary {
+                    return None;
+                }
+            }
+            canonical_calendar_day(text)
+        })?;
+        let (first, last, zero) = match column.data_type {
+            DataTypeKind::Date => (
+                Value::Date(day),
+                Value::Date(day),
+                Value::Date(crate::types::ZERO_DATE),
+            ),
+            DataTypeKind::DateTime { .. } => {
+                let first = i64::from(day) * MICROS_PER_DAY;
+                (
+                    Value::DateTime(first),
+                    Value::DateTime(first + MICROS_PER_DAY - 1),
+                    Value::DateTime(crate::types::ZERO_DATETIME),
+                )
+            }
+            _ => return None,
+        };
+        let (low, high) = match op {
+            BinaryOp::Eq => (Some((first, true)), Some((last, true))),
+            BinaryOp::Lt => (None, Some((first, false))),
+            BinaryOp::LtEq => (None, Some((last, true))),
+            BinaryOp::Gt => (Some((last, false)), None),
+            BinaryOp::GtEq => (Some((first, true)), None),
+            _ => return None,
+        };
+        Some(CalendarDayBounds {
+            column,
+            low,
+            high,
+            warning_zero: formatted.then_some(zero),
+        })
+    };
+    analyze(left, right, *op).or_else(|| analyze(right, left, flip_cmp(*op)))
 }

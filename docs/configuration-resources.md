@@ -58,7 +58,7 @@ OS crash or power loss because it does not require a WAL fsync. Frames at least
 as large as the threshold
 bypass the buffer. Memory durability mode does not enable WAL persistence.
 `SET GLOBAL` changes the running instance; use startup configuration to retain
-the choice after restart. The compatibility stub `innodb_log_buffer_size` does
+the choice after restart. The compatibility variable `innodb_log_buffer_size` does
 not control this buffer.
 
 
@@ -146,6 +146,12 @@ destination of both the general log and the slow log, and the general log remain
 disabled by default. When `long_query_time` is not set, the threshold falls back
 to `slow_sql_ms` (default 1000 milliseconds).
 
+Slow-log FILE records use RFC3339 timestamps with microseconds and an explicit
+time-zone offset. `Query_time` and `Lock_time` are numeric seconds, suitable
+for MySQL log parsers such as PMM. The TABLE destination keeps its existing
+datetime/TIME column representation. Statement lock waits and examined-row
+counts come from the execution path, including UPDATE and DELETE candidates.
+
 Finer-grained storage, memory, execution, vector, and replication configuration
 uses the option file, `WB_*` environment variables, or writable sysvars. The
 MySQL→wodenbase replica receiver is a core capability included in every build. Build
@@ -184,6 +190,10 @@ clamped to 1 MiB–4 GiB per cache. Byte pressure evicts cached entries; an entr
 larger than its cache ceiling executes normally without being retained. Byte estimates
 include AST payloads and compiled-plan structures, so entry-count caps cannot
 retain an unbounded number of large SQL statements.
+Large text-protocol DML payloads keep their raw AST within the current
+admission/execution lifecycle instead of retaining their rows in the parsed
+statement cache. Execution can consume those values without another deep copy;
+small statements and prepared inputs retain their existing cache routes.
 
 Automatic checkpoints are triggered by `WB_CHECKPOINT_INTERVAL_MS` or
 `WB_CHECKPOINT_WAL_BYTES`. Setting the interval to zero disables only the
@@ -248,6 +258,21 @@ bounds the number of raw pages; short-lived storage scratch needed for page
 rearrangement is charged separately to the unified process hard budget at its
 actual allocation capacity.
 
+`@@GLOBAL.innodb_buffer_pool_size` reports the live native pool capacity in
+bytes. Setting it resizes the same pool as `wb_buffer_pool_pages`, subject to
+the existing memory budget and bounded shrink rules. Byte values must be a
+positive multiple of the native page size (16 KiB); a rejected resize leaves
+the previous capacity intact. `innodb_buffer_pool_instances` reports native
+cache shards. `innodb_read_io_threads` and `innodb_write_io_threads` both report
+the shared native I/O worker count, not two independently sized worker pools.
+
+InnoDB-only capacity names `innodb_log_buffer_size`, `innodb_log_file_size`,
+`innodb_log_files_in_group`, and `innodb_redo_log_capacity` are not supported:
+native WAL retention and buffering do not have equivalent fixed InnoDB limits.
+Other retained InnoDB-only probe values are read-only compatibility metadata;
+use documented native controls for tuning. Writes no longer acknowledge
+changes that have no effect on the engine.
+
 When not configured explicitly, the raw buffer pool is derived smoothly between
 20% and 60% of the total target: small targets use at least 20%, the growth
 phase reserves 512 MiB preferentially for catalog/zone metadata, protocol
@@ -299,18 +324,31 @@ once and a snapshot is registered; ordinary queries do not read the commit
 timeline. Structural DDL, index DDL, RENAME, and TRUNCATE open a new structure
 epoch; ANALYZE does not.
 
-`memory_target` / `WB_MEMORY_TARGET` is an advisory working-set soft target for
-buffers, caches, and executor spill; when not set explicitly it equals 50% of the
-smaller of the host's physical memory and the cgroup `memory.max`, rounded down
-to whole MiB (falling back to 1 GiB if memory detection fails). An explicit value is
-clamped to that effective memory and only influences cache sizes and spill
-watermarks, not hard boundaries. The unified hard boundary for ordinary governed
-SQL admission is 80% of effective memory; 80%–90% is reserved for the
-rollback/compensation path to finish WAL, undo, and lock release after a memory
-pressure error, and above 90% is reserved for thread stacks, the runtime, and the
-allocator. The actual process/cgroup pressure checks likewise distinguish
-ordinary allocations from compensation reservations, and compensation allocations
-cannot lend their reserved quota to ordinary SQL through the shared fast path.
+### Memory target
+
+`memory_target` / `WB_MEMORY_TARGET` is the working-set target for buffers,
+caches and executor spill. The default is 50% of effective memory rounded down to
+whole MiB, with a 1 GiB fallback when detection fails. An explicit value is
+clamped to effective memory. On Linux, the server resolves the process's memory
+controller in its mount namespace. The smallest visible finite limit among
+the leaf, its ancestors (v2 `memory.max` or v1 `memory.limit_in_bytes`) and
+host RAM sets the effective limit. Pressure checks pair each limit with usage
+at that level, so sibling workloads can reduce available headroom.
+
+After a detected capacity change, automatic sizing follows the new limit.
+An explicit executor target can be smaller than the 16 MiB automatic floor.
+Changing the parent target preserves that override. Work-area grants already
+in use retain their reservations. Inspect `buffer_pool_pages` in
+`information_schema.WB_MEMORY_ADVISOR` for the open pool's actual capacity.
+MiB values that overflow the internal byte range are rejected.
+
+Ordinary SQL admission stops at 80% of effective memory. Rollback, including
+rollback to a statement or named savepoint, may use up to 90% to complete
+compensation. Necessary page reads can use this margin subject to physical
+headroom and the buffer pool limit. Prefetch and optional cache fills stay
+within ordinary admission. Failed compensation can still stop transaction
+processing to preserve consistency. The last 10% provides room for thread
+stacks, the runtime and the allocator.
 
 When the default `fast-alloc` build on Linux detects a cgroup limit below
 physical memory, it disables transparent huge pages for this process before
@@ -319,9 +357,11 @@ sparse pages from being amplified into 2 MiB of resident memory. When
 `MIMALLOC_ALLOW_THP` is set explicitly, the allocator configuration is respected;
 it is usually unnecessary to set it.
 
-The first admission failure retries by reclaiming, in order, optional
-SQL/derived caches, the zone map/buffer pool, and the allocator; only when a
-reservation still cannot be obtained does it return 1037/HY001. Performance
+Required allocations can trigger bounded retries that reclaim optional
+SQL and derived caches, eligible buffer pages and allocator reserves. A stable
+logical shortage can stop retries early. Under storage latches the server
+avoids global reclaim to prevent circular waits. Optional cache admission can
+simply decline an insertion. Performance
 Schema history and aggregation are optional state, capped at 5% of effective
 memory by default; beyond the limit, samples are dropped rather than squeezing
 memory needed for transaction progress. The per-query budget defaults to 42% of
@@ -329,15 +369,24 @@ the executor budget (`query_mem_quota_pct` / `WB_QUERY_MEM_QUOTA_PCT`), and
 this derived value has a floor of 8 MiB; `query_mem_limit_mb` /
 `WB_QUERY_MEM_LIMIT_MB` can override the derived value directly. For example,
 with `WB_MEMORY_TARGET=1G` and the default ratios, the executor budget is about
-307 MiB and the per-query soft watermark is about 129 MiB (42% of 307 MiB). Buffer raw pages,
-short-lived storage scratch, undo, SQL caches, protocol/background buffers, and
-executor batch memory must each obtain a categorized reservation first; the
-ordinary categories combined may not cross the 80% SQL hard limit, and only the
-rollback/compensation critical scope may enter the 80%–90% band. MySQL inbound
-packets, outbound batches, streamed encoded results, and pending binlog row
-images are charged to `ProtocolTransient` / `BinlogTransient` respectively; they
-can be verified through the `controlled_memory_*_transient_bytes` and
-corresponding rejection metrics in `information_schema.WB_ENGINE_STATUS`. The executor,
+307 MiB and the per-query soft watermark is about 129 MiB (42% of 307 MiB).
+
+Governed charges include page frames, storage scratch, undo, executor batches
+and estimates for selected SQL caches. Materialized rows retain an executor
+charge through delivery. Outgoing row encoding and incoming packet buffers
+use `ProtocolTransient`. Pending binlog images use `BinlogTransient`.
+Inspect `controlled_memory_*_transient_bytes` and corresponding rejection
+metrics in `information_schema.WB_ENGINE_STATUS`.
+
+At startup, `session_result_limit_bytes` / `WB_SESSION_RESULT_LIMIT` sets an
+optional byte ceiling on concurrently retained materialized read responses
+for one registered connection. The default of `0` disables this extra check.
+An over-limit response returns 1037/HY001. This budget excludes streaming
+cursors, protocol buffers and pre-admitted DML `RETURNING` results. Those
+remain subject to their own reservations. It does not bound the memory used
+to construct the result or the total bytes a connection can receive over time.
+
+The executor,
 query, and process work-memory values are soft watermarks for operator spill; the
 `force` path may only cross these soft watermarks, never the SQL hard boundary of
 80% of effective memory. When a non-reclaimable allocation still cannot obtain
@@ -355,6 +404,12 @@ still short. An explicit buffer pool may not exceed the SQL hard limit. The
 `executor_terminal_oom_cancellations` and `physical_memory_pressure_rejections`
 record SQL-level OOM terminations and actual process pressure rejections
 respectively.
+
+B-tree bulk-build scratch pre-reclamation also discounts reclaimable Linux
+file cache and slab. Anonymous memory, shared memory, dirty/writeback pages,
+and the requested scratch space still consume headroom. A large clean kernel
+cache alone does not require flushing and evicting the engine's buffer pool;
+the build still obeys its controlled-memory reservations and admission limits.
 
 In a finite Linux memory cgroup, total residency above 90% of the effective
 limit can request optional clean-cache eviction towards 85%. Large incoming
@@ -522,6 +577,14 @@ incremental maintenance still keeps the candidate structures current:
   replacement keeps the old valid object and a durable failed-job status;
   failure while modifying the active object fences further service.
 
+A trained IVF partition with fewer lists than its target can retrain after
+growth to at least 16 live rows and at least twice its build population
+(four times for automatic sizing). A fresh build resets the growth baseline,
+including when the data has too few distinct values to fill all lists.
+`nlist=1` disables growth-driven coarse retraining. Initial paged quantizer
+installation can also request a replacement to recode raw training rows.
+For a manual replacement, see [rebuilding one vector index](vector-indexes.md#rebuilding-a-vector-index).
+
 Quantized indexes can request a rebuild when scalar exceptions or PQ/BQ update
 growth become significant. PQ remains `PENDING_TRAINING` and queries use exact
 scans until at least `2^pq_bits` committed rows are available for training.
@@ -583,6 +646,18 @@ taken from the shared queue; no thread is waited on for affinity's sake, and no
 CPU core is pinned. `WB_BLOCKING_AFFINITY=0` (or `off/false/no`) disables it at
 startup; this setting does not change Tokio inline execution or intra-query
 parallel scheduling.
+
+Performance Schema shares the redacted identity of a large text statement
+across its protocol and execution workers. This optional, exact-text memo is
+limited to 1 MiB of source SQL, charged to protocol transient memory, invalidated
+when external-dependency redaction changes, and released at completion or when
+the protocol returns idle. Larger texts and denied reservations derive the
+identity directly.
+
+Bulk INSERT literal parsing admits extra workers by estimated decoding work,
+rather than SQL text size alone. Plain string copies weigh less than escaped
+strings and binary/vector conversions. Existing parser worker caps and memory
+admission still apply; cheap batches can stay on the calling worker.
 
 Synchronous execution uses a CPU-scaled blocking worker pool.
 `WB_BLOCKING_POOL_SIZE` controls the number of pre-started workers,
@@ -660,6 +735,14 @@ borrow ordinary CPU priority. These hints are best effort and do not preempt a
 running statement. Network AI/HTTP calls retain their LOW fallback identity
 and use the existing provider/coordinator concurrency budgets independently of
 the CPU execution gate.
+
+On macOS, query hints use `USER_INITIATED` QoS for HIGH and `DEFAULT` for
+NORMAL/LOW. Under higher-class demand, LOW uses a negative relative CPU
+priority within `DEFAULT`, retaining ordinary I/O eligibility. Fresh native
+helpers reset inherited background QoS before executing query work. Reused
+workers restore both the previous QoS class and relative priority when the
+task completes or unwinds. Cost classes, admission limits and dispatch weights
+are independent of these best-effort operating-system hints.
 
 Parallel operators and nested execution share their statement's identity.
 Multi-statement packets normally admit each child separately. Eligible
@@ -748,20 +831,24 @@ publication require an exclusive metadata lock. An ALTER TABLE that only adds
 such indexes uses the same path; explicit `LOCK=SHARED` uses the same private
 bulk builder, allowing reads and blocking writes during the scan phase;
 `LOCK=EXCLUSIVE` keeps exclusive access. The index incremental log is charged to
-`StorageScratch` with a per-physical-index ceiling of 64 MiB, and exceeding it
-aborts the DDL. This path does not depend on `WB_DDL_ASYNC`. Partition
+`StorageScratch`. Each physical index spills at 8 MiB of resident entries or
+earlier under memory pressure. The logical size of captured changes, including
+spilled entries, is capped at 64 MiB per segment. Rotation starts a new segment.
+Exceeding the cap aborts the candidate DDL. This path does not depend on `WB_DDL_ASYNC`. Partition
 REORGANIZE, HASH/KEY scaling, repartitioning, REMOVE PARTITIONING, REBUILD, and
 OPTIMIZE allow concurrent reads and writes by default for tables containing only
 BTREE/vector indexes and also accept `LOCK=NONE`; the private heap and bulk index
 builds catch up with transactional changes afterwards, and only preparation and
 publication need an exclusive barrier. `LOCK=SHARED` allows reads and blocks
 writes, and `LOCK=EXCLUSIVE` retains an exclusive lock for the whole statement.
-Index types that cannot yet be replayed online default to a shared build, and
+Index types without online replay use a shared build by default, and
 explicitly specifying `LOCK=NONE` raises an error. RANGE/LIST ADD PARTITION also
 supports `LOCK=NONE`; the new empty leaves are initialized privately before
 publication, and failures are recovered through the intent log. TRUNCATE / REPAIR
 PARTITION use a shared build with exclusive publication and do not accept
-`LOCK=NONE`; CHECK/ANALYZE PARTITION also allow reads and exclude writes. Partition
+`LOCK=NONE`. See [partition maintenance](statement/ddl/alter-table.md) for
+concurrency during CHECK and ANALYZE. ANALYZE PARTITION also rebuilds enabled
+Zone Maps for the selected physical leaves. Partition
 truncation uses an empty shadow generation and does not reset the whole table's
 AUTO_INCREMENT; ordinary tables cannot run TRUNCATE PARTITION ALL. Background
 maintenance reclaims old files asynchronously; failures retain a persistent intent
@@ -838,6 +925,11 @@ Vector retrieval separates persisted index configuration from query-time setting
 ### Automatic Zone Maps
 
 See the [Zone Maps guide](zone-maps.md) for query behavior and verification.
+[Independent range repair](zone-maps.md#independent-range-repair) can run
+while automatic maintenance is off. It preserves table statistics.
+[Membership selection](zone-maps.md#membership-column-selection) uses bounded
+per-heap feedback at full rebuilds. The feedback is charged with the
+storage handle and is discarded when the handle is released.
 
 Zone Map is an optional skip-scan structure enabled by default for persistent
 user tables; temporary and system tables do not enable it. Table creation or
@@ -906,16 +998,19 @@ unknown system variable error, and old MB parameters are not reinterpreted as
 percentages. The old append-frame compaction-ratio/version-count policy no longer
 applies.
 
-Background maintenance waits for a default 30-second quiet window measured from a
-zone's last write. Each round checks and repairs at most 64 zones per physical
-storage object and additionally inspects the base metadata of at most 64 zones to
-confirm contiguous coverage. Repair cursors rotate independently, so continuously
-writing one zone does not block repairs of other cold zones; regions already
-completed and not stale are not rescanned from the heap. This bounds the per-round
-work scope, not the disk I/O rate. Missing base summaries are rebuilt in batches
+Background maintenance normally waits for a 30-second quiet window measured from
+a zone's last write. A tracked hot zone can become eligible after five minutes.
+Each pass checks a window of up to 64 zones per physical storage object,
+limited to 64 MiB of nominal heap coverage. A separate cursor checks up to 64
+zone metadata records for contiguous coverage. The repair cursor rotates past
+hot zones so that cold zones can still be repaired. These limits bound work
+per pass. Actual disk I/O depends on the workload and cache residency.
+Missing base summaries are rebuilt in batches
 and written to shared pool pages; unfinished regions stay Unknown. Cancellation
 keeps completed summaries and coverage progress; after a reset, old coverage proof
-is invalidated. Explicit ANALYZE still performs a full rebuild in bounded batches.
+is invalidated. Explicit ANALYZE rebuilds the selected heaps in batches of
+up to 64 zones and at most 64 MiB of nominal heap coverage per batch.
+A scan and the preceding batch publication can overlap.
 Progress updates by covered zone; queries read summary pages on demand and never
 rescan the whole table because of a cache miss. When cache admission fails or page
 contents cannot be verified, queries fall back conservatively. A per-table
@@ -947,22 +1042,19 @@ SET PERSIST wb_zone_map_enabled = ON;
 
 Once disabled, all tables (including existing tables, partitions, and tables with
 explicit `ZONE_MAP=ON`) stop summary computation, construction, incremental
-maintenance, and summary file writes; neither new plans nor cached plans use Zone
-Map pruning, and even a forced `ZONE_MAP` hint cannot bypass this. `ANALYZE TABLE`
-still updates ordinary statistics, and background partition cleanup keeps
+maintenance, and pruning. This also applies to cached plans and forced
+`ZONE_MAP` hints. Writes can still log and persist summary invalidations.
+`ANALYZE TABLE` still updates ordinary statistics, and background partition cleanup keeps
 running. Table-level configuration, `optimizer_switch`, and
 `wb_zone_map_maintenance` keep their values and jointly constrain the
 corresponding features again after re-enabling.
 
-A dynamic disable waits for admitted summary tasks to finish, durably revokes
-trust in old roots through the standard page WAL, and only then stops
-maintenance. Existing summary files may remain but cannot be used to restore old
-boundaries. After re-enabling, full scans are used first and pruning resumes only
-once a safe rebuild completes; uncommitted transactions spanning the switch miss
-no rows. min/max and membership are not computed while disabled. The
-`zone_map_enabled` value in `information_schema.WB_ENGINE_STATUS` reports the master switch;
-when off, the Zone Map diagnostics table is empty.
-
+A dynamic disable waits for admitted summary tasks to finish. Writes during
+the disabled interval revoke trust in affected roots through the standard page
+WAL. After re-enabling, unchanged trusted roots can be used immediately.
+Revoked roots require a safe rebuild. The `zone_map_enabled` value in
+`information_schema.WB_ENGINE_STATUS` reports the master switch. Both Zone Map
+diagnostic views are empty while it is off.
 
 - When a single bulk write reaches 256 rows, the touched zones may defer
   all-column summary maintenance and be marked Unknown to bound writer-side
@@ -988,35 +1080,40 @@ when off, the Zone Map diagnostics table is empty.
 - `wb_zone_map_maintenance_quiet_ms` and `wb_zone_map_maintenance_retry_ms`
   are dynamic GLOBAL variables controlling the quiet window and the failure retry
   interval respectively; both default to 30000 ms with a range of `0..86400000`.
-  Setting 0 schedules the next maintenance round immediately, but the snapshot and
-  concurrent-write barriers must still be satisfied.
-- In the background, each round runs at most 10 consecutive maintenance passes;
-  each pass checks at most 64 zones per storage object, each batch releases its
-  temporary memory independently, and deferral conditions such as cancellation,
-  foreground imports, and ANALYZE are checked. Every pass gives every table a
-  turn, so one large table cannot monopolize a whole round's batches; after a
-  round it waits 10 seconds. The batch sizes and scheduling interval are currently
-  source constants and are not controlled by the quiet-window or failure-retry
-  variables above.
+  Setting either interval to 0 removes the corresponding delay at the next
+  maintenance pass. The worker keeps its normal wake interval and still checks
+  snapshot and concurrent-write barriers.
+- In the background, each round runs at most 10 consecutive maintenance passes.
+  The worker checks a one-second time budget between complete passes. An
+  individual pass can exceed one second. Each batch releases its
+  temporary memory independently. Cancellation, foreground imports, and
+  ANALYZE can defer maintenance. A complete pass gives every eligible table
+  a turn before starting a new pass. A round can finish early when all repair
+  cursors wrap and coverage is complete. The worker waits 10 seconds between
+  rounds. Batch sizes and the scheduling interval are source constants.
 - `information_schema.WB_ZONE_MAP_STORAGE.MEMORY_FALLBACKS_GLOBAL` is a
   process-cumulative counter; the diagnostics row of every table shows the same
   global value and must not be summed per table. The remaining storage usage
   columns are still accounted per storage object.
-- `information_schema.WB_ZONE_MAP_STORAGE.STATE=PENDING` means the trusted sidecar
-  has Unknown zones awaiting maintenance. `WB_ZONE_MAPS` outputs `Unknown` and NULL
-  bounds for columns not yet built and no longer misreports imported data as zero
-  summaries; `READY` means the base is trusted but does not guarantee a prunable
-  summary for every column.
+- `information_schema.WB_ZONE_MAP_STORAGE.STATE=PENDING` can reflect incomplete
+  coverage, Unknown or Building records, or a nonzero persisted stale count.
+  A stale count below the repair threshold can coexist with usable bounds.
+  `WB_ZONE_MAPS` reports `Unknown` and NULL bounds for columns awaiting a build.
+  `READY` indicates a trusted base. Individual columns can still lack usable bounds.
+- `TRUSTED_LSN` is NULL. A leaf can change without a corresponding root
+  change, so a single root LSN cannot represent whole-tree durability.
+  Use recovery and checkpoint diagnostics to assess WAL progress.
+  Reading the bounds of a revoked root reports `Unknown`.
 - `wb_zone_maps.page_start/page_end` is a half-open interval `[start,end)` in pages;
   `page_end` is the zone's theoretical upper bound and may exceed the heap's
   actual page count, truncated to the actual count at execution. Time bounds are
   shown by column type, with TIMESTAMP diagnostic values in UTC; text bounds
   remain sort weights.
-- `zone_map_zones_skipped` in `information_schema.WB_ENGINE_STATUS` accumulates zones excluded
-  during candidate generation, including planning probes;
-  `zone_map_scan_pages_skipped` accumulates pages excluded at runtime. The two
-  must not be directly subtracted from each other or treated as a hit rate in the
-  same unit.
+- `zone_map_zones_skipped` in `information_schema.WB_ENGINE_STATUS` counts
+  exclusions during candidate range generation, including auxiliary probes
+  for index scans. Cost sampling alone does not increment this counter.
+  `zone_map_scan_pages_skipped` counts skipped pages in the selected scan path.
+  The counters have different units and scopes.
 - Internal ENUM/SET comparisons can map ordinal matches to textual membership
   probes; at most 1024 possible values are expanded at a time (ENUM including the
   error empty value, SET including the empty set), and larger definitions still
@@ -1036,7 +1133,11 @@ event; the on-disk metadata publishes only IO positions already covered by a rel
 fsync, and crash recovery replays idempotently from an earlier safe position
 without skipping transactions.
 
-The single SQL applier of a MySQL binlog replica treats up to 16 consecutive
+The local relay persists length-delimited binary frames. The reader validates the version and header CRC before reserving memory and checks the payload CRC before use. Raw row images, format descriptions and table maps are stored as bytes. Consecutive rows within a transaction can reuse matching metadata of up to 64 KiB. The first frame after each commit carries its own metadata. The `.relay.jsonl` name identifies a logical stream spanning one or more files. [Storage format versions](storage-format-versions.md) lists the required channel, relay and manifest versions. Incompatible channel or relay formats require reinitialization from a consistent snapshot.
+
+Set `repl_relay_segment_bytes` / `WB_REPL_RELAY_SEGMENT_BYTES` to control rotation (default 32 MiB, range 4 KiB to 1 TiB). Rotation waits for a synchronized transaction boundary. A single large transaction can exceed the threshold. The first segment uses `.relay.jsonl` and later segments use `.relay.seg-<hex start>`. The channel records the ordered segment starts and the applied cursor together. Readers pin the retained range. Once SQL passes an entire segment and readers release it, the server durably advances that range before unlinking the consumed files. At 16,384 retained segments the active segment grows until reclamation makes room. Provision disk for the total backlog. A missing or truncated sealed segment stops recovery. Only an incomplete active tail can be repaired automatically.
+
+The default SQL applier of a MySQL binlog replica treats up to 16 consecutive
 row-only source transactions totaling at most 4 MiB as one durability group by
 default. Each source transaction still keeps its own MVCC commit, WAL
 `CommitTxn`, GTID, and relay position; the applier publishes them strictly in
@@ -1053,6 +1154,16 @@ relay records rather than estimating by row count and forms no long-term memory
 reservation; the pending-commit objects' lifetime covers only one SQL apply call
 and is bounded by the durable relay window, the transaction count, and the byte
 cap.
+
+Set `repl_apply_workers` / `WB_REPL_APPLY_WORKERS` at startup (default 1, range 1 to 16). With multiple workers the coordinator can run the row changes of independent GTID transactions concurrently. It checks primary and unique keys in both images with the storage encoding. Conflicting keys, missing primary keys, foreign keys, triggers, generated columns, expression indexes, partitioned tables, DDL, XA, delayed or UNTIL apply and IDEMPOTENT mode use serial execution. Admission is limited by the batch settings, the worker setting, available CPUs, a process-wide limit of 16 workers and the memory budget. Workers are reused within a durable relay window. They publish MVCC commits in source order. Eligible commits share a WAL barrier before the coordinator advances the relay cursor. A transaction with local binlog publication must finish that publication before its successor starts committing. A failure rolls back speculative successors. Dependency checks and thread coordination can exceed the benefit on short transactions. Check `Parallel_transactions` before interpreting throughput.
+
+When a transaction also needs local binlog publication, the SQL applier finishes its durability and publication before preparing the next transaction. This prevents rotation from waiting for an earlier transaction in the same worker. Forwarding preserves the source SID and GNO. The local logical commit sequence and the local GNO allocation watermark are maintained separately. Use [SHOW RELAYLOG STATUS](statement/replication/show-relaylog-events.md#relay-backlog) for a checked snapshot of queued transactions and relay bytes.
+
+Source row encoding takes place before the ordered commit section. For in-memory row events of at least 32 KiB the server also copies the payload and computes its CRC outside the gate. The ordered section assigns positions and combines the header and body checksums. `SHOW GLOBAL STATUS LIKE 'Wb_binlog_%'` exposes `Wb_binlog_preframed_bytes` and cumulative `Wb_binlog_prepare_ns`, `Wb_binlog_commit_gate_wait_ns` and `Wb_binlog_commit_gate_hold_ns` for successful staging. Each corresponding `_buckets` variable contains 24 comma-separated counts in microsecond ranges [0,1), [1,2), [2,4) and successive powers of two, with the last bucket open-ended. Use differences over the same workload interval. Durability waits occur after gate release.
+
+On Unix the server can reuse validated binlog history once between pre-checkpoint recovery and source initialization during a single exclusive open. A changed directory generation or configuration requires a new validation. A changed WAL generation requires a strict reference scan and any surviving binlog references force a full reopen. Enable `WB_STARTUP_LOG_DETAIL=debug` to observe the pre-checkpoint time and reuse decision.
+
+Row-only pending transactions with at least 8 MiB of accounted memory use quota-controlled temporary storage for the encoded body. The original row images remain available until staging succeeds. A single large event still requires memory for encoding and can fail admission.
 
 Row events of the binlog source are split at
 `WB_BINLOG_ROW_EVENT_MAX_BYTES=67108864` (64 MiB) by default; only the last
@@ -1074,6 +1185,9 @@ source charset carried in TABLE_MAP. When `MINIMAL` carries no source charset,
 both ends must have identical schemas; invalid character bytes return an explicit
 error instead of U+FFFD replacement. After fixing the replica schema,
 `START REPLICA SQL_THREAD` retries the retained relay.
+Identical schemas include column order, types, signedness and character sets;
+matching column counts alone does not establish compatibility. FULL metadata
+provides additional source-column identity and encoding checks.
 
 The relay is reclaimed once its applied prefix reaches 16 MiB and at least half
 of the file, preserving the unapplied tail; the reclaim intent, the new file, and
@@ -1232,9 +1346,9 @@ including indexes whose structure is not yet damaged. This path first writes a
 persistent rebuild marker and then skips the logical replay of that tree; the
 marker requires a later rebuild from the authoritative heap data and must not be
 treated as repair via skipped replay. Setting `WB_RECOVERY_INDEX_REBUILD=0`
-disables this cost-based choice. Zone Map recovery merges compatible increments;
-summaries whose trusted state was revoked do not become trusted again by
-replaying increments.
+disables this cost-based choice. Zone Map recovery applies physical page images
+and validated page deltas. Legacy logical Zone Map merge records are rejected.
+See [Zone Map replication and recovery](native-replication.md).
 
 Recovery time depends on the volume of WAL, data pages, and index repairs.
 Recovery also requires writable disk headroom for REDO and UNDO. If startup
@@ -1280,3 +1394,9 @@ optional collection is skipped. `WB_MEMORY_TARGET` is an advisory sizing
 target. See [`performance-schema.md`](performance-schema.md) for the full
 surface and data sources.
 
+
+Previously persisted compatibility settings that had no native backend are not
+silently applied as tuning controls. Startup logs the rejected variable name and
+error code, without its value. Remove an obsolete override with `RESET PERSIST
+IF EXISTS variable_name`, then use the documented native control. The persisted
+configuration file version/layout is unchanged.

@@ -18,7 +18,9 @@ Shows the current MySQL row binlog file, position, and GTID state; SHOW MASTER S
 
 ## Privileges, Results, and Operational Details
 
-Requires REPLICATION CLIENT. All five columns and types are in [status fields](status-fields.md#binlog-and-relay-event-listings). Disabled logging returns 1235 rather than a guaranteed empty status. File/position and Executed_Gtid_Set describe logical source history, not a native WAL backup receipt. The deprecated alias emits a diagnostic.
+Requires REPLICATION CLIENT. All five columns and types are in [status fields](status-fields.md#binlog-and-relay-event-listings). With binary logging disabled, both spellings return the same five columns and zero rows. The deprecated alias currently emits no warning.
+
+The file, position and Executed_Gtid_Set describe published logical source history. On a server that also receives replication, `@@GLOBAL.gtid_executed` can include additional upstream GTIDs. A consistent snapshot pins the source coordinates together for the lifetime of the snapshot.
 
 ## Examples
 

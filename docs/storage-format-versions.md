@@ -4,15 +4,15 @@
 This table describes this source checkout; use the matching tag for release binaries.
 See [changing versions](changing-versions.md) before reusing existing data.
 
-The current development format is incompatible with earlier versions. If versions do not match, use a new `WB_DATA_DIR` or rebuild the data directory; wodenbase does not migrate it silently.
+These versions define physical compatibility for this source revision. When a source uses incompatible formats, export with its matching binary and import into a fresh `WB_DATA_DIR` using the destination build. The server validates formats before recovery.
 
 | Format | Version |
 | --- | --- |
 | storage control / owner-transfer proof | 3 / 2 |
 | semantic view / graph storage / partial-index predicate | 3 / 2 / 1 |
 | row codec specification | 1 |
-| collation key semantics | 4 |
-| catalog / WAL | 77 / 45 |
+| collation key semantics | 7 |
+| catalog / WAL | 80 / 45 |
 | heap page / MVCC row | 15 / 9 |
 | B-tree index file / page | 27 / 18 |
 | undo binary / tablespace | 15 / 3 |
@@ -21,13 +21,14 @@ The current development format is incompatible with earlier versions. If version
 | Zone Map file / page | 8 / 3 |
 | legacy in-memory HNSW snapshot | 3 |
 | spatial R-tree page | 2 |
-| vector state envelope | 2 |
+| vector state envelope | 3 |
 | JSONB / geometry value / native vector value / binlog VECTOR | 1 / 1 / 1 / 3 |
 | commit ledger / history index | 3 / 3 |
-| binlog manifest | 2 |
+| binlog manifest | 3 |
 | replica progress / replication slot | 2 / 2 |
-| MySQL channel / relay record | 2 / 3 |
+| MySQL channel / relay record | 4 / 4 |
 | WAL retention / persisted variables / AI keyring | 2 / 2 / 1 |
+| DROP, TRUNCATE and partition DDL journals | 1 |
 | CTAS intent / native base-backup install journal | 2 / 1 |
 | native replication metadata / protocol | 4 / 5 |
 | commit clock watermark | 2 |

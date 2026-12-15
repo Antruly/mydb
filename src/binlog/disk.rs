@@ -14,6 +14,11 @@ fn invalid(path: &Path, position: u64) -> QueryError {
 }
 
 pub(super) fn validated_file_size(path: &Path) -> Result<u64, QueryError> {
+    let file = validated_file(path)?;
+    Ok(file.metadata().map_err(io_error)?.len())
+}
+
+fn validated_file(path: &Path) -> Result<File, QueryError> {
     let mut file = File::open(path).map_err(|err| {
         error(
             crate::error::catalog::ER_SOURCE_FATAL_ERROR_READING_BINLOG,
@@ -25,7 +30,7 @@ pub(super) fn validated_file_size(path: &Path) -> Result<u64, QueryError> {
     if &magic != BINLOG_MAGIC {
         return Err(invalid(path, 0));
     }
-    Ok(file.metadata().map_err(io_error)?.len())
+    Ok(file)
 }
 
 fn header(
@@ -193,6 +198,7 @@ pub(super) fn read_events(
     used: &mut usize,
     out: &mut Vec<BinlogEventChunk>,
     strict_byte_limit: bool,
+    mut memory: Option<&mut crate::engine::executor::mem_budget::ControlledMemoryCharge>,
 ) -> Result<bool, QueryError> {
     let mut reader = BufReader::new(File::open(path).map_err(io_error)?);
     let checksum = file_checksum(&mut reader, path, end)?;
@@ -211,6 +217,12 @@ pub(super) fn read_events(
         let next = used.saturating_add(size as usize);
         if !out.is_empty() && next > max_bytes {
             return Ok(false);
+        }
+        if let Some(charge) = memory.as_deref_mut() {
+            charge.try_grow(
+                (size as usize)
+                    .saturating_add(2 * std::mem::size_of::<BinlogEventChunk>() + name.len()),
+            )?;
         }
         let mut bytes = Vec::new();
         bytes
@@ -286,31 +298,95 @@ pub(super) fn visit_gtids(
     Ok(())
 }
 
-pub(super) fn validate_range(path: &Path, mut pos: u64, end: u64) -> Result<(), QueryError> {
+/// Validate complete events and recover the local logical clock. A forwarded
+/// transaction's origin GNO is independent of its position in our stream.
+pub(super) fn validate_range(path: &Path, mut pos: u64, end: u64) -> Result<u64, QueryError> {
+    let mut sequence = 0;
     let mut reader = BufReader::with_capacity(64 * 1024, File::open(path).map_err(io_error)?);
     let checksum = file_checksum(&mut reader, path, end)?;
     reader.seek(SeekFrom::Start(pos)).map_err(io_error)?;
     while pos < end {
         let (head, size) = header(&mut reader, path, pos, end)?;
-        let hasher = event_has_checksum(head[4], checksum).then(|| {
+        let mut hasher = event_has_checksum(head[4], checksum).then(|| {
             let mut hasher = Hasher::new();
             hasher.update(&head);
             hasher
         });
-        check_tail(
-            &mut reader,
-            path,
-            pos,
-            size - EVENT_HEADER_LEN as u64,
-            hasher,
-        )?;
+        let mut remaining = size - EVENT_HEADER_LEN as u64;
+        if head[4] == GTID_EVENT {
+            let mut fields = [0u8; 42];
+            if remaining < fields.len() as u64 {
+                return Err(invalid(path, pos));
+            }
+            reader.read_exact(&mut fields).map_err(io_error)?;
+            if fields[25] != 2 {
+                return Err(invalid(path, pos));
+            }
+            let seq = u64::from_le_bytes(fields[34..42].try_into().unwrap());
+            if seq == 0 || seq > i64::MAX as u64 {
+                return Err(invalid(path, pos));
+            }
+            sequence = sequence.max(seq);
+            remaining -= fields.len() as u64;
+            if let Some(hasher) = &mut hasher {
+                hasher.update(&fields);
+            }
+        }
+        check_tail(&mut reader, path, pos, remaining, hasher)?;
         pos += size;
     }
-    Ok(())
+    Ok(sequence)
 }
 
 pub(super) fn validate_position(path: &Path, pos: u64, end: u64) -> Result<(), QueryError> {
     let mut reader = BufReader::new(File::open(path).map_err(io_error)?);
     reader.seek(SeekFrom::Start(pos)).map_err(io_error)?;
     header(&mut reader, path, pos, end).map(|_| ())
+}
+
+/// A valid prefix can still be missing a whole transaction. Check the
+/// independently published length and terminal pointer before serving it.
+pub(super) fn verify_seal(
+    path: &Path,
+    end: u64,
+    next: &str,
+    checksum: BinlogChecksum,
+) -> Result<(), QueryError> {
+    let file = validated_file(path)?;
+    if file.metadata().map_err(io_error)?.len() != end {
+        return Err(invalid(path, end));
+    }
+    let payload = encode_rotate_payload(4, next);
+    let size = u64::from(EVENT_HEADER_LEN)
+        + payload.len() as u64
+        + if checksum == BinlogChecksum::Crc32 {
+            4
+        } else {
+            0
+        };
+    let pos = end
+        .checked_sub(size)
+        .filter(|p| *p >= 4)
+        .ok_or_else(|| invalid(path, end))?;
+    let mut reader = BufReader::new(file);
+    if file_checksum(&mut reader, path, end)? != checksum {
+        return Err(invalid(path, 4));
+    }
+    reader.seek(SeekFrom::Start(pos)).map_err(io_error)?;
+    let (head, n) = header(&mut reader, path, pos, end)?;
+    if n != size || head[4] != ROTATE_EVENT {
+        return Err(invalid(path, pos));
+    }
+    let mut bytes = vec![0; n as usize];
+    bytes[..head.len()].copy_from_slice(&head);
+    reader
+        .read_exact(&mut bytes[head.len()..])
+        .map_err(io_error)?;
+    if bytes[head.len()..head.len() + payload.len()] != payload {
+        return Err(invalid(path, pos));
+    }
+    if checksum == BinlogChecksum::Crc32 {
+        verify_crc(path, pos, &bytes)?;
+    }
+    Ok(())
 }

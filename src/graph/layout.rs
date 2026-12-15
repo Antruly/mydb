@@ -58,3 +58,36 @@ pub(crate) fn uses_compact_heap(table: &crate::storage::TableSchema) -> bool {
             .zip(NAMES)
             .all(|(column, name)| column.name == name)
 }
+
+/// Shared by startup recovery, publication, graph reads, and foreground DML.
+/// Do not let a malformed descriptor silently disable a public access path.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum ObjectState {
+    Building,
+    Public,
+    Failed,
+    Retired,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AccessDescriptor<T> {
+    pub version: u16,
+    pub generation: u64,
+    pub state: ObjectState,
+    pub spec: T,
+}
+
+impl<T: serde::de::DeserializeOwned> AccessDescriptor<T> {
+    pub(crate) fn decode(data: serde_json::Value, generation: u64) -> Result<Self, &'static str> {
+        let descriptor: Self =
+            serde_json::from_value(data).map_err(|_| "Invalid graph access-path descriptor")?;
+        if descriptor.version != crate::storage::format_versions::GRAPH_STORAGE_VERSION {
+            return Err("Unsupported graph access-path descriptor version");
+        }
+        if descriptor.generation != generation {
+            return Err("Invalid graph access-path generation");
+        }
+        Ok(descriptor)
+    }
+}

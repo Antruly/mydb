@@ -121,6 +121,27 @@ def main():
             cur.execute("PREPARE p FROM 'SELECT ?+0'")
             check("EXECUTE p USING @s",[Decimal('0.123456789012345678901234567890')],[246],scales=[30])
             cur.execute("DEALLOCATE PREPARE p")
+            # The binary integer payload must match each advertised field width.
+            projection = "SELECT YEAR(d),CRC32('123456789'),CHAR_LENGTH('abc') FROM t"
+            check(projection, [2020, 3421780262, 3], [8, 8, 8])
+            result = prepared(connection, projection)
+            require(result["types"] == [8, 8, 8], result)
+            require(result["values"] == [2020, 3421780262, 3], result)
+            records.append(dict(binary_computed_integers=result))
+
+            # Presentation metadata is independent of row count and folding.
+            for suffix in ("", " WHERE 0", " LIMIT 0"):
+                sql = "SELECT UNHEX('41') AS b" + suffix
+                cur.execute(sql)
+                fields = cur._result.fields
+                metadata = [
+                    (f.name, f.type_code, f.length, f.scale, f.charsetnr, f.flags & 129)
+                    for f in fields
+                ]
+                require(metadata == [("b", 253, 4, 31, 63, 128)], (sql, metadata))
+                require(cur.fetchall() == (() if suffix else ((b"A",),)), sql)
+                records.append(dict(sql=sql, metadata=metadata))
+
             result=prepared(connection,"SELECT dt+0,g FROM t")
             require(result['values']==['20200101101112.123456',20200102], result)
             records.append(dict(binary_temporal=result))

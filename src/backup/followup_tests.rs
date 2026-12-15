@@ -320,6 +320,126 @@ fn bounded_queue_records_monotonic_jobs_and_drains_every_admitted_task() {
 }
 
 #[test]
+fn capture_inventory_retries_files_disappearing_before_open_or_pin() {
+    for point in ["source_file_before_open", "source_generation_before_pin"] {
+        let root = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        fs::create_dir_all(root.path().join("objects")).unwrap();
+        let limits = super::resources::limits().unwrap();
+        let count = (limits.open_files / 4 / limits.workers).max(1) + 2;
+        for i in 0..count {
+            fs::write(
+                root.path().join(format!("objects/{i:08}")),
+                (i as u64).to_le_bytes(),
+            )
+            .unwrap();
+        }
+        let disappearing = root.path().join("objects/00000000");
+        let removed = disappearing.clone();
+        super::faults::install(point, &disappearing, move || {
+            fs::remove_file(removed).unwrap();
+            Ok(())
+        });
+
+        let files = collect_capture_files(root.path()).unwrap();
+        assert!(!disappearing.exists(), "the unlink hook was not reached");
+        assert_eq!(files.len(), count - 1);
+        for (i, source) in files.iter().enumerate() {
+            let mut bytes = [0; 8];
+            read_exact_at(&source.file.open().unwrap(), &mut bytes, 0).unwrap();
+            assert_eq!(bytes, (i as u64 + 1).to_le_bytes());
+        }
+        drop(files);
+        let report = DirectoryOperation::inspect(
+            &root.path().join("system/backup-generation-pins"),
+            "generation-pins",
+        )
+        .unwrap();
+        assert_eq!(report["workspace"], "NO_PRIVATE_PAYLOAD");
+    }
+}
+
+#[test]
+fn capture_inventory_bounds_retries_and_cleans_missing_pin_workspaces() {
+    fn remove_pin_payload(
+        root: PathBuf,
+        source: PathBuf,
+        attempts: Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        super::faults::install("source_generation_before_pin", &source.clone(), move || {
+            let workspaces = fs::read_dir(root.join("system")).unwrap();
+            let mut removed = 0;
+            for entry in workspaces {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir()
+                    && entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".wodenbase-generation-pins-")
+                {
+                    fs::remove_dir_all(entry.path().join("data")).unwrap();
+                    removed += 1;
+                }
+            }
+            assert_eq!(removed, 1);
+            if attempts.fetch_add(1, Ordering::SeqCst) + 1 < 3 {
+                remove_pin_payload(root, source, attempts);
+            }
+            Ok(())
+        });
+    }
+
+    let root = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    fs::create_dir_all(root.path().join("objects")).unwrap();
+    let limits = super::resources::limits().unwrap();
+    let count = (limits.open_files / 4 / limits.workers).max(1) + 1;
+    for i in 0..count {
+        fs::write(root.path().join(format!("objects/{i:08}")), b"original").unwrap();
+    }
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    remove_pin_payload(
+        root.path().to_path_buf(),
+        root.path().join("objects/00000000"),
+        attempts.clone(),
+    );
+    let error = collect_capture_files(root.path()).unwrap_err();
+    assert!(
+        error_detail(&error).contains("pin source generation"),
+        "{error:?}"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    let report = DirectoryOperation::inspect(
+        &root.path().join("system/backup-generation-pins"),
+        "generation-pins",
+    )
+    .unwrap();
+    assert_eq!(report["workspace"], "NO_PRIVATE_PAYLOAD");
+}
+
+#[test]
+fn capture_inventory_does_not_retry_a_replaced_generation() {
+    let root = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    fs::create_dir_all(root.path().join("objects")).unwrap();
+    let limits = super::resources::limits().unwrap();
+    let count = (limits.open_files / 4 / limits.workers).max(1) + 1;
+    for i in 0..count {
+        fs::write(root.path().join(format!("objects/{i:08}")), b"original").unwrap();
+    }
+    let source = root.path().join("objects/00000000");
+    let replaced = source.clone();
+    let original = root.path().join("original");
+    super::faults::install("source_generation_before_pin", &source, move || {
+        fs::rename(&replaced, original).unwrap();
+        fs::write(replaced, b"replaced").unwrap();
+        Ok(())
+    });
+    let error = collect_capture_files(root.path()).unwrap_err();
+    assert!(
+        error_detail(&error).contains("file generation changed while pinning"),
+        "{error:?}"
+    );
+}
+
+#[test]
 fn capture_file_descriptors_are_bounded_across_inventory_growth() {
     let root = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
     let root = fs::canonicalize(root.path()).unwrap();

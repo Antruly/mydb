@@ -106,35 +106,26 @@ impl CompoundRowPlan {
 
     fn convert(&mut self, before: &TableSchema, after: &TableSchema) -> Result<(), QueryError> {
         let table = self.snapshot(after)?;
-        // Compile default expressions once, sharing the same rules as COPY.
-        let mut expressions = Vec::new();
-        for (position, column) in after.columns.iter().enumerate().skip(before.columns.len()) {
-            if let Some(sql) = &column.default_expr {
-                let expr = crate::parser::parse_catalog_expr(sql)
-                    .map_err(|e| error(crate::error::catalog::ER_PARSE_ERROR, e.to_string()))?;
-                if crate::parser::visit::try_for_each_expr(&expr, |node| {
-                    if matches!(node, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
-                        Err(())
-                    } else {
-                        Ok(true)
-                    }
-                })
-                .is_err()
-                {
-                    expressions.push((position, expr));
-                }
-            }
-        }
+        let expressions = added_column_expressions(before, after)?;
         let coercion: Vec<bool> = after
             .columns
             .iter()
             .enumerate()
             .map(|(position, column)| {
                 before.columns.get(position).is_none_or(|old| {
-                    match (serde_json::to_vec(old), serde_json::to_vec(column)) {
-                        (Ok(old), Ok(new)) => old != new,
-                        _ => true,
-                    }
+                    // Only changes to stored values need coercion. Compare
+                    // typed fields directly rather than serializing two
+                    // complete descriptors including comments and ordering.
+                    old.column_id != column.column_id
+                        || old.state != column.state
+                        || old.data_type != column.data_type
+                        || old.nullable != column.nullable
+                        || old.unsigned != column.unsigned
+                        || old.auto_increment != column.auto_increment
+                        || old.charset != column.charset
+                        || old.collation != column.collation
+                        || old.generated_expr != column.generated_expr
+                        || old.generated_stored != column.generated_stored
                 })
             })
             .collect();
@@ -429,12 +420,7 @@ impl Database {
             .index_type
             .eq_ignore_ascii_case("FULLTEXT")
             .then(|| {
-                let mut meta = crate::storage::FulltextMeta {
-                    parser: definition.fulltext_parser.clone(),
-                    ..Default::default()
-                };
-                crate::storage::fulltext::snapshot_tokenizer_config_into(&mut meta);
-                meta
+                crate::storage::FulltextMeta::from_parser(&definition.fulltext_parser)
             });
         Ok(IndexSchema {
             name,
@@ -469,6 +455,7 @@ impl Database {
                 .enumerate()
                 .map(|(position, expr)| {
                     expr.as_ref().map(|expr| crate::storage::IndexExpression {
+                        context: crate::storage::schema::IndexExpressionContext::capture(),
                         expr_sql: expr.clone(),
                         data_type: DataTypeKind::VarChar { len: None },
                         nullable: true,
@@ -507,9 +494,9 @@ impl Database {
 impl Database {
     fn compound_partition_targets(
         table: &TableSchema,
-        targets: &crate::parser_partition::PartitionTargets,
+        targets: &crate::parser::partition::PartitionTargets,
     ) -> Result<Vec<u64>, QueryError> {
-        use crate::parser_partition::PartitionTargets;
+        use crate::parser::partition::PartitionTargets;
         let partitioning = table.partitioning.as_ref().ok_or_else(|| {
             error(
                 crate::error::catalog::ER_PARTITION_MGMT_ON_NONPARTITIONED,
@@ -544,7 +531,7 @@ impl Database {
     fn compound_partition_definition(
         &self,
         candidate: &TableSchema,
-        definition: &crate::parser_partition::PartitionDef,
+        definition: &crate::parser::partition::PartitionDef,
     ) -> Result<crate::storage::partitioning::PartitionInfo, QueryError> {
         let count = partition_count_from_def(Some(definition))?;
         let ids = self.allocate_compound_storage_ids(count)?;
@@ -554,11 +541,11 @@ impl Database {
     fn prepare_compound_partition_step(
         &self,
         candidate: &mut TableSchema,
-        action: &crate::parser_partition::PartitionAction,
+        action: &crate::parser::partition::PartitionAction,
         rows: &mut CompoundRowPlan,
         operations: &mut Vec<&'static str>,
     ) -> Result<(), QueryError> {
-        use crate::parser_partition::{PartitionAction as P, PartitionTargets};
+        use crate::parser::partition::{PartitionAction as P, PartitionTargets};
         match action {
             P::PartitionBy(definition) => {
                 if !candidate.foreign_keys.is_empty() || !candidate.fk_referenced_by.is_empty() {
@@ -701,9 +688,9 @@ impl Database {
                     .partitions
                     .iter()
                     .take(new_count)
-                    .map(|p| crate::parser_partition::PartitionItemDef {
+                    .map(|p| crate::parser::partition::PartitionItemDef {
                         name: p.name.clone(),
-                        bounds: crate::parser_partition::PartitionBoundsDef::Hash,
+                        bounds: crate::parser::partition::PartitionBoundsDef::Hash,
                         comment: p.comment.clone(),
                         options: Default::default(),
                         subpartitions: Vec::new(),
@@ -716,9 +703,9 @@ impl Database {
                     if items.iter().any(|p| p.name.eq_ignore_ascii_case(&name)) {
                         continue;
                     }
-                    items.push(crate::parser_partition::PartitionItemDef {
+                    items.push(crate::parser::partition::PartitionItemDef {
                         name,
-                        bounds: crate::parser_partition::PartitionBoundsDef::Hash,
+                        bounds: crate::parser::partition::PartitionBoundsDef::Hash,
                         comment: String::new(),
                         options: Default::default(),
                         subpartitions: Vec::new(),
@@ -936,7 +923,7 @@ impl Database {
                 }
                 O::Partition(index) => {
                     let action = &statement.partition_actions[index];
-                    if let crate::parser_partition::PartitionAction::ExchangePartition {
+                    if let crate::parser::partition::PartitionAction::ExchangePartition {
                         partition,
                         table,
                         with_validation,
@@ -954,26 +941,26 @@ impl Database {
                         )?;
                     } else {
                         let selected = match action {
-                            crate::parser_partition::PartitionAction::RebuildPartitions(
+                            crate::parser::partition::PartitionAction::RebuildPartitions(
                                 targets,
                             )
-                            | crate::parser_partition::PartitionAction::OptimizePartitions(
+                            | crate::parser::partition::PartitionAction::OptimizePartitions(
                                 targets,
                             )
-                            | crate::parser_partition::PartitionAction::RepairPartitions(targets) => {
+                            | crate::parser::partition::PartitionAction::RepairPartitions(targets) => {
                                 Some(
                                     Self::compound_partition_targets(&candidate, targets)?
                                         .into_iter()
                                         .collect(),
                                 )
                             }
-                            crate::parser_partition::PartitionAction::ReorganizePartitions {
+                            crate::parser::partition::PartitionAction::ReorganizePartitions {
                                 old_partitions,
                                 ..
                             } => Some(
                                 Self::compound_partition_targets(
                                     &candidate,
-                                    &crate::parser_partition::PartitionTargets::Names(
+                                    &crate::parser::partition::PartitionTargets::Names(
                                         old_partitions.clone(),
                                     ),
                                 )?
@@ -990,14 +977,14 @@ impl Database {
                         )?;
                         if matches!(
                             action,
-                            crate::parser_partition::PartitionAction::PartitionBy(_)
-                                | crate::parser_partition::PartitionAction::RemovePartitioning
-                                | crate::parser_partition::PartitionAction::CoalescePartitions(_)
-                                | crate::parser_partition::PartitionAction::AddPartitionCount(_)
-                                | crate::parser_partition::PartitionAction::ReorganizePartitions { .. }
-                                | crate::parser_partition::PartitionAction::RebuildPartitions(_)
-                                | crate::parser_partition::PartitionAction::OptimizePartitions(_)
-                                | crate::parser_partition::PartitionAction::RepairPartitions(_)
+                            crate::parser::partition::PartitionAction::PartitionBy(_)
+                                | crate::parser::partition::PartitionAction::RemovePartitioning
+                                | crate::parser::partition::PartitionAction::CoalescePartitions(_)
+                                | crate::parser::partition::PartitionAction::AddPartitionCount(_)
+                                | crate::parser::partition::PartitionAction::ReorganizePartitions { .. }
+                                | crate::parser::partition::PartitionAction::RebuildPartitions(_)
+                                | crate::parser::partition::PartitionAction::OptimizePartitions(_)
+                                | crate::parser::partition::PartitionAction::RepairPartitions(_)
                         ) {
                             rows.steps.push(CompoundRowStep::Repartition { selected });
                             rows.counters.push(AtomicU64::new(0));
@@ -1087,6 +1074,33 @@ impl Database {
     }
 
     pub(crate) fn compound_generation_supported(statement: &crate::parser::AlterTable) -> bool {
+        use crate::parser::AlterAction as A;
+        // A final schema alone cannot describe intermediate coercions or
+        // the expression that filled a new column before SET/DROP DEFAULT.
+        let mut modified = HashSet::new();
+        let mut added = HashMap::new();
+        let mut ordered = false;
+        for action in &statement.actions {
+            match action {
+                A::AddColumn(c) => {
+                    added.insert(normalize_name(&c.name), c);
+                }
+                A::ModifyColumn(c) => {
+                    let name = normalize_name(&c.name);
+                    ordered |= added.contains_key(&name) || !modified.insert(name);
+                }
+                A::SetColumnDefault { column, default } => {
+                    if let Some(c) = added.get(&normalize_name(column)) {
+                        ordered |= c
+                            .default
+                            .iter()
+                            .chain(default.iter())
+                            .any(default_uses_columns);
+                    }
+                }
+                _ => {}
+            }
+        }
         let dependency_change = statement.actions.iter().any(|action| {
             matches!(
                 action,
@@ -1109,8 +1123,10 @@ impl Database {
             statement.algorithm,
             crate::parser::AlterAlgorithm::Instant | crate::parser::AlterAlgorithm::Inplace
         ) || !statement.partition_actions.is_empty()
-            || dependency_change)
+            || dependency_change
+            || ordered)
             && (dependency_change
+                || ordered
                 || !statement.partition_actions.is_empty()
                 || statement.actions.iter().any(|a| {
                     matches!(
@@ -1154,7 +1170,7 @@ impl Database {
         let mut companion_pins = Vec::new();
         let mut companion_keys = BTreeSet::new();
         for action in &statement.partition_actions {
-            if let crate::parser_partition::PartitionAction::ExchangePartition { table, .. } =
+            if let crate::parser::partition::PartitionAction::ExchangePartition { table, .. } =
                 action
             {
                 let (database, name) = split_table_name(&source.database, table);
@@ -1275,7 +1291,7 @@ impl Database {
             ..txn
         };
         if plan.check {
-            self.validate_partition_storage_ids(target, &target.storage_ids(), view, false)?;
+            self.validate_partition_storage_ids(target, &target.storage_ids(), view, false, true)?;
         }
         if plan.analyze {
             let epoch = job.changes.captured_entries.load(Ordering::Acquire);

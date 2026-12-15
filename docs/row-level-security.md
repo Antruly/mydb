@@ -1,8 +1,7 @@
 # Row-level security
 
 Row-level security (RLS) adds row visibility and write checks to normal SQL
-privileges. This page documents the supported behavior and current boundaries;
-see the [Feature Overview](feature-overview.md) for release maturity.
+privileges.
 
 ## Privileges and bypass
 
@@ -173,7 +172,7 @@ side channel. Existing RC/RR read-view semantics still apply to authorization
 data consulted by a policy.
 
 RLS metadata is stored in transactional dictionary tables and is included in
-the development storage format. See [Storage Format Versions](storage-format-versions.md)
+the versioned storage format. See [Storage Format Versions](storage-format-versions.md)
 before opening an existing data directory. No silent format migration is provided.
 
 ## Validation status

@@ -897,6 +897,7 @@ impl Database {
         })?;
         if table.database == crate::recyclebin::DATABASE { return Err(crate::recyclebin::failure("recycle-bin objects are read only")); }
         self.check_dml_allowed_for_table(txn, table.id)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(&table, None, false), 1, 1, 0);
         if table.is_partitioned() {
             return self.insert_rows_partitioned_detailed(txn, &table, rows);
         }
@@ -1158,6 +1159,7 @@ impl Database {
                     .record_rollback_inserted_rows(inserted.len() as u64);
                 return Err(err);
             }
+            let mut fulltext = FulltextWriteBatch::default();
             if has_any_indexes {
                 if let Some(keys) = scalar_keys {
                     let ScalarInsertKeys {
@@ -1189,6 +1191,7 @@ impl Database {
                         &table,
                         &prepared_rows,
                         &inserted,
+                        &mut fulltext,
                     )?;
                 }
             }
@@ -1198,6 +1201,7 @@ impl Database {
                 table.id,
                 &prepared_rows,
                 &inserted,
+                fulltext,
             )?;
             let row_ids = inserted;
             // Foreign-key child-side existence check runs *after* the batch
@@ -1222,6 +1226,7 @@ impl Database {
             )?;
             let last_copied_insert_id = prepared_rows.last().map_or(0, |row| copied_auto_increment_id(&table, row));
             crate::binlog::record_write_rows(txn.txn_id, &table, prepared_rows)?;
+            _io.rows(row_ids.len() as u64);
             self.dml_stats.record_inserts(row_ids.len() as u64);
             Ok(InsertRowsResult {
                 storage_ids: Vec::new(),
@@ -1458,6 +1463,7 @@ impl Database {
                         .record_rollback_inserted_rows(inserted.len() as u64);
                     return Err(err);
                 }
+                let mut fulltext = FulltextWriteBatch::default();
                 // Per-partition index entries.
                 let mut index_entries = table
                     .indexes
@@ -1469,7 +1475,9 @@ impl Database {
                         let entries = index_entries
                             .get_mut(&index.name)
                             .expect("index entry batch should exist");
-                        for key in table.index_keys(index, values)? {
+                        let keys = table.index_keys(index, values)?;
+                        fulltext.observe(index, &keys, 1)?;
+                        for key in keys {
                             entries.push((key, *row_id));
                         }
                     }
@@ -1491,10 +1499,16 @@ impl Database {
                         storage_id,
                         &group_values,
                         &inserted,
+                        fulltext,
                     )?;
                 } else {
-                    self.maintain_fulltext_statistics(txn.txn_id, table, storage_id,
-                        group_values.iter().map(|row| (None, Some(row.as_slice()))))?;
+                    self.maintain_fulltext_batch(
+                        fulltext,
+                        txn.txn_id,
+                        table,
+                        storage_id,
+                        group_values.iter().map(|row| (None, Some(row.as_slice()))),
+                    )?;
                 }
                 for (orig, rid) in group_orig.iter().zip(inserted.iter()) {
                     row_ids[*orig] = *rid;
@@ -1557,6 +1571,7 @@ impl Database {
         })?;
         if table.database == crate::recyclebin::DATABASE { return Err(crate::recyclebin::failure("recycle-bin objects are read only")); }
         self.check_dml_allowed_for_table(txn, table.id)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(&table, None, false), 1, 1, 0);
         self.insert_rows_bulk_detailed_for(txn, table, rows, skip_unique_check)
     }
 
@@ -1737,11 +1752,13 @@ impl Database {
                     .record_rollback_inserted_rows(inserted.len() as u64);
                 return Err(err);
             }
+            let mut fulltext = FulltextWriteBatch::default();
             self.insert_index_batches_deferred_for_rows(
                 txn.txn_id,
                 &table,
                 &prepared_rows,
                 &inserted,
+                &mut fulltext,
             )?;
             if mode == BulkInsertMode::User {
                 self.maintain_row_insert_batch(
@@ -1750,10 +1767,16 @@ impl Database {
                     table.id,
                     &prepared_rows,
                     &inserted,
+                    fulltext,
                 )?;
             } else {
-                self.maintain_fulltext_statistics(txn.txn_id, &table, table.id,
-                    prepared_rows.iter().map(|row| (None, Some(row.as_slice()))))?;
+                self.maintain_fulltext_batch(
+                    fulltext,
+                    txn.txn_id,
+                    &table,
+                    table.id,
+                    prepared_rows.iter().map(|row| (None, Some(row.as_slice()))),
+                )?;
             }
             row_ids.extend(inserted);
             // Foreign-key child-side existence check runs *after* the batch
@@ -1807,6 +1830,8 @@ impl Database {
         debug_assert!(table.foreign_keys.is_empty() || !fk_checks_enabled(),
             "heap-only insert requires foreign-key checks disabled");
         self.check_dml_allowed_for_table(txn, table.id)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(&table, None, false), 1, 1, 0);
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(&table, None, false), 1, 1, 0);
         // Pre-encoded row payloads can't be partition-routed without
         // decoding them first — the row bytes hide the column values
         // the partition function needs to see. Reject for partitioned
@@ -1880,6 +1905,7 @@ impl Database {
                 inserted.len() as u64,
                 inserted.len().min(i64::MAX as usize) as i64,
             )?;
+            _io.rows(inserted.len() as u64);
             self.dml_stats.record_inserts(inserted.len() as u64);
             Ok(InsertRowsResult {
                 storage_ids: Vec::new(),
@@ -1907,6 +1933,7 @@ impl Database {
         debug_assert!(table.foreign_keys.is_empty() || !fk_checks_enabled(),
             "heap-only insert requires foreign-key checks disabled");
         self.check_dml_allowed_for_table(txn, table.id)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(&table, None, false), 1, 1, 0);
         // Partitioned tables go through the partition-aware insert
         // path, which routes each row to the matching partition.
         // The LOAD DATA fast path's "heap-only / build indexes later"
@@ -1986,6 +2013,7 @@ impl Database {
             )?;
             let last_copied_insert_id = prepared_rows.last().map_or(0, |row| copied_auto_increment_id(&table, row));
             crate::binlog::record_write_rows(txn.txn_id, &table, prepared_rows)?;
+            _io.rows(inserted.len() as u64);
             self.dml_stats.record_inserts(inserted.len() as u64);
             Ok(InsertRowsResult {
                 storage_ids: Vec::new(),
@@ -2067,6 +2095,7 @@ impl Database {
         })?;
         if table.database == crate::recyclebin::DATABASE { return Err(crate::recyclebin::failure("recycle-bin objects are read only")); }
         self.check_dml_allowed_for_table(txn, table.id)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(&table, None, false), 2, 1, 0);
         if table.is_partitioned() {
             return self.update_rows_partitioned(
                 txn,
@@ -2540,11 +2569,13 @@ impl Database {
             )?;
             // Ownership transferred to the heap rows — staging cleared.
             staged_new_chains.clear();
+            let mut fulltext = FulltextWriteBatch::default();
             self.update_changed_index_batches_deferred(
                 txn.txn_id,
                 &table,
                 &updates,
                 effective_changed_columns,
+                &mut fulltext,
             )?;
             // ANN structures are derived, non-MVCC state. Publish replacements
             // only after commit so rollback/savepoint/XA rollback cannot leave
@@ -2552,8 +2583,18 @@ impl Database {
             // therefore its final undo head is a valid reachability marker for
             // every row changed by this batch.
             if let Some(vector_undo_id) = self.row_derivatives_undo_head(txn.txn_id, &table)? {
-                self.maintain_fulltext_statistics(txn.txn_id, &table, table.id,
-                    updates.iter().map(|update| (Some(update.old_values.as_slice()), Some(update.new_values.as_slice()))))?;
+                self.maintain_fulltext_batch(
+                    fulltext,
+                    txn.txn_id,
+                    &table,
+                    table.id,
+                    updates.iter().map(|update| {
+                        (
+                            Some(update.old_values.as_slice()),
+                            Some(update.new_values.as_slice()),
+                        )
+                    }),
+                )?;
                 for update in &updates {
                     self.defer_vector_update(txn.txn_id, vector_undo_id, &table,
                         update.row_id, table.id, Some(&update.old_values), &update.new_values)?;
@@ -2585,6 +2626,7 @@ impl Database {
                         .collect(),
                 )?;
             }
+            _io.rows(updates.len() as u64);
             self.dml_stats.record_updates(updates.len() as u64);
             crate::engine::cancel::check_cancelled()?;
             Ok(updates.len())
@@ -2646,6 +2688,7 @@ impl Database {
         })?;
         if table.database == crate::recyclebin::DATABASE { return Err(crate::recyclebin::failure("recycle-bin objects are read only")); }
         self.check_dml_allowed_for_table(txn, table.id)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(&table, None, false), 3, 1, 0);
         if table.is_partitioned() {
             return self.delete_rows_partitioned(
                 txn,
@@ -2804,8 +2847,10 @@ impl Database {
             .map(|delete| delete.row_id)
             .collect::<Vec<_>>();
         self.note_zone_map_deletes(txn.txn_id, table.id, &deleted_row_ids)?;
-        self.delete_index_batches_deferred(txn.txn_id, &table, &deletes)?;
-        self.maintain_fulltext_statistics(
+        let mut fulltext = FulltextWriteBatch::default();
+        self.delete_index_batches_deferred(txn.txn_id, &table, &deletes, &mut fulltext)?;
+        self.maintain_fulltext_batch(
+            fulltext,
             txn.txn_id,
             &table,
             table.id,
@@ -2844,6 +2889,7 @@ impl Database {
                 deletes.iter().map(|delete| delete.values.clone()).collect(),
             )?;
         }
+        _io.rows(deletes.len() as u64);
         self.dml_stats.record_deletes(deletes.len() as u64);
         crate::engine::cancel::check_cancelled()?;
         Ok(deletes.len())
@@ -2895,6 +2941,7 @@ impl Database {
     {
         if table.database == crate::recyclebin::DATABASE { return Err(crate::recyclebin::failure("recycle-bin objects are read only")); }
         self.check_dml_allowed_for_table(txn, table.id)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(&table, None, false), 3, 1, 0);
         self.acquire_table_write_binding(txn.txn_id, &table)?;
         // Lock the known row id before decoding its payload. Besides removing
         // the normal read-lock-reread duplication, this makes a contended
@@ -3020,6 +3067,7 @@ impl Database {
             );
             self.record_non_temp_table_modifications(txn.txn_id, table, 1, -1)?;
             crate::binlog::record_delete_rows(txn.txn_id, table, vec![current.values])?;
+            _io.rows(1);
             self.dml_stats.record_deletes(1);
             Ok(true)
         })();
@@ -3512,6 +3560,7 @@ impl Database {
 
         if table.database == crate::recyclebin::DATABASE { return Err(crate::recyclebin::failure("recycle-bin objects are read only")); }
         self.check_dml_allowed_for_table(txn, table.id)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(&table, None, false), 2, 1, 0);
         self.acquire_table_write_binding(txn.txn_id, &table)?;
         let storage_id = table.id;
         debug_assert!(
@@ -3713,6 +3762,7 @@ impl Database {
             std::iter::once(row_id),
         );
         self.record_non_temp_table_modifications(txn.txn_id, table, 1, 0)?;
+        _io.rows(1);
         self.dml_stats.record_updates(1);
         Ok(Some(true))
     }
@@ -3738,6 +3788,7 @@ impl Database {
     {
         if table.database == crate::recyclebin::DATABASE { return Err(crate::recyclebin::failure("recycle-bin objects are read only")); }
         self.check_dml_allowed_for_table(txn, table.id)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(&table, None, false), 2, 1, 0);
         self.acquire_table_write_binding(txn.txn_id, &table)?;
         let generated_changed_columns =
             expand_changed_columns_for_generated(table, changed_columns);
@@ -3892,6 +3943,7 @@ impl Database {
                         )?;
                     }
                     self.record_non_temp_table_modifications(txn.txn_id, table, 1, 0)?;
+                    _io.rows(1);
                     self.dml_stats.record_updates(1);
                     return Ok(true);
                 }
@@ -4148,6 +4200,7 @@ impl Database {
                     vec![(current.values, new_values)],
                 )?;
             }
+            _io.rows(1);
             self.dml_stats.record_updates(1);
             Ok(true)
         })();
@@ -4800,6 +4853,7 @@ impl Database {
             self.rollback_inserted_rows(txn.txn_id, storage_id, &inserted)?;
             return Err(err);
         }
+        let mut fulltext = FulltextWriteBatch::default();
         let mut index_entries = table
             .indexes
             .iter()
@@ -4809,7 +4863,9 @@ impl Database {
             let entries = index_entries
                 .get_mut(&index.name)
                 .expect("index entry batch should exist");
-            for key in table.index_keys(index, &values)? {
+            let keys = table.index_keys(index, &values)?;
+            fulltext.observe(index, &keys, 1)?;
+            for key in keys {
                 entries.push((key, row_id));
             }
         }
@@ -4820,6 +4876,7 @@ impl Database {
             storage_id,
             std::slice::from_ref(&values),
             &inserted,
+            fulltext,
         )?;
         crate::binlog::record_write_rows(txn.txn_id, table, vec![values])?;
         Ok(row_id)
@@ -4851,7 +4908,7 @@ impl Database {
 
     /// Validate published indexes without holding the handle exclusively.
     /// Vector graphs have their own storage format and are not B-trees.
-    pub(crate) fn check_table_index_integrity(&self, table: &TableSchema) -> Vec<String> {
+    pub(crate) fn check_table_index_integrity(&self, table: &TableSchema, extended: bool) -> Vec<String> {
         let mut problems = Vec::new();
         let mut storage_ids = table.storage_ids();
         if table.indexes.iter().any(IndexSchema::is_global) {
@@ -4874,7 +4931,7 @@ impl Database {
                         self.pause_ddl_backfill_for_test();
                     })?;
                     drop(file);
-                    if index.is_global() {
+                    if index.is_global() && !extended {
                         self.check_global_index_online(table, index)?;
                     }
                     Ok::<_, QueryError>(())
@@ -4886,6 +4943,15 @@ impl Database {
                         err.message()
                     ));
                 }
+            }
+        }
+        // The extended pass also checks global keys, under the same
+        // snapshot and generation fence as all local trees.
+        if extended && problems.is_empty()
+            && table.iter_public_indexes().any(|i| !i.is_fulltext() && !i.is_vector())
+        {
+            if let Err(err) = self.check_storage_contents(table, &table.storage_ids(), true, false) {
+                problems.push(err.message().to_owned());
             }
         }
         problems

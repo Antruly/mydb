@@ -37,9 +37,9 @@ use super::auth::{
     SslRequirement,
 };
 use super::expr::{
-    compare_values, const_expr_type, eval_arithmetic, eval_bool, eval_case, eval_expr,
-    eval_function, expr_column_index, expr_column_name, expr_literal_value, expr_name,
-    expr_result_type, flip_cmp, int_value, literal_value, numeric, uint_value, ValueKey,
+    compare_values, const_expr_type, eval_arithmetic, eval_bool, eval_expr, eval_function,
+    expr_column_index, expr_column_name, expr_literal_value, expr_name, expr_result_type, flip_cmp,
+    int_value, literal_value, numeric, uint_value, ValueKey,
 };
 #[cfg(test)]
 use super::logging::truncate_sql_for_log;
@@ -289,7 +289,7 @@ pub(crate) fn warn_successful_source_syntax_with_mode(sql: &str, parser_mode_bit
     use sqlparser::dialect::MySqlDialect;
     use sqlparser::tokenizer::{Token, Tokenizer};
 
-    if sql.contains("/*!") {
+    if memchr::memmem::find(sql.as_bytes(), b"/*!").is_some() {
         let mode = crate::sql_lex::SqlLexMode::from_parser_bits(parser_mode_bits);
         for segment in
             crate::sql_lex::segments(sql, mode, crate::parser::MYSQL_VERSION_ID).flatten()
@@ -729,6 +729,26 @@ pub(crate) fn source_syntax_warning_scan_required(sql: &str, parser_mode_bits: u
     {
         return true;
     }
+    // A negative raw-byte filter is sufficient to prove that no warning
+    // marker occurs in syntax. Hits still use the quote-aware pass below,
+    // so marker-like payload data never forces the canonical tokenizer.
+    if sql.len() > 1024 {
+        let keyword_candidate = |word: &[u8]| {
+            memchr::memchr2_iter(word[0], word[0].to_ascii_uppercase(), bytes).any(|index| {
+                bytes
+                    .get(index..index + word.len())
+                    .is_some_and(|candidate| candidate.eq_ignore_ascii_case(word))
+            })
+        };
+        if memchr::memchr3(b'!', b':', b'&', bytes).is_none()
+            && memchr::memchr(b'|', bytes).is_none()
+            && !keyword_candidate(b"binary")
+            && !keyword_candidate(b"utf8")
+            && !keyword_candidate(b"macce")
+        {
+            return false;
+        }
+    }
     // One quote-aware pass. Bulk BLOB/VECTOR INSERTs can contain hundreds of
     // KiB of base64 or text literal bytes per statement. Searching that payload
     // four times for warning markers both wasted bandwidth and produced false
@@ -799,6 +819,12 @@ mod source_syntax_warning_prefilter_tests {
             "INSERT INTO t VALUES (FROM_BASE64('QklOQVJZIT09JiY='))"
         ));
         assert!(!scan("INSERT INTO t VALUES ('BINARY ! && || := UTF8MB3')"));
+        for payload in ["1234567890-中😀", "BINARY ! && || := UTF8MB3"] {
+            assert!(!scan(&format!(
+                "INSERT INTO t VALUES ('{}')",
+                payload.repeat(2048)
+            )));
+        }
     }
 
     #[test]
@@ -816,6 +842,7 @@ mod source_syntax_warning_prefilter_tests {
             "/* lead */ SELECT 1",
         ] {
             assert!(scan(sql), "warning candidate unexpectedly skipped: {sql}");
+            assert!(scan(&format!("{sql} {}", " ".repeat(2048))));
         }
     }
 }
@@ -956,6 +983,23 @@ fn response_row_count(response: &QueryResponse) -> i64 {
     }
 }
 
+fn should_log_table_ddl(session: &SessionContext, statement: &Statement) -> bool {
+    !matches!(
+        statement,
+        // Zone IDs and repair cursors are local to a physical heap.
+        // Native replication carries published summaries through WAL.
+        Statement::RepairZoneMap { .. }
+            | Statement::CheckTable {
+                no_write_to_binlog: true,
+                ..
+            }
+            | Statement::RepairTable {
+                no_write_to_binlog: true,
+                ..
+            }
+    ) && !statement_is_temp_ddl(session, statement)
+}
+
 /// Routine and SQL EXECUTE bodies own their DDL context, just like top-level SQL.
 fn execute_child_statement(
     db: &Arc<Database>,
@@ -970,7 +1014,7 @@ fn execute_child_statement(
             statement,
             Statement::OptimizeTable { .. } | Statement::RecycleBin(_)
         )
-        && !statement_is_temp_ddl(session, &statement);
+        && should_log_table_ddl(session, &statement);
     let _context = (binloggable && session.sql_log_bin && crate::binlog::enabled()).then(|| {
         crate::binlog::enter_ddl_txn_context(
             &session.current_database,
@@ -1367,6 +1411,29 @@ pub(crate) fn credential_safe_binlog_sql_from_catalog(
             })
     };
     match statement {
+        Statement::SetDefaultRole(stmt) => {
+            let crate::parser::DefaultRoleTargets::Alter {
+                account: None,
+                if_exists,
+            } = stmt.targets()
+            else {
+                return Ok(sql.to_string());
+            };
+            let target = account.role_sql_name();
+            let condition = if *if_exists { "IF EXISTS " } else { "" };
+            let choice = match &stmt {
+                crate::parser::SetDefaultRole::All { .. } => "ALL".to_owned(),
+                crate::parser::SetDefaultRole::None { .. } => "NONE".to_owned(),
+                crate::parser::SetDefaultRole::Roles { roles, .. } => roles
+                    .iter()
+                    .map(|r| AccountKey::new(&r.user, &r.host).role_sql_name())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            };
+            Ok(format!(
+                "ALTER USER {condition}{target} DEFAULT ROLE {choice}"
+            ))
+        }
         Statement::Grant(grant) => bind_binlog_account_targets(
             sql,
             &grant.targets,
@@ -2167,83 +2234,20 @@ fn prepared_dml_cache_enabled() -> bool {
     })
 }
 
-/// Cheap byte-level discriminator that returns true *only* when `sql`
-/// is a `SHOW VARIABLES`/`SHOW STATUS` statement whose live answer must
-/// come from the storage engine (engine status / runtime variables),
-/// not from the stub. The old implementation `parse_statement(sql)`
-/// each call — for a TPC-C-style workload every COM_QUERY-routed SQL
-/// (the 300 K-plus that aren't BEGIN/COMMIT/ROLLBACK) paid one extra
-/// sqlparser run just to answer "is this a SHOW VARIABLES?". The byte
-/// scan below is two orders of magnitude cheaper and the false-positive
-/// rate is zero for any well-formed input: a leading `SHOW` followed by
-/// whitespace and `VARIABLES`/`STATUS` is unambiguous syntax in MySQL.
+/// SHOW statements belong to the storage dispatcher. In particular, a stub
+/// must not answer commented STATUS/VARIABLES without the live Database.
+/// Keep the common non-SHOW path allocation-free; leading executable comments
+/// conservatively bypass the stub and let the shared parser apply version gates.
 fn statement_requires_storage_show_context(sql: &str) -> bool {
-    let bytes = sql.as_bytes();
-    // Skip leading ASCII whitespace + `/* … */` + `-- … \n` comments
-    // using the same logic as `normalize_sql`. We deliberately bound
-    // the comment skipping to a small budget so a pathological input
-    // doesn't slow the discriminator past the cost of `parse_statement`.
-    let body = skip_leading_ws_and_comments_for_probe(bytes);
-    if body.len() < 5 || !body[..4].eq_ignore_ascii_case(b"SHOW") {
-        return false;
+    let body = skip_leading_ws_and_comments_for_probe(sql.as_bytes());
+    if body.starts_with(b"/*!") {
+        return true;
     }
-    let rest = trim_leading_ws(&body[4..]);
-    let after_show = match rest.first().copied() {
-        Some(b) if b.is_ascii_whitespace() => return false,
-        _ => rest,
-    };
-    // `SHOW [GLOBAL|SESSION|LOCAL] {VARIABLES|STATUS}` — the scope prefix
-    // is optional and used to be misread as a non-VARIABLES/STATUS form,
-    // sending the statement to the stub engine which has no `Database`
-    // attached and therefore returns no real status rows.
-    let after_scope = if let Some(after) = consume_keyword_followed_by_ws(after_show, b"GLOBAL")
-        .or_else(|| consume_keyword_followed_by_ws(after_show, b"SESSION"))
-        .or_else(|| consume_keyword_followed_by_ws(after_show, b"LOCAL"))
-    {
-        trim_leading_ws(after)
-    } else {
-        after_show
-    };
-    starts_with_keyword_followed_by_ws(after_scope, b"VARIABLES")
-        || starts_with_keyword_followed_by_ws(after_scope, b"STATUS")
-}
-
-fn consume_keyword_followed_by_ws<'a>(s: &'a [u8], kw: &[u8]) -> Option<&'a [u8]> {
-    if s.len() < kw.len() {
-        return None;
-    }
-    if !s[..kw.len()].eq_ignore_ascii_case(kw) {
-        return None;
-    }
-    let next = s.get(kw.len()).copied();
-    match next {
-        Some(b) if b.is_ascii_whitespace() => Some(&s[kw.len()..]),
-        _ => None,
-    }
-}
-
-fn trim_leading_ws(s: &[u8]) -> &[u8] {
-    let mut i = 0;
-    while i < s.len() && s[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    &s[i..]
-}
-
-/// True iff `s` begins with `kw` (ASCII case-insensitive) and the byte
-/// at `kw.len()` either is whitespace, is `;`, or is past the end —
-/// distinguishing `STATUS` (match) from `STATUSXYZ` (no match).
-fn starts_with_keyword_followed_by_ws(s: &[u8], kw: &[u8]) -> bool {
-    if s.len() < kw.len() {
-        return false;
-    }
-    if !s[..kw.len()].eq_ignore_ascii_case(kw) {
-        return false;
-    }
-    match s.get(kw.len()).copied() {
-        None => true,
-        Some(b) => b.is_ascii_whitespace() || b == b';',
-    }
+    body.len() >= 4
+        && body[..4].eq_ignore_ascii_case(b"SHOW")
+        && body.get(4).is_none_or(|byte| {
+            byte.is_ascii_whitespace() || matches!(byte, b'/' | b'#' | b'-' | b';')
+        })
 }
 
 /// Small helper that mirrors `normalize_sql`'s leading-trivia stripping
@@ -2257,7 +2261,8 @@ fn skip_leading_ws_and_comments_for_probe(input: &[u8]) -> &[u8] {
     };
     let mode =
         crate::sql_lex::SqlLexMode::from_parser_bits(crate::parser::current_parser_sql_mode_bits());
-    let start = crate::sql_lex::skip_trivia(sql, 0, mode, 80045, false).unwrap_or(0);
+    let start = crate::sql_lex::skip_trivia(sql, 0, mode, crate::parser::MYSQL_VERSION_ID, false)
+        .unwrap_or(0);
     &input[start..]
 }
 
@@ -2427,8 +2432,8 @@ fn text_shape_key_and_params(
         // Keep executable comments and optimizer hints on the exact parser
         // path: both can change semantics/plan shape while an ordinary
         // comment is safely normalized to whitespace.
-        || sql.contains("/*!")
-        || sql.contains("/*+")
+        || memchr::memmem::find(sql.as_bytes(), b"/*!").is_some()
+        || memchr::memmem::find(sql.as_bytes(), b"/*+").is_some()
         // The lightweight scanner deliberately admits only an unambiguous
         // ASCII subset. Escaped/non-ASCII string decoding remains owned by
         // the full parser, so a later spelling cannot alias a proven shape
@@ -2488,8 +2493,8 @@ const TEXT_DML_SHAPE_MAX_BYTES: usize = 4096;
 fn text_dml_digest_shape(sql: &str) -> Option<Arc<str>> {
     if sql.len() > TEXT_DML_SHAPE_MAX_BYTES
         || !bulk_dml_keyword_prefix(sql)
-        || sql.contains("/*!")
-        || sql.contains("/*+")
+        || memchr::memmem::find(sql.as_bytes(), b"/*!").is_some()
+        || memchr::memmem::find(sql.as_bytes(), b"/*+").is_some()
         || sql.as_bytes().iter().any(|byte| !byte.is_ascii())
     {
         return None;
@@ -2510,7 +2515,7 @@ pub(crate) fn has_non_trailing_statement_separator_with_mode(
     // An executable separator must also exist in the raw source.  Check this
     // before `PreparedSql` builds its segment map: bulk DML normally has no
     // semicolon, and memchr is sufficient to prove the answer in that case.
-    if !sql.as_bytes().contains(&b';') {
+    if memchr::memchr(b';', sql.as_bytes()).is_none() {
         return false;
     }
     // Most bulk statements contain semicolons only inside quoted values.
@@ -2599,8 +2604,8 @@ fn scan_literal_normalized_dml(
     // Cold-path parameter equality cannot protect later spellings of a hot
     // shape. Keep ambiguous literals/comments on the authoritative parser
     // path for both single statements and batches.
-    if sql.contains("/*!")
-        || sql.contains("/*+")
+    if memchr::memmem::find(sql.as_bytes(), b"/*!").is_some()
+        || memchr::memmem::find(sql.as_bytes(), b"/*+").is_some()
         || sql
             .as_bytes()
             .iter()
@@ -3055,6 +3060,7 @@ impl UndoPurgeHandle {
                         break;
                     }
                     db.gc_committed_txn_slots();
+                    let graph_pending = graph::purge_retired(&db);
                     let mut behind = false;
                     for _ in 0..DRAIN_BATCHES {
                         if db.purge_obsolete_undo() {
@@ -3067,7 +3073,7 @@ impl UndoPurgeHandle {
                             break;
                         }
                     }
-                    if behind {
+                    if behind || graph_pending {
                         current_ms = MIN_INTERVAL_MS;
                     } else {
                         let grown = current_ms.saturating_add(current_ms / 2);
@@ -3297,8 +3303,7 @@ impl StorageQueryEngine {
         } else {
             result
         };
-        let result =
-            result.and_then(|response| response.localize_timestamps(&session.sysvars.time_zone));
+        let result = result.and_then(|response| response.localize_timestamps(session));
         if metadata.wake_purge && result.is_ok() {
             self.undo_purge_worker.wake();
         }
@@ -3995,7 +4000,10 @@ impl QueryEngine for StorageQueryEngine {
             table.has_table_function()
                 || self
                     .db
-                    .read_table_requires_worker(&qualify_table_name(session, &table.name))
+                    .read_table_requires_worker(&qualification::table_lookup_key(
+                        session,
+                        &table.name,
+                    ))
         })
     }
     fn sql_may_call_http(&self, sql: &str) -> bool {
@@ -4218,7 +4226,7 @@ impl QueryEngine for StorageQueryEngine {
                 }
             }
         }
-        routines::validate_prepared_function_names(&self.db, session, &statement)?;
+        routines::validate_expression_function_names(&self.db, session, &statement)?;
         // Templates bind the database, never a temporary table's physical key.
         // EXECUTE resolves the logical name against the current session registry.
         if session.temp_tables.is_empty() {
@@ -4921,6 +4929,9 @@ impl QueryEngine for StorageQueryEngine {
                 // repeated cache-key construction on every COM_QUERY hit.
                 let result = dispatch::ensure_xa_statement_allowed(session, &statement)
                     .and_then(|()| {
+                        routines::validate_expression_function_names(&self.db, session, &statement)
+                    })
+                    .and_then(|()| {
                         if dispatch::statement_calls_keyring_function(&statement) {
                             dispatch::enforce_session_write_access(&self.db, session, &statement)?;
                             authorize_statement(&self.db, session, &statement)
@@ -4955,8 +4966,7 @@ impl QueryEngine for StorageQueryEngine {
         } else {
             result
         };
-        let result =
-            result.and_then(|response| response.localize_timestamps(&session.sysvars.time_zone));
+        let result = result.and_then(|response| response.localize_timestamps(session));
         drop(_cancel_guard);
         finish_statement_diagnostics(&self.db, session, preserve_warnings, &result);
         self.finish_or_observe_query(session, sql, started, metadata, result, None)
@@ -5046,16 +5056,41 @@ impl QueryEngine for StorageQueryEngine {
                 column_type,
                 &source,
             );
-            // COM_FIELD_LIST appends a lenenc default-value string after the
-            // standard ColumnDefinition41. Strict clients (mysql 9.6 cli's
-            // auto-rehash among them) treat a missing tail as a protocol
-            // error and silently drop the connection — the next user query
-            // then surfaces as ER_LOST_CONNECTION on a fresh socket. We
-            // emit an empty default (lenenc 0) — matching what mysqld
-            // sends for columns without an explicit DEFAULT — which is
-            // enough to keep the protocol in sync. Filling in real default
-            // values is a separate enhancement.
-            crate::mysql::protocol::write_lenenc_int(&mut packet, 0);
+            // The legacy extension carries a value, including SQL NULL;
+            // an empty string is a distinct default and must not stand in
+            // for missing/nullable defaults. Never evaluate DEFAULT functions.
+            let default = if let Some(expr) = &column.default_expr {
+                Some(Value::String(expr.clone()))
+            } else if let Some(value) = &column.default {
+                Some(value.clone())
+            } else if !column.nullable && column.generated_expr.is_none() {
+                insert::implicit_default_for_type(&column.data_type)
+            } else {
+                None
+            };
+            match default {
+                None | Some(Value::Null) => packet.push(0xfb),
+                Some(value) => {
+                    let bytes = match value {
+                        Value::Bytes(bytes) => bytes,
+                        value => crate::charset::encode_string_with_replacement(
+                            session
+                                .character_set_results
+                                .as_deref()
+                                .or_else(|| {
+                                    source
+                                        .collation_id
+                                        .and_then(crate::charset::resolve_collation_id)
+                                        .map(|info| info.charset)
+                                })
+                                .unwrap_or(crate::charset::DEFAULT_CHARSET),
+                            &value.to_display_string(),
+                        )?,
+                    };
+                    crate::mysql::protocol::write_lenenc_int(&mut packet, bytes.len() as u64);
+                    packet.extend_from_slice(&bytes);
+                }
+            }
             out.push(packet);
         }
         Ok(out)
@@ -5211,8 +5246,7 @@ impl QueryEngine for StorageQueryEngine {
                 } else {
                     result
                 };
-                let result = result
-                    .and_then(|response| response.localize_timestamps(&session.sysvars.time_zone));
+                let result = result.and_then(|response| response.localize_timestamps(session));
                 drop(_cancel_guard);
                 finish_statement_diagnostics(&self.db, session, preserve_warnings, &result);
                 Some(result)
@@ -5232,38 +5266,8 @@ impl QueryEngine for StorageQueryEngine {
         sql: &str,
         params: &[crate::types::Value],
     ) -> Option<Result<QueryResponse, QueryError>> {
-        if session.sysvars.wb_skip_corrupt_pages {
-            return None;
-        }
-        // Callers try this memo first for every prepared statement. Reject
-        // non-SELECT statements before capturing the statement's
-        // authorization snapshot; their own path captures it again.
-        let Statement::Select(select) = parsed.as_ref() else {
-            return None;
-        };
-        if let Err(err) = dispatch::ensure_xa_statement_allowed(session, parsed) {
-            return Some(Err(err));
-        }
-        // Sequence evaluation mutates live session/durable state. Route it
-        // through the ordinary statement lane, which drains under that scope,
-        // and keep the read-only prepared fast path unchanged.
-        let traits = crate::engine::perf_events::prepared_sql_traits(sql)
-            .unwrap_or_else(|| crate::engine::perf_events::SqlTextTraits::of(sql));
-        if traits.sequence_fn
-            || traits.user_var_assign
-            || traits.may_have_ai
-            || crate::engine::http::may_call(&self.db, sql)
-        {
-            return None;
-        }
-        if select.limit.is_some() || select.offset.is_some() {
-            let validation = crate::engine::params::with_params_slice(params, || {
-                crate::engine::params::validate_limit(select.limit.as_ref())?;
-                crate::engine::params::validate_limit(select.offset.as_ref())
-            });
-            if let Err(error) = validation {
-                return Some(Err(error));
-            }
+        if let Err(error) = self.prepared_select_preflight(session, parsed, sql, params)? {
+            return Some(Err(error));
         }
         use crate::engine::api::PreparedSelectMemoState;
         if matches!(state, PreparedSelectMemoState::Ineligible)
@@ -5369,6 +5373,18 @@ impl QueryEngine for StorageQueryEngine {
         // Resolve the memo: reuse a still-valid plan, recompile a stale one,
         // compile an unclassified one, short-circuit a known-ineligible one.
         let (reusable, workload_adopted) = match &*state {
+            // The protocol has just computed the selectivity for these
+            // exact bindings. Recheck live dependencies after admission,
+            // then reuse that result without walking the predicate again.
+            PreparedSelectMemoState::Ready(rp)
+                if session.workload_external
+                    && session.workload.as_ref().is_some_and(|execution| {
+                        execution.matches_select_bindings(&self.db, sql, rp, params)
+                    })
+                    && compiled_select::memo_is_current(&self.db, rp, current_epoch, session) =>
+            {
+                (Some(Arc::clone(rp)), false)
+            }
             PreparedSelectMemoState::Ready(rp) => (
                 compiled_select::reusable_memo(&self.db, rp, current_epoch, session, params),
                 false,
@@ -5405,7 +5421,10 @@ impl QueryEngine for StorageQueryEngine {
                     self.db.record_prepared_plan_reuse();
                 }
                 let rp = reusable.expect("checked above");
-                *state = PreparedSelectMemoState::Ready(Arc::clone(&rp));
+                if !matches!(state, PreparedSelectMemoState::Ready(active) if Arc::ptr_eq(active, &rp))
+                {
+                    *state = PreparedSelectMemoState::Ready(Arc::clone(&rp));
+                }
                 rp
             }
             _ => {
@@ -5467,6 +5486,104 @@ impl QueryEngine for StorageQueryEngine {
             return None;
         }
         Some(self.run_prepared_select(session, &rp, sql, params))
+    }
+
+    fn try_execute_prepared_select_inline(
+        &self,
+        session: &mut SessionContext,
+        memo: &mut Arc<crate::engine::api::PreparedSelectMemo>,
+        parsed: &Arc<Statement>,
+        sql: &str,
+        params: &[Value],
+        permit: &mut Option<crate::util::workload::Permit>,
+    ) -> Option<Result<QueryResponse, QueryError>> {
+        let config = crate::util::workload::config();
+        let cost = memo.workload_cost?;
+        let progress = workload_execution::transaction_progress(session);
+        if !config.enabled
+            || config.classify(Some(cost)) != crate::util::workload::Priority::High
+            || !self.plan_cache_enabled
+            || permit.is_some()
+            || session.workload.is_some()
+            || crate::util::workload::current().is_some()
+            || session.xa_branch.is_some()
+            || session.has_explicit_table_locks()
+            || !session.temp_tables.is_empty()
+            || crate::engine::cbo::trace::optimizer_trace_setting_enabled(
+                &session.sysvars.optimizer_trace,
+            )
+            || dispatch::select_deadline_ms(&memo.presentation_select, session) != 0
+            || !tx::can_use_prepared_read(session, memo.has_locking_read)
+        {
+            return None;
+        }
+        self.prepared_select_preflight(session, parsed, sql, params)?
+            .ok()?;
+        let _zone_map_scope = crate::storage::schema::ZoneMapOptimizerScope::install(
+            !session.sysvars.optimizer_switch.contains("zone_map=off"),
+        );
+        let _rls_statement = crate::engine::rls::EvaluationScope::enter_statement(&self.db);
+        let matched = compiled_select::reusable_memo(
+            &self.db,
+            memo,
+            self.plan_cache.current_epoch(),
+            session,
+            params,
+        )?;
+        // The handle can alternate between plans for different bindings.
+        // Classify the matching artifact before requesting a HIGH slot.
+        if !Arc::ptr_eq(memo, &matched) {
+            *memo = matched;
+            if config.classify(memo.workload_cost) != crate::util::workload::Priority::High {
+                return None;
+            }
+        }
+        // Apply the worker guard to the artifact selected for *this*
+        // binding. A plan switch can turn two bounded probes into a scan.
+        match memo.compiled.executable.as_ref() {
+            crate::engine::cache::CompiledOperator::ProjectedPointJoin(join) => {
+                if !join.can_run_inline(
+                    &self.db,
+                    &memo.presentation_select,
+                    &memo.compiled.semantic_select,
+                ) {
+                    return None;
+                }
+            }
+            _ if self.read_requires_worker(session, parsed) => return None,
+            _ => {}
+        }
+        // Use the same progress bypass as queued dispatch for an existing
+        // writer. A fresh CPU request could park behind a reader of our locks.
+        // The runner still selects the transaction view and validates under MDL.
+        let mut workload = workload_execution::ExecutionGuard::try_begin(
+            session,
+            crate::util::workload::Priority::High,
+            progress,
+        )?;
+        if let Some(handle) = &session.cancel_handle {
+            let handle = handle.session_handle_ref();
+            handle.set_diagnostic_stage(handle.process_statement(), "workload_high");
+        }
+        self.attach_expression_registry(session);
+        let _group_concat_scope =
+            select::aggregate::enter_group_concat_max_len(session.group_concat_max_len);
+        let _reclaim_scope = mem_budget::ReclaimDatabaseScope::enter(&self.db);
+        self.db.record_prepared_plan_reuse();
+        let result = self.run_admitted_prepared_select(session, memo, sql, params, &workload);
+        if result.as_ref().is_err_and(|error| {
+            is_lock_wait_pending(error) || error.is(crate::error::catalog::ER_NEED_REPREPARE)
+        }) {
+            if let Err(error) = workload.carry_inline_read_retry(session, sql) {
+                self.db
+                    .clear_mdl_waits_for_owner(u64::from(session.connection_id));
+                return Some(Err(error));
+            }
+        }
+        // The protocol owns the permit until it starts response handling or
+        // hands the same admission to a retry.
+        *permit = workload.take_inline_permit();
+        Some(result)
     }
 
     fn execute_prepared_dml(
@@ -5563,8 +5680,8 @@ impl QueryEngine for StorageQueryEngine {
             // An exact parser-cache entry is also an authoritative zero-bind
             // template. Preserve literal provenance and keep diagnostics-rich
             // expressions on their ordinary statement path.
-            if sql.contains("/*+")
-                || sql.contains("/*!")
+            if memchr::memmem::find(sql.as_bytes(), b"/*+").is_some()
+                || memchr::memmem::find(sql.as_bytes(), b"/*!").is_some()
                 || source_syntax_warning_scan_required(sql, parser_mode_bits)
             {
                 return None;
@@ -5793,8 +5910,7 @@ impl QueryEngine for StorageQueryEngine {
         } else {
             result
         };
-        let result =
-            result.and_then(|response| response.localize_timestamps(&session.sysvars.time_zone));
+        let result = result.and_then(|response| response.localize_timestamps(session));
         drop(_cancel_guard);
         finish_statement_diagnostics(&self.db, session, preserve_warnings, &result);
         self.finish_or_observe_query(session, sql, started, metadata, result, Some(shape_sql))
@@ -5846,8 +5962,7 @@ impl StorageQueryEngine {
         } else {
             result
         };
-        let result =
-            result.and_then(|response| response.localize_timestamps(&session.sysvars.time_zone));
+        let result = result.and_then(|response| response.localize_timestamps(session));
         if metadata.wake_purge && result.is_ok() {
             self.undo_purge_worker.wake();
         }
@@ -5863,11 +5978,46 @@ impl StorageQueryEngine {
         )
     }
 
-    /// Execute a validated, memoized prepared read plan with the same
-    /// diagnostics / cancel / logging wrapper as the legacy path, but
-    /// borrowing the cached AST + plan (no clone) and the session
-    /// immutably (no `session.clone()`). Parameters bind late through the
-    /// thread-local context installed here.
+    /// Check statement eligibility and bind-time LIMIT/OFFSET errors before
+    /// selecting a prepared read plan.
+    fn prepared_select_preflight(
+        &self,
+        session: &SessionContext,
+        parsed: &Statement,
+        sql: &str,
+        params: &[Value],
+    ) -> Option<Result<(), QueryError>> {
+        if session.sysvars.wb_skip_corrupt_pages {
+            return None;
+        }
+        let Statement::Select(select) = parsed else {
+            return None;
+        };
+        if let Err(error) = dispatch::ensure_xa_statement_allowed(session, parsed) {
+            return Some(Err(error));
+        }
+        // These statements need the ordinary dispatcher's evaluation scope.
+        let traits = crate::engine::perf_events::prepared_sql_traits(sql)
+            .unwrap_or_else(|| crate::engine::perf_events::SqlTextTraits::of(sql));
+        if traits.sequence_fn
+            || traits.user_var_assign
+            || traits.may_have_ai
+            || crate::engine::http::may_call(&self.db, sql)
+        {
+            return None;
+        }
+        if select.limit.is_some() || select.offset.is_some() {
+            let validation = crate::engine::params::with_params_slice(params, || {
+                crate::engine::params::validate_limit(select.limit.as_ref())?;
+                crate::engine::params::validate_limit(select.offset.as_ref())
+            });
+            if let Err(error) = validation {
+                return Some(Err(error));
+            }
+        }
+        Some(Ok(()))
+    }
+
     fn run_prepared_select(
         &self,
         session: &mut SessionContext,
@@ -5875,13 +6025,32 @@ impl StorageQueryEngine {
         sql: &str,
         params: &[crate::types::Value],
     ) -> Result<QueryResponse, QueryError> {
+        let workload = workload_execution::begin_known(
+            self,
+            session,
+            sql,
+            rp.workload_cost.unwrap_or(f64::INFINITY),
+        )?;
+        self.run_admitted_prepared_select(session, rp, sql, params, &workload)
+    }
+
+    /// Run the memo under either queued or immediate admission, using the
+    /// same diagnostics, cancellation and logging scope for both.
+    fn run_admitted_prepared_select(
+        &self,
+        session: &mut SessionContext,
+        rp: &crate::engine::api::PreparedSelectMemo,
+        sql: &str,
+        params: &[crate::types::Value],
+        workload: &workload_execution::ExecutionGuard,
+    ) -> Result<QueryResponse, QueryError> {
         self.with_prepared_select_execution(
             session,
             &rp.presentation_select,
             rp.has_locking_read,
             sql,
             params,
-            rp.workload_cost.unwrap_or(f64::INFINITY),
+            workload,
             |session, txn, connection_id| {
                 compiled_select::run_compiled_select(&self.db, session, rp, txn, connection_id)
             },
@@ -5896,17 +6065,19 @@ impl StorageQueryEngine {
         sql: &str,
         params: &[crate::types::Value],
     ) -> Result<QueryResponse, QueryError> {
+        let cost = if workload_execution::select_has_residual_subqueries(&template.select) {
+            f64::INFINITY
+        } else {
+            planner::plan_cost(&compiled.physical).total
+        };
+        let workload = workload_execution::begin_known(self, session, sql, cost)?;
         self.with_prepared_select_execution(
             session,
             &template.select,
             template.has_locking_read,
             sql,
             params,
-            if workload_execution::select_has_residual_subqueries(&template.select) {
-                f64::INFINITY
-            } else {
-                planner::plan_cost(&compiled.physical).total
-            },
+            &workload,
             |session, txn, connection_id| {
                 compiled_select::run_uncached_compiled_select(
                     &self.db,
@@ -5930,10 +6101,9 @@ impl StorageQueryEngine {
         has_locking_read: bool,
         sql: &str,
         params: &[crate::types::Value],
-        cost: f64,
+        workload: &workload_execution::ExecutionGuard,
         run: impl FnOnce(&SessionContext, TxnView, u64) -> Result<QueryResponse, QueryError>,
     ) -> Result<QueryResponse, QueryError> {
-        let workload = workload_execution::begin_known(self, session, sql, cost)?;
         session.check_cancelled()?;
         let started = Instant::now();
         let preserve_warnings = begin_statement_diagnostics(&self.db, session, sql);
@@ -5972,8 +6142,7 @@ impl StorageQueryEngine {
                 })
             })
         });
-        let result =
-            result.and_then(|response| response.localize_timestamps(&session.sysvars.time_zone));
+        let result = result.and_then(|response| response.localize_timestamps(session));
         drop(_cancel_guard);
         if result.as_ref().is_err_and(|err| {
             is_lock_wait_pending(err) || err.is(crate::error::catalog::ER_NEED_REPREPARE)
@@ -6828,8 +6997,7 @@ impl StorageQueryEngine {
             ..QueryLogMetadata::default()
         };
         let (result, wait_stats) = self.execute_prepared_dml_core(session, dp, params, started);
-        let result =
-            result.and_then(|response| response.localize_timestamps(&session.sysvars.time_zone));
+        let result = result.and_then(|response| response.localize_timestamps(session));
         if result.is_ok() {
             self.undo_purge_worker.wake();
         }
@@ -6877,6 +7045,11 @@ fn validate_text_bind_markers(sql: &str, statement: &Statement) -> Result<(), Qu
 }
 
 fn can_use_prepared_dml(session: &SessionContext) -> bool {
+    // Compiled point writes can return on a miss before a table is opened.
+    // The general path protects the predicate even when it matches no rows.
+    if session.effective_isolation() == IsolationLevel::Serializable {
+        return false;
+    }
     // Originally `autocommit && !explicit_txn && current_txn.is_none()`.
     // Relaxed to also cover explicit / non-autocommit transactions
     // (BenchmarkSQL TPC-C, anything using JDBC `con.setAutoCommit(false)`,
@@ -7431,7 +7604,7 @@ impl StorageQueryEngine {
                 statement,
                 Statement::OptimizeTable { .. } | Statement::RecycleBin(_) | Statement::Graph(_)
             )
-            && !statement_is_temp_ddl(session, &statement);
+            && should_log_table_ddl(session, &statement);
         let ddl_binlog_context =
             (binloggable_ddl && session.sql_log_bin && crate::binlog::enabled()).then(|| {
                 let ctx = binlog_ctx_from_session(&self.db, session);
@@ -7504,7 +7677,7 @@ impl StorageQueryEngine {
                 statement,
                 Statement::OptimizeTable { .. } | Statement::RecycleBin(_) | Statement::Graph(_)
             )
-            && !statement_is_temp_ddl(session, &statement);
+            && should_log_table_ddl(session, &statement);
         let ddl_binlog_context =
             (binloggable_ddl && session.sql_log_bin && crate::binlog::enabled()).then(|| {
                 let ctx = binlog_ctx_from_session(&self.db, session);
@@ -7546,7 +7719,7 @@ impl StorageQueryEngine {
                 statement,
                 Statement::OptimizeTable { .. } | Statement::RecycleBin(_) | Statement::Graph(_)
             )
-            && !statement_is_temp_ddl(session, &statement);
+            && should_log_table_ddl(session, &statement);
         let ddl_binlog_context =
             (binloggable_ddl && session.sql_log_bin && crate::binlog::enabled()).then(|| {
                 let ctx = binlog_ctx_from_session(&self.db, session);
@@ -7842,7 +8015,9 @@ impl StorageQueryEngine {
     ) -> StreamingResultSet {
         let counter = crate::engine::perf_events::current_rows_examined_counter();
         crate::engine::perf_events::clear_statement_rows_examined();
-        let metadata = Self::enrich_dml_metadata(metadata);
+        let mut metadata = Self::enrich_dml_metadata(metadata);
+        metadata.statement_event_id = crate::engine::perf_events::detach_statement(session, sql);
+        metadata.statement_detached = true;
         let session = session.clone();
         let sql = sql.to_owned();
         let sql_log = Arc::clone(&self.sql_log);
@@ -7856,8 +8031,22 @@ impl StorageQueryEngine {
             rows_sent: 0,
             warnings: Default::default(),
             finish: Some(Box::new(move |rows_sent, error| {
+                // Completion can run while an unrelated statement owns this
+                // worker. Its TLS work, CPU and waits must survive unchanged.
+                let _completion = crate::engine::perf_events::enter_rows_examined_counter(None);
                 let mut metadata = metadata;
+                if let Some(counter) = &counter {
+                    metadata = counter.finish_wait_metadata(metadata);
+                }
                 let (total, sequential) = counter.as_ref().map_or((0, 0), |counter| counter.take());
+                metadata.work.merge(
+                    &counter
+                        .as_ref()
+                        .map_or_else(Default::default, |counter| counter.take_work()),
+                );
+                if let Some(counter) = &counter {
+                    counter.record_prepared_work(&metadata.work);
+                }
                 metadata.rows_examined = total;
                 metadata.sequential_rows_examined = sequential;
                 let result = match error {
@@ -7902,8 +8091,12 @@ impl StorageQueryEngine {
         // performance_schema digest accounting can also use the real
         // value going forward (it currently ignores it but the field
         // is now plumbed end-to-end).
+        metadata
+            .work
+            .merge(&crate::engine::perf_events::take_statement_work());
         metadata.rows_examined = crate::engine::perf_events::take_rows_examined();
         metadata.sequential_rows_examined = crate::engine::perf_events::take_scan_rows_examined();
+        metadata = crate::engine::perf_events::observed_lock_wait_metadata(metadata);
         crate::engine::perf_events::clear_statement_rows_examined();
         metadata = Self::enrich_dml_metadata(metadata);
         Self::record_query_completion(
@@ -7942,6 +8135,7 @@ impl StorageQueryEngine {
         metadata: QueryLogMetadata,
         result: &Result<QueryResponse, QueryError>,
     ) {
+        crate::engine::status_counters::record_operator_work(session, &metadata.work);
         let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
         let sql = sql.trim();
         // Fold statement totals once: InnoDB reads include index access,
@@ -7981,12 +8175,16 @@ impl StorageQueryEngine {
         // nextest captures stderr separately for every case. Successful DDL
         // and load-inflated "slow" lines add large formatting/capture costs
         // without diagnostic value; production builds retain both logs, and
-        // failures remain visible in tests.
+        // opted-in failure details retain the same bounded path in tests.
         let emit_routine_test_log = !cfg!(test);
         let emit_ddl_log = metadata.is_ddl && emit_routine_test_log;
         let emit_slow_log = elapsed > log_config.slow_sql_threshold && emit_routine_test_log;
+        if result.is_err() && !crate::util::logging::statement_limit::admit_failure() {
+            return;
+        }
         if emit_ddl_log || emit_slow_log || result.is_err() {
-            let sql_for_log = redact_sql_for_log(sql);
+            let redacted_sql = redact_sql_for_log(sql);
+            let sql_for_log = crate::util::logging::statement_limit::bounded_text(&redacted_sql);
             if emit_ddl_log {
                 let status = if result.is_ok() { "ok" } else { "failed" };
                 log_message(format_args!(
@@ -8018,13 +8216,14 @@ impl StorageQueryEngine {
                     session.current_database,
                     err.code(),
                     err.sql_state(),
-                    if crate::engine::ai::sql::sql_may_have_ai(sql)
-                        || crate::engine::http::sensitive(sql)
-                    {
-                        crate::engine::http::redaction_marker(sql, true)
-                    } else {
-                        err.message()
-                    },
+                    crate::util::logging::statement_limit::bounded_text(
+                        if crate::engine::ai::sql::sql_may_have_ai(sql)
+                            || crate::engine::http::sensitive(sql)
+                        {
+                            crate::engine::http::redaction_marker(sql, true)
+                        } else {
+                            err.message()
+                        }),
                 ));
             }
         }
@@ -8317,7 +8516,7 @@ fn wait_for_lock_signal_or_cancel(
             let resource = db.process_lock_wait_resource(txn)?;
             let event = match &resource {
                 LockWaitResource::Row(..) => WaitEvent::RowLock,
-                LockWaitResource::Table(_) => WaitEvent::TableLock,
+                LockWaitResource::Table(..) => WaitEvent::TableLock,
                 LockWaitResource::Unique(_) => WaitEvent::UniqueKeyLock,
             };
             Some((
@@ -8386,3 +8585,6 @@ mod parameterized_update_gate_tests {
         }
     }
 }
+
+// Restricted to the offline command; no general SQL bypass is exposed.
+pub(crate) use dispatch::{check_root_password_recovery_target, recover_root_password};

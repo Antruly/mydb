@@ -9,6 +9,9 @@ pub(super) enum AdminCommand {
     Profiles,
     Profile,
     BinlogEvents,
+    History,
+    HistoryVerify,
+    HistoryTo,
     FlushBinaryLogs,
     ResetMaster,
     LockTables,
@@ -25,6 +28,8 @@ impl AdminCommand {
             "SHOW REPLICAS" | "SHOW SLAVE HOSTS" => Self::Replicas,
             "SHOW PROFILES" => Self::Profiles,
             "SHOW PROFILE" => Self::Profile,
+            "SHOW BINLOG HISTORY" => Self::History,
+            "SHOW BINLOG HISTORY VERIFY" => Self::HistoryVerify,
             "SHOW BINLOG EVENTS" => Self::BinlogEvents,
             "FLUSH BINARY LOGS" => Self::FlushBinaryLogs,
             "RESET MASTER" | "RESET BINARY LOGS AND GTIDS" => Self::ResetMaster,
@@ -38,6 +43,7 @@ impl AdminCommand {
         Self::exact(sql).or_else(|| {
             Some(match sql {
                 _ if sql.starts_with("SHOW PROFILE ") => Self::Profile,
+                _ if sql.starts_with("SHOW BINLOG HISTORY TO ") => Self::HistoryTo,
                 _ if sql.starts_with("SHOW BINLOG EVENTS") => Self::BinlogEvents,
                 _ if sql.starts_with("PURGE BINARY LOGS TO ") => {
                     Self::PurgeTo("PURGE BINARY LOGS TO")
@@ -70,6 +76,9 @@ impl AdminCommand {
                 format!("unsupported binary log admin statement: {sql}"),
             )
         })?;
+        if command == Self::HistoryTo {
+            unquote_admin_string(sql, "SHOW BINLOG HISTORY TO")?;
+        }
         if command == Self::Profile {
             crate::parser::validate_show_profile(sql)
                 .map_err(|err| error(crate::error::catalog::ER_PARSE_ERROR, err.message))?;
@@ -86,6 +95,14 @@ impl AdminCommand {
                 ("Binlog_Do_DB", VarString),
                 ("Binlog_Ignore_DB", VarString),
                 ("Executed_Gtid_Set", VarString),
+            ],
+            Self::History | Self::HistoryVerify | Self::HistoryTo => &[
+                ("Log_name", VarString),
+                ("File_size", LongLong),
+                ("Readers", LongLong),
+                ("Purge_action", VarString),
+                ("Gtid_set", VarString),
+                ("Verification", VarString),
             ],
             Self::BinaryLogs => &[
                 ("Log_name", VarString),
@@ -150,6 +167,9 @@ impl AdminCommand {
 /// command. In particular, administrative OK responses have no result columns.
 pub(crate) fn admin_result_columns(sql: &str) -> Result<Vec<Column>, QueryError> {
     let command = AdminCommand::parse(sql)?;
+    if command == AdminCommand::BinlogEvents {
+        parse_show_binlog_events_clause(sql)?;
+    }
     if matches!(command, AdminCommand::Profile | AdminCommand::Profiles) {
         return Err(crate::error::catalog::ER_NOT_SUPPORTED_YET.error("Statement profiling is not supported; use performance_schema statement instrumentation"));
     }

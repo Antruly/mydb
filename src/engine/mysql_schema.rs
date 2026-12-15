@@ -1572,22 +1572,28 @@ fn mysql_user_rows(db: &Database) -> Vec<Vec<Value>> {
     auth.accounts
         .values()
         .map(|account| {
-            let has_global = |privilege: Privilege| {
-                auth.grants.iter().any(|grant| {
-                    grant.grantee == account.key
-                        && matches!(grant.scope, PrivilegeScope::Global)
-                        && (grant.privilege == privilege
-                            || matches!(grant.privilege, Privilege::Dynamic(ref name) if name == "ALL"))
-                })
-            };
-            let has_global_grant_option = auth.grants.iter().any(|grant| {
-                grant.grantee == account.key
-                    && matches!(grant.scope, PrivilegeScope::Global)
-                    && grant.grant_option && !matches!(grant.privilege,Privilege::Dynamic(_))
-            });
+            let mut globals = BTreeSet::new();
+            let mut has_global_grant_option = false;
+            let mut legacy_all = false;
+            for grant in auth.grants_for(&account.key) {
+                if !matches!(grant.scope, PrivilegeScope::Global) {
+                    continue;
+                }
+                if let Privilege::Dynamic(name) = &grant.privilege {
+                    legacy_all |= name == "ALL";
+                } else {
+                    globals.insert(&grant.privilege);
+                    has_global_grant_option |= grant.grant_option;
+                }
+            }
+            let has_global = |privilege: Privilege| legacy_all || globals.contains(&privilege);
             let (ssl_type, ssl_cipher, x509_issuer, x509_subject) = match &account.ssl_type {
-                crate::engine::auth::SslRequirement::None => ("", Vec::new(), Vec::new(), Vec::new()),
-                crate::engine::auth::SslRequirement::Ssl => ("ANY", Vec::new(), Vec::new(), Vec::new()),
+                crate::engine::auth::SslRequirement::None => {
+                    ("", Vec::new(), Vec::new(), Vec::new())
+                }
+                crate::engine::auth::SslRequirement::Ssl => {
+                    ("ANY", Vec::new(), Vec::new(), Vec::new())
+                }
                 crate::engine::auth::SslRequirement::X509 => {
                     ("X509", Vec::new(), Vec::new(), Vec::new())
                 }
@@ -1612,18 +1618,17 @@ fn mysql_user_rows(db: &Database) -> Vec<Vec<Value>> {
             if let Some(object) = user_attributes.as_object_mut() {
                 object.remove("Password_locking");
                 if account.failed_login_attempts != 0 || account.password_lock_time_days.is_some() {
-                    object.insert("Password_locking".into(), serde_json::json!({
-                        "failed_login_attempts": account.failed_login_attempts,
-                        "password_lock_time_days": account.password_lock_time_days.unwrap_or(0),
-                    }));
+                    object.insert(
+                        "Password_locking".into(),
+                        serde_json::json!({
+                            "failed_login_attempts": account.failed_login_attempts,
+                            "password_lock_time_days": account.password_lock_time_days.unwrap_or(0),
+                        }),
+                    );
                 }
             }
             let mut restrictions_by_db: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for restriction in auth
-                .restrictions
-                .iter()
-                .filter(|restriction| restriction.grantee == account.key)
-            {
+            for restriction in auth.restrictions_for(&account.key) {
                 restrictions_by_db
                     .entry(restriction.database.clone())
                     .or_default()

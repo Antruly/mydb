@@ -21,7 +21,7 @@ Table and column grants can authorize accesses within their scope; global grants
 | CALL; stored function invocation | EXECUTE on the routine, then DEFINER/INVOKER body checks |
 | CREATE / DROP TRIGGER | TRIGGER on the subject table; DROP resolves the trigger to that table |
 | CREATE / ALTER / DROP EVENT | EVENT on schema; execution uses the event definer |
-| ANALYZE / OPTIMIZE / REPAIR TABLE | SELECT and INSERT on each table |
+| ANALYZE / OPTIMIZE / REPAIR TABLE / [REPAIR ZONE MAP](admin/repair-zone-map.md) | SELECT and INSERT on each table |
 | CHECK / CHECKSUM TABLE | SELECT on each table |
 | LOCK TABLES | LOCK TABLES and SELECT on each declared table |
 | DESCRIBE, SHOW COLUMNS/INDEX/CREATE TABLE | SELECT on target |
@@ -60,7 +60,7 @@ The effective privilege set includes activated roles. SUPER implies some adminis
 | CREATE TEMPORARY TABLE and DROP TEMPORARY TABLE | Do not use the ordinary persistent-DDL commit boundary, but successful temporary DDL itself is not user-rollbackable |
 | Ordinary DROP TABLE resolving to temporary objects | Still implicitly commits; use the explicit TEMPORARY form when that distinction matters |
 | TRUNCATE, including a session temporary table | Implicit commit; not equivalent to transactional DELETE |
-| CHECK / ANALYZE / REPAIR / OPTIMIZE TABLE | Implicit commit before maintenance |
+| CHECK / ANALYZE / REPAIR / OPTIMIZE TABLE / REPAIR ZONE MAP | Implicit commit before maintenance |
 | FLUSH PRIVILEGES / HOSTS / STATUS / TABLES / QUERY CACHE / LOGS | Implicit commit before the operation; a subsequent validation or execution error can occur after that commit |
 | FLUSH USER_RESOURCES | Resets runtime quotas without the above implicit-commit call |
 | LOCK TABLES | Implicit commit, then explicit locks |

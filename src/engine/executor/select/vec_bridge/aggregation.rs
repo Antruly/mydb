@@ -438,7 +438,8 @@ pub(super) fn hash_agg_output_preflight_for_template(
                                 | ColumnType::Year
                         )
                     );
-            let descriptor = (bit_aggregate || temporal_aggregate).then(|| {
+            let concat = slot.name.eq_ignore_ascii_case("GROUP_CONCAT");
+            let descriptor = (bit_aggregate || temporal_aggregate || concat).then(|| {
                 let argument = arg_type.map(|kind| {
                     crate::engine::expr_type::ExprType::from_column_type(kind, &arg_source)
                 });
@@ -458,13 +459,19 @@ pub(super) fn hash_agg_output_preflight_for_template(
             );
             let mut source = if matches!(slot.name.to_ascii_uppercase().as_str(), "MIN" | "MAX") {
                 arg_source.nullable_aggregate()
-            } else if slot.name.eq_ignore_ascii_case("GROUP_CONCAT") {
-                arg_source
             } else {
                 crate::types::ColumnSource::default()
             };
             if let Some(descriptor) = descriptor {
-                descriptor.apply_to_source(&mut source);
+                if concat {
+                    // A grouped string has the aggregate's size limit and
+                    // nullability. Never reuse the argument's catalog width.
+                    source = super::super::expression_column_source_for_expr(
+                        false, aggregate, descriptor,
+                    );
+                } else {
+                    descriptor.apply_to_source(&mut source);
+                }
             }
             (result_type, source)
         };
@@ -777,13 +784,11 @@ pub(super) fn try_build_vec_hash_agg_input_with_count_topk<'a>(
                     first_row_ns: None,
                     activated: false,
                     operator_io: Arc::new(crate::storage::QueryBufferStats::default()),
-                    started: std::time::Instant::now(),
                     output_rows: 0,
                     batches: 0,
                     recorded: false,
                     runtime_filter_key: None,
                     range_plan_key: None,
-                    zone_before: None,
                     partition_visits: None,
                 });
             }
@@ -1931,9 +1936,13 @@ pub(super) fn build_scalar_aggregate_kernel_stream<'a>(
                     crate::engine::expr_type::TypeContext::context_free(&no_column, &no_param);
                 let descriptor =
                     crate::engine::expr_type::aggregate_result_type(&slot.name, argument, &context);
-                let mut source = crate::types::ColumnSource::default();
-                descriptor.apply_to_source(&mut source);
-                source
+                if slot.name.eq_ignore_ascii_case("GROUP_CONCAT") {
+                    super::super::expression_column_source_for_expr(false, aggregate, descriptor)
+                } else {
+                    let mut source = crate::types::ColumnSource::default();
+                    descriptor.apply_to_source(&mut source);
+                    source
+                }
             } else if matches!(
                 slot.name.to_ascii_uppercase().as_str(),
                 "MIN" | "MAX" | "__HIDDEN_FIRST_VALUE"
@@ -2091,6 +2100,7 @@ pub(in crate::engine::executor::select) fn vec_rollup_finest_groups(
     group_by: &[Expr],
     slots: &[crate::engine::executor::select::aggregate::AggregateSlot],
     allow_compact: bool,
+    degree: usize,
 ) -> Result<Option<VecRollupFinest>, QueryError> {
     use crate::engine::executor::vec::hash_agg::{
         self as vec_hash_agg, AggregateKind, AggregateSpec,
@@ -2286,7 +2296,7 @@ pub(in crate::engine::executor::select) fn vec_rollup_finest_groups(
     // not scale with `WB_PARALLEL_DEGREE`). The parallel driver internally
     // falls back to a single in-process aggregator below the scheduler row
     // threshold, so small inputs keep the original serial cost profile.
-    let worker_count = scheduler_hash_agg_workers();
+    let worker_count = scheduler_hash_agg_workers().min(degree.max(1));
     let compact_consumer =
         allow_compact && super::super::plan::compact_rollup_topk_applicable(group_by, slots);
     if crate::util::env::var_os("WB_DEBUG_COMPACT_ROLLUP").is_some() {

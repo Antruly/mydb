@@ -5112,6 +5112,21 @@ pub(super) fn try_build_vec_topn_input<'a>(
         }
         _ => return Ok(None),
     };
+    // Prefer a bounded prefix scan before choosing a full-input compact sort.
+    if parallel_workers == 1 && k <= vec_topn::max_topn_k_for_budget() {
+        if let Some(rows) = super::super::plan::try_mixed_index_topk(db, txn, input, order_by, k)? {
+            let template = plan_output_template(input);
+            let schema = template_to_batch_schema(&template);
+            let rows = rows.into_iter().skip(output_offset).collect();
+            return Ok(Some(VecBatchInput {
+                stream: Box::new(super::scalar_aggregate::PlanRowBatchOperator {
+                    input: Box::new(super::super::plan::MaterializedStream::new(rows)),
+                    schema,
+                }),
+                template,
+            }));
+        }
+    }
     if (matches!(plan, PhysicalPlan::TopWindow { .. }) && k >= vec_topn::DEFAULT_MAX_TOPN_K)
         || super::compact_sort_window::resident_cost_is_favorable(input, order_by.len(), k)
     {
@@ -5592,6 +5607,12 @@ pub(super) fn try_build_vec_sort_input<'a>(
         | PhysicalPlan::ParallelSort {
             input, order_by, ..
         } => (input, order_by),
+        PhysicalPlan::Exchange {
+            input,
+            output_order: crate::planner::ExchangeOrder::Sorted,
+            merge_keys,
+            ..
+        } => (input, merge_keys),
         _ => return Ok(None),
     };
     // A resident materialized relation and key-preserving lookup edges have

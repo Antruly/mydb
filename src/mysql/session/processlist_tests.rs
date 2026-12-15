@@ -54,6 +54,7 @@ impl QueryEngine for ProcesslistEngine {
             columns.truncate(8);
         }
         Some(Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns,
             rows: Vec::new(),
         })))

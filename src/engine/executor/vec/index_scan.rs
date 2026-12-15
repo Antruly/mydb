@@ -2796,6 +2796,7 @@ impl IndexBatchStream {
                 .collect::<Vec<_>>();
             let direct = self.db.read_row_columns_many_into_sink(
                 &heap,
+                &self.table.schema,
                 ids,
                 self.txn,
                 &self.schema_cols,
@@ -3588,6 +3589,7 @@ impl BatchOperator for IndexBatchStream {
                     .collect::<Vec<_>>();
                 let direct_rows = self.db.read_row_columns_many_into_sink(
                     &heap,
+                    &self.table.schema,
                     &row_ids,
                     self.txn,
                     &self.schema_cols,

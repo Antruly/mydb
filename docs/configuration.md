@@ -11,19 +11,13 @@ automatically scan `/etc/my.cnf`, the user's home directory, or the data directo
 and it does not support `!include`, `!includedir`, `--defaults-file`, group suffixes,
 or `print-defaults`.
 
-Pre-rename `MYDB_*` environment variables and the `[mydb]` option group are
-rejected during server startup. Remove old environment settings even when their
-`WB_*` replacements are already present, and change the server group to
-`[wodenbase]`. See the [migration checklist](wodenbase-renaming.md#migration-checklist)
-before reusing configuration, service definitions or data from an earlier build.
-
 The default MySQL protocol port is `8738`. Override it with `--port`,
 `WB_PORT`, or the `port` config option.
 
 ## Startup Log
 
 Startup output begins with the wodenbase product version, MySQL compatibility
-version, build date, and ASCII banner. The complete server version string is
+version, build date, and Unicode text banner. The complete server version string is
 also available with `wodenbase --version` or `wodenbase -V` without starting the server.
 
 By default, startup reports one recovery summary followed by the MySQL listening
@@ -258,6 +252,10 @@ The config file may contain initialization passwords, replication passwords, or
 private key paths. On Unix, wodenbase refuses to start if the config file allows group
 or other writes; it is recommended to be owned by the service account with mode
 `0600`.
+
+For forgotten administrator credentials, see [root password recovery](password-recovery.md).
+The offline command uses only its explicit data directory and the recovery contract
+persisted there; it does not read this configuration file.
 
 ### Low Disk Space
 
@@ -660,7 +658,7 @@ read documentation from the matching tag; see [changing versions](changing-versi
 | --- | --- |
 | Registered option-file and help options | Public startup input; see [generated registry](configuration-registry.md) |
 | Registered writable GLOBAL sysvars | Public SQL/config input subject to variable scope and persistence metadata |
-| Documented diagnostic switches | Troubleshooting tools; require restart when process-scoped and may change in preview releases |
+| Documented diagnostic switches | Troubleshooting tools that may change across releases and require a restart when process-scoped |
 | Other source-only WB names | Internal implementation, benchmark or test controls; not a supported configuration contract |
 
 Never infer product configuration from a grep of environment names. The registry

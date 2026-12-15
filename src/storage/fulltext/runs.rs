@@ -1,4 +1,5 @@
 use super::payload::{PendingPosting, MAX_NORMALIZED_TOKEN_BYTES};
+use crate::engine::executor::mem_budget::{ControlledMemoryCategory, ControlledMemoryCharge};
 use crate::engine::executor::spill_quota::{
     charger_for_new_dir, query_error_from_io, remove_spill_file, SpillCharger, TrackedSpillReader,
     TrackedSpillWriter,
@@ -24,6 +25,9 @@ fn io_error(error: io::Error) -> QueryError {
 struct Record {
     term: String,
     posting: PendingPosting,
+    // A single frequent term can span many input runs. Account growing
+    // aggregates separately from the fixed I/O buffer grant.
+    charge: ControlledMemoryCharge,
 }
 
 fn write_record(
@@ -31,11 +35,11 @@ fn write_record(
     term: &str,
     p: &PendingPosting,
 ) -> Result<(), QueryError> {
-    let mut header = [0u8; 20];
+    let mut header = [0u8; 26];
     header[..2].copy_from_slice(&(term.len() as u16).to_le_bytes());
-    header[2..4].copy_from_slice(&(p.deltas.len() as u16).to_le_bytes());
-    header[4..12].copy_from_slice(&p.frequency.to_le_bytes());
-    header[12..].copy_from_slice(&p.last_position.to_le_bytes());
+    header[2..10].copy_from_slice(&(p.deltas.len() as u64).to_le_bytes());
+    header[10..18].copy_from_slice(&p.frequency.to_le_bytes());
+    header[18..].copy_from_slice(&p.last_position.to_le_bytes());
     writer
         .write_all(&header)
         .and_then(|()| writer.write_all(term.as_bytes()))
@@ -44,17 +48,18 @@ fn write_record(
 }
 
 fn read_record(reader: &mut TrackedSpillReader) -> Result<Option<Record>, QueryError> {
-    let mut header = [0u8; 20];
+    let mut header = [0u8; 26];
     if reader.read(&mut header[..1]).map_err(io_error)? == 0 {
         return Ok(None);
     }
     reader.read_exact(&mut header[1..]).map_err(io_error)?;
     let term_len = u16::from_le_bytes(header[..2].try_into().unwrap()) as usize;
-    let delta_len = u16::from_le_bytes(header[2..4].try_into().unwrap()) as usize;
-    let frequency = u64::from_le_bytes(header[4..12].try_into().unwrap());
-    let last_position = u64::from_le_bytes(header[12..].try_into().unwrap());
+    let delta_len = usize::try_from(u64::from_le_bytes(header[2..10].try_into().unwrap()))
+        .map_err(|_| ER_GET_ERRNO.error("invalid FULLTEXT spill length"))?;
+    let frequency = u64::from_le_bytes(header[10..18].try_into().unwrap());
+    let last_position = u64::from_le_bytes(header[18..].try_into().unwrap());
     if term_len > MAX_NORMALIZED_TOKEN_BYTES
-        || delta_len > crate::storage::BTREE_MAX_PAGE_KEY_BYTES
+        || delta_len as u64 > frequency.saturating_mul(10)
         || frequency == 0
     {
         return Err(ER_GET_ERRNO.error("invalid FULLTEXT spill record size"));
@@ -63,11 +68,25 @@ fn read_record(reader: &mut TrackedSpillReader) -> Result<Option<Record>, QueryE
     reader.read_exact(&mut term).map_err(io_error)?;
     let term = String::from_utf8(term)
         .map_err(|_| ER_GET_ERRNO.error("invalid FULLTEXT spill term encoding"))?;
+    let charge = ControlledMemoryCharge::try_new(
+        ControlledMemoryCategory::StorageScratch,
+        if delta_len > 8192 {
+            delta_len.saturating_mul(2)
+        } else {
+            0
+        },
+    )?;
     let mut deltas = smallvec::SmallVec::new();
+    deltas.try_reserve_exact(delta_len).map_err(|_| {
+        crate::engine::executor::mem_budget::allocation_error(
+            "FULLTEXT spill record allocation failed",
+        )
+    })?;
     deltas.resize(delta_len, 0);
     reader.read_exact(&mut deltas).map_err(io_error)?;
     Ok(Some(Record {
         term,
+        charge,
         posting: PendingPosting {
             frequency,
             last_position,
@@ -214,7 +233,13 @@ impl PostingRuns {
                 .as_mut()
                 .filter(|current| current.term == item.term)
             {
-                current.posting.append(&current.term, item.posting)?;
+                let before = current.posting.deltas.len();
+                let after = before.saturating_add(item.posting.deltas.len());
+                if after > 8192 {
+                    let grow = if before > 8192 { after - before } else { after };
+                    current.charge.try_grow(grow.saturating_mul(2))?;
+                }
+                current.posting.append(item.posting)?;
             } else if let Some(previous) = aggregate.replace(item) {
                 emit(previous.term, previous.posting)?;
             }

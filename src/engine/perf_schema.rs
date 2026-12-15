@@ -361,7 +361,13 @@ pub(crate) fn producer(table: &str) -> Option<PfsProducer> {
             | "events_statements_history"
             | "events_statements_history_long"
             | "events_transactions_current"
+            | "replication_applier_status_by_worker"
             | "prepared_statements_instances"
+            | "table_io_waits_summary_by_table"
+            | "table_io_waits_summary_by_index_usage"
+            | "table_lock_waits_summary_by_table"
+            | "file_summary_by_event_name"
+            | "file_summary_by_instance"
             | "accounts"
             | "hosts"
             | "users"
@@ -451,6 +457,18 @@ pub(crate) fn rows(
         };
     }
     match table {
+        "table_io_waits_summary_by_table"
+        | "table_io_waits_summary_by_index_usage"
+        | "table_lock_waits_summary_by_table"
+        | "file_summary_by_event_name"
+        | "file_summary_by_instance" => super::perf_io::rows(
+            table,
+            definitions()
+                .find(|definition| definition.name == table)
+                .expect("registered PFS columns")
+                .columns,
+            db,
+        ),
         "threads" => Ok(threads_rows(db, registry)),
         "processlist" => Ok(processlist_rows(db, registry)),
         "accounts" => Ok(accounts_rows(registry)),
@@ -560,6 +578,7 @@ pub(crate) fn rows(
         "replication_connection_status" => Ok(replication_connection_status_rows()),
         "replication_applier_configuration" => Ok(replication_applier_configuration_rows()),
         "replication_applier_status" => Ok(replication_applier_status_rows()),
+        "replication_applier_status_by_worker" => Ok(replication_applier_worker_rows()),
         other => match producer(other) {
             Some(PfsProducer::HonestEmpty(_)) => Ok(Vec::new()),
             Some(PfsProducer::Real) => Err(error(
@@ -1232,7 +1251,12 @@ fn prepared_statements_instances_rows(registry: &SessionRegistry) -> Vec<Vec<Val
                 uval(prepared.min_timer_execute),
                 uval(avg),
                 uval(prepared.max_timer_execute),
-                uval(0),
+                uval(
+                    prepared
+                        .counters
+                        .lock_time_ps
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                ),
                 uval(prepared.sum_errors),
                 uval(
                     prepared
@@ -1258,22 +1282,26 @@ fn prepared_statements_instances_rows(registry: &SessionRegistry) -> Vec<Vec<Val
                         .rows_examined
                         .load(std::sync::atomic::Ordering::Relaxed),
                 ),
-                uval(0),
-                uval(0),
-                uval(0),
-                uval(0),
-                uval(0),
-                uval(0),
-                uval(0),
-                uval(0),
-                uval(0),
-                uval(0),
-                uval(0),
-                uval(0),
-                uval(0),
-                uval(0),
-                uval(prepared.memory_bytes),
-                uval(prepared.memory_bytes),
+                uval(prepared.counters.work[0].load(std::sync::atomic::Ordering::Relaxed)),
+                uval(prepared.counters.work[1].load(std::sync::atomic::Ordering::Relaxed)),
+                uval(prepared.counters.work[2].load(std::sync::atomic::Ordering::Relaxed)),
+                uval(prepared.counters.work[3].load(std::sync::atomic::Ordering::Relaxed)),
+                uval(prepared.counters.work[4].load(std::sync::atomic::Ordering::Relaxed)),
+                uval(prepared.counters.work[5].load(std::sync::atomic::Ordering::Relaxed)),
+                uval(prepared.counters.work[6].load(std::sync::atomic::Ordering::Relaxed)),
+                uval(prepared.counters.work[7].load(std::sync::atomic::Ordering::Relaxed)),
+                uval(prepared.counters.work[8].load(std::sync::atomic::Ordering::Relaxed)),
+                uval(prepared.counters.work[9].load(std::sync::atomic::Ordering::Relaxed)),
+                uval(prepared.counters.work[10].load(std::sync::atomic::Ordering::Relaxed)),
+                uval(prepared.counters.work[11].load(std::sync::atomic::Ordering::Relaxed)),
+                uval(prepared.counters.work[12].load(std::sync::atomic::Ordering::Relaxed)),
+                uval(prepared.counters.work[13].load(std::sync::atomic::Ordering::Relaxed)),
+                uval(prepared.counters.work[14].load(std::sync::atomic::Ordering::Relaxed)),
+                uval(
+                    prepared.counters.work[15]
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .max(prepared.memory_bytes),
+                ),
                 uval(0),
             ]);
         }
@@ -1597,6 +1625,12 @@ pub(crate) fn global_status_pairs(
             .unwrap_or(0),
     );
     push("Queries", conn.queries_executed);
+    push("Open_tables", db.open_table_handle_count());
+    push("Innodb_page_size", crate::storage::PAGE_SIZE as u64);
+    push(
+        "Wb_performance_schema_replication_workers_lost",
+        crate::replication::replication_worker_observations_lost(),
+    );
     // Real peak gauge (monotonic max of concurrent connections) rather
     // than the former handshake-count approximation.
     push("Max_used_connections", conn.max_used_connections);
@@ -1666,20 +1700,20 @@ pub(crate) fn global_status_pairs(
         "Slow_queries",
         crate::engine::status_counters::slow_queries(),
     );
-    // Sort_rows is intentionally not surfaced yet.
-    // wodenbase has no single sort funnel — sorts happen in the row-pipeline
-    // external sort, several in-memory `sort_plan_rows_by_order` call sites
-    // (some invoked per parallel chunk / merge pass), and the default
-    // vectorized executor's own operators — so no instrumentation point
-    // counts each query's input rows exactly once. External/vector spill sorts
-    // do share a run hook, so Sort_merge_passes and Created_tmp_files below
-    // are real for that implemented path.
+    for (name, value) in crate::engine::status_counters::operator_status_pairs() {
+        push(name, value);
+    }
     // Table-level lock acquisitions granted immediately (wodenbase takes no
     // table-lock waits on the common path, so this mirrors the acquire
     // count; a dedicated waited counter is deferred until table-lock
     // contention accounting lands).
     push("Table_locks_immediate", st.table_lock_acquires);
     push("Table_locks_waited", st.table_lock_waits);
+    push("Wb_performance_schema_io_lost", super::perf_io::lost());
+    push(
+        "Wb_performance_schema_statement_work_lost",
+        super::perf_events::statement_work_lost(),
+    );
     push(
         "Prepared_stmt_count",
         crate::engine::status_counters::prepared_stmt_count(),
@@ -1992,14 +2026,14 @@ fn replication_connection_configuration_rows() -> Vec<Vec<Value>> {
             s(""),         // SSL_CRL_FILE
             s(""),         // SSL_CRL_PATH
             Value::Int((cfg.connect_retry_ms / 1000).max(1) as i64), // CONNECTION_RETRY_INTERVAL
-            Value::UInt(86400), // CONNECTION_RETRY_COUNT (advisory)
-            Value::Double(1.0), // HEARTBEAT_INTERVAL (seconds)
+            Value::UInt(cfg.retry_count as u64), // CONNECTION_RETRY_COUNT
+            Value::Double(cfg.heartbeat_secs()), // HEARTBEAT_INTERVAL (seconds)
             s(""),         // TLS_VERSION
             s(""),         // PUBLIC_KEY_PATH
             s("NO"),       // GET_PUBLIC_KEY
             s(""),         // NETWORK_NAMESPACE
-            s(""),         // COMPRESSION_ALGORITHM
-            Value::UInt(3), // ZSTD_COMPRESSION_LEVEL
+            s(&cfg.compression_algorithms), // COMPRESSION_ALGORITHM
+            Value::UInt(cfg.zstd_compression_level.into()), // ZSTD_COMPRESSION_LEVEL
             Value::Null,   // TLS_CIPHERSUITES
             s("0"),        // SOURCE_CONNECTION_AUTO_FAILOVER
             s("0"),        // GTID_ONLY
@@ -2161,6 +2195,13 @@ pub(crate) fn truncate(
         ));
     }
     match lower.as_str() {
+        "table_io_waits_summary_by_table" => {
+            super::perf_io::reset(0);
+            super::perf_io::reset(1);
+        }
+        "table_io_waits_summary_by_index_usage" => super::perf_io::reset(1),
+        "table_lock_waits_summary_by_table" => super::perf_io::reset(3),
+        "file_summary_by_event_name" | "file_summary_by_instance" => super::perf_io::reset(2),
         "setup_actors" => crate::engine::perf_setup::truncate_actors(),
         "setup_objects" => crate::engine::perf_setup::truncate_objects(),
         "events_statements_summary_by_digest" => crate::engine::perf_digest::reset(),
@@ -2351,4 +2392,68 @@ mod catalog_tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0][0], Value::UInt(9002));
     }
+}
+
+fn replication_applier_worker_rows() -> Vec<Vec<Value>> {
+    let Some(manager) = crate::replication::global_manager() else {
+        return Vec::new();
+    };
+    let timestamp = |us: u64| {
+        if us == 0 {
+            s("0000-00-00 00:00:00.000000")
+        } else {
+            chrono::DateTime::from_timestamp_micros(us.min(i64::MAX as u64) as i64).map_or(
+                Value::Null,
+                |time| {
+                    Value::String(
+                        time.with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M:%S%.6f")
+                            .to_string(),
+                    )
+                },
+            )
+        }
+    };
+    let mut rows = Vec::new();
+    for (_, status) in manager.snapshot_all_channels() {
+        status.workers.read(|workers| {
+            for (index, worker) in workers.iter().enumerate() {
+                if index > 0
+                    && worker.thread_id.is_none()
+                    && worker.last_applied.is_empty()
+                    && worker.error.is_none()
+                {
+                    continue;
+                }
+                let error = worker.error.as_ref();
+                rows.push(vec![
+                    s(&status.channel),
+                    uval(index as u64 + 1),
+                    worker.thread_id.map_or(Value::Null, |id| uval(id as u64)),
+                    s(if worker.running { "ON" } else { "OFF" }),
+                    uval(error.map_or(0, |e| e.code as u64)),
+                    s(error.map_or("", |e| e.message.as_str())),
+                    format_unix_secs_as_timestamp6(error.map_or(0, |e| e.at_unix_secs)),
+                    s(&worker.last_applied),
+                    format_unix_secs_as_timestamp6(0),
+                    format_unix_secs_as_timestamp6(worker.last_source_commit_secs),
+                    timestamp(worker.last_started_us),
+                    timestamp(worker.ended_us),
+                    s(&worker.applying),
+                    format_unix_secs_as_timestamp6(0),
+                    format_unix_secs_as_timestamp6(worker.source_commit_secs),
+                    timestamp(worker.started_us),
+                    uval(0),
+                    uval(0),
+                    s(""),
+                    timestamp(0),
+                    uval(0),
+                    uval(0),
+                    s(""),
+                    timestamp(0),
+                ]);
+            }
+        });
+    }
+    rows
 }

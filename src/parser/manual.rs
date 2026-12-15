@@ -29,6 +29,9 @@ fn manual_auth_route(
         return Ok(cursor.eat_keyword(b"DEFAULT")? && cursor.eat_keyword(b"ROLE")?);
     }
     if cursor.eat_keyword(b"SHOW")? {
+        if cursor.eat_keyword(b"WB")? {
+            return cursor.eat_keyword(b"AUTH");
+        }
         if cursor.eat_keyword(b"GRANTS")? {
             return Ok(true);
         }
@@ -735,13 +738,11 @@ impl<'a> InsertCursor<'a> {
     }
 }
 
-/// Minimum total span byte length before the bulk-INSERT fast path fans the
-/// per-tuple parse out across cores. Below this the worker-spawn overhead would
-/// dominate, so the scan stays serial. A 256 KiB+ `VALUES` list is unambiguously
-/// a bulk load (the float-heavy VECTOR ingest case), not an OLTP single-row
-/// insert — keeping the threshold high means ordinary transactional INSERTs never
-/// pay the parallelism overhead or risk oversubscribing under concurrency.
-const BULK_PARSE_PARALLEL_MIN_BYTES: usize = 256 * 1024;
+/// Estimated decoding work per scoped parser worker.
+/// Plain string copies weigh less than scalar conversion, escaped strings and
+/// binary/vector decoders. Wire size alone made cheap literal batches create
+/// thousands of short-lived threads while the actual decoding stayed tiny.
+const BULK_PARSE_WORK_PER_WORKER: usize = 64 * 1024;
 
 /// Host logical-core count, cached. Upper bound on any single bulk parse's
 /// worker count and the denominator for fair sharing across concurrent parses.
@@ -848,12 +849,19 @@ fn bulk_insert_parse_degree(active: usize) -> usize {
 /// `parse_value_tuple`, which validates each span), and it mirrors the serial
 /// loop's accept/bail decisions exactly, so the parallel and serial paths emit
 /// identical statements.
-fn scan_bulk_value_spans_prefix(b: &[u8], mut i: usize) -> Option<(Vec<(usize, usize)>, usize)> {
+struct BulkValueSpans {
+    spans: Vec<(usize, usize)>,
+    tail: usize,
+    decode_work: usize,
+}
+
+fn scan_bulk_value_spans_prefix(b: &[u8], mut i: usize) -> Option<BulkValueSpans> {
     let n = b.len();
     let backslash_escapes =
         current_parser_sql_mode_bits() & crate::engine::api::SQL_MODE_NO_BACKSLASH_ESCAPES == 0;
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut first_width = None;
+    let mut decode_work = 0usize;
     loop {
         while i < n && b[i].is_ascii_whitespace() {
             i += 1;
@@ -866,11 +874,28 @@ fn scan_bulk_value_spans_prefix(b: &[u8], mut i: usize) -> Option<(Vec<(usize, u
         let mut depth = 1u32;
         let mut width = 1usize;
         while i < n {
+            decode_work = decode_work.saturating_add(1);
             match b[i] {
                 b'\'' => {
                     // Skip the same conservative literal subset as the decoder.
-                    i += 1;
-                    i = bulk_string::end(b, i, backslash_escapes)?.saturating_add(1);
+                    let start = i;
+                    let (end, escaped) =
+                        bulk_string::end_with_escape_info(b, i + 1, backslash_escapes)?;
+                    i = end.saturating_add(1);
+                    let bytes = i - start;
+                    // Plain literals use vectorized delimiter scans and a copy.
+                    // Charge allocation plus copy bandwidth, rather than one
+                    // scalar conversion per payload byte. Escapes, hex and
+                    // function arguments retain their full decoding weight.
+                    let conversion = depth > 1
+                        || start
+                            .checked_sub(1)
+                            .is_some_and(|prev| matches!(b[prev], b'x' | b'X'));
+                    decode_work = decode_work.saturating_add(if escaped || conversion {
+                        bytes
+                    } else {
+                        16 + bytes / 16
+                    });
                 }
                 b',' if depth == 1 => {
                     width += 1;
@@ -913,18 +938,27 @@ fn scan_bulk_value_spans_prefix(b: &[u8], mut i: usize) -> Option<(Vec<(usize, u
     if spans.is_empty() {
         None
     } else {
-        Some((spans, i))
+        Some(BulkValueSpans {
+            spans,
+            tail: i,
+            decode_work,
+        })
     }
 }
 
 #[cfg(test)]
 pub(super) fn scan_bulk_value_spans(b: &[u8], i: usize) -> Option<Vec<(usize, usize)>> {
-    let (spans, tail) = scan_bulk_value_spans_prefix(b, i)?;
-    if tail == b.len() {
-        Some(spans)
+    let scan = scan_bulk_value_spans_prefix(b, i)?;
+    if scan.tail == b.len() {
+        Some(scan.spans)
     } else {
         None
     }
+}
+
+#[cfg(test)]
+pub(super) fn bulk_value_decode_work(b: &[u8], i: usize) -> Option<usize> {
+    Some(scan_bulk_value_spans_prefix(b, i)?.decode_work)
 }
 
 /// Parse the value tuples located by [`scan_bulk_value_spans`]. A large batch
@@ -933,17 +967,22 @@ pub(super) fn scan_bulk_value_spans(b: &[u8], i: usize) -> Option<Vec<(usize, us
 /// Returns `None` (bail the whole statement) if any tuple is not a literal tuple
 /// the fast path owns. Every tuple is parsed by the same [`InsertCursor::
 /// parse_value_tuple`], so the result is byte-identical regardless of degree.
-fn parse_bulk_value_tuples(source: &str, spans: &[(usize, usize)]) -> Option<Vec<Vec<Expr>>> {
-    let total_bytes = spans.last()?.1 - spans.first()?.0;
+fn parse_bulk_value_tuples(
+    source: &str,
+    spans: &[(usize, usize)],
+    decode_work: usize,
+) -> Option<Vec<Vec<Expr>>> {
     // Admission: count this parse as active so the degree reflects current
     // concurrency. Held until the function returns (the worker join happens
     // before that), so the active count covers the whole parallel section.
     let (_admit, active) = BulkParseAdmission::enter();
-    let requested = if total_bytes < BULK_PARSE_PARALLEL_MIN_BYTES {
-        1
-    } else {
-        bulk_insert_parse_degree(active).min(spans.len())
-    };
+    // Use enough work per additional worker to amortize thread creation.
+    // The configured degree and shared permits remain upper bounds.
+    let requested = decode_work
+        .div_ceil(BULK_PARSE_WORK_PER_WORKER)
+        .max(1)
+        .min(bulk_insert_parse_degree(active))
+        .min(spans.len());
     let permits = BulkParseWorkerPermits::acquire(if requested > 1 { requested } else { 0 });
     let degree = if requested <= 1 || permits.count == 0 {
         1
@@ -1235,8 +1274,8 @@ pub(super) fn try_parse_bulk_insert(sql: &str) -> Option<Statement> {
     // ≈72% of VECTOR ingest at dim=768 and is embarrassingly parallel by row).
     // Any structural anomaly bails the whole statement to sqlparser, identically
     // to the serial path.
-    let (spans, tail) = scan_bulk_value_spans_prefix(c.source.as_bytes(), c.i)?;
-    c.i = tail;
+    let scan = scan_bulk_value_spans_prefix(c.source.as_bytes(), c.i)?;
+    c.i = scan.tail;
     let on_duplicate_key_update = if c.i == c.source.as_bytes().len() {
         None
     } else if replace || ignore {
@@ -1244,7 +1283,7 @@ pub(super) fn try_parse_bulk_insert(sql: &str) -> Option<Statement> {
     } else {
         Some(c.parse_values_odku_assignments()?)
     };
-    let rows: Vec<Vec<Expr>> = parse_bulk_value_tuples(sql, &spans)?;
+    let rows: Vec<Vec<Expr>> = parse_bulk_value_tuples(sql, &scan.spans, scan.decode_work)?;
     Some(Statement::Insert(Insert {
         table,
         target_alias: None,
@@ -1390,41 +1429,35 @@ impl<'a> LoadDataParser<'a> {
         let mut line_starting_by = String::new();
 
         if self.try_keyword("FIELDS") || self.try_keyword("COLUMNS") {
-            self.skip_ws();
-            if self.try_keyword("TERMINATED") {
+            let mut seen = [false; 3];
+            loop {
+                self.skip_ws();
+                let option = if self.try_keyword("TERMINATED") {
+                    0
+                } else if self.try_keyword("OPTIONALLY") {
+                    self.skip_ws();
+                    self.expect_keyword("ENCLOSED")?;
+                    field_optionally_enclosed = true;
+                    1
+                } else if self.try_keyword("ENCLOSED") {
+                    1
+                } else if self.try_keyword("ESCAPED") {
+                    2
+                } else {
+                    break;
+                };
+                if std::mem::replace(&mut seen[option], true) {
+                    return Err("duplicate FIELDS option".to_string());
+                }
                 self.skip_ws();
                 self.expect_keyword("BY")?;
                 self.skip_ws();
-                field_terminated_by = self.parse_string_literal()?;
-                self.skip_ws();
-            }
-            if self.try_keyword("OPTIONALLY") {
-                self.skip_ws();
-                self.expect_keyword("ENCLOSED")?;
-                self.skip_ws();
-                self.expect_keyword("BY")?;
-                self.skip_ws();
-                let s = self.parse_string_literal()?;
-                // G10 — `ENCLOSED BY ''` means no enclosure char.
-                field_enclosed_by = load_single_character(&s)?;
-                field_optionally_enclosed = true;
-                self.skip_ws();
-            } else if self.try_keyword("ENCLOSED") {
-                self.skip_ws();
-                self.expect_keyword("BY")?;
-                self.skip_ws();
-                let s = self.parse_string_literal()?;
-                field_enclosed_by = load_single_character(&s)?;
-                self.skip_ws();
-            }
-            if self.try_keyword("ESCAPED") {
-                self.skip_ws();
-                self.expect_keyword("BY")?;
-                self.skip_ws();
-                let s = self.parse_string_literal()?;
-                // Empty string → escape processing disabled (None).
-                field_escaped_by = load_single_character(&s)?;
-                self.skip_ws();
+                let value = self.parse_string_literal()?;
+                match option {
+                    0 => field_terminated_by = value,
+                    1 => field_enclosed_by = load_single_character(&value)?,
+                    _ => field_escaped_by = load_single_character(&value)?,
+                }
             }
         }
 
@@ -1796,9 +1829,6 @@ pub(super) fn parse_manual_auth_statement(sql: &str) -> Option<Statement> {
         return None;
     }
     let trimmed = sql.trim().trim_end_matches(';').trim();
-    if let Some(statement) = parse_user_statement(trimmed).ok()? {
-        return Some(statement);
-    }
     if let Some(statement) = parse_account_statement(trimmed).ok()? {
         return Some(statement);
     }
@@ -1863,6 +1893,62 @@ pub(super) fn parse_manual_lock_tables_statement(
     }
     cursor.finish()?;
     Ok(Some(Statement::LockTables(specs)))
+}
+
+fn parse_zone_map_repair(body: &str) -> Option<Statement> {
+    fn number(cursor: &mut GrammarCursor<'_>) -> Option<u64> {
+        let token = cursor.next().ok()??;
+        let text = cursor.text(&token);
+        text.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| text.parse().ok())
+            .flatten()
+    }
+    let mut cursor = GrammarCursor::new(body);
+    let table = cursor.qualified_name().ok()?.to_string();
+    let target = if cursor.keyword(b"PARTITION").ok()? {
+        ZoneRepairTarget::Partition(cursor.identifier().ok()?)
+    } else if cursor.keyword(b"STORAGE").ok()? {
+        ZoneRepairTarget::Storage(number(&mut cursor)?)
+    } else {
+        ZoneRepairTarget::Table
+    };
+    let action = if cursor.keyword(b"PAUSE").ok()? {
+        ZoneRepairAction::Pause
+    } else if cursor.keyword(b"CANCEL").ok()? {
+        ZoneRepairAction::Cancel
+    } else if cursor.keyword(b"STATUS").ok()? {
+        ZoneRepairAction::Status
+    } else {
+        let resume = cursor.keyword(b"RESUME").ok()?;
+        let zones = if !resume && cursor.keyword(b"ZONES").ok()? {
+            let first = number(&mut cursor)?;
+            cursor.expect_keyword(b"TO").ok()?;
+            let last = number(&mut cursor)?;
+            if last < first {
+                return None;
+            }
+            Some((first, last))
+        } else {
+            None
+        };
+        let limit = if cursor.keyword(b"LIMIT").ok()? {
+            Some(number(&mut cursor).filter(|n| *n > 0)?)
+        } else {
+            None
+        };
+        if resume {
+            ZoneRepairAction::Resume { limit }
+        } else {
+            ZoneRepairAction::Start { zones, limit }
+        }
+    };
+    cursor.finish().ok()?;
+    Some(Statement::RepairZoneMap {
+        table,
+        target,
+        action,
+    })
 }
 
 fn parse_admin_object_name_list(sql: &str) -> Option<Vec<String>> {
@@ -2154,7 +2240,7 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
                 let alter = format!("ALTER TABLE {target} ANALYZE PARTITION {names}");
                 if let Ok(Statement::AlterTable(mut stmt)) = parse_statement(&alter) {
                     if stmt.actions.is_empty() && stmt.partition_actions.len() == 1 {
-                        if let crate::parser_partition::PartitionAction::AnalyzePartitions(
+                        if let crate::parser::partition::PartitionAction::AnalyzePartitions(
                             targets,
                         ) = stmt.partition_actions.remove(0)
                         {
@@ -2244,6 +2330,14 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
         });
     }
 
+    if upper.starts_with("REPAIR ZONE MAP ") {
+        return Some(
+            parse_zone_map_repair(&normalized["REPAIR ZONE MAP ".len()..]).unwrap_or_else(|| {
+                unsupported_admin(sql, "malformed REPAIR ZONE MAP target, range or action")
+            }),
+        );
+    }
+
     // P0-C1: CHECK / REPAIR TABLE <name1>, <name2>, ...
     // MySQL accepts a comma-separated table list and optional trailing
     // options (LOCAL / NO_WRITE_TO_BINLOG / EXTENDED / FAST / MEDIUM /
@@ -2265,6 +2359,8 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
             " LOCAL",
         ];
         let mut body = rest.to_string();
+        let mut extended = false;
+        let mut no_write_to_binlog = false;
         loop {
             let upper_body = body.to_ascii_uppercase();
             let mut stripped = false;
@@ -2273,6 +2369,8 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
                     if remaining.trim_end().ends_with(',') || remaining.trim().is_empty() {
                         continue;
                     }
+                    extended |= *opt == " EXTENDED";
+                    no_write_to_binlog |= matches!(*opt, " NO_WRITE_TO_BINLOG" | " LOCAL");
                     body = body[..remaining.len()].trim_end().to_string();
                     stripped = true;
                     break;
@@ -2289,8 +2387,15 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
             });
         };
         return Some(match *head {
-            "CHECK TABLE " => Statement::CheckTable { tables },
-            "REPAIR TABLE " => Statement::RepairTable { tables },
+            "CHECK TABLE " => Statement::CheckTable {
+                tables,
+                extended,
+                no_write_to_binlog,
+            },
+            "REPAIR TABLE " => Statement::RepairTable {
+                tables,
+                no_write_to_binlog,
+            },
             _ => unreachable!(),
         });
     }

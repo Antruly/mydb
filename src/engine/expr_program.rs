@@ -1099,10 +1099,34 @@ pub(crate) enum StringLengthKind {
 pub(crate) enum StringTransformKind {
     Lower,
     Upper,
+    LowerCharset(&'static crate::charset::CharsetInfo),
+    UpperCharset(&'static crate::charset::CharsetInfo),
     Ltrim,
     Rtrim,
     Trim,
     Reverse,
+}
+
+impl StringTransformKind {
+    pub(crate) fn with_collation(self, id: Option<u16>) -> Self {
+        let Some(info) = id
+            .and_then(crate::charset::resolve_collation_id)
+            .filter(|info| {
+                matches!(
+                    info.charset,
+                    "latin1" | "gbk" | "gb18030" | "ascii" | "binary"
+                )
+            })
+            .and_then(|info| crate::charset::resolve_charset(info.charset).ok())
+        else {
+            return self;
+        };
+        match self {
+            Self::Lower => Self::LowerCharset(info),
+            Self::Upper => Self::UpperCharset(info),
+            _ => self,
+        }
+    }
 }
 
 /// Shared exact-numeric batch IR. Both fused aggregate expressions and the
@@ -1486,7 +1510,13 @@ impl ExprProgram {
     }
 
     pub(crate) fn as_string_transform_column(&self) -> Option<(StringTransformKind, usize)> {
-        let ExprNode::Function { kernel, args, .. } = &self.root else {
+        let ExprNode::Function {
+            kernel,
+            args,
+            collation_id,
+            ..
+        } = &self.root
+        else {
             return None;
         };
         let [ExprNode::Column(index)] = args.as_slice() else {
@@ -1501,7 +1531,7 @@ impl ExprProgram {
             FunctionKernel::Reverse => StringTransformKind::Reverse,
             _ => return None,
         };
-        Some((kind, *index))
+        Some((kind.with_collation(*collation_id), *index))
     }
 
     pub(crate) fn as_xml_const_column(
@@ -1625,7 +1655,8 @@ impl ExprProgram {
                 } if matches!(
                     op,
                     BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
-                ) && !(semantics.unsigned_subtraction && matches!(op, BinaryOp::Sub)) =>
+                ) && !semantics.unsigned_operands
+                    && !(semantics.unsigned_subtraction && matches!(op, BinaryOp::Sub)) =>
                 {
                     Some(CompiledNumericExpr::Binary {
                         left: Box::new(lower(left)?),
@@ -1792,6 +1823,71 @@ impl ExprProgram {
             *negated,
             *collation_id,
         ))
+    }
+
+    /// Cached IN programs must retain placeholders across executions. Bind
+    /// only exact, diagnostic-free integer keys in the current batch scope.
+    fn integer_in_bindings(&self) -> Option<(usize, &[ExprNode], bool)> {
+        let ExprNode::InList {
+            expr,
+            list,
+            negated,
+            integer_column: true,
+            ..
+        } = &self.root
+        else {
+            return None;
+        };
+        let ExprNode::Column(column) = expr.as_ref() else {
+            return None;
+        };
+        if list.is_empty()
+            || !list
+                .iter()
+                .all(|item| matches!(item, ExprNode::Placeholder(_) | ExprNode::Const(_)))
+        {
+            return None;
+        }
+        Some((*column, list, *negated))
+    }
+
+    pub(crate) fn has_integer_in_bindings(&self) -> bool {
+        self.integer_in_bindings().is_some()
+    }
+
+    pub(crate) fn bind_integer_in_keys(
+        &self,
+        keys: &mut [i128],
+    ) -> Option<(usize, usize, bool, bool)> {
+        let (column, list, negated) = self.integer_in_bindings()?;
+        if list.len() > keys.len() {
+            return None;
+        }
+        let mut len = 0;
+        let mut has_null = false;
+        let mut add = |value: Option<&Value>| {
+            match value? {
+                Value::Null => {
+                    has_null = true;
+                    return Some(());
+                }
+                Value::Int(v) => keys[len] = i128::from(*v),
+                Value::UInt(v) => keys[len] = i128::from(*v),
+                _ => return None,
+            }
+            len += 1;
+            Some(())
+        };
+        for node in list {
+            match node {
+                ExprNode::Placeholder(index) => {
+                    crate::engine::params::with_current_param(*index, &mut add)?
+                }
+                ExprNode::Const(value) => add(Some(value))?,
+                _ => return None,
+            }
+        }
+        Some((column, len, has_null, negated))
     }
 
     /// Root program is an integer column `[NOT] IN` a fixed integral set.
@@ -3998,6 +4094,23 @@ fn like_plan_heap_bytes(plan: &LikePlan) -> usize {
     }
 }
 
+fn case_byte_parameter_source(node: &ExprNode) -> bool {
+    match node {
+        ExprNode::Placeholder(index) => {
+            crate::engine::params::user_parameter_active(*index)
+                && crate::engine::params::with_current_param(*index, |value| {
+                    matches!(value, Some(Value::Bytes(_)))
+                })
+        }
+        ExprNode::Function {
+            kernel: FunctionKernel::Lower | FunctionKernel::Upper,
+            args,
+            ..
+        } => args.first().is_some_and(case_byte_parameter_source),
+        _ => false,
+    }
+}
+
 impl ExprNode {
     /// Heap owned below this node. Container capacities are charged, not
     /// lengths, so spare allocation retained by a cached program is visible
@@ -5739,6 +5852,27 @@ fn build_synthetic_escape_table(schema: &InputSchema) -> Arc<TableSchema> {
             continue;
         }
         column.data_type = match schema.columns[index].column_type {
+            // The protocol BLOB tag also represents TEXT. The legacy escape
+            // must preserve its character domain, including nested UPPER/CAST
+            // and CASE comparisons, rather than rebinding it as VARBINARY.
+            ColumnType::Blob
+                if schema.columns[index]
+                    .collation_id
+                    .is_some_and(|id| id != crate::charset::BINARY_COLLATION_ID)
+                    && matches!(
+                        schema.bound_types[index].kind,
+                        crate::engine::expr_type::ExprTypeKind::String {
+                            kind: crate::engine::expr_type::StringKind::Text
+                                | crate::engine::expr_type::StringKind::Character
+                        }
+                    ) =>
+            {
+                crate::storage::DataTypeKind::Text {
+                    max_len: schema.bound_types[index]
+                        .max_octets
+                        .unwrap_or(crate::storage::schema::DEFAULT_LOB_MAX),
+                }
+            }
             ColumnType::Blob if schema.bound_types[index].json_opaque_type == Some(254) => {
                 crate::storage::DataTypeKind::Binary {
                     len: schema.bound_types[index]
@@ -5860,6 +5994,7 @@ fn can_escape_shape(expr: &Expr) -> bool {
             if *distinct
                 || crate::planner::is_aggregate_function(name)
                 || name == crate::parser::FT_MATCH_FUNCTION
+                || crate::engine::executor::select::fulltext_functions::is_function(name)
                 // CRC32 observes declared source representation (BIT raw
                 // bytes and FLOAT/DOUBLE display scale). The compact program
                 // schema intentionally omits those presentation attributes,
@@ -6014,6 +6149,9 @@ fn operand_numeric_class(expr: &Expr, schema: &InputSchema) -> NumericClass {
 }
 
 fn operand_unsigned(expr: &Expr, schema: &InputSchema) -> bool {
+    if expr_is_numeric_hexbit_literal(expr) {
+        return true;
+    }
     crate::engine::expr::expr_result_unsigned(expr, &|column_expr| {
         let index = match column_expr {
             Expr::Identifier(name) => schema.column_index(None, name).ok()?,
@@ -6118,10 +6256,7 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
             op: *op,
             expr: Box::new(compile_node(expr, schema)?),
             enforce_unsigned_runtime_domain: matches!(op, UnaryOp::Neg)
-                && !matches!(
-                    expr.as_ref(),
-                    Expr::Literal(Literal::UInt(_) | Literal::Int(_))
-                ),
+                && crate::engine::expr::negate_uses_runtime_integer_domain(expr),
             suppress_string_truncation: operand_uses_silent_bitwise_string_conversion(expr, schema),
             duplicate_div_zero_warning: matches!(
                 expr.as_ref(),
@@ -6483,6 +6618,8 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
             list,
             negated,
         } => {
+            let coerced_list = coerce_hexbit_in_list(expr, list, schema);
+            let list = coerced_list.as_deref().unwrap_or(list.as_slice());
             let default_collation = crate::charset::default_collation_info().id;
             let effective_collation = aggregate_input_collation(
                 &std::iter::once((**expr).clone())
@@ -6513,6 +6650,19 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
                         )
                     });
             if nondefault && !bound_text_set {
+                if COMPILE_CHECK_COMPARISONS.with(Cell::get) {
+                    compile_node(expr, schema)?;
+                    for item in list {
+                        compile_node(item, schema)?;
+                    }
+                    let original = Expr::InList {
+                        expr: expr.clone(),
+                        list: list.to_vec(),
+                        negated: *negated,
+                    };
+                    return try_escape_to_legacy(&original, schema)
+                        .ok_or(CompileError::Unsupported);
+                }
                 return Err(CompileError::Unsupported);
             }
             let set_collation = if nondefault || bound_text_set {
@@ -6525,8 +6675,6 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
             // value so `bitcol IN (b'101', b'110')` matches the stored UInt
             // instead of comparing raw bytes. Rewrites to numeric literals so
             // both the const-set fast path and the general path see them.
-            let coerced_list = coerce_hexbit_in_list(expr, list, schema);
-            let list = coerced_list.as_deref().unwrap_or(list.as_slice());
             let operands = std::iter::once(expr.as_ref())
                 .chain(list.iter())
                 .cloned()
@@ -6703,35 +6851,54 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
             conditions,
             results,
             else_result,
-        } => Ok(ExprNode::Case {
-            collation_id: if let Some(operand) = operand {
-                let mut inputs = Vec::with_capacity(conditions.len() + 1);
-                inputs.push((**operand).clone());
-                inputs.extend(conditions.iter().cloned());
-                aggregate_input_collation(&inputs, schema, "case")?
-            } else {
-                None
-            },
-            operand: operand
-                .as_ref()
-                .map(|expr| compile_node(expr, schema).map(Box::new))
-                .transpose()?,
-            conditions: conditions
-                .iter()
-                .map(|expr| compile_node(expr, schema))
-                .collect::<Result<Vec<_>, _>>()?,
-            results: results
-                .iter()
-                .map(|expr| compile_node(expr, schema))
-                .collect::<Result<Vec<_>, _>>()?,
-            else_result: else_result
-                .as_ref()
-                .map(|expr| compile_node(expr, schema).map(Box::new))
-                .transpose()?,
-            result_coercion: (!COMPILE_DYNAMIC_CONDITIONAL.with(Cell::get))
-                .then(|| bound_result_coercion(expr, schema))
-                .flatten(),
-        }),
+        } => {
+            if operand
+                .as_deref()
+                .is_some_and(expr_is_numeric_hexbit_literal)
+                || conditions.iter().any(expr_is_numeric_hexbit_literal)
+            {
+                if let Some(operand) = operand {
+                    compile_node(operand, schema)?;
+                }
+                for child in conditions
+                    .iter()
+                    .chain(results.iter())
+                    .chain(else_result.as_deref())
+                {
+                    compile_node(child, schema)?;
+                }
+                return try_escape_to_legacy(expr, schema).ok_or(CompileError::Unsupported);
+            }
+            Ok(ExprNode::Case {
+                collation_id: if let Some(operand) = operand {
+                    let mut inputs = Vec::with_capacity(conditions.len() + 1);
+                    inputs.push((**operand).clone());
+                    inputs.extend(conditions.iter().cloned());
+                    aggregate_input_collation(&inputs, schema, "case")?
+                } else {
+                    None
+                },
+                operand: operand
+                    .as_ref()
+                    .map(|expr| compile_node(expr, schema).map(Box::new))
+                    .transpose()?,
+                conditions: conditions
+                    .iter()
+                    .map(|expr| compile_node(expr, schema))
+                    .collect::<Result<Vec<_>, _>>()?,
+                results: results
+                    .iter()
+                    .map(|expr| compile_node(expr, schema))
+                    .collect::<Result<Vec<_>, _>>()?,
+                else_result: else_result
+                    .as_ref()
+                    .map(|expr| compile_node(expr, schema).map(Box::new))
+                    .transpose()?,
+                result_coercion: (!COMPILE_DYNAMIC_CONDITIONAL.with(Cell::get))
+                    .then(|| bound_result_coercion(expr, schema))
+                    .flatten(),
+            })
+        }
         Expr::Function { name, args, .. } if name.eq_ignore_ascii_case("__WB_RLS_SETTINGS") => {
             let [Expr::Literal(Literal::String(encoded)), inner] = args.as_slice() else {
                 return Err(CompileError::Unsupported);
@@ -6965,11 +7132,17 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
                 }
                 _ => None,
             };
-            let collation_id = if name.eq_ignore_ascii_case("GREATEST") {
+            let collation_id = if crate::engine::expr::is_case_map_function(name)
+                || name.eq_ignore_ascii_case("INSERT")
+            {
+                args.first()
+                    .and_then(|arg| input_expr_type(arg, schema).collation_id)
+            } else if name.eq_ignore_ascii_case("GREATEST") {
                 aggregate_input_collation(args, schema, "greatest")?
             } else if name.eq_ignore_ascii_case("LEAST") {
                 aggregate_input_collation(args, schema, "least")?
             } else if name.eq_ignore_ascii_case("STRCMP")
+                || name.eq_ignore_ascii_case("NULLIF")
                 || name.eq_ignore_ascii_case("FIND_IN_SET")
                 || (name.eq_ignore_ascii_case("FIELD")
                     && crate::engine::expr::field_comparison_domain(
@@ -7020,6 +7193,7 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
             if *distinct
                 || crate::planner::is_aggregate_function(name)
                 || name == crate::parser::FT_MATCH_FUNCTION
+                || crate::engine::executor::select::fulltext_functions::is_function(name)
                 // `__set_user_var` writes a session user variable as a side
                 // effect and must run row-by-row on the legacy path, never as
                 // a compiled/constant-folded kernel (issue #86).
@@ -7108,7 +7282,7 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
                                 crate::engine::expr::hexbit_literal_cast_to_integer(b, true),
                             ));
                         }
-                        "DECIMAL" | "DOUBLE" | "FLOAT" => {
+                        "DECIMAL" | "DOUBLE" | "FLOAT" | "YEAR" => {
                             return compile_node(
                                 &Expr::Function {
                                     name: name.clone(),
@@ -8584,6 +8758,11 @@ fn eval_case_node(
 ) -> Result<Value, QueryError> {
     if let Some(operand) = operand {
         let op_val = operand.eval_ref(row, scratch)?;
+        if op_val.is_null() {
+            return else_result
+                .as_deref()
+                .map_or(Ok(Value::Null), |branch| branch.eval(row, scratch));
+        }
         for (cond, result) in conditions.iter().zip(results.iter()) {
             if crate::engine::expr::compare_case_values(
                 op_val.as_value(),
@@ -8907,8 +9086,11 @@ impl FunctionKernel {
                 let second = args[1].eval_ref(row, scratch)?;
                 let equal = if crate::engine::params::has_active_params()
                     && matches!(args[0], ExprNode::Placeholder(_))
-                {
-                    crate::charset::default_compare_strings(
+                    && matches!(
+                        second.as_value(),
+                        Value::String(_) | Value::SmallString(_) | Value::Bytes(_)
+                    ) {
+                    crate::engine::expr::compare_strings_with_scope(
                         &crate::engine::expr::string_value(&first_for_comparison),
                         &crate::engine::expr::string_value(second.as_value()),
                     ) == Ordering::Equal
@@ -8949,11 +9131,17 @@ impl FunctionKernel {
             FunctionKernel::Lower => {
                 expect_len("LOWER", args, 1)?;
                 let value = args[0].eval(row, scratch)?;
+                if matches!(value, Value::Bytes(_)) && case_byte_parameter_source(&args[0]) {
+                    return crate::engine::expr::eval_prepared_byte_case_map(value, false);
+                }
                 crate::engine::expr::eval_case_map_value(value, false)
             }
             FunctionKernel::Upper => {
                 expect_len("UPPER", args, 1)?;
                 let value = args[0].eval(row, scratch)?;
+                if matches!(value, Value::Bytes(_)) && case_byte_parameter_source(&args[0]) {
+                    return crate::engine::expr::eval_prepared_byte_case_map(value, true);
+                }
                 crate::engine::expr::eval_case_map_value(value, true)
             }
             FunctionKernel::Ltrim | FunctionKernel::Rtrim => {

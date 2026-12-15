@@ -2,7 +2,7 @@
 
 | Function | Description |
 | --- | --- |
-| [`ANY_VALUE`](any_value.md) | Returns its argument unchanged; the current implementation does not exempt ungrouped columns from `ONLY_FULL_GROUP_BY`. |
+| [`ANY_VALUE`](any_value.md) | Returns its argument in a scalar query and permits a sample value for an ungrouped column under `ONLY_FULL_GROUP_BY`. |
 | [`AVG`](avg.md) | Returns the average of non-`NULL` values; also usable as a window aggregate function. |
 | [`BIT_AND`](bit_and.md) | Performs a bitwise AND aggregation over non-`NULL` values in the group. |
 | [`BIT_OR`](bit_or.md) | Performs a bitwise OR aggregation over non-`NULL` values in the group. |
@@ -64,7 +64,8 @@ should not be assumed portable to MySQL 8.0.
 RESPECT NULLS is the default. IGNORE NULLS is not implemented and returns an error.
 DISTINCT inside a window aggregate is rejected with an unsupported-context error.
 For distinct window input, deduplicate in a pure inner query before applying OVER. GROUP_CONCAT and ST_COLLECT
-have no window form. ANY_VALUE is a scalar identity, not a grouping exemption.
+have no window form. ANY_VALUE alone preserves input row count. In grouped
+queries, the row supplying its sample value is unspecified.
 
 For the partition's final value, specify a full frame explicitly:
 

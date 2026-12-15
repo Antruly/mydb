@@ -29,7 +29,7 @@
   "query_tool_sha256": "6ace0b7a7d3aab19bbf38c4e0af3c69d86277fc1b3ef72a0b246743a920f905c",
   "profiles": [
     {
-      "engine": "mydb",
+      "engine": "wodenbase",
       "engine_version": "8.0.46-mydb-1.0.3-20261124",
       "memory_limit_gib": 32,
       "build_seconds": 55.1422823210014,
@@ -218,7 +218,7 @@
       "pgvector_version": "0.8.7"
     },
     {
-      "engine": "mydb",
+      "engine": "wodenbase",
       "engine_version": "8.0.46-mydb-1.0.3-20261124",
       "memory_limit_gib": 2,
       "build_seconds": 132.73047808301635,

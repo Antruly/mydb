@@ -22,6 +22,7 @@ The `README.md` in each category directory lists one function per line and links
 | [Spatial Functions](spatial/README.md) | GIS construction, conversion, properties, measurement, and spatial predicates |
 | [HTTP Functions](http/README.md) | Bounded HTTP/HTTPS requests, authentication, binary payloads and response metadata |
 | [AI Functions](ai/README.md) | LLM text generation, structured responses, and native embedding calls |
+| [Full-text Functions](fulltext/README.md) | Term analysis, highlighting, field weights and score details |
 | [Vector Functions](vector/README.md) | Vector conversion, distance, inner product, normalization, and slicing |
 
 Example result blocks show the text-protocol values for the stated inputs.
@@ -30,6 +31,10 @@ platforms. Time, connection identity, active roles and mutable setup tables
 have their varying fields and preconditions called out explicitly. Without an
 outer ORDER BY, displayed row order is illustrative. SQL NULL, JSON null and
 the text `NULL` are distinct; function pages identify the relevant case.
+
+`IS_PRIME`, `PRIME`, and `PRIME_FACTORS` have a dedicated
+[prime-function reference](../prime-functions.md), including arbitrary-precision
+inputs, probable-prime results and resource limits.
 
 `MATCH (...) AGAINST (...)` is full-text search syntax rather than a regular function call; see [Full-text search](../fulltext-search.md). `generate_series` is a table function; see [`../generate-series.md`](../generate-series.md) separately.
 

@@ -69,8 +69,8 @@ for a later reinstall. Modified service units require manual handling.
 '''
     (payload / 'README.md').write_text(f'''# wodenbase {version}
 
-A MySQL-protocol-compatible database. This preview is intended for evaluation;
-use a fresh data directory. On-disk formats may change between preview releases.
+A MySQL-protocol-compatible database. Use a fresh data directory for a new
+installation. Check physical format compatibility before reusing existing data.
 
 ## Quick start
 
@@ -104,12 +104,12 @@ first startup to choose a different password. TLS is advertised by default.
 
 The links below track current source documentation. For this package's exact
 behavior, use the source revision and worktree status recorded in its build
-manifest. Historical MyDB release tags and downloads do not describe this
-wodenbase build or establish physical-format compatibility.
+manifest. Check the storage format registry before reusing a data directory,
+restoring a physical backup, or connecting native replicas.
 
 - [Configuration](https://github.com/yzsind/wodenbase/blob/main/docs/configuration.md)
 - [Documentation](https://github.com/yzsind/wodenbase/blob/main/docs/README.md)
-- [Namespace and storage boundary](https://github.com/yzsind/wodenbase/blob/main/docs/wodenbase-renaming.md)
+- [Storage format versions](https://github.com/yzsind/wodenbase/blob/main/docs/storage-format-versions.md)
 
 `SHA256SUMS`, platform build manifests and dependency lockfiles are generated
 beside the archive; Linux portable builds also generate ABI evidence. Keep the

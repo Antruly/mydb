@@ -108,6 +108,7 @@ struct StatementEvent {
     rows_affected: u64,
     rows_sent: u64,
     rows_examined: u64,
+    work: StatementWork,
 }
 
 #[derive(Clone)]
@@ -126,6 +127,7 @@ struct WaitEvent {
 struct ThreadEvents {
     next_event_id: u64,
     current_statement: Option<StatementEvent>,
+    current_statement_detached: bool,
     statement_history: VecDeque<StatementEvent>,
     current_wait: Option<WaitEvent>,
     wait_history: VecDeque<WaitEvent>,
@@ -165,6 +167,7 @@ impl StatementAggregate {
 
     fn record(&mut self, event: &StatementEvent) {
         self.metrics.record(StatementSample {
+            work: event.work,
             timer_wait: event.timer_wait,
             lock_time: event.lock_time,
             errors: event.errors,
@@ -509,8 +512,192 @@ fn timer_origin() -> &'static Instant {
     ORIGIN.get_or_init(Instant::now)
 }
 
+pub(crate) use super::perf_statement_stats::{StatementWork, WorkField, WORK_FIELDS};
+
+#[cfg(unix)]
+fn thread_cpu_ns() -> u64 {
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // The kernel initializes the entire timespec on success.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, time.as_mut_ptr()) } != 0 {
+        return 0;
+    }
+    let time = unsafe { time.assume_init() };
+    (time.tv_sec.max(0) as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(time.tv_nsec.max(0) as u64)
+}
+#[cfg(not(unix))]
+fn thread_cpu_ns() -> u64 {
+    0
+}
+
+fn take_local_work() -> StatementWork {
+    let mut work = StatementWork::default();
+    THREAD_WORK.with(|fields| {
+        for (value, cell) in work.values.iter_mut().zip(fields) {
+            *value = cell.replace(0);
+        }
+    });
+    work
+}
+fn restore_local_work(work: StatementWork) {
+    THREAD_WORK.with(|fields| {
+        for (cell, value) in fields.iter().zip(work.values) {
+            cell.set(value);
+        }
+    });
+}
+fn pause_statement_cpu() -> bool {
+    let started = THREAD_CPU_START.with(|value| value.replace(None));
+    if let Some(started) = started {
+        record_work(
+            WorkField::CpuTime,
+            thread_cpu_ns().saturating_sub(started).saturating_mul(1000),
+        );
+        true
+    } else {
+        false
+    }
+}
+fn resume_statement_cpu(active: bool) {
+    THREAD_CPU_START.with(|value| value.set(active.then(thread_cpu_ns)));
+}
+
+/// Event hooks update fixed-size statement-local cells; worker/cursor scopes
+/// merge them into the existing shared examined-row owner without global locks.
+pub(crate) fn record_work(field: WorkField, value: u64) {
+    if value == 0
+        || !ROWS_EXAMINED_STATE
+            .with(|state| !matches!(*state.borrow(), RowsExaminedState::Inactive))
+    {
+        return;
+    }
+    THREAD_WORK.with(|fields| {
+        let cell = &fields[field as usize];
+        cell.set(if field.is_max() {
+            cell.get().max(value)
+        } else {
+            cell.get().saturating_add(value)
+        });
+    });
+}
+
+fn work_value(field: WorkField) -> u64 {
+    let local = THREAD_WORK.with(|fields| fields[field as usize].get());
+    ROWS_EXAMINED_STATE.with(|state| {
+        state.borrow().shared().map_or(local, |counter| {
+            let shared = counter.diagnostics.as_ref().map_or(0, |diagnostics| {
+                diagnostics.work[field as usize].load(Ordering::Relaxed)
+            });
+            if field.is_max() {
+                local.max(shared)
+            } else {
+                local.saturating_add(shared)
+            }
+        })
+    })
+}
+
+/// Count actual sort batches, including physical Top-K and spill-run sorts.
+pub(crate) fn record_physical_sort(rows: usize) {
+    if rows == 0 {
+        return;
+    }
+    record_work(WorkField::SortRows, rows as u64);
+    let range = work_value(WorkField::SelectRange) > 0 && work_value(WorkField::SelectScan) == 0;
+    record_work(
+        if range {
+            WorkField::SortRange
+        } else {
+            WorkField::SortScan
+        },
+        1,
+    );
+}
+
+pub(crate) fn current_memory_counter() -> Option<Arc<RowsExaminedCounters>> {
+    if !ROWS_EXAMINED_STATE.with(|state| !matches!(*state.borrow(), RowsExaminedState::Inactive)) {
+        return None;
+    }
+    if !crate::engine::perf_setup::enabled() {
+        return None;
+    }
+    current_rows_examined_counter().filter(|counter| counter.diagnostics.is_some())
+}
+
+/// A lease retains only a weak diagnostic owner, so cached allocations cannot
+/// retain completed statements. Splitting a lease transfers attribution without
+/// counting a second allocation; cross-thread releases update the original owner.
+#[derive(Debug, Clone)]
+pub(crate) struct StatementMemoryObserver {
+    owner: std::sync::Weak<RowsExaminedCounters>,
+    bytes: u64,
+    controlled: bool,
+}
+impl StatementMemoryObserver {
+    pub(crate) fn capture(bytes: usize, controlled: bool) -> Option<Self> {
+        if bytes == 0
+            || !ROWS_EXAMINED_STATE
+                .with(|state| !matches!(*state.borrow(), RowsExaminedState::Inactive))
+        {
+            return None;
+        }
+        if !crate::engine::perf_setup::enabled() {
+            return None;
+        }
+        let owner = current_memory_counter()?;
+        owner.allocate_memory(bytes as u64, controlled);
+        Some(Self {
+            owner: Arc::downgrade(&owner),
+            bytes: bytes as u64,
+            controlled,
+        })
+    }
+    pub(crate) fn grow(slot: &mut Option<Self>, bytes: usize, controlled: bool) {
+        if let Some(observer) = slot.as_mut() {
+            if let Some(owner) = observer.owner.upgrade() {
+                owner.allocate_memory(bytes as u64, observer.controlled);
+                observer.bytes = observer.bytes.saturating_add(bytes as u64);
+                return;
+            }
+        }
+        *slot = Self::capture(bytes, controlled);
+    }
+    pub(crate) fn split(&mut self, bytes: usize) -> Self {
+        let transferred = self.bytes.min(bytes as u64);
+        self.bytes -= transferred;
+        Self {
+            owner: self.owner.clone(),
+            bytes: transferred,
+            controlled: self.controlled,
+        }
+    }
+    pub(crate) fn release(&mut self, bytes: usize) {
+        let released = self.bytes.min(bytes as u64);
+        self.bytes -= released;
+        if let Some(owner) = self.owner.upgrade() {
+            owner.release_memory(released, self.controlled);
+        }
+    }
+}
+
+pub(crate) fn take_statement_work() -> StatementWork {
+    pause_statement_cpu();
+    let mut work = take_local_work();
+    ROWS_EXAMINED_STATE.with(|state| {
+        if let Some(counter) = state.borrow().shared() {
+            work.merge(&counter.take_work());
+            counter.record_prepared_work(&work);
+        }
+    });
+    work
+}
+
 thread_local! {
+    static THREAD_IO_ENABLED: Cell<bool> = const { Cell::new(true) };
     static THREAD_LOCK_WAIT_PS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    static THREAD_WORK: [Cell<u64>; WORK_FIELDS] = const { [const { Cell::new(0) }; WORK_FIELDS] };
+    static THREAD_CPU_START: Cell<Option<u64>> = const { Cell::new(None) };
     /// Per-statement rows-examined counter for slow query log. Bumped
     /// by storage scan helpers as visible rows are surfaced, drained
     /// when the statement finishes. Lives in the same thread-local
@@ -521,10 +708,58 @@ thread_local! {
     static ROWS_EXAMINED_STATE: RefCell<RowsExaminedState> = const { RefCell::new(RowsExaminedState::Inactive) };
 }
 
-#[derive(Default)]
+#[derive(Debug)]
 pub(crate) struct RowsExaminedCounters {
     total: AtomicU64,
     sequential: AtomicU64,
+    wait_count: AtomicU64,
+    wait_ps: AtomicU64,
+    io_enabled: std::sync::atomic::AtomicBool,
+    diagnostics: Option<Box<StatementDiagnostics>>,
+}
+#[derive(Debug)]
+struct StatementDiagnostics {
+    work: [AtomicU64; WORK_FIELDS],
+    controlled_current: AtomicU64,
+    total_current: AtomicU64,
+    prepared: OnceLock<Arc<super::prepared_counters::PreparedCounters>>,
+    _charge: crate::engine::executor::mem_budget::ControlledMemoryCharge,
+}
+static STATEMENT_WORK_LOST: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn statement_work_lost() -> u64 {
+    STATEMENT_WORK_LOST.load(Ordering::Relaxed)
+}
+impl Default for RowsExaminedCounters {
+    fn default() -> Self {
+        let diagnostics = if crate::engine::perf_setup::enabled() {
+            let reservation =
+                crate::engine::executor::mem_budget::ControlledMemoryCharge::try_observation(
+                    std::mem::size_of::<StatementDiagnostics>() + 2 * std::mem::size_of::<usize>(),
+                );
+            if let Some(charge) = reservation {
+                Some(Box::new(StatementDiagnostics {
+                    work: std::array::from_fn(|_| AtomicU64::new(0)),
+                    controlled_current: AtomicU64::new(0),
+                    total_current: AtomicU64::new(0),
+                    prepared: OnceLock::new(),
+                    _charge: charge,
+                }))
+            } else {
+                STATEMENT_WORK_LOST.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        } else {
+            None
+        };
+        Self {
+            total: AtomicU64::new(0),
+            sequential: AtomicU64::new(0),
+            wait_count: AtomicU64::new(0),
+            wait_ps: AtomicU64::new(0),
+            io_enabled: std::sync::atomic::AtomicBool::new(true),
+            diagnostics,
+        }
+    }
 }
 
 enum RowsExaminedState {
@@ -543,6 +778,137 @@ impl RowsExaminedState {
 }
 
 impl RowsExaminedCounters {
+    fn add_waits(&self, waits: (u64, u64)) {
+        for (counter, value) in [(&self.wait_count, waits.0), (&self.wait_ps, waits.1)] {
+            if value != 0 {
+                counter
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                        Some(old.saturating_add(value))
+                    })
+                    .expect("unconditional wait update");
+            }
+        }
+    }
+    pub(crate) fn take_waits(&self) -> (u64, u64) {
+        (
+            self.wait_count.swap(0, Ordering::Relaxed),
+            self.wait_ps.swap(0, Ordering::Relaxed),
+        )
+    }
+    pub(crate) fn finish_wait_metadata(&self, mut metadata: QueryLogMetadata) -> QueryLogMetadata {
+        let (count, ps) = self.take_waits();
+        self.record_prepared_waits(ps);
+        if count > 0 {
+            metadata.lock_wait_count = count;
+        }
+        if ps > 0 {
+            metadata.lock_wait_ms = ps_to_ms(ps);
+        }
+        metadata.sampled_waits_complete = true;
+        metadata
+    }
+    pub(crate) fn allocate_memory(&self, bytes: u64, controlled: bool) {
+        let Some(diagnostics) = &self.diagnostics else {
+            return;
+        };
+        diagnostics.work[WorkField::MemoryAllocated as usize]
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                Some(old.saturating_add(bytes))
+            })
+            .expect("unconditional allocation update");
+        for (current, peak) in [
+            Some((&diagnostics.total_current, WorkField::MaxTotalMemory)),
+            controlled.then_some((
+                &diagnostics.controlled_current,
+                WorkField::MaxControlledMemory,
+            )),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let previous = current
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                    Some(old.saturating_add(bytes))
+                })
+                .expect("unconditional memory allocation");
+            diagnostics.work[peak as usize]
+                .fetch_max(previous.saturating_add(bytes), Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn release_memory(&self, bytes: u64, controlled: bool) {
+        let Some(diagnostics) = &self.diagnostics else {
+            return;
+        };
+        for counter in [
+            Some(&diagnostics.total_current),
+            controlled.then_some(&diagnostics.controlled_current),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            counter
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                    Some(old.saturating_sub(bytes))
+                })
+                .expect("unconditional memory release");
+        }
+    }
+
+    pub(crate) fn add_work(&self, work: &StatementWork) {
+        let Some(diagnostics) = &self.diagnostics else {
+            return;
+        };
+        for (i, value) in work.values.iter().copied().enumerate() {
+            if value == 0 {
+                continue;
+            }
+            if i == WorkField::NoIndexUsed as usize
+                || i == WorkField::NoGoodIndexUsed as usize
+                || i == WorkField::MaxControlledMemory as usize
+                || i == WorkField::MaxTotalMemory as usize
+            {
+                diagnostics.work[i].fetch_max(value, Ordering::Relaxed);
+            } else {
+                diagnostics.work[i]
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                        Some(old.saturating_add(value))
+                    })
+                    .expect("unconditional work update");
+            }
+        }
+    }
+    fn record_prepared_waits(&self, ps: u64) {
+        if let Some(prepared) = self
+            .diagnostics
+            .as_ref()
+            .and_then(|diagnostics| diagnostics.prepared.get())
+        {
+            prepared
+                .lock_time_ps
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                    Some(old.saturating_add(ps))
+                })
+                .expect("unconditional prepared wait update");
+        }
+    }
+    pub(crate) fn record_prepared_work(&self, work: &StatementWork) {
+        let Some(diagnostics) = &self.diagnostics else {
+            return;
+        };
+        if let Some(prepared) = diagnostics.prepared.get() {
+            prepared.record_work(work);
+        }
+    }
+    pub(crate) fn take_work(&self) -> StatementWork {
+        let Some(diagnostics) = &self.diagnostics else {
+            return StatementWork::default();
+        };
+        StatementWork {
+            values: std::array::from_fn(|i| diagnostics.work[i].swap(0, Ordering::Relaxed)),
+        }
+    }
+
     pub(crate) fn take(&self) -> (u64, u64) {
         (
             self.total.swap(0, Ordering::Relaxed),
@@ -555,10 +921,18 @@ pub(crate) struct RowsExaminedScope {
     previous: RowsExaminedState,
     previous_local: u64,
     previous_scan_local: u64,
+    previous_work: StatementWork,
+    previous_cpu_active: bool,
+    previous_waits: (u64, u64),
+    previous_io_enabled: bool,
 }
 
 impl Drop for RowsExaminedScope {
     fn drop(&mut self) {
+        pause_statement_cpu();
+        let waits = THREAD_LOCK_WAIT_PS.with(|cell| cell.replace(self.previous_waits));
+        let work = take_local_work();
+        restore_local_work(self.previous_work);
         let local = THREAD_ROWS_EXAMINED.with(|cell| cell.replace(self.previous_local));
         let scan_local =
             THREAD_SCAN_ROWS_EXAMINED.with(|cell| cell.replace(self.previous_scan_local));
@@ -567,23 +941,46 @@ impl Drop for RowsExaminedScope {
             if let RowsExaminedState::Shared(counter) = slot.replace(previous) {
                 counter.total.fetch_add(local, Ordering::Relaxed);
                 counter.sequential.fetch_add(scan_local, Ordering::Relaxed);
+                counter.add_work(&work);
+                counter.add_waits(waits);
             }
         });
+        THREAD_IO_ENABLED.with(|cell| cell.set(self.previous_io_enabled));
+        resume_statement_cpu(self.previous_cpu_active);
     }
 }
 
 pub(crate) fn enter_rows_examined_counter(
     counter: Option<Arc<RowsExaminedCounters>>,
 ) -> RowsExaminedScope {
+    let previous_cpu_active = pause_statement_cpu();
+    let mut previous_work = take_local_work();
+    let mut previous_waits = THREAD_LOCK_WAIT_PS.with(|cell| cell.replace((0, 0)));
+    let enabled = counter.is_some() && crate::engine::perf_setup::enabled();
+    let io_enabled = counter
+        .as_ref()
+        .is_none_or(|counter| counter.io_enabled.load(Ordering::Relaxed));
+    let previous_io_enabled = THREAD_IO_ENABLED.with(|cell| cell.replace(io_enabled));
     let previous = ROWS_EXAMINED_STATE.with(|slot| {
         slot.replace(counter.map_or(RowsExaminedState::Inactive, RowsExaminedState::Shared))
     });
+    if let RowsExaminedState::Shared(parent) = &previous {
+        parent.add_work(&previous_work);
+        parent.add_waits(previous_waits);
+        previous_waits = (0, 0);
+        previous_work = StatementWork::default();
+    }
     let previous_local = THREAD_ROWS_EXAMINED.with(|cell| cell.replace(0));
     let previous_scan_local = THREAD_SCAN_ROWS_EXAMINED.with(|cell| cell.replace(0));
+    resume_statement_cpu(enabled);
     RowsExaminedScope {
         previous,
         previous_local,
         previous_scan_local,
+        previous_work,
+        previous_cpu_active,
+        previous_waits,
+        previous_io_enabled,
     }
 }
 
@@ -594,6 +991,9 @@ pub(crate) fn current_rows_examined_counter() -> Option<Arc<RowsExaminedCounters
             RowsExaminedState::Inactive => None,
             RowsExaminedState::Local => {
                 let counter = Arc::new(RowsExaminedCounters::default());
+                counter
+                    .io_enabled
+                    .store(THREAD_IO_ENABLED.with(Cell::get), Ordering::Relaxed);
                 *state = RowsExaminedState::Shared(Arc::clone(&counter));
                 Some(counter)
             }
@@ -605,14 +1005,23 @@ pub(crate) fn current_rows_examined_counter() -> Option<Arc<RowsExaminedCounters
 pub(crate) fn start_statement_rows_examined() {
     // Serial statements only need the two thread-local counters. Allocate a
     // shared counter when an execution context or cursor actually captures it.
+    let enabled = crate::engine::perf_setup::enabled();
+    THREAD_IO_ENABLED.with(|cell| cell.set(true));
     ROWS_EXAMINED_STATE.with(|slot| *slot.borrow_mut() = RowsExaminedState::Local);
+    restore_local_work(StatementWork::default());
+    resume_statement_cpu(enabled);
 }
 
 pub(crate) fn clear_statement_rows_examined() {
+    pause_statement_cpu();
+    let waits = THREAD_LOCK_WAIT_PS.with(|cell| cell.replace((0, 0)));
+    let work = take_local_work();
     let local = THREAD_ROWS_EXAMINED.with(|cell| cell.replace(0));
     let scan_local = THREAD_SCAN_ROWS_EXAMINED.with(|cell| cell.replace(0));
     ROWS_EXAMINED_STATE.with(|slot| {
         if let RowsExaminedState::Shared(counter) = slot.replace(RowsExaminedState::Inactive) {
+            counter.add_work(&work);
+            counter.add_waits(waits);
             if local != 0 {
                 counter.total.fetch_add(local, Ordering::Relaxed);
             }
@@ -627,13 +1036,17 @@ pub(crate) fn clear_statement_rows_examined() {
 pub(crate) struct RowsExaminedBatch {
     rows: Cell<u64>,
     sequential: bool,
+    _io: Option<super::perf_io::Observation>,
 }
 
 impl RowsExaminedBatch {
     pub(crate) fn new() -> Self {
+        record_work(WorkField::SelectScan, 1);
+        record_work(WorkField::NoIndexUsed, 1);
         Self {
             rows: Cell::new(0),
             sequential: true,
+            _io: None,
         }
     }
 
@@ -641,7 +1054,23 @@ impl RowsExaminedBatch {
         Self {
             rows: Cell::new(0),
             sequential: false,
+            _io: None,
         }
+    }
+
+    pub(crate) fn for_table(table: &crate::storage::TableSchema, sequential: bool) -> Self {
+        let mut batch = if sequential {
+            Self::new()
+        } else {
+            Self::new_index()
+        };
+        batch._io = Some(super::perf_io::Observation::new(
+            super::perf_io::table(table, None, false),
+            0,
+            1,
+            0,
+        ));
+        batch
     }
 
     #[inline]
@@ -656,8 +1085,14 @@ impl RowsExaminedBatch {
 impl Drop for RowsExaminedBatch {
     fn drop(&mut self) {
         let rows = self.rows.get();
+        if let Some(io) = &self._io {
+            io.rows(rows);
+        }
         if self.sequential {
             THREAD_SCAN_ROWS_EXAMINED.with(|cell| cell.set(cell.get().saturating_add(rows)));
+        }
+        if !self.sequential {
+            record_work(WorkField::HandlerReadRnd, rows);
         }
         THREAD_ROWS_EXAMINED.with(|cell| cell.set(cell.get().saturating_add(rows)));
         // Keep the tail of a completed scan visible even if it never reached
@@ -686,6 +1121,27 @@ pub(crate) fn clear_thread_wait_samples() {
     THREAD_LOCK_WAIT_PS.with(|cell| cell.set((0, 0)));
     THREAD_ROWS_EXAMINED.with(|cell| cell.set(0));
     THREAD_SCAN_ROWS_EXAMINED.with(|cell| cell.set(0));
+}
+
+/// Drain the query-owned samples before detaching its execution context.
+pub(crate) fn observed_lock_wait_metadata(mut metadata: QueryLogMetadata) -> QueryLogMetadata {
+    let (mut count, mut ps) = take_thread_wait_samples();
+    ROWS_EXAMINED_STATE.with(|state| {
+        if let Some(counter) = state.borrow().shared() {
+            let waits = counter.take_waits();
+            count = count.saturating_add(waits.0);
+            ps = ps.saturating_add(waits.1);
+            counter.record_prepared_waits(ps);
+        }
+    });
+    if count > 0 {
+        metadata.lock_wait_count = count;
+    }
+    if ps > 0 {
+        metadata.lock_wait_ms = ps_to_ms(ps);
+    }
+    metadata.sampled_waits_complete = true;
+    metadata
 }
 
 fn take_thread_wait_samples() -> (u64, u64) {
@@ -726,6 +1182,8 @@ fn publish_examined_checkpoints(previous: u64, next: u64) {
 }
 
 pub(crate) fn record_scan_rows_examined(n: u64) {
+    record_work(WorkField::SelectScan, 1);
+    record_work(WorkField::NoIndexUsed, 1);
     record_rows_examined(n);
     THREAD_SCAN_ROWS_EXAMINED.with(|cell| cell.set(cell.get().saturating_add(n)));
 }
@@ -770,18 +1228,31 @@ pub(crate) fn rows_examined() -> u64 {
 /// completion path reuses its EVENT_ID, so another connection can observe a
 /// genuine current event rather than only the last completed statement.
 pub(crate) fn begin_statement(session: &SessionContext, sql: &str) {
-    if !crate::engine::perf_setup::enabled()
-        || crate::engine::perf_setup::statement_consumer_mask()
-            & crate::engine::perf_setup::CONSUMER_STATEMENTS_CURRENT
-            == 0
+    if ROWS_EXAMINED_STATE.with(|state| matches!(*state.borrow(), RowsExaminedState::Inactive)) {
+        start_statement_rows_examined();
+    }
+    let io_enabled = !(!crate::engine::perf_setup::enabled()
         || !crate::engine::perf_setup::global_instrumentation_enabled()
         || !crate::engine::perf_setup::thread_instrumentation_enabled()
         || !one_connection_thread_enabled()
-        || !crate::engine::perf_setup::actor_enabled(&session.user, &session.host)
+        || !crate::engine::perf_setup::actor_enabled(&session.user, &session.host));
+    THREAD_IO_ENABLED.with(|cell| cell.set(io_enabled));
+    ROWS_EXAMINED_STATE.with(|state| {
+        if let Some(counter) = state.borrow().shared() {
+            counter.io_enabled.store(io_enabled, Ordering::Relaxed);
+        }
+    });
+    if !io_enabled
+        || crate::engine::perf_setup::statement_consumer_mask()
+            & crate::engine::perf_setup::CONSUMER_STATEMENTS_CURRENT
+            == 0
     {
         return;
     }
     let prepared_texts = PREPARED_STATEMENT_TEXTS.with(|slot| slot.borrow().clone());
+    if let Some(texts) = &prepared_texts {
+        attach_prepared_work(texts.counters());
+    }
     let raw_trimmed = prepared_texts
         .as_ref()
         .map_or_else(|| sql.trim(), |texts| texts.0.sql_text.as_ref());
@@ -795,6 +1266,7 @@ pub(crate) fn begin_statement(session: &SessionContext, sql: &str) {
             state
                 .threads
                 .get(&(session.connection_id as u64))
+                .filter(|thread| !thread.current_statement_detached)
                 .and_then(|thread| thread.current_statement.as_ref())
                 .is_some_and(|event| {
                     event.end_event_id.is_none() && event.sql_text.as_ref() == raw_trimmed
@@ -805,7 +1277,7 @@ pub(crate) fn begin_statement(session: &SessionContext, sql: &str) {
     }
     let text = prepared_texts
         .is_none()
-        .then(|| text_statement_identity(sql));
+        .then(|| session_text_identity(session, sql));
     let (trimmed, event_class) = match (&prepared_texts, &text) {
         (Some(texts), _) => (texts.0.sql_text.as_ref(), texts.1),
         (None, Some((trimmed, class))) => (trimmed.as_ref(), *class),
@@ -825,7 +1297,9 @@ pub(crate) fn begin_statement(session: &SessionContext, sql: &str) {
         .or_default();
     let event_id = thread.next_event_id();
     let current_schema = thread.schema(&session.current_database);
+    thread.current_statement_detached = false;
     thread.current_statement = Some(StatementEvent {
+        work: Default::default(),
         thread_id: session.connection_id as u64,
         event_id,
         end_event_id: None,
@@ -876,6 +1350,7 @@ pub(crate) struct PreparedStatementTexts(
     Arc<StatementTexts>,
     StatementEventClass,
     PreparedSqlSource,
+    Arc<super::prepared_counters::PreparedCounters>,
 );
 
 /// Text-only facts about a prepared statement's SQL. Each one is a scan of
@@ -909,6 +1384,9 @@ struct PreparedSqlSource {
 }
 
 impl PreparedStatementTexts {
+    pub(crate) fn counters(&self) -> Arc<super::prepared_counters::PreparedCounters> {
+        Arc::clone(&self.3)
+    }
     pub(crate) fn estimated_memory_bytes(&self) -> usize {
         let texts = self.0.as_ref();
         std::mem::size_of::<Self>()
@@ -940,6 +1418,71 @@ thread_local! {
         RefCell::new(hashbrown::HashMap::default());
     static STATEMENT_DIGEST_SQL_OVERRIDE: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
     static PREPARED_STATEMENT_TEXTS: RefCell<Option<PreparedStatementTexts>> = const { RefCell::new(None) };
+}
+
+/// One admitted text's observability identity, shared as a session moves from
+/// the protocol reactor to an execution worker. Optional and governor-charged;
+/// completion releases it, rather than retaining unique batches in a cache.
+#[derive(Debug)]
+pub(crate) struct SessionTextIdentity {
+    raw: Arc<str>,
+    generation: u64,
+    trimmed: Arc<str>,
+    class: StatementEventClass,
+    process_safe: bool,
+    _charge: crate::engine::executor::mem_budget::ControlledMemoryCharge,
+}
+
+fn session_text_identity(session: &SessionContext, sql: &str) -> (Arc<str>, StatementEventClass) {
+    if sql.len() <= TEXT_STATEMENT_MEMO_MAX_LEN || sql.len() > 1024 * 1024 {
+        return text_statement_identity(sql);
+    }
+    let generation = crate::engine::http::dependency_generation();
+    if let Some(hit) = session
+        .statement_text_identity
+        .borrow()
+        .as_ref()
+        .filter(|memo| memo.generation == generation && memo.raw.as_ref() == sql)
+    {
+        return (Arc::clone(&hit.trimmed), hit.class);
+    }
+    session.statement_text_identity.borrow_mut().take();
+    let (safe, process_safe) = crate::engine::logging::redact_sql_with_source_verdict(sql);
+    let trimmed: Arc<str> = Arc::from(safe.trim());
+    let class = statement_event_class(&trimmed);
+    if let Some(charge) =
+        crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new_optional(
+            crate::engine::executor::mem_budget::ControlledMemoryCategory::ProtocolTransient,
+            sql.len()
+                .saturating_add(trimmed.len())
+                .saturating_add(std::mem::size_of::<SessionTextIdentity>()),
+        )
+    {
+        *session.statement_text_identity.borrow_mut() = Some(Arc::new(SessionTextIdentity {
+            raw: Arc::from(sql),
+            generation,
+            trimmed: Arc::clone(&trimmed),
+            class,
+            process_safe,
+            _charge: charge,
+        }));
+    }
+    (trimmed, class)
+}
+
+/// A positive verdict is reusable only for the full immutable source and the
+/// current dependency catalog; sensitive or uncached text keeps its oracle.
+pub(crate) fn process_text_safe_generation(session: &SessionContext, sql: &str) -> Option<u64> {
+    session
+        .statement_text_identity
+        .borrow()
+        .as_ref()
+        .filter(|memo| {
+            memo.process_safe
+                && memo.generation == crate::engine::http::dependency_generation()
+                && memo.raw.as_ref() == sql
+        })
+        .map(|memo| memo.generation)
 }
 
 struct TextStatementMemo {
@@ -1061,6 +1604,7 @@ pub(crate) fn prepared_statement_texts(sql: &str) -> PreparedStatementTexts {
             sql: Arc::from(sql),
             traits: SqlTextTraits::of(sql),
         },
+        Arc::new(Default::default()),
     )
 }
 
@@ -1227,7 +1771,13 @@ pub(crate) fn record_statement(
     metadata: QueryLogMetadata,
     result: &Result<QueryResponse, QueryError>,
 ) {
+    let mut metadata = metadata;
+    if ROWS_EXAMINED_STATE.with(|state| !matches!(*state.borrow(), RowsExaminedState::Inactive)) {
+        metadata.work.merge(&take_statement_work());
+        clear_statement_rows_examined();
+    }
     if !crate::engine::perf_setup::enabled() {
+        session.statement_text_identity.borrow_mut().take();
         clear_thread_wait_samples();
         return;
     }
@@ -1235,7 +1785,11 @@ pub(crate) fn record_statement(
     let statement_consumers = crate::engine::perf_setup::statement_consumer_mask();
     let instrumentation_enabled = crate::engine::perf_setup::global_instrumentation_enabled()
         && crate::engine::perf_setup::thread_instrumentation_enabled();
-    let (sampled_wait_count, sampled_wait_ps) = take_thread_wait_samples();
+    let (sampled_wait_count, sampled_wait_ps) = if metadata.sampled_waits_complete {
+        (0, 0)
+    } else {
+        take_thread_wait_samples()
+    };
     let lock_wait_count = if sampled_wait_count > 0 {
         sampled_wait_count
     } else {
@@ -1247,13 +1801,15 @@ pub(crate) fn record_statement(
         ms_to_ps(metadata.lock_wait_ms)
     };
     if !digest_enabled && !instrumentation_enabled && lock_wait_count == 0 {
+        session.statement_text_identity.borrow_mut().take();
         return;
     }
 
     let prepared_texts = PREPARED_STATEMENT_TEXTS.with(|slot| slot.borrow().clone());
     let text = prepared_texts
         .is_none()
-        .then(|| text_statement_identity(sql));
+        .then(|| session_text_identity(session, sql));
+    session.statement_text_identity.borrow_mut().take();
     let (trimmed, event_class) = match (&prepared_texts, &text) {
         (Some(texts), _) => (texts.0.sql_text.as_ref(), texts.1),
         (None, Some((trimmed, class))) => (trimmed.as_ref(), *class),
@@ -1309,6 +1865,7 @@ pub(crate) fn record_statement(
                 rows_affected,
                 rows_sent,
                 metadata.rows_examined,
+                metadata.work,
             );
         }
     }
@@ -1330,11 +1887,19 @@ pub(crate) fn record_statement(
     let thread = guard.threads.entry(thread_id).or_default();
 
     if statement_instrumented {
-        let event_id = thread
-            .current_statement
-            .as_ref()
-            .filter(|event| event.end_event_id.is_none())
-            .map(|event| event.event_id)
+        let event_id = metadata
+            .statement_event_id
+            .or_else(|| {
+                if metadata.statement_detached {
+                    None
+                } else {
+                    thread
+                        .current_statement
+                        .as_ref()
+                        .filter(|event| event.end_event_id.is_none())
+                        .map(|event| event.event_id)
+                }
+            })
             .unwrap_or_else(|| thread.next_event_id());
         let (errno, sql_state, message) = match result {
             Err(err) => (
@@ -1353,6 +1918,7 @@ pub(crate) fn record_statement(
             None => (None, None),
         };
         let event = StatementEvent {
+            work: metadata.work,
             thread_id,
             event_id,
             end_event_id: Some(event_id),
@@ -1433,7 +1999,12 @@ fn record_statement_event(
     }
     // The current-statement slot takes the event itself: one fewer deep
     // clone per statement than cloning into every consumer.
-    if consumer_mask & crate::engine::perf_setup::CONSUMER_STATEMENTS_CURRENT != 0 {
+    if consumer_mask & crate::engine::perf_setup::CONSUMER_STATEMENTS_CURRENT != 0
+        && !thread.current_statement.as_ref().is_some_and(|current| {
+            current.end_event_id.is_none() && current.event_id != event.event_id
+        })
+    {
+        thread.current_statement_detached = false;
         thread.current_statement = Some(event);
     }
 }
@@ -1590,6 +2161,20 @@ pub(crate) fn statement_summary_by_thread_rows() -> Vec<Vec<Value>> {
             ));
         }
     })
+}
+
+pub(super) fn statement_identity_metrics(
+    hosts: bool,
+) -> Vec<(String, &'static str, StatementMetrics)> {
+    let snapshot = if hosts {
+        statement_by_host_snapshot()
+    } else {
+        statement_by_user_snapshot()
+    };
+    snapshot
+        .into_iter()
+        .map(|((identity, event), aggregate)| (identity, event, aggregate.metrics))
+        .collect()
 }
 
 pub(crate) fn statement_summary_by_user_rows() -> Vec<Vec<Value>> {
@@ -1912,26 +2497,26 @@ fn statement_row(event: &StatementEvent) -> Vec<Value> {
         u(event.rows_sent),
         u(event.rows_examined),
         // Thirteen CREATED_TMP/SELECT/SORT/NO_INDEX counters precede nesting metadata.
-        u(0),
-        u(0),
-        u(0),
-        u(0),
-        u(0),
-        u(0),
-        u(0),
-        u(0),
-        u(0),
-        u(0),
-        u(0),
-        u(0),
-        u(0),
+        u(event.work.values[0]),
+        u(event.work.values[1]),
+        u(event.work.values[2]),
+        u(event.work.values[3]),
+        u(event.work.values[4]),
+        u(event.work.values[5]),
+        u(event.work.values[6]),
+        u(event.work.values[7]),
+        u(event.work.values[8]),
+        u(event.work.values[9]),
+        u(event.work.values[10]),
+        u(event.work.values[11]),
+        u(event.work.values[12]),
         Value::Null,
         Value::Null,
         Value::Int(0),
         u(event.event_id),
-        u(0),
-        u(0),
-        u(0),
+        u(event.work.get(WorkField::CpuTime)),
+        u(event.work.get(WorkField::MaxControlledMemory)),
+        u(event.work.get(WorkField::MaxTotalMemory)),
         s("PRIMARY"),
     ];
     debug_assert_eq!(row.len(), 46);
@@ -1973,39 +2558,30 @@ fn aggregate_row<const PREFIX: usize, const TAIL: usize>(
 }
 
 fn statement_aggregate_tail(agg: &StatementAggregate) -> [Value; 28] {
-    [
-        u(agg.metrics.count_star),
-        u(agg.metrics.sum_timer_wait),
-        u(min_value(
-            agg.metrics.min_timer_wait,
-            agg.metrics.count_star,
-        )),
-        u(avg(agg.metrics.sum_timer_wait, agg.metrics.count_star)),
-        u(agg.metrics.max_timer_wait),
-        u(agg.metrics.sum_lock_time),
-        u(agg.metrics.sum_errors),
-        u(agg.metrics.sum_warnings),
-        u(agg.metrics.sum_rows_affected),
-        u(agg.metrics.sum_rows_sent),
-        u(agg.metrics.sum_rows_examined),
-        u(0),
-        u(0),
-        u(0),
-        u(0),
-        u(0),
-        u(0),
-        u(0),
-        u(0),
-        u(0),
-        u(0),
-        u(0),
-        u(0),
-        u(0),
-        u(0),
-        u(0),
-        u(0),
-        u(0),
-    ]
+    let metrics = &agg.metrics;
+    std::array::from_fn(|i| {
+        u(match i {
+            0 => metrics.count_star,
+            1 => metrics.sum_timer_wait,
+            2 => {
+                if metrics.count_star == 0 {
+                    0
+                } else {
+                    metrics.min_timer_wait
+                }
+            }
+            3 => avg(metrics.sum_timer_wait, metrics.count_star),
+            4 => metrics.max_timer_wait,
+            5 => metrics.sum_lock_time,
+            6 => metrics.sum_errors,
+            7 => metrics.sum_warnings,
+            8 => metrics.sum_rows_affected,
+            9 => metrics.sum_rows_sent,
+            10 => metrics.sum_rows_examined,
+            11..=26 => metrics.work.values[i - 11],
+            _ => 0, // No secondary storage execution engine.
+        })
+    })
 }
 
 fn wait_aggregate_tail(agg: &WaitAggregate) -> [Value; 5] {
@@ -2571,6 +3147,7 @@ mod tests {
     fn aggregate_min_avg_max_tracks_samples() {
         let mut agg = StatementAggregate::new("statement/sql/select");
         let base = StatementEvent {
+            work: Default::default(),
             thread_id: 1,
             event_id: 1,
             end_event_id: Some(1),
@@ -2763,6 +3340,54 @@ mod tests {
     }
 
     #[test]
+    fn session_text_identity_follows_worker_transfer_and_exact_source() {
+        let session = SessionContext::default();
+        let sql = format!("INSERT INTO t VALUES ('{}')", "中x".repeat(2048));
+        let (_first, class) = session_text_identity(&session, &sql);
+        assert_eq!(class.name, "statement/sql/insert");
+        assert!(process_text_safe_generation(&session, &sql).is_some());
+        assert!(process_text_safe_generation(&session, &(sql.clone() + " ")).is_none());
+        Arc::get_mut(
+            session
+                .statement_text_identity
+                .borrow_mut()
+                .as_mut()
+                .unwrap(),
+        )
+        .unwrap()
+        .generation ^= 1;
+        assert!(process_text_safe_generation(&session, &sql).is_none());
+        let (first, _) = session_text_identity(&session, &sql);
+
+        let transferred = session.clone();
+        let sql_copy = sql.clone();
+        let joined = std::thread::spawn(move || {
+            let (again, _) = session_text_identity(&transferred, &sql_copy);
+            assert!(Arc::ptr_eq(&first, &again));
+            let other = sql_copy.replace("INSERT", "REPLACE");
+            let (changed, _) = session_text_identity(&transferred, &other);
+            assert!(!Arc::ptr_eq(&again, &changed));
+            changed
+        })
+        .join()
+        .unwrap();
+        assert!(joined.starts_with("REPLACE"));
+        let sensitive = format!("ALTER USER u IDENTIFIED BY '{}'", "x".repeat(2048));
+        let (safe, _) = session_text_identity(&session, &sensitive);
+        assert_eq!(safe.as_ref(), "[redacted credential statement]");
+        assert!(process_text_safe_generation(&session, &sensitive).is_none());
+        let (_, _) = session_text_identity(&session, &sql);
+        record_statement(
+            &session,
+            &sql,
+            Duration::ZERO,
+            QueryLogMetadata::default(),
+            &Ok(QueryResponse::Ok),
+        );
+        assert!(session.statement_text_identity.borrow().is_none());
+    }
+
+    #[test]
     fn text_statement_identity_memo_matches_uncached_redaction() {
         TEXT_STATEMENT_MEMO.with(|memo| memo.borrow_mut().iter_mut().for_each(|slot| *slot = None));
         for raw in [
@@ -2864,3 +3489,137 @@ mod tests {
 #[cfg(test)]
 #[path = "perf_events/rollup_tests.rs"]
 mod rollup_tests;
+
+pub(crate) fn attach_prepared_work(prepared: Arc<super::prepared_counters::PreparedCounters>) {
+    if crate::engine::perf_setup::enabled() {
+        if let Some(counter) = current_rows_examined_counter() {
+            if let Some(diagnostics) = &counter.diagnostics {
+                let _ = diagnostics.prepared.set(prepared);
+            }
+        }
+    }
+}
+
+pub(crate) fn query_io_instrumentation_enabled() -> bool {
+    ROWS_EXAMINED_STATE.with(|state| matches!(*state.borrow(), RowsExaminedState::Inactive))
+        || THREAD_IO_ENABLED.with(Cell::get)
+}
+
+#[cfg(test)]
+mod completion_context_tests {
+    use super::*;
+    #[test]
+    fn late_completion_preserves_another_queries_rows_work_and_waits() {
+        start_statement_rows_examined();
+        record_lock_wait_sample(Duration::from_millis(2));
+        let first = current_rows_examined_counter().unwrap();
+        clear_statement_rows_examined();
+        start_statement_rows_examined();
+        record_rows_examined(7);
+        record_work(WorkField::SortRows, 5);
+        record_lock_wait_sample(Duration::from_millis(3));
+        {
+            let _scope = enter_rows_examined_counter(None);
+            let metadata = first.finish_wait_metadata(QueryLogMetadata::default());
+            assert_eq!(metadata.lock_wait_count, 1);
+            assert_eq!(metadata.lock_wait_ms, 2.0);
+            assert_eq!(take_rows_examined(), 0);
+        }
+        assert_eq!(take_rows_examined(), 7);
+        assert_eq!(take_statement_work().get(WorkField::SortRows), 5);
+        let second = observed_lock_wait_metadata(QueryLogMetadata::default());
+        assert_eq!(second.lock_wait_count, 1);
+        assert_eq!(second.lock_wait_ms, 3.0);
+        clear_statement_rows_examined();
+    }
+}
+
+/// Keep a cursor's logical event visible until completion, without coalescing
+/// the begin of an identical later command into the dormant cursor's event.
+pub(crate) fn detach_statement(session: &SessionContext, sql: &str) -> Option<u64> {
+    if !crate::engine::perf_setup::enabled() {
+        return None;
+    }
+    let prepared = PREPARED_STATEMENT_TEXTS.with(|slot| slot.borrow().clone());
+    let text = prepared
+        .is_none()
+        .then(|| session_text_identity(session, sql));
+    let sql = prepared
+        .as_ref()
+        .map(|texts| texts.0.sql_text.as_ref())
+        .or_else(|| text.as_ref().map(|(text, _)| text.as_ref()))?;
+    let mut shard = state_for_thread(session.connection_id as u64).write();
+    let thread = shard
+        .as_mut()?
+        .threads
+        .get_mut(&(session.connection_id as u64))?;
+    if thread
+        .current_statement
+        .as_ref()
+        .is_some_and(|event| event.end_event_id.is_none() && event.sql_text.as_ref() == sql)
+    {
+        thread.current_statement_detached = true;
+        thread
+            .current_statement
+            .as_ref()
+            .map(|event| event.event_id)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod detached_event_tests {
+    use super::*;
+    #[test]
+    fn a_cursor_completion_keeps_an_identical_later_command_current() {
+        let session = SessionContext {
+            connection_id: 9012,
+            ..SessionContext::default()
+        };
+        begin_statement(&session, "SELECT ?");
+        let first = detach_statement(&session, "SELECT ?").unwrap();
+        assert!(statement_current_rows()
+            .iter()
+            .any(|row| row[0] == Value::UInt(9012) && row[1] == Value::UInt(first)));
+        clear_statement_rows_examined();
+        begin_statement(&session, "SELECT ?");
+        let second = statement_current_rows()
+            .into_iter()
+            .find(|row| row[0] == Value::UInt(9012))
+            .unwrap()[1]
+            .clone();
+        assert_ne!(second, Value::UInt(first));
+        {
+            let _scope = enter_rows_examined_counter(None);
+            record_statement(
+                &session,
+                "SELECT ?",
+                Duration::from_millis(2),
+                QueryLogMetadata {
+                    statement_event_id: Some(first),
+                    statement_detached: true,
+                    ..QueryLogMetadata::default()
+                },
+                &Ok(QueryResponse::Ok),
+            );
+        }
+        let current = statement_current_rows()
+            .into_iter()
+            .find(|row| row[0] == Value::UInt(9012))
+            .unwrap();
+        assert_eq!(current[1], second);
+        assert_eq!(current[2], Value::Null);
+        assert!(statement_history_rows()
+            .iter()
+            .any(|row| row[0] == Value::UInt(9012) && row[1] == Value::UInt(first)));
+        record_statement(
+            &session,
+            "SELECT ?",
+            Duration::from_millis(1),
+            QueryLogMetadata::default(),
+            &Ok(QueryResponse::Ok),
+        );
+        clear_statement_rows_examined();
+    }
+}

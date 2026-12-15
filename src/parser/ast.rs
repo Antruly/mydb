@@ -135,25 +135,24 @@ pub enum Statement {
     AnalyzeTable {
         tables: Vec<String>,
         /// `ANALYZE TABLE t PARTITION (...)`; mutually exclusive with histogram.
-        partitions: Option<crate::parser_partition::PartitionTargets>,
+        partitions: Option<crate::parser::partition::PartitionTargets>,
         /// `UPDATE HISTOGRAM ON ...` / `DROP HISTOGRAM ON ...`. `None` is
         /// a plain `ANALYZE TABLE` (full re-sample). Histogram operations
         /// require exactly one table.
         histogram: Option<HistogramAction>,
     },
-    /// `CHECK TABLE name [, name ...]` — run integrity checks. wodenbase is a
-    /// transactional MVCC engine, so this never returns "corrupt" under
-    /// normal operation; the command exists for tooling parity (mysqldump
-    /// `--check-tables`, ORM probes). One result row per table.
+    /// Check LOB and index integrity. EXTENDED also checks stored entries
+    /// against the heap and FULLTEXT statistics against visible documents.
     CheckTable {
         tables: Vec<String>,
+        extended: bool,
+        no_write_to_binlog: bool,
     },
-    /// `REPAIR TABLE name [, name ...]` — accepted for parity. wodenbase has
-    /// no MyISAM-style repair surface; we emit a Note row pointing
-    /// operators at proper recovery (replica re-clone / point-in-time
-    /// restore), same shape MySQL's InnoDB returns.
+    /// Rebuild supported GLOBAL or FULLTEXT indexes and return maintenance
+    /// rows. Other tables receive a note about unsupported repair.
     RepairTable {
         tables: Vec<String>,
+        no_write_to_binlog: bool,
     },
     /// Online physical rebuild of the named tables, followed by statistics
     /// refresh. Bulk copying permits DML; prepare/publish use brief barriers.
@@ -417,6 +416,7 @@ pub enum Statement {
         full: bool,
     },
     ShowGrants,
+    ShowWbAuth(WbAuthShow),
     ShowGrantsFor {
         account: AccountIdent,
         using_roles: Vec<AccountIdent>,
@@ -657,6 +657,35 @@ pub enum Statement {
     CloseSqlCursor {
         name: String,
     },
+    /// Physical Zone Map maintenance, independent of statistics collection.
+    RepairZoneMap {
+        table: String,
+        target: ZoneRepairTarget,
+        action: ZoneRepairAction,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ZoneRepairTarget {
+    Table,
+    Partition(String),
+    Storage(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ZoneRepairAction {
+    Start {
+        zones: Option<(u64, u64)>,
+        limit: Option<u64>,
+    },
+    Resume {
+        limit: Option<u64>,
+    },
+    Pause,
+    Cancel,
+    Status,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -1399,17 +1428,44 @@ pub enum SetRole {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+pub enum WbAuthShow {
+    Status,
+    Sources,
+    Export(Vec<AccountIdent>),
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum DefaultRoleTargets {
+    Set(Vec<AccountIdent>),
+    Alter {
+        /// None denotes the current authenticated account, including its matched host.
+        account: Option<AccountIdent>,
+        if_exists: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum SetDefaultRole {
     All {
-        to: Vec<AccountIdent>,
+        to: DefaultRoleTargets,
     },
     None {
-        to: Vec<AccountIdent>,
+        to: DefaultRoleTargets,
     },
     Roles {
         roles: Vec<AccountIdent>,
-        to: Vec<AccountIdent>,
+        to: DefaultRoleTargets,
     },
+}
+
+impl SetDefaultRole {
+    pub fn targets(&self) -> &DefaultRoleTargets {
+        match self {
+            Self::All { to } | Self::None { to } | Self::Roles { to, .. } => to,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1501,11 +1557,11 @@ pub struct CreateTable {
     /// Oracle-style `PCTUSED = N`. Same semantics as `pctfree`.
     pub pctused: Option<u8>,
     /// `PARTITION BY ...` clause captured from the original SQL by the
-    /// pre-parser (`parser_partition`). `None` means the table is not
+    /// pre-parser (`partition`). `None` means the table is not
     /// partitioned. Carried as the parser AST shape; storage converts
     /// it into [`crate::storage::partitioning::PartitionInfo`] at
     /// CREATE TABLE time.
-    pub partition: Option<crate::parser_partition::PartitionDef>,
+    pub partition: Option<crate::parser::partition::PartitionDef>,
     /// MySQL table options that are accepted, persisted, and echoed by
     /// SHOW CREATE TABLE / information_schema but carry no physical
     /// behaviour in wodenbase (ROW_FORMAT, KEY_BLOCK_SIZE, STATS_*, MAX_ROWS,
@@ -1546,11 +1602,11 @@ pub struct AlterTable {
     /// onto one heap scan. The executor iterates in order and
     /// dispatches batched paths when the shape is amenable.
     pub actions: Vec<AlterAction>,
-    /// Partition-related actions captured by `parser_partition` before
+    /// Partition-related actions captured by `partition` before
     /// sqlparser runs. Empty when the ALTER TABLE statement carries no
     /// partition operations. `action_order` retains their interleaving with
     /// ordinary actions for the atomic compound generation planner.
-    pub partition_actions: Vec<crate::parser_partition::PartitionAction>,
+    pub partition_actions: Vec<crate::parser::partition::PartitionAction>,
     /// Original clause order for statements containing partition actions.
     /// Ordinary column clauses may expand to several consecutive AST actions.
     #[serde(default)]
@@ -1681,6 +1737,7 @@ pub enum AlterAction {
     /// surfaces the optional diagnostic so the client sees the same
     /// SHOW WARNINGS output as InnoDB.
     Noop {
+        order_column: Option<String>,
         warning: Option<(String, u16, String)>,
     },
     /// MySQL 8.0.23+ `ALTER TABLE t ALTER COLUMN c SET {VISIBLE|INVISIBLE}`.
@@ -1696,6 +1753,11 @@ pub enum AlterAction {
     ConvertToCharset {
         charset: String,
         collation: Option<String>,
+    },
+    /// Rebuild one physical vector object without rewriting the table.
+    RebuildVectorIndex {
+        name: String,
+        partition: Option<String>,
     },
 }
 
@@ -1907,6 +1969,26 @@ impl DataType {
     }
 }
 
+/// SQL-time FULLTEXT settings. Omitted values are frozen at creation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FulltextParser {
+    pub name: String,
+    pub settings: Option<Box<FulltextSettings>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FulltextSettings {
+    pub min_token_size: Option<u32>,
+    pub max_token_size: Option<u32>,
+    pub ngram_size: Option<u32>,
+    pub use_stopwords: Option<bool>,
+    pub stopword_list: Option<Vec<String>>,
+    pub positions: Option<bool>,
+    pub position_gap: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IndexDef {
@@ -1947,7 +2029,7 @@ pub struct IndexDef {
     /// `WITH PARSER` name for a FULLTEXT index ("" = default tokenizer, "ngram" = ngram).
     /// Always empty for non-FULLTEXT indexes. Extracted from SQL by [`strip_fulltext_parsers`] and
     /// injected by [`apply_fulltext_parsers`] after conversion.
-    pub fulltext_parser: String,
+    pub fulltext_parser: FulltextParser,
     pub vector_options: Option<crate::storage::vector_config::VectorIndexOptions>,
 }
 
@@ -2021,7 +2103,7 @@ pub struct CreateIndex {
     /// Always empty for non-FULLTEXT indexes. The standalone `CREATE FULLTEXT INDEX` path
     /// is extracted by [`strip_fulltext_parsers`] and injected by [`apply_fulltext_parsers`],
     /// aligned with the inline / ALTER [`IndexDef::fulltext_parser`].
-    pub fulltext_parser: String,
+    pub fulltext_parser: FulltextParser,
     pub vector_options: Option<crate::storage::vector_config::VectorIndexOptions>,
 }
 
@@ -3718,10 +3800,11 @@ pub enum SystemVariableScope {
 /// function [`FT_MATCH_FUNCTION`], reusing `Expr::Function`'s existing traversal /
 /// column-reference collection / fingerprint / normalization paths instead of adding a dedicated `Expr` variant (the `__INTERVAL` convention).
 /// The mode rides along as a string argument; planner / executor parse it back into this enum internally.
-/// `WITH QUERY EXPANSION` is not supported yet (a clear error is raised at parse time).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum FtMode {
+    /// Two-pass natural language search with bounded relevance feedback.
+    QueryExpansion,
     /// `IN NATURAL LANGUAGE MODE` (also the default when no modifier is given).
     NaturalLanguage,
     /// `IN BOOLEAN MODE`.
@@ -3732,6 +3815,7 @@ impl FtMode {
     /// Stable string encoding passed as the first argument of `__match_against`.
     pub fn as_str(self) -> &'static str {
         match self {
+            FtMode::QueryExpansion => "expansion",
             FtMode::NaturalLanguage => "natural",
             FtMode::Boolean => "boolean",
         }
@@ -3740,6 +3824,7 @@ impl FtMode {
     /// Recovers the value from the encoding produced by [`Self::as_str`].
     pub fn parse(s: &str) -> Option<Self> {
         match s {
+            "expansion" => Some(FtMode::QueryExpansion),
             "natural" => Some(FtMode::NaturalLanguage),
             "boolean" => Some(FtMode::Boolean),
             _ => None,
@@ -3935,7 +4020,7 @@ impl ParseError {
     }
 
     /// Construct a parse error at the start of the input. Used by the
-    /// out-of-tree mini-parsers (e.g. `parser_partition`) that don't
+    /// specialized parsers (e.g. `partition`) that don't
     /// carry per-character spans.
     pub fn at_zero(message: impl Into<String>) -> Self {
         Self {

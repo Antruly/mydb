@@ -65,8 +65,22 @@ pub struct BackupFile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct BinlogBaseline {
+    pub version: u32,
+    pub backup_id: String,
+    pub source_uuid: String,
+    pub source_lsn: u64,
+    pub file: String,
+    pub position: u64,
+    pub executed: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BackupManifest {
     pub backup_format_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binlog_baseline: Option<BinlogBaseline>,
     pub backup_id: String,
     pub source_id: String,
     pub created_unix_ms: u64,
@@ -358,6 +372,9 @@ pub(crate) fn validate_files(files: &[BackupFile]) -> Result<(), QueryError> {
 }
 
 pub(crate) fn validate_manifest(manifest: &BackupManifest) -> Result<(), QueryError> {
+    if let Some(b) = &manifest.binlog_baseline {
+        crate::binlog::baseline::validate(b, &manifest.backup_id, manifest.end_lsn)?;
+    }
     if manifest.rest_key_ids.len() > 16384
         || manifest
             .rest_key_ids
@@ -709,10 +726,9 @@ pub(crate) fn cleanup_abandoned_staging(source: &Path) -> Result<(), QueryError>
                 }
                 // A preparation child may outlive its source process. Keep its
                 // files until it releases the directory lock; retry next open.
-                let Ok(_lock) = crate::storage::dir_lock::DataDirLock::acquire_with_wait(
-                    &path,
-                    std::time::Duration::ZERO,
-                ) else {
+                let Ok(_lock) =
+                    crate::storage::dir_lock::DataDirLock::lock_staging_for_cleanup(&path)
+                else {
                     continue;
                 };
                 fs::remove_dir_all(&path)
@@ -729,6 +745,32 @@ pub(crate) fn cleanup_abandoned_staging(source: &Path) -> Result<(), QueryError>
 #[cfg(test)]
 mod restore_path_tests {
     use super::*;
+
+    #[test]
+    fn audit1209_abandoned_partial_control_is_reclaimed_after_lock_release() {
+        let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        let source = dir.path().join("source");
+        let id = "ab123456-1234-4234-9234-123456789abc";
+        let stage = dir.path().join(format!(".wodenbase-native-{id}"));
+        let registry = source.join("system/native-staging");
+        fs::create_dir_all(&registry).unwrap();
+        fs::create_dir_all(stage.join("system")).unwrap();
+        fs::write(stage.join(ID_FILE), id).unwrap();
+        fs::write(stage.join("system/wodenbase.lock"), b"").unwrap();
+        fs::write(registry.join(id), serde_json::to_vec(&stage).unwrap()).unwrap();
+        let lock = crate::storage::dir_lock::DataDirLock::acquire_with_wait(
+            &stage,
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+        fs::write(stage.join("system/storage.control"), [0; 128]).unwrap();
+        cleanup_abandoned_staging(&source).unwrap();
+        assert!(stage.exists(), "a live preparation owns the staging lock");
+        drop(lock);
+        cleanup_abandoned_staging(&source).unwrap();
+        assert!(!stage.exists());
+        assert!(!registry.join(id).exists());
+    }
 
     #[test]
     fn persistent_restore_set_preserves_boundaries_and_diagnostics() {

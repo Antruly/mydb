@@ -734,6 +734,39 @@ fn bulk_insert_parallel_matches_serial() {
 }
 
 #[test]
+fn bulk_decode_work_distinguishes_plain_copies_from_conversions() {
+    let repeat = |row: String, count| vec![row; count].join(",");
+    let plain = repeat(format!("('{}')", "中x".repeat(256)), 512);
+    let escaped = repeat(format!("('{}')", r"\n".repeat(512)), 512);
+    let hex = repeat(format!("(X'{}')", "01".repeat(512)), 512);
+    let base64 = repeat(format!("(FROM_BASE64('{}'))", "YWJj".repeat(256)), 512);
+    let vector = repeat(
+        format!("(STRING_TO_VECTOR('[{}]'))", vec!["1.25"; 512].join(",")),
+        128,
+    );
+    for mode in [0, crate::engine::api::SQL_MODE_NO_BACKSLASH_ESCAPES] {
+        let _mode = ParserSqlModeGuard::activate(mode);
+        for (values, expensive) in [
+            (&plain, false),
+            (&escaped, mode == 0),
+            (&hex, true),
+            (&base64, true),
+            (&vector, true),
+        ] {
+            assert!(values.len() > 256 * 1024);
+            let work = bulk_value_decode_work(values.as_bytes(), 0).unwrap();
+            assert_eq!(work >= 256 * 1024, expensive);
+            let spans = scan_bulk_value_spans(values.as_bytes(), 0).unwrap();
+            assert_eq!(
+                parse_bulk_value_tuples_with_degree(values.as_bytes(), &spans, 1),
+                parse_bulk_value_tuples_with_degree(values.as_bytes(), &spans, 3)
+            );
+            assert_fastpath_consistent(&format!("INSERT INTO t VALUES {values}"));
+        }
+    }
+}
+
+#[test]
 fn parses_fulltext_index_comment_regression() {
     let sql = "CREATE TABLE `mysql_struct_test2` (\
         `id` bigint unsigned NOT NULL AUTO_INCREMENT,\
@@ -767,16 +800,16 @@ fn fulltext_comments_follow_their_index_and_preserve_literals() {
             };
             assert_eq!(indexes[0].comment, "ordinary");
             assert_eq!(indexes[1].comment, "全文 'FULLTEXT' WITH PARSER fake");
-            assert_eq!(indexes[1].fulltext_parser, "ngram");
+            assert_eq!(indexes[1].fulltext_parser.name, "ngram");
             assert_eq!(indexes[2].comment, "second");
-            assert_eq!(indexes[2].fulltext_parser, "");
+            assert_eq!(indexes[2].fulltext_parser.name, "");
         }
         let sql = format!("CREATE FULLTEXT INDEX ft ON t (body) {suffix}");
         let Statement::CreateIndex(index) = parse_statement(&sql).unwrap() else {
             panic!("expected CreateIndex");
         };
         assert_eq!(index.comment, "全文 'FULLTEXT' WITH PARSER fake");
-        assert_eq!(index.fulltext_parser, "ngram");
+        assert_eq!(index.fulltext_parser.name, "ngram");
     }
 }
 
@@ -852,9 +885,18 @@ fn parses_fulltext_ddl_and_match() {
     parse_statement("SELECT id FROM docs WHERE MATCH(body) AGAINST('+a -b' IN BOOLEAN MODE)")
         .unwrap();
 
-    // WITH QUERY EXPANSION is explicitly unsupported.
+    for modifier in [
+        "WITH QUERY EXPANSION",
+        "IN NATURAL LANGUAGE MODE WITH QUERY EXPANSION",
+    ] {
+        let stmt = parse_statement(&format!(
+            "SELECT id FROM docs WHERE MATCH(body) AGAINST('x' {modifier})"
+        ))
+        .unwrap();
+        assert!(format!("{stmt:?}").contains("expansion"));
+    }
     assert!(parse_statement(
-        "SELECT id FROM docs WHERE MATCH(body) AGAINST('x' WITH QUERY EXPANSION)"
+        "SELECT MATCH(body) AGAINST('x' IN BOOLEAN MODE WITH QUERY EXPANSION) FROM docs"
     )
     .is_err());
 
@@ -871,7 +913,7 @@ fn parses_fulltext_ddl_and_match() {
         .iter()
         .find(|i| i.is_fulltext())
         .expect("fulltext index");
-    assert_eq!(ft.fulltext_parser, "ngram");
+    assert_eq!(ft.fulltext_parser.name, "ngram");
 }
 
 #[test]
@@ -883,7 +925,7 @@ fn parses_standalone_create_fulltext_index() {
         panic!("expected CreateIndex, got {stmt:?}");
     };
     assert_eq!(index.index_type, "FULLTEXT");
-    assert_eq!(index.fulltext_parser, "ngram");
+    assert_eq!(index.fulltext_parser.name, "ngram");
     assert_eq!(index.columns, vec!["body".to_string()]);
 
     // Without WITH PARSER, select the default tokenizer represented by an empty string.
@@ -893,14 +935,14 @@ fn parses_standalone_create_fulltext_index() {
         panic!("expected CreateIndex");
     };
     assert_eq!(index.index_type, "FULLTEXT");
-    assert_eq!(index.fulltext_parser, "");
+    assert_eq!(index.fulltext_parser.name, "");
 
     // Preprocessing leaves ordinary BTREE indexes unaffected.
     let Statement::CreateIndex(index) = parse_statement("CREATE INDEX bt ON t (a)").unwrap() else {
         panic!("expected CreateIndex");
     };
     assert_eq!(index.index_type, "BTREE");
-    assert_eq!(index.fulltext_parser, "");
+    assert_eq!(index.fulltext_parser.name, "");
 
     // FULLTEXT prefix lengths are ignored; explicit index order is rejected (1221).
     let Statement::CreateIndex(index) =
@@ -1618,7 +1660,7 @@ fn parses_analyze_table_partition_compatibility_syntax() {
         stmt,
         Statement::AnalyzeTable {
             tables: vec!["t".to_string()],
-            partitions: Some(crate::parser_partition::PartitionTargets::Names(vec![
+            partitions: Some(crate::parser::partition::PartitionTargets::Names(vec![
                 "p0".into(),
                 "p1".into()
             ])),
@@ -7596,4 +7638,56 @@ fn audit_reports_binary_charset_set_is_not_a_binary_prefix_or_user_variable() {
         assert!(parse_statement(sql).is_err(), "{sql}");
     }
     parse_statement("SELECT BINARY 'x'").unwrap();
+}
+
+#[test]
+fn audit_p0p1_fields_options_accept_all_orders_and_reject_duplicates() {
+    let options = [
+        "TERMINATED BY ','",
+        "OPTIONALLY ENCLOSED BY '\"'",
+        "ESCAPED BY ''",
+    ];
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let fields = order.map(|i| options[i]).join(" ");
+        let sql = format!("LOAD DATA INFILE '/tmp/input' INTO TABLE t FIELDS {fields}");
+        let Statement::LoadData(ld) = parse_statement(&sql).unwrap() else {
+            panic!("{sql}")
+        };
+        assert_eq!(ld.field_terminated_by, ",");
+        assert_eq!(ld.field_enclosed_by, Some('"'));
+        assert!(ld.field_optionally_enclosed);
+        assert_eq!(ld.field_escaped_by, None);
+        let sql = format!("SELECT 1 INTO OUTFILE '/tmp/output' FIELDS {fields}");
+        let Statement::SelectIntoFile { options, .. } = parse_statement(&sql).unwrap() else {
+            panic!("{sql}")
+        };
+        assert_eq!(options.field_terminated_by, ",");
+        assert_eq!(options.field_enclosed_by, Some('"'));
+        assert!(options.field_optionally_enclosed);
+        assert_eq!(options.field_escaped_by, None);
+    }
+    for fields in [
+        "ESCAPED BY '' ESCAPED BY 'x'",
+        "ENCLOSED BY '' OPTIONALLY ENCLOSED BY ''",
+        "TERMINATED BY ',' TERMINATED BY ';'",
+        "ESCAPED BY 'ab'",
+        "OPTIONALLY BY ''",
+    ] {
+        for prefix in [
+            "LOAD DATA INFILE '/tmp/input' INTO TABLE t",
+            "SELECT 1 INTO OUTFILE '/tmp/output'",
+        ] {
+            assert!(
+                parse_statement(&format!("{prefix} FIELDS {fields}")).is_err(),
+                "{prefix}: {fields}"
+            );
+        }
+    }
 }

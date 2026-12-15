@@ -1,0 +1,13 @@
+{
+  "service_name": "wodenbase-pfs",
+  "node_id": "REPLACE_WITH_REGISTERED_NODE_ID",
+  "pmm_agent_id": "REPLACE_WITH_REGISTERED_AGENT_ID",
+  "address": "127.0.0.1",
+  "port": 4837,
+  "username": "pmm",
+  "password_file": "/absolute/private/path/database-password",
+  "query_source": "perfschema",
+  "environment": "staging",
+  "metrics_mode": "METRICS_MODE_PUSH",
+  "disable_collectors": ["engine_tokudb_status", "heartbeat"]
+}

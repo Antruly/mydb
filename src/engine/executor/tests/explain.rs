@@ -1206,7 +1206,9 @@ fn prefix_index_metadata_key_len_and_residual_filtering() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open_test_engine(dir.path());
     engine
-        .execute("CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(20) NOT NULL)")
+        .execute(
+            "CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(20) COLLATE utf8mb4_bin NOT NULL)",
+        )
         .unwrap();
     engine
         .execute("INSERT INTO t VALUES (1, 'abcd'), (2, 'abxy'), (3, 'zzzz')")
@@ -1253,6 +1255,26 @@ fn prefix_index_metadata_key_len_and_residual_filtering() {
         panic!("expected result set");
     };
     assert_eq!(rs.rows, vec![vec![Value::Int(1)]]);
+
+    // Full UCA equality need not imply equality of two-character prefixes.
+    engine.execute("CREATE TABLE weights (id INT PRIMARY KEY, name VARCHAR(20) COLLATE utf8mb4_0900_ai_ci NOT NULL, KEY name_pref(name(2)))").unwrap();
+    engine
+        .execute("INSERT INTO weights VALUES (1,'ass'),(2,'aß'),(3,'assx')")
+        .unwrap();
+    let QueryResponse::ResultSet(explain) = engine
+        .execute("EXPLAIN SELECT id FROM weights WHERE name='ass'")
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(explain.rows[0][6], Value::Null);
+    let QueryResponse::ResultSet(rows) = engine
+        .execute("SELECT id FROM weights WHERE name='ass' ORDER BY id")
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(rows.rows, vec![vec![Value::Int(1)], vec![Value::Int(2)]]);
 }
 
 #[test]
@@ -5362,6 +5384,46 @@ fn explain_format_tree_shows_outer_join_type() {
             && !inner.contains("full join"),
         "INNER JOIN tree must keep the bare join label:\n{inner}"
     );
+}
+
+#[test]
+fn date_predicate_moves_before_the_remaining_outer_join() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE dates_left (id INT PRIMARY KEY)",
+        "CREATE TABLE dates_right (id INT PRIMARY KEY, dt DATETIME(6), category INT)",
+        "CREATE TABLE dates_dim (id INT PRIMARY KEY, label VARCHAR(10))",
+        "INSERT INTO dates_left VALUES (1),(2),(3),(4),(5)",
+        "INSERT INTO dates_right VALUES (1,'2026-11-01 00:00:00.000001',1), \
+         (2,'2026-10-31 23:59:59.999999',1),(3,'2026-11-01',NULL),(4,NULL,2)",
+        "INSERT INTO dates_dim VALUES (1,'yes')",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let sql = "SELECT l.id, dim.label FROM (SELECT id FROM dates_left) l \
+        LEFT JOIN dates_right r ON r.id=l.id LEFT JOIN dates_dim dim ON dim.id=r.category \
+        WHERE DATE_FORMAT(r.dt,'%Y-%m-%d') >= STR_TO_DATE('2026-11-01','%Y-%m-%d') \
+        AND !ISNULL(r.category) ORDER BY l.id";
+    let run = |switch| {
+        crate::util::env::with_vars(&[("WB_OUTER_JOIN_SIMPLIFY", Some(switch))], || {
+            let plan = explain_tree_text(&engine, &format!("EXPLAIN FORMAT=TREE {sql}"));
+            let rows = response_rows(engine.execute(sql).unwrap());
+            (plan, rows)
+        })
+    };
+    let (before_plan, before) = run("off");
+    let (after_plan, after) = run("on");
+    assert_eq!(
+        after,
+        vec![vec![Value::Int(1), Value::String("yes".into())]]
+    );
+    assert_eq!(before, after);
+    assert!(
+        before_plan.matches("left join").count() > after_plan.matches("left join").count(),
+        "before:\n{before_plan}\nafter:\n{after_plan}"
+    );
+    assert!(after_plan.contains("left join"), "{after_plan}");
 }
 
 fn setup_q40_join_shape(engine: &StorageQueryEngine) {

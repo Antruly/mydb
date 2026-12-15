@@ -86,6 +86,11 @@ impl Database {
                 fk.referenced_table = name.clone();
             }
         }
+        retarget_check_constraint_table_references(
+            &mut candidate.check_constraints,
+            &candidate.name,
+            &name,
+        )?;
         candidate.database = database;
         candidate.name = name;
         candidate.bump_schema_version();
@@ -283,6 +288,11 @@ impl Database {
                     "compound ALTER dependency definition changed",
                 ));
             }
+        }
+        if !target.check_constraints.is_empty() {
+            let used =
+                check_constraint_names_in_schema(self, &catalog, &target.database, Some(&old_key))?;
+            ensure_check_constraint_names_available(&used, &target.check_constraints)?;
         }
         catalog.tables.remove(&old_key);
         catalog.tables.insert(new_key, Arc::new(target.clone()));

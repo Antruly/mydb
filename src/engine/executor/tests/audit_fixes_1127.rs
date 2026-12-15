@@ -279,4 +279,6 @@ fn audit1127_mixed_drop_quotes_names_and_propagates_binlog_io_errors() {
     std::fs::remove_dir(&manifest).unwrap();
     std::fs::rename(&saved, &manifest).unwrap();
     assert_eq!(result.unwrap_err().code(), 1026);
+    assert!(e.database().table("test.persistent_drop").is_ok());
+    assert!(s.has_temp_table("tmp"));
 }

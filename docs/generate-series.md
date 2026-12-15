@@ -88,9 +88,15 @@ executor; this can include independent subqueries that contain local column
 references. Their generators stream batches, but the joined intermediate is materialized under
 the query memory budget; overflow returns an explicit memory error. LIMIT is
 not pushed through this lateral materialization. Large dependent expansions
-should be bounded explicitly. EXPLAIN and EXPLAIN ANALYZE for this lateral
-join route currently return error 1235; independent native function scans
-retain their ordinary EXPLAIN support.
+should be bounded explicitly.
+
+Static EXPLAIN describes the dependent source without running it. For a
+direct INNER, CROSS or LEFT lateral series join, EXPLAIN ANALYZE counts
+outer bindings, generated rows before the join predicate and the largest
+expansion for one binding. TREE labels these values `loops`, `rows_consumed`
+and `max_rows_per_loop`. JSON reports them under `query_block.dependent_series`.
+These counters cover all dependent series invocations in the execution.
+The root row count reflects the final output after filtering and pagination.
 
 SELECT-list set-returning functions, `ROWS FROM`, and timezone-aware series
 overloads are not supported. The scaled coefficient of an exact fixed-point

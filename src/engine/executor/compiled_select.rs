@@ -61,6 +61,7 @@ pub(super) fn eligible_select(statement: &Statement) -> Option<std::borrow::Cow<
         aggregate: bool,
         metadata: bool,
         bound_count_test: bool,
+        fulltext_functions: bool,
     }
     impl crate::parser::visit::AstVisitor for MetadataAggregate {
         fn enter_expr(&mut self, expr: &crate::parser::Expr) {
@@ -89,6 +90,7 @@ pub(super) fn eligible_select(statement: &Statement) -> Option<std::borrow::Cow<
                 });
             }
             if let crate::parser::Expr::Function { name, .. } = expr {
+                self.fulltext_functions |= super::select::fulltext_functions::is_function(name);
                 self.aggregate |= name.eq_ignore_ascii_case("GROUP_CONCAT");
                 self.metadata |= name.eq_ignore_ascii_case("COLLATION")
                     || name.eq_ignore_ascii_case("CHARSET")
@@ -100,8 +102,15 @@ pub(super) fn eligible_select(statement: &Statement) -> Option<std::borrow::Cow<
         aggregate: false,
         metadata: false,
         bound_count_test: false,
+        fulltext_functions: false,
     };
     crate::parser::visit::visit_statement(&mut metadata, statement);
+    // Text auto-parameterization and binary EXECUTE both use this path.
+    // Index-aware functions need the dispatcher and the SELECT read view
+    // to bind their tokenizer and corpus for each execution.
+    if metadata.fulltext_functions {
+        return None;
+    }
     // COUNT comparisons can normalize into EXISTS only for particular bound
     // thresholds. Use dispatch's parameter-bound normalization and shared plan
     // cache rather than retaining that rewrite in a parameter-independent memo.
@@ -492,10 +501,19 @@ pub(super) fn memo_matches_execution(
     params: &[crate::types::Value],
     selectivity: &mut Option<String>,
 ) -> bool {
+    memo_is_current(db, memo, current_epoch, session)
+        && current_parameter_signature_matches(db, memo, params, selectivity)
+}
+
+pub(super) fn memo_is_current(
+    db: &Database,
+    memo: &PreparedSelectMemo,
+    current_epoch: u64,
+    session: &SessionContext,
+) -> bool {
     !memo.compiled.replan_partial_indexes
         && memo.semantics.matches_session(db, session)
         && memo_catalog_is_valid(db, memo, current_epoch)
-        && current_parameter_signature_matches(db, memo, params, selectivity)
 }
 
 /// The signature `memo` would record for `params`. The selectivity tier is
@@ -637,6 +655,10 @@ fn run_checked_compiled_select(
         ))
     } else {
         charge_prepared_select_question(session).and_then(|()| {
+            for check in &compiled.charset_parameters {
+                check.validate()?;
+            }
+
             if compiled.access_cost_current(db) {
                 return execute_compiled_select(db, txn, select, compiled);
             }

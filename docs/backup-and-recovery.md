@@ -2,13 +2,12 @@
 
 This guide covers creating, inspecting, querying, restoring, archiving, and retaining native physical backups in wodenbase. It is intended for database administrators and operations staff. Current repository, image, bundle, and catalog versions are listed in the generated [storage format registry](storage-format-versions.md).
 
-wodenbase is a public preview. See the [Feature Overview](feature-overview.md) for release maturity and boundaries. Rehearse recovery in the target deployment environment before using these procedures. For recovery across versions, check the [storage format versions](storage-format-versions.md); the product version alone does not establish physical format compatibility.
+Rehearse recovery in the target deployment environment before using these procedures. Check the [storage format versions](storage-format-versions.md) before restoring across releases.
 
-Pre-rename MyDB physical backups and repositories are incompatible, including
-those labeled `1.0.8`. Keep the original compatible binary to read them; transfer
-reviewed logical schema and data into a fresh wodenbase directory and create a
-new backup repository. Renaming a repository or editing its format markers does
-not migrate it. See the [migration checklist](wodenbase-renaming.md#migration-checklist).
+Physical backups require a binary compatible with their recorded formats.
+For incompatible formats, export logical schema and data with the original
+compatible binary, import into a fresh directory, and create a new repository.
+See [changing versions](changing-versions.md).
 
 ## 1. Capabilities and Recovery Scope
 
@@ -30,7 +29,7 @@ Persisted SQL variables are copied as a full-base configuration snapshot. WAL co
 
 Sequences retain their durable reservation high-water marks. With SQL `CACHE 1`, recovery may skip up to `WB_SEQUENCE_WAL_BATCH` additional values (32 by default). Larger session caches can cause further gaps. The WAL look-ahead is separate from SQL `CACHE`; sequence numbering is not gapless.
 
-Native images and their state pointers have separate format versions; earlier development formats are incompatible. Promotion of a restored image commits through a single state pointer replacement, leaving the completed manifest immutable. See [storage format versions](storage-format-versions.md) for the authoritative version list.
+Native images and their state pointers have separate format versions. Use a binary compatible with those versions to restore an image. Promotion of a restored image commits through a single state pointer replacement, leaving the completed manifest immutable. See [storage format versions](storage-format-versions.md) for the authoritative version list.
 
 **Completing a full backup does not automatically enable WAL archiving.** A full backup alone supports recovery to its base position. To recover subsequent business changes, first establish an archive policy and ensure that the required WAL has been archived successfully.
 
@@ -200,6 +199,10 @@ damaged chunks.
 A job completes after its catalog commit is confirmed. Network and service
 errors are reported in the existing job and archive status fields. The source
 retains required WAL until its confirmed remote receipt has been saved locally.
+
+Restoring a backup also restores its account credentials. If the root password
+is unknown, start the restored writable instance normally, stop it, and follow
+[root password recovery](password-recovery.md). Do not modify a backup image directly.
 
 ## 3. Create and Confirm a Full Backup
 
@@ -405,6 +408,14 @@ wodenbase-backup restore --repository /tmp/mydb/repository \
 ```
 
 Specifying `--base` without a recovery target restores exactly to that base position without reading subsequent archived WAL.
+
+#### Bootstrap a logical replica
+
+A full base captured from a wodenbase server with binary logging enabled records a versioned `binlog_baseline` in its manifest. It binds the backup ID and final source LSN to the source UUID, published filename and position, and executed GTIDs. Capture protects the required binlogs through backup publication. Keep all later source history until the new replica has caught up. Resolve prepared XA transactions before capture.
+
+Restore the exact base to an independent directory with `--writable`, or promote the verified read-only restore as described in Section 7. Use a distinct server identity. On first writable startup the server verifies the restored image metadata and imports the baseline once. Read-only images and restores advanced beyond the base do not install this baseline. Confirm the imported set with `SELECT @@global.gtid_executed`. Then configure the default channel with the original source's replication credentials and `SOURCE_AUTO_POSITION=1` using [CHANGE REPLICATION SOURCE TO](statement/replication/change-replication-source.md). Run `START REPLICA` and inspect `SHOW REPLICA STATUS`.
+
+The default channel checks the original source UUID and GTID coverage. A source with missing required logs cannot supply the gap. Rebuild from a new consistent base if history has expired. `RESET REPLICA ALL` on a configured default channel explicitly releases the source binding and preserves executed GTIDs. Verify consistency independently before switching sources. Named channels keep their own source settings. A reset of GTID history does not reimport the old snapshot on restart.
 
 ### 6.3 Restore to the Latest Archived Position
 
@@ -711,6 +722,8 @@ First restore repository availability, resolve archive errors, or submit and awa
 
 The implementation sets explicit resource limits, such as 64 MiB per metadata object, 4 MiB per WAL blob, and controlled metadata and temporary-space budgets. The live catalog admits at most 100,000 objects, also subject to the configured metadata-memory budget; plan repository rotation before reaching this admission limit. File generation leases and bounded streaming have replaced the old limits of 1024 files and 512 WAL segments. Exceeding a budget fails explicitly; see Section 14 for scale verification and verifiable resumption.
 
+If a live source file disappears during enumeration or generation pinning, capture discards the partial file inventory and retries enumeration, for at most three attempts. Each discarded inventory releases its pins, descriptors, and memory charges. File identity mismatches and other validation failures remain errors; immutable image verification does not retry this way.
+
 WAL protection also fixes the temporal history retention window at capture time. Before changing that window, switching source lineage, or selecting a nonpersistent mode, stop protection as required to avoid breaking the recovery chain. Recovery uses strict validation; do not rely on forced tolerance or salvage settings to bypass corruption.
 
 ## 13. Recovery Planning, Diagnostics, and Interruption Handling
@@ -763,7 +776,7 @@ File generation leases and bounded reopening support more than 1024 files and 51
 
 `keys` lists key IDs, fingerprints, dependency counts/bytes, and key availability without exposing key material. The first version fixes one WAL key per repository. Rotation uses a new key, a new repository, and a new full backup. Retain the old repository and key until the old recovery window retires. In a handover window with business writes stopped, verify closure of the old stream, the new full backup, and continuation of the new stream. This procedure does not provide continuous PITR across repositories. For storage encryption key rotation without business downtime, use a verified filesystem encryption solution. Bases and bundles containing them may still be plaintext; WAL encryption does not encrypt full backups.
 
-The generated [storage format registry](storage-format-versions.md) lists repository, bundle, native image, image mode, catalog checkpoint, and lineage versions. No migration from historical development formats is provided.
+The generated [storage format registry](storage-format-versions.md) lists repository, bundle, native image, image mode, catalog checkpoint, and lineage versions. For incompatible formats, restore with the matching source binary and use [logical migration](changing-versions.md) into the destination build.
 
 ## 15. Command Reference and Related Documentation
 

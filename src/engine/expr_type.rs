@@ -385,6 +385,14 @@ pub(crate) fn fixed_string_result(max_octets: Option<u32>, nullable: bool) -> Ex
     result
 }
 
+fn json_unquote_result_type() -> ExprType {
+    let collation = crate::engine::expr::JSON_UNQUOTE_COLLATION;
+    let mut result = fixed_string_result(None, true);
+    result.collation_id = Some(collation.collation_id);
+    result.coercibility = collation.coercibility;
+    result
+}
+
 fn fixed_ascii_string_result(max_octets: Option<u32>, nullable: bool) -> ExprType {
     let mut result = fixed_string_result(max_octets, nullable);
     // ASCII numerical text has one byte per character. An explicit charset
@@ -1566,16 +1574,7 @@ fn binary_type(
             ),
         ),
         BinaryOp::Arrow => ExprType::new(Json, true),
-        BinaryOp::LongArrow => {
-            let mut result = ExprType::new(
-                String {
-                    kind: StringKind::Character,
-                },
-                true,
-            );
-            result.collation_id = Some(context.connection_collation_id);
-            result
-        }
+        BinaryOp::LongArrow => json_unquote_result_type(),
         BinaryOp::Concat => {
             let mut result = ExprType::new(
                 String {
@@ -2073,8 +2072,35 @@ fn string_display_octet_bound(value: &ExprType, mbmaxlen: u8) -> Option<u32> {
     })
 }
 
-/// Infer a complete expression descriptor once during binding.  This routine
-/// is intentionally allocation-free; recursive calls only copy descriptors.
+/// Bound concatenation in its selected result encoding. Source octet bounds
+/// cannot be added unchanged when a single-byte string expands to Unicode.
+fn concatenation_octet_bound(value: &ExprType, result_collation: u16) -> Option<u32> {
+    let target = crate::charset::resolve_collation_id(result_collation)?;
+    let target_width = crate::charset::resolve_charset(target.charset)
+        .ok()?
+        .max_len;
+    let bytes = string_display_octet_bound(value, target_width)?;
+    if !matches!(value.kind, ExprTypeKind::String { .. }) || target.charset == "binary" {
+        return Some(bytes);
+    }
+    if let Some(source) = value
+        .collation_id
+        .and_then(crate::charset::resolve_collation_id)
+    {
+        let utf8 = |charset| matches!(charset, "utf8mb3" | "utf8mb4");
+        if source.charset == target.charset || utf8(source.charset) && utf8(target.charset) {
+            return Some(bytes);
+        }
+    }
+    // A source octet represents at most one character. Do not divide by its
+    // maximum character width: ASCII literals and variable-width strings may
+    // use fewer bytes per character. Missing charset metadata still has this
+    // safe bound; unknown capacities above keep the unbounded path.
+    Some(bytes.saturating_mul(u32::from(target_width)))
+}
+
+/// Infer a complete expression descriptor once during binding. Scalar leaves
+/// copy descriptors; string combinators share the validated collation algebra.
 pub(crate) fn infer_expr_type(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
     crate::util::stack::ensure_stack(
         crate::engine::executor::mem_budget::ControlledMemoryCategory::Executor,
@@ -2165,6 +2191,16 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
             let input = infer_expr_type(expr, context);
             match op {
                 UnaryOp::Not => boolean_result(input.nullable),
+                UnaryOp::BitNot
+                    if matches!(
+                        input.kind,
+                        String {
+                            kind: StringKind::Binary | StringKind::Blob
+                        }
+                    ) && !crate::engine::expr::expr_is_numeric_hexbit_literal(expr) =>
+                {
+                    input
+                }
                 UnaryOp::BitNot => ExprType::new(
                     Integer {
                         width: IntegerWidth::Big,
@@ -2173,6 +2209,19 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                     input.nullable,
                 ),
                 UnaryOp::Neg => {
+                    if matches!(expr.as_ref(), Expr::Literal(Literal::Int(i64::MIN)))
+                        || matches!(expr.as_ref(), Expr::Unary {op: UnaryOp::Neg,expr}
+                            if matches!(expr.as_ref(),Expr::Literal(Literal::UInt(v)) if *v==(i64::MAX as u64)+1))
+                    {
+                        return ExprType::new(
+                            Decimal {
+                                precision: 20,
+                                scale: 0,
+                                unsigned: false,
+                            },
+                            input.nullable,
+                        );
+                    }
                     let mut result = input;
                     match &mut result.kind {
                         Integer { width, unsigned } => {
@@ -2307,6 +2356,12 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                 return descriptor;
             }
             let normalized = crate::engine::sys_schema::NormalizedFuncName::new(name);
+            if normalized.as_str() == "FROM_UNIXTIME" && args.len() == 2 {
+                return fixed_string_result(None, true);
+            }
+            if normalized.as_str() == "__LIKE_DYNAMIC_ESCAPE" {
+                return boolean_result(true);
+            }
             if crate::engine::vector::sql::returns_vector(normalized.as_str()) {
                 let string = |expr: &Expr| -> Option<std::string::String> {
                     match expr {
@@ -2384,6 +2439,7 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                 );
             }
             match normalized.as_str() {
+                "JSON_UNQUOTE" if args.len() == 1 => json_unquote_result_type(),
                 "__JSON_AGG_VALUE" if args.len() == 1 => {
                     let input = infer_expr_type(&args[0], context);
                     if crate::engine::json::SqlScalarSource::for_type(&input).is_some() {
@@ -2439,6 +2495,12 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                                 bytes.div_ceil(source_width).saturating_mul(target_width)
                             }
                         });
+                    }
+                    if descriptor.collation_id == Some(crate::charset::BINARY_COLLATION_ID) {
+                        descriptor.kind = String {
+                            kind: StringKind::Binary,
+                        };
+                        descriptor.nullable = input.nullable;
                     }
                     descriptor.coercibility =
                         if matches!(args.get(2), Some(Expr::Literal(Literal::Bool(true)))) {
@@ -2572,8 +2634,87 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                     true,
                 ),
                 "YEAR" | "DATEDIFF" | "DAYOFWEEK" | "DAYOFMONTH" | "DAYOFYEAR" | "QUARTER"
-                | "MONTH" | "WEEKDAY" | "WEEK" | "WEEKOFYEAR" | "ASCII" | "STRCMP" => {
-                    fixed_integer_result(IntegerWidth::Int, false, true)
+                | "MONTH" | "WEEKDAY" | "WEEK" | "WEEKOFYEAR" | "ASCII" | "STRCMP"
+                | "CHAR_LENGTH" | "CHARACTER_LENGTH" | "CRC32" => {
+                    let width = match normalized.as_str() {
+                        "YEAR" => 5,
+                        "DATEDIFF" => 9,
+                        "DAYOFYEAR" => 4,
+                        "DAYOFMONTH" | "MONTH" | "WEEK" | "WEEKOFYEAR" | "ASCII" => 3,
+                        "CHAR_LENGTH" | "CHARACTER_LENGTH" | "CRC32" => 10,
+                        _ => 2,
+                    };
+                    let nullable = !matches!(
+                        normalized.as_str(),
+                        "ASCII" | "STRCMP" | "CHAR_LENGTH" | "CHARACTER_LENGTH" | "CRC32"
+                    ) || args
+                        .iter()
+                        .any(|arg| infer_expr_type(arg, context).nullable);
+                    integer_result(
+                        IntegerWidth::Int,
+                        normalized.as_str() == "CRC32",
+                        nullable,
+                        Some(width),
+                    )
+                }
+                "INSERT" if args.len() == 4 => {
+                    let input = infer_expr_type(&args[0], context);
+                    let replacement = infer_expr_type(&args[3], context);
+                    let binary = [input, replacement].iter().any(|arg| {
+                        matches!(
+                            arg.kind,
+                            String {
+                                kind: StringKind::Binary | StringKind::Blob
+                            }
+                        )
+                    });
+                    let mut result = ExprType::new(
+                        String {
+                            kind: if binary {
+                                StringKind::Binary
+                            } else {
+                                StringKind::Character
+                            },
+                        },
+                        true,
+                    );
+                    result.collation_id = if binary {
+                        Some(crate::charset::BINARY_COLLATION_ID)
+                    } else {
+                        input.collation_id.or(Some(context.connection_collation_id))
+                    };
+                    result.max_octets = display_octet_bound(&input)
+                        .zip(display_octet_bound(&replacement))
+                        .map(|(a, b)| a.saturating_add(b));
+                    result
+                }
+                "QUOTE" if args.len() == 1 => {
+                    let input = infer_expr_type(&args[0], context);
+                    let mut result = fixed_string_result(
+                        display_octet_bound(&input)
+                            .map(|n| n.saturating_mul(2).saturating_add(2).max(4)),
+                        false,
+                    );
+                    result.collation_id =
+                        input.collation_id.or(Some(context.connection_collation_id));
+                    result
+                }
+                "UNHEX" if args.len() == 1 => {
+                    let input = infer_expr_type(&args[0], context);
+                    let mut result = ExprType::new(
+                        String {
+                            kind: StringKind::Binary,
+                        },
+                        true,
+                    );
+                    result.max_octets = display_octet_bound(&input).map(|n| n.div_ceil(2));
+                    if result.max_octets.is_none_or(|n| n > 65535) {
+                        result.kind = String {
+                            kind: StringKind::Blob,
+                        };
+                    }
+                    result.collation_id = Some(crate::charset::BINARY_COLLATION_ID);
+                    result
                 }
                 "ORD" if args.len() == 1 => fixed_integer_result(
                     IntegerWidth::Big,
@@ -2809,23 +2950,77 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                                 StringKind::Character
                             },
                         },
-                        if matches!(normalized.as_str(), "LOWER" | "LCASE" | "UPPER" | "UCASE") {
+                        if matches!(
+                            normalized.as_str(),
+                            "LOWER" | "LCASE" | "UPPER" | "UCASE" | "REVERSE"
+                        ) {
                             operands.first().is_none_or(|arg| arg.nullable)
                         } else {
                             true
                         },
                     );
+                    // Type binding must use the same collation algebra as
+                    // expression evaluation; first-operand tie breaking can
+                    // incorrectly narrow a Unicode CONCAT to latin1.
+                    let combined_collation =
+                        if matches!(normalized.as_str(), "CONCAT" | "CONCAT_WS") {
+                            let collated: smallvec::SmallVec<[Expr; 4]> = operands
+                                .iter()
+                                .filter_map(|ty| {
+                                    let info = ty
+                                        .collation_id
+                                        .and_then(crate::charset::resolve_collation_id)?;
+                                    Some(Expr::Function {
+                                        name: "__COLLATED_CONST".into(),
+                                        args: vec![
+                                            Expr::Literal(Literal::String(
+                                                std::string::String::new(),
+                                            )),
+                                            Expr::Literal(Literal::String(info.name.into())),
+                                            Expr::Literal(Literal::Int(i64::from(ty.coercibility))),
+                                        ],
+                                        distinct: false,
+                                    })
+                                })
+                                .collect();
+                            let refs: smallvec::SmallVec<[&Expr; 4]> = collated.iter().collect();
+                            crate::engine::expr::aggregate_static_expr_collations(
+                                &refs,
+                                normalized.as_str(),
+                            )
+                            .ok()
+                            .flatten()
+                        } else {
+                            None
+                        };
+                    let collation = operands
+                        .iter()
+                        .copied()
+                        .filter(|arg| matches!(arg.kind, String { .. }))
+                        .reduce(aggregate_branch_types);
+                    result.collation_id = Some(if binary {
+                        crate::charset::BINARY_COLLATION_ID
+                    } else {
+                        combined_collation
+                            .or_else(|| collation.as_ref().and_then(|c| c.collation_id))
+                            .unwrap_or(context.connection_collation_id)
+                    });
+                    result.coercibility = collation.map_or(4, |c| c.coercibility);
                     let widths: Option<smallvec::SmallVec<[u32; 4]>> = operands
                         .iter()
                         .map(|operand| {
-                            string_display_octet_bound(
-                                operand,
-                                if binary {
-                                    1
-                                } else {
-                                    context.connection_mbmaxlen
-                                },
-                            )
+                            if matches!(normalized.as_str(), "CONCAT" | "CONCAT_WS") {
+                                concatenation_octet_bound(operand, result.collation_id?)
+                            } else {
+                                string_display_octet_bound(
+                                    operand,
+                                    if binary {
+                                        1
+                                    } else {
+                                        context.connection_mbmaxlen
+                                    },
+                                )
+                            }
                         })
                         .collect();
                     result.max_octets = widths.map(|widths| match normalized.as_str() {
@@ -2849,19 +3044,6 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                         }
                         _ => widths.first().copied().unwrap_or(0),
                     });
-                    let collation = operands
-                        .into_iter()
-                        .filter(|arg| matches!(arg.kind, String { .. }))
-                        .reduce(aggregate_branch_types);
-                    result.collation_id = Some(if binary {
-                        crate::charset::BINARY_COLLATION_ID
-                    } else {
-                        collation
-                            .as_ref()
-                            .and_then(|c| c.collation_id)
-                            .unwrap_or(context.connection_collation_id)
-                    });
-                    result.coercibility = collation.map_or(4, |c| c.coercibility);
                     result
                 }
                 "REPLACE" if args.len() == 3 => {

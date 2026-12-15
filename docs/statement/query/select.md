@@ -31,7 +31,8 @@ Top-level `TABLE name` and `VALUES (...)` are executed as query expressions; the
 
 ## Behavior and Limitations
 
-- `OF` names table aliases in the query block; multiple locking clauses may assign different modes and NOWAIT/SKIP LOCKED policies to different sources. Ambiguous, unknown or duplicate targets fail explicitly. NATURAL/USING, lateral and grouped locking-join shapes retain restrictions; see [parser capabilities](../../sql-parser-capabilities.md).
+- `OF` names table aliases in the query block; multiple locking clauses may assign different modes and NOWAIT/SKIP LOCKED policies to different sources. Ambiguous, unknown or duplicate targets fail explicitly. Supported NATURAL and USING joins retain separate locks on their source rows. [Window locking reads](../../mvcc-and-locking.md#locking-reads-wait-strategies-and-deadlocks) lock inputs before computing frames and applying the final LIMIT.
+- For single-table aggregates with locking clauses, LIMIT applies after the contributing rows are locked. In a paged self-join, every alias named as a lock target can require a lock on the same physical row. See [locking reads](../../mvcc-and-locking.md#locking-reads-wait-strategies-and-deadlocks).
 - An ordinary query is a read-only statement; `FOR UPDATE/FOR SHARE` enters the transaction lock path and requires the corresponding privileges.
 - The same SQL, schema, statistics, hints, and session semantics produce a stable physical plan; live memory pressure only adjusts operator batch sizes or spill.
 - `FOR SYSTEM_TIME AS OF expr` binds to each table; see [time travel](../../time-travel.md) for retention, prepared parameters, examples and schema-epoch boundaries. Direct user variables are not accepted as AS OF expressions.
@@ -79,7 +80,7 @@ The first example returns one row; the recursive example returns 1 through 5; th
 | Historical source | table FOR SYSTEM_TIME AS OF expression; [history retention](../../time-travel.md) and DDL epochs limit availability |
 | Plan modifiers | STRAIGHT_JOIN preserves the query block's join order; [hints](../../hints.md) select supported optimizer controls |
 
-`SQL_CALC_FOUND_ROWS` preserves the qualifying count for FOUND_ROWS() despite LIMIT. Result-size/priority/cache compatibility words do not imply a separate MySQL result cache or native scheduling engine; use EXPLAIN for the actual plan. All expression types use the [operator and function rules](../../operators-and-expressions.md). Unqualified objects resolve through the current schema with temporary-table shadowing where supported.
+`SQL_CALC_FOUND_ROWS` preserves the qualifying count for FOUND_ROWS() despite LIMIT. The executor drains the input to obtain the total before sending the page. Retained rows can spill to a temporary file. Result-size/priority/cache compatibility words do not imply a separate MySQL result cache or native scheduling engine; use EXPLAIN for the actual plan. All expression types use the [operator and function rules](../../operators-and-expressions.md). Unqualified objects resolve through the current schema with temporary-table shadowing where supported.
 
 Source reads require SELECT; locking references also follow locking-read authorization and read-only rules. Locks are transaction-duration when the transaction remains open. NOWAIT returns 3572 on conflict; SKIP LOCKED excludes conflicting candidates rather than waiting. RLS filters remain effective before user expressions. See [MVCC and locking](../../mvcc-and-locking.md).
 
@@ -130,7 +131,7 @@ WHERE e.amount > 0;
 
 -- Parallel sampling within an explicitly selected partition.
 SELECT /*+ PARALLEL(4) */ COUNT(*)
-FROM events PARTITION (p0)
+FROM sales PARTITION (p2024)
 TABLESAMPLE SYSTEM (10 PERCENT) REPEATABLE (42);
 ```
 

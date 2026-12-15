@@ -52,6 +52,46 @@ impl<Id: Ord> PartialOrd for Scored<Id> {
     }
 }
 
+/// Bounded exact results for full-width graph scans. The limit is the
+/// requested rerank pool, not the number of physical nodes in the object.
+pub(super) struct ExactCandidates {
+    heap: std::collections::BinaryHeap<Scored<crate::storage::RowId>>,
+    limit: usize,
+    _charge: super::workspace::VectorQueryCharge,
+}
+
+impl ExactCandidates {
+    pub(super) fn new(limit: usize) -> Result<Self, crate::types::QueryError> {
+        let charge = super::workspace::VectorQueryCharge::try_new_recoverable(
+            limit.saturating_mul(2 * std::mem::size_of::<Scored<crate::storage::RowId>>()),
+        )?;
+        let mut heap = std::collections::BinaryHeap::new();
+        heap.try_reserve_exact(limit).map_err(|_| {
+            crate::error::catalog::ER_OUTOFMEMORY.error("HNSW result allocation failed")
+        })?;
+        Ok(Self {
+            heap,
+            limit,
+            _charge: charge,
+        })
+    }
+    pub(super) fn offer(&mut self, id: crate::storage::RowId, dist: f64) {
+        let row = Scored { id, dist };
+        if self.heap.len() < self.limit {
+            self.heap.push(row);
+        } else if self.heap.peek().is_some_and(|last| row < *last) {
+            *self.heap.peek_mut().unwrap() = row;
+        }
+    }
+    pub(super) fn finish(self) -> Vec<(crate::storage::RowId, f64)> {
+        self.heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|row| (row.id, row.dist))
+            .collect()
+    }
+}
+
 /// Algorithm 4 preserves candidate order and stops at the same first rejection.
 /// Storage access stays in a statically dispatched backend closure.
 #[inline]

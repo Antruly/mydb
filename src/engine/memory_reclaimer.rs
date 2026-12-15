@@ -877,6 +877,12 @@ fn try_take_pressure_allowance(bytes: usize) -> bool {
     }
 }
 
+pub(crate) struct PressureFailure {
+    pub error: crate::types::QueryError,
+    pub used: u64,
+    pub limit: u64,
+}
+
 /// Admit a forthcoming governed allocation against the real process/cgroup
 /// footprint. The logical governor remains the authority for ownership and
 /// release; this conservative allowance exists to cover allocator-retained
@@ -886,27 +892,37 @@ fn try_take_pressure_allowance(bytes: usize) -> bool {
 #[cfg(not(test))]
 pub(crate) fn try_reserve_process_headroom(
     bytes: usize,
-    pressure_limit_bytes: usize,
+    critical: bool,
     record_rejection: bool,
-) -> Result<(), crate::types::QueryError> {
+) -> Result<(), PressureFailure> {
     if bytes == 0 || try_take_pressure_allowance(bytes) {
         return Ok(());
     }
     let sample_lock = PRESSURE_SAMPLE_LOCK.get_or_init(|| Mutex::new(()));
-    let _sample = sample_lock.lock().map_err(|_| {
-        crate::storage::error(
+    let _sample = sample_lock.lock().map_err(|_| PressureFailure {
+        error: crate::storage::error(
             crate::error::catalog::ER_OUTOFMEMORY,
             "memory pressure sampler is unavailable",
-        )
+        ),
+        used: 0,
+        limit: 0,
     })?;
     if try_take_pressure_allowance(bytes) {
         return Ok(());
     }
 
     PRESSURE_ALLOWANCE_BYTES.swap(0, Ordering::AcqRel);
-    let effective = effective_pressure_limit_bytes(pressure_limit_bytes);
-    let used = current_nonreclaimable_pressure_bytes().unwrap_or(0);
-    if cache_headroom_reclaim_bytes(bytes) != 0 {
+    let sample = sample_pressure(critical);
+    let effective = if critical {
+        sample.limits.1
+    } else {
+        sample.limits.0
+    };
+    let used = sample.used;
+    if sample
+        .cache
+        .is_some_and(|(current, limit)| cache_headroom_for_sample(current, limit, bytes) != 0)
+    {
         // The caller services this hint only after leaving the sampler and
         // outside storage latches. Optional eviction must never recurse into
         // admission while holding the physical sampling lock.
@@ -917,22 +933,29 @@ pub(crate) fn try_reserve_process_headroom(
         if record_rejection {
             PHYSICAL_PRESSURE_REJECTIONS.fetch_add(1, Ordering::Relaxed);
         }
-        return Err(crate::storage::error(
-            crate::error::catalog::ER_OUTOFMEMORY,
-            format!(
-                "process memory pressure limit exceeded: tried to allocate {} bytes, used {} / {}{}",
-                bytes, used, effective, pressure_error_breakdown()
+        return Err(PressureFailure {
+            used,
+            limit: effective,
+            error: crate::storage::error(
+                crate::error::catalog::ER_OUTOFMEMORY,
+                format!(
+                    "process memory pressure limit exceeded: tried to allocate {} bytes, used {} / {}{}",
+                    bytes, used, effective, pressure_error_breakdown()
+                ),
             ),
-        ));
+        });
     };
 
     // All callers share this fast-path allowance. A compensation allocation
     // may use the higher ceiling, but must never lend its emergency headroom
     // to a subsequent ordinary allocation on another thread.
-    let ordinary_limit = effective_pressure_limit_bytes(
-        crate::engine::executor::mem_budget::operational_memory_limit_bytes(),
-    );
-    let shared = shared_pressure_allowance(remaining, effective, ordinary_limit);
+    let ordinary_limit = sample.limits.0;
+    // A different ancestor may bind ordinary and critical admission.
+    let shared = if critical {
+        0
+    } else {
+        shared_pressure_allowance(remaining, effective, ordinary_limit)
+    };
     PRESSURE_ALLOWANCE_BYTES.store(
         shared.min(MAX_PRESSURE_ALLOWANCE_BYTES as u64) as usize,
         Ordering::Release,
@@ -940,17 +963,150 @@ pub(crate) fn try_reserve_process_headroom(
     Ok(())
 }
 
-#[cfg(not(test))]
-fn effective_pressure_limit_bytes(pressure_limit_bytes: usize) -> u64 {
-    let refreshed = crate::engine::executor::mem_budget::refresh_effective_memory_limit_bytes();
-    let configured = pressure_limit_bytes.min(refreshed) as u64;
-    let limit = crate::util::system_memory::effective_memory_limit_bytes()
-        .map(|system| system.min(configured))
-        .unwrap_or(configured);
-    pressure_limit_after_runtime_reservation(
-        limit,
-        RESERVED_RUNTIME_CAPACITY.load(Ordering::Acquire),
+struct PressureSample {
+    limits: (u64, u64),
+    used: u64,
+    cache: Option<(u64, u64)>,
+}
+
+fn pressure_limits(detected: usize, runtime: u64) -> (u64, u64) {
+    use crate::engine::executor::mem_budget;
+    (
+        pressure_limit_after_runtime_reservation(
+            mem_budget::operational_limit_for_target(detected) as u64,
+            runtime,
+        ),
+        pressure_limit_after_runtime_reservation(
+            mem_budget::managed_limit_for_target(detected) as u64,
+            runtime,
+        ),
     )
+}
+
+#[cfg(all(not(test), not(target_os = "linux")))]
+fn sample_pressure(_critical: bool) -> PressureSample {
+    let detected = crate::engine::executor::mem_budget::refresh_effective_memory_limit_bytes();
+    PressureSample {
+        limits: pressure_limits(detected, RESERVED_RUNTIME_CAPACITY.load(Ordering::Acquire)),
+        used: current_private_footprint_bytes().unwrap_or(0),
+        cache: None,
+    }
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+fn sample_pressure(critical: bool) -> PressureSample {
+    let levels = crate::util::cgroup_memory::current();
+    let (capacity, sample) = sample_hierarchy(
+        crate::util::system_memory::host_memory_bytes(),
+        &levels,
+        RESERVED_RUNTIME_CAPACITY.load(Ordering::Acquire),
+        critical,
+    );
+    crate::engine::executor::mem_budget::publish_effective_limit(capacity);
+    sample
+}
+
+// Read each controller's usage and limit once. Reuse the same observations
+// for capacity, admission and the optional clean-cache eviction hint.
+#[cfg(any(target_os = "linux", test))]
+fn sample_hierarchy(
+    host: Option<u64>,
+    levels: &[crate::util::cgroup_memory::Level],
+    runtime: u64,
+    critical: bool,
+) -> (usize, PressureSample) {
+    let mut readings = smallvec::SmallVec::<[_; 8]>::new();
+    let mut capacity = host;
+    let mut cache: Option<(u64, u64)> = None;
+    for level in levels {
+        let (usage, ceiling) = level.sample();
+        if let Some(limit) = ceiling.filter(|value| *value != 0) {
+            capacity = Some(capacity.map_or(limit, |old| old.min(limit)));
+            if let Some(current) = usage {
+                if cache.is_none_or(|(_, old)| limit < old) {
+                    cache = Some((current, limit));
+                }
+            }
+        }
+        if let Some(current) = usage {
+            if readings.is_empty() || ceiling.is_some() {
+                readings.push((level, current, ceiling));
+            }
+        }
+    }
+    let detected = capacity
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .filter(|&bytes| bytes != 0)
+        .unwrap_or(1024 * 1024 * 1024);
+    let limits = pressure_limits(detected, runtime);
+    let mut used: Option<u64> = None;
+    for (level, current, ceiling) in readings {
+        let reclaimable = std::fs::read_to_string(level.dir.join("memory.stat"))
+            .ok()
+            .and_then(|stat| parse_cgroup_reclaimable_bytes(&stat))
+            .unwrap_or(0);
+        let bytes = nonreclaimable_pressure_bytes(current, reclaimable);
+        let adjusted = if used.is_none() {
+            bytes
+        } else {
+            let capacity = usize::try_from(ceiling.unwrap_or(0)).unwrap_or(usize::MAX);
+            equivalent_pressure(bytes, limits, pressure_limits(capacity, runtime), critical)
+        };
+        used = Some(used.unwrap_or(0).max(adjusted));
+    }
+    (
+        detected,
+        PressureSample {
+            limits,
+            used: used.or_else(current_private_footprint_bytes).unwrap_or(0),
+            cache,
+        },
+    )
+}
+
+#[test]
+fn memory_governance_hierarchy_samples_match_capacity_and_pressure() {
+    use crate::util::cgroup_memory::Level;
+    let root = tempfile::tempdir().unwrap();
+    let dirs = [root.path().join("child"), root.path().to_owned()];
+    std::fs::create_dir_all(&dirs[0]).unwrap();
+    let levels = dirs.map(|dir| Level { dir, unified: true });
+    for (level, current, limit) in [(&levels[0], 200, 1000), (&levels[1], 1580, 2000)] {
+        std::fs::write(level.dir.join("memory.max"), limit.to_string()).unwrap();
+        std::fs::write(level.dir.join("memory.current"), current.to_string()).unwrap();
+    }
+    let (capacity, ordinary) = sample_hierarchy(Some(5000), &levels, 0, false);
+    assert_eq!(capacity, 1000);
+    assert_eq!(ordinary.limits, (800, 900));
+    assert_eq!(ordinary.used, 780);
+    assert_eq!(ordinary.cache, Some((200, 1000)));
+    assert_eq!(sample_hierarchy(None, &levels, 0, true).1.used, 680);
+    std::fs::write(levels[0].dir.join("memory.max"), "max").unwrap();
+    let (capacity, changed) = sample_hierarchy(Some(5000), &levels, 0, false);
+    assert_eq!(capacity, 2000);
+    assert_eq!(changed.cache, Some((1580, 2000)));
+    assert_eq!(changed.used, 1580);
+}
+
+/// Express each ancestor's actual headroom against the effective ceiling.
+/// A larger parent quota may have less free space because of siblings.
+#[cfg(any(target_os = "linux", test))]
+fn equivalent_pressure(used: u64, base: (u64, u64), layer: (u64, u64), critical: bool) -> u64 {
+    let (reference, boundary) = if critical {
+        (base.1, layer.1)
+    } else {
+        (base.0, layer.0)
+    };
+    used.saturating_add(reference).saturating_sub(boundary)
+}
+
+#[test]
+fn ancestor_siblings_can_tighten_headroom() {
+    let base = (800, 900);
+    let ancestor = (1600, 1800);
+    assert_eq!(equivalent_pressure(1580, base, ancestor, false), 780);
+    assert_eq!(equivalent_pressure(1580, base, ancestor, true), 680);
+    assert_eq!(equivalent_pressure(200, base, ancestor, false), 0);
 }
 
 /// Bytes of real, non-reclaimable process pressure that must be returned
@@ -965,7 +1121,10 @@ pub(crate) fn process_headroom_reclaim_bytes(
     requested_bytes: usize,
     pressure_limit_bytes: usize,
 ) -> usize {
-    let effective = effective_pressure_limit_bytes(pressure_limit_bytes);
+    let effective = pressure_limit_after_runtime_reservation(
+        pressure_limit_bytes as u64,
+        RESERVED_RUNTIME_CAPACITY.load(Ordering::Acquire),
+    );
     let used = current_nonreclaimable_pressure_bytes().unwrap_or(0);
     headroom_reclaim_bytes_for_values(used, requested_bytes as u64, effective)
         .min(usize::MAX as u64) as usize
@@ -999,9 +1158,9 @@ fn pressure_allowance_after_admission(used: u64, requested: u64, limit: u64) -> 
 #[cfg(test)]
 pub(crate) fn try_reserve_process_headroom(
     _bytes: usize,
-    _pressure_limit_bytes: usize,
+    _critical: bool,
     _record_rejection: bool,
-) -> Result<(), crate::types::QueryError> {
+) -> Result<(), PressureFailure> {
     Ok(())
 }
 
@@ -1183,6 +1342,16 @@ pub(crate) fn take_cache_headroom_request() -> usize {
 pub(crate) fn cache_headroom_reclaim_bytes(requested: usize) -> usize {
     #[cfg(all(target_os = "linux", not(test)))]
     if let (Some(current), Some(limit)) = crate::util::system_memory::linux_cgroup_memory() {
+        return cache_headroom_for_sample(current, limit, requested);
+    }
+    let _ = requested;
+    0
+}
+
+#[cfg(not(test))]
+fn cache_headroom_for_sample(current: u64, limit: u64, requested: usize) -> usize {
+    #[cfg(target_os = "linux")]
+    {
         let effective = crate::engine::executor::mem_budget::effective_memory_limit_bytes() as u64;
         let deficit = cache_headroom_for_limits(current, requested as u64, limit, effective);
         let allocation_window = (limit / 100).clamp(16 * 1024, 64 * 1024 * 1024);
@@ -1193,7 +1362,7 @@ pub(crate) fn cache_headroom_reclaim_bytes(requested: usize) -> usize {
             return deficit.min(usize::MAX as u64) as usize;
         }
     }
-    let _ = requested;
+    let _ = (current, limit, requested);
     0
 }
 
@@ -1517,21 +1686,37 @@ fn cache_pressure_preflights_compulsory_growth_but_credits_raw_cache_migration()
 /// Whether admitting a forthcoming bulk allocation would consume the
 /// configured resident-memory headroom.
 ///
-/// On Linux this uses the containing cgroup's `memory.current`, so clean file
-/// pages and allocator-retained arenas are considered alongside live engine
-/// allocations. Callers use the result only to reclaim optional state (for
-/// example, clean buffer-pool frames) before acquiring their governed work
-/// reservation; it must not alter a physical query plan.
+/// On Linux, discount reclaimable file cache and slab from `memory.current`,
+/// as physical allocation admission does. Bulk writes can hold both an engine
+/// buffer and its clean filesystem copy; counting both forced offline index
+/// builds to flush and evict the entire buffer pool despite ample headroom.
+/// Anonymous arenas, shmem, dirty/writeback pages and the requested allocation
+/// still count. This is optional pre-reclaim, not a change to hard admission,
+/// controlled-memory reservations or physical query plans.
 pub(crate) fn bulk_allocation_pressure_reclaim_bytes(
     requested_bytes: usize,
     limit_pct: u64,
 ) -> usize {
-    let Some(current) = current_pressure_footprint_bytes() else {
+    #[cfg(target_os = "linux")]
+    let cgroup = current_linux_cgroup_memory_bytes().map(|current| {
+        (
+            current,
+            current_linux_cgroup_reclaimable_bytes().unwrap_or(0),
+        )
+    });
+    #[cfg(not(target_os = "linux"))]
+    let cgroup = None;
+    // Only subtract cgroup cache from a cgroup footprint. If the controller
+    // cannot be read, retain the private-footprint fallback on every platform.
+    let Some((current, reclaimable)) =
+        cgroup.or_else(|| current_private_footprint_bytes().map(|current| (current, 0)))
+    else {
         return 0;
     };
     let target = crate::engine::executor::mem_budget::memory_target_bytes() as u64;
     bulk_allocation_pressure_reclaim_bytes_for_values(
         current,
+        reclaimable,
         requested_bytes.min(u64::MAX as usize) as u64,
         target,
         limit_pct,
@@ -1542,6 +1727,7 @@ pub(crate) fn bulk_allocation_pressure_reclaim_bytes(
 #[inline]
 fn bulk_allocation_pressure_reclaim_bytes_for_values(
     current: u64,
+    reclaimable: u64,
     requested: u64,
     target: u64,
     limit_pct: u64,
@@ -1550,6 +1736,7 @@ fn bulk_allocation_pressure_reclaim_bytes_for_values(
         return 0;
     }
     current
+        .saturating_sub(reclaimable)
         .saturating_add(requested)
         .saturating_sub(target.saturating_mul(limit_pct.min(100)) / 100)
 }
@@ -1623,27 +1810,18 @@ fn reclaimable_file_bytes(file: u64, shmem: u64, dirty: u64, writeback: u64) -> 
 
 #[cfg(target_os = "linux")]
 fn current_linux_cgroup_v2_path() -> Option<std::path::PathBuf> {
-    let relative = std::fs::read_to_string("/proc/self/cgroup")
-        .ok()?
-        .lines()
-        .find_map(|line| line.strip_prefix("0::").map(str::to_owned))?;
-    Some(std::path::Path::new("/sys/fs/cgroup").join(relative.trim_start_matches('/')))
+    crate::util::cgroup_memory::current()
+        .iter()
+        .find(|level| level.unified && level.dir.join("memory.current").exists())
+        .map(|level| level.dir.clone())
 }
 
 #[cfg(target_os = "linux")]
 fn current_linux_cgroup_v1_path() -> Option<std::path::PathBuf> {
-    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let relative = cgroup.lines().find_map(|line| {
-        let mut fields = line.splitn(3, ':');
-        let _id = fields.next()?;
-        let controllers = fields.next()?;
-        let path = fields.next()?;
-        controllers
-            .split(',')
-            .any(|controller| controller == "memory")
-            .then_some(path)
-    })?;
-    Some(std::path::Path::new("/sys/fs/cgroup/memory").join(relative.trim_start_matches('/')))
+    crate::util::cgroup_memory::current()
+        .iter()
+        .find(|level| !level.unified)
+        .map(|level| level.dir.clone())
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -2148,16 +2326,33 @@ mod tests {
     fn bulk_allocation_pressure_preserves_requested_headroom() {
         let gib = 1024 * 1024 * 1024u64;
         assert_eq!(
-            bulk_allocation_pressure_reclaim_bytes_for_values(7 * gib, gib, 10 * gib, 85,),
+            bulk_allocation_pressure_reclaim_bytes_for_values(7 * gib, 0, gib, 10 * gib, 85,),
             0
         );
         assert_eq!(
-            bulk_allocation_pressure_reclaim_bytes_for_values(8 * gib, gib, 10 * gib, 85,),
+            bulk_allocation_pressure_reclaim_bytes_for_values(8 * gib, 0, gib, 10 * gib, 85,),
             gib / 2
         );
         assert_eq!(
-            bulk_allocation_pressure_reclaim_bytes_for_values(8 * gib, gib, 0, 85,),
+            bulk_allocation_pressure_reclaim_bytes_for_values(8 * gib, 0, gib, 0, 85,),
             0
+        );
+    }
+
+    #[test]
+    fn bulk_allocation_does_not_flush_dirty_buffers_for_clean_kernel_cache() {
+        let gib = 1024 * 1024 * 1024u64;
+        // A bulk writer keeps both engine buffers and clean filesystem pages.
+        // The kernel can retire the latter without writing/evicting the former.
+        assert_eq!(
+            bulk_allocation_pressure_reclaim_bytes_for_values(9 * gib, 4 * gib, gib, 10 * gib, 85,),
+            0,
+        );
+        // Shared, dirty and writeback file pages still consume headroom.
+        let clean = reclaimable_file_bytes(4 * gib, gib, gib, gib);
+        assert_eq!(
+            bulk_allocation_pressure_reclaim_bytes_for_values(9 * gib, clean, gib, 10 * gib, 85,),
+            gib / 2,
         );
     }
 

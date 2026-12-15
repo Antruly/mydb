@@ -44,7 +44,7 @@ pub(crate) fn record_flush_status() {
 // overwhelmingly dominant writer to its own array, so the relaxed atomics are
 // contention-free in the normal case while still allowing SHOW STATUS and PFS
 // readers to take a lock-free snapshot from another runtime worker.
-const SESSION_FIXED_COUNT: usize = 19;
+const SESSION_FIXED_COUNT: usize = 33;
 const SESSION_COM_OFFSET: usize = SESSION_FIXED_COUNT;
 pub(crate) const SESSION_STATUS_COUNTER_COUNT: usize = SESSION_FIXED_COUNT + COM_COUNT;
 
@@ -69,6 +69,20 @@ pub(crate) enum SessionCounter {
     SequenceValues,
     SequenceCacheHits,
     SequenceRefills,
+    SortRows,
+    SortScan,
+    SortRange,
+    SelectScan,
+    SelectRange,
+    SelectFullJoin,
+    SelectFullRangeJoin,
+    SelectRangeCheck,
+    HandlerReadFirst,
+    HandlerReadKey,
+    HandlerReadNext,
+    HandlerReadPrev,
+    HandlerReadLast,
+    HandlerReadRnd,
 }
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -166,7 +180,7 @@ impl SessionStatusValues {
     }
 
     pub(crate) fn session_pfs_counters(&self) -> impl Iterator<Item = (&'static str, u64)> + '_ {
-        const COUNTERS: [(&str, SessionCounter); 18] = [
+        const COUNTERS: [(&str, SessionCounter); 32] = [
             ("Bytes_received", SessionCounter::BytesReceived),
             ("Bytes_sent", SessionCounter::BytesSent),
             ("Created_tmp_files", SessionCounter::CreatedTmpFiles),
@@ -188,6 +202,23 @@ impl SessionStatusValues {
             ("Wb_sequence_values", SessionCounter::SequenceValues),
             ("Wb_sequence_cache_hits", SessionCounter::SequenceCacheHits),
             ("Wb_sequence_refills", SessionCounter::SequenceRefills),
+            ("Sort_rows", SessionCounter::SortRows),
+            ("Sort_scan", SessionCounter::SortScan),
+            ("Sort_range", SessionCounter::SortRange),
+            ("Select_scan", SessionCounter::SelectScan),
+            ("Select_range", SessionCounter::SelectRange),
+            ("Select_full_join", SessionCounter::SelectFullJoin),
+            (
+                "Select_full_range_join",
+                SessionCounter::SelectFullRangeJoin,
+            ),
+            ("Select_range_check", SessionCounter::SelectRangeCheck),
+            ("Handler_read_first", SessionCounter::HandlerReadFirst),
+            ("Handler_read_key", SessionCounter::HandlerReadKey),
+            ("Handler_read_next", SessionCounter::HandlerReadNext),
+            ("Handler_read_prev", SessionCounter::HandlerReadPrev),
+            ("Handler_read_last", SessionCounter::HandlerReadLast),
+            ("Handler_read_rnd", SessionCounter::HandlerReadRnd),
         ];
         COUNTERS
             .into_iter()
@@ -217,6 +248,100 @@ impl SessionStatusValues {
 static STATUS_AGGREGATION_DROPPED: AtomicU64 = AtomicU64::new(0);
 static CREATED_TMP_FILES: AtomicU64 = AtomicU64::new(0);
 static CREATED_TMP_TABLES: AtomicU64 = AtomicU64::new(0);
+const OPERATOR_STATUS: &[(&str, SessionCounter, super::perf_events::WorkField)] = &[
+    (
+        "Sort_rows",
+        SessionCounter::SortRows,
+        super::perf_events::WorkField::SortRows,
+    ),
+    (
+        "Sort_scan",
+        SessionCounter::SortScan,
+        super::perf_events::WorkField::SortScan,
+    ),
+    (
+        "Sort_range",
+        SessionCounter::SortRange,
+        super::perf_events::WorkField::SortRange,
+    ),
+    (
+        "Select_scan",
+        SessionCounter::SelectScan,
+        super::perf_events::WorkField::SelectScan,
+    ),
+    (
+        "Select_range",
+        SessionCounter::SelectRange,
+        super::perf_events::WorkField::SelectRange,
+    ),
+    (
+        "Select_full_join",
+        SessionCounter::SelectFullJoin,
+        super::perf_events::WorkField::SelectFullJoin,
+    ),
+    (
+        "Select_full_range_join",
+        SessionCounter::SelectFullRangeJoin,
+        super::perf_events::WorkField::SelectFullRangeJoin,
+    ),
+    (
+        "Select_range_check",
+        SessionCounter::SelectRangeCheck,
+        super::perf_events::WorkField::SelectRangeCheck,
+    ),
+    (
+        "Handler_read_first",
+        SessionCounter::HandlerReadFirst,
+        super::perf_events::WorkField::HandlerReadFirst,
+    ),
+    (
+        "Handler_read_key",
+        SessionCounter::HandlerReadKey,
+        super::perf_events::WorkField::HandlerReadKey,
+    ),
+    (
+        "Handler_read_next",
+        SessionCounter::HandlerReadNext,
+        super::perf_events::WorkField::HandlerReadNext,
+    ),
+    (
+        "Handler_read_prev",
+        SessionCounter::HandlerReadPrev,
+        super::perf_events::WorkField::HandlerReadPrev,
+    ),
+    (
+        "Handler_read_last",
+        SessionCounter::HandlerReadLast,
+        super::perf_events::WorkField::HandlerReadLast,
+    ),
+    (
+        "Handler_read_rnd",
+        SessionCounter::HandlerReadRnd,
+        super::perf_events::WorkField::HandlerReadRnd,
+    ),
+];
+static OPERATOR_TOTALS: [AtomicU64; super::perf_events::WORK_FIELDS] =
+    [const { AtomicU64::new(0) }; super::perf_events::WORK_FIELDS];
+
+pub(crate) fn record_operator_work(
+    session: &crate::engine::api::SessionContext,
+    work: &super::perf_events::StatementWork,
+) {
+    for &(_, counter, field) in OPERATOR_STATUS {
+        let value = work.get(field);
+        OPERATOR_TOTALS[field as usize].fetch_add(value, Ordering::Relaxed);
+        add_session_counter(session, counter, value);
+    }
+}
+pub(crate) fn operator_status_pairs() -> impl Iterator<Item = (&'static str, u64)> {
+    OPERATOR_STATUS.iter().map(|&(name, _, field)| {
+        (
+            name,
+            OPERATOR_TOTALS[field as usize].load(Ordering::Relaxed),
+        )
+    })
+}
+
 static CREATED_TMP_DISK_TABLES: AtomicU64 = AtomicU64::new(0);
 static SORT_MERGE_PASSES: AtomicU64 = AtomicU64::new(0);
 
@@ -229,6 +354,8 @@ pub(crate) fn status_aggregation_dropped() -> u64 {
 }
 
 pub(crate) fn record_sort_runs(runs: u64, merge_passes: u64) {
+    super::perf_events::record_work(super::perf_events::WorkField::TmpFiles, runs);
+    super::perf_events::record_work(super::perf_events::WorkField::SortMergePasses, merge_passes);
     if runs != 0 {
         CREATED_TMP_FILES.fetch_add(runs, Ordering::Relaxed);
     }
@@ -246,6 +373,10 @@ pub(crate) fn record_sort_runs(runs: u64, merge_passes: u64) {
 /// Count executor-owned materialized relations, never CREATE TEMPORARY TABLE.
 /// A spilled relation contributes once to both counters, not once per spill file.
 pub(crate) fn record_internal_temp_table(disk: bool) {
+    super::perf_events::record_work(super::perf_events::WorkField::TmpTables, 1);
+    if disk {
+        super::perf_events::record_work(super::perf_events::WorkField::TmpDiskTables, 1);
+    }
     CREATED_TMP_TABLES.fetch_add(1, Ordering::Relaxed);
     add_active_session_counter(SessionCounter::CreatedTmpTables, 1);
     if disk {
@@ -405,6 +536,9 @@ pub(crate) enum ComKind {
     Check,
     Optimize,
     Flush,
+    PrepareSql,
+    ExecuteSql,
+    DeallocSql,
     // Protocol-command level (COM dispatch byte).
     StmtPrepare,
     StmtExecute,
@@ -458,6 +592,9 @@ const COM_NAMES: &[&str] = &[
     "Com_check",
     "Com_optimize",
     "Com_flush",
+    "Com_prepare_sql",
+    "Com_execute_sql",
+    "Com_dealloc_sql",
     "Com_stmt_prepare",
     "Com_stmt_execute",
     "Com_stmt_close",
@@ -586,6 +723,14 @@ pub(crate) fn status_var_defs() -> &'static [StatusVarDef] {
             false,
         );
         add(
+            &["Open_tables", "Innodb_page_size"],
+            StatusScope::Global,
+            StatusReset::CurrentGauge,
+            StatusSourceGroup::Storage,
+            true,
+            false,
+        );
+        add(
             &["Queries"],
             StatusScope::Both,
             StatusReset::FlushSession,
@@ -625,6 +770,20 @@ pub(crate) fn status_var_defs() -> &'static [StatusVarDef] {
                 "Handler_read_rnd_next",
                 "Slow_queries",
                 "Sort_merge_passes",
+                "Sort_rows",
+                "Sort_scan",
+                "Sort_range",
+                "Select_scan",
+                "Select_range",
+                "Select_full_join",
+                "Select_full_range_join",
+                "Select_range_check",
+                "Handler_read_first",
+                "Handler_read_key",
+                "Handler_read_next",
+                "Handler_read_prev",
+                "Handler_read_last",
+                "Handler_read_rnd",
             ],
             StatusScope::Both,
             StatusReset::FlushSession,
@@ -725,6 +884,9 @@ pub(crate) fn status_var_defs() -> &'static [StatusVarDef] {
                 "Wb_setop_spill_file_opens",
                 "Wb_setop_spill_merge_passes",
                 "Wb_status_aggregation_dropped",
+                "Wb_performance_schema_io_lost",
+                "Wb_performance_schema_statement_work_lost",
+                "Wb_performance_schema_replication_workers_lost",
                 "Wb_workload_high_classified",
                 "Wb_workload_high_queued",
                 "Wb_workload_high_active",
@@ -862,6 +1024,16 @@ pub(crate) fn classify_query_com(sql: &str) -> Option<ComKind> {
         ComKind::CallProcedure
     } else if ci("load") {
         ComKind::Load
+    } else if ci("prepare") {
+        ComKind::PrepareSql
+    } else if ci("execute") {
+        ComKind::ExecuteSql
+    } else if ci("deallocate")
+        || (ci("drop")
+            && leading_word(strip_leading_noise(&rest[word.len()..]))
+                .eq_ignore_ascii_case("prepare"))
+    {
+        ComKind::DeallocSql
     } else if ci("use") {
         ComKind::InitDb
     } else if ci("truncate") {
@@ -988,6 +1160,9 @@ pub(crate) fn classify_statement_com(statement: &crate::parser::Statement) -> Op
         S::DropDatabase { .. } => ComKind::DropDb,
         S::TruncateTable { .. } => ComKind::Truncate,
         S::UseDatabase(_) => ComKind::InitDb,
+        S::Prepare { .. } => ComKind::PrepareSql,
+        S::ExecutePrepared { .. } => ComKind::ExecuteSql,
+        S::DeallocatePrepared { .. } => ComKind::DeallocSql,
         S::ShowStatus { .. } => ComKind::ShowStatus,
         S::ShowVariables { .. } => ComKind::ShowVariables,
         S::ShowProcesslist { .. } => ComKind::ShowProcesslist,

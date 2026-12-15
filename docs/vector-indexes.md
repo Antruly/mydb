@@ -41,20 +41,25 @@ index options. Queries must imply that predicate before the optimizer can use
 the index. The non-null column declaration is still required; index-specific
 metric checks apply to qualifying rows.
 Vector indexes on temporary tables are rejected at DDL time, including indexes
-copied by `CREATE TEMPORARY TABLE ... LIKE`.
+copied by `CREATE TEMPORARY TABLE ... LIKE`. HNSW and IVF reject `INCLUDE`
+columns and descending key parts. Specify the ranking direction in the query.
 Numeric indexes default to L2; BINARY indexes default to HAMMING. Unsupported
 metric/type combinations raise an error. `IVF` with `quantization=none` stores
 and scores native payloads. Hamming IVF uses binary majority centers; Jaccard
 IVF uses sampled medoids scored with Jaccard distance.
 
-Unquantized FLOAT32, FLOAT16 and BFLOAT16 IVF indexes with L2, COSINE or DOT
-also keep an 8-bit scan code per row (one byte per dimension plus 8 bytes),
-trained with the coarse centers. A list scan reads the codes, derives a strict
-lower and upper bound of every row's exact distance, and reads the native
-payload only for rows whose lower bound can still enter the result. Results
-equal an exact scan of the probed lists; the codes add about one byte per
-dimension to each row's index storage. Rows inserted before the coarse centers
-are trained, and rows outside the bounded domain, are always scored exactly.
+IVF trains L2 and DOT centers with L2 clustering. DOT normally assigns a
+row to the center with the largest inner product. When the longest center
+outperforms at least half the centers at their own coordinates, the index
+uses L2 assignment to reduce list imbalance. DOT queries still rank centers
+and candidate vectors by negative inner product. COSINE uses normalized centers.
+
+Unquantized IVF can store conservative scan codes for FLOAT32 from 16
+dimensions and FLOAT16 or BFLOAT16 from 24 dimensions. The affine code
+uses one byte per dimension plus eight bytes. Eligible macOS COSINE builds
+can use a lower-dimensional projection. A lower bound can exclude a row
+only when its exact distance cannot enter the retained pool. The scan
+scores rows without a usable code directly.
 
 ## Displaying vectors in SQL clients
 
@@ -80,7 +85,7 @@ mysql -h127.0.0.1 -P4837 -uroot -p \
 as `VECTOR_TO_STRING`. Values remain native vectors during SQL execution,
 storage, and distance calculations. Prepared-statement binary results, including
 cursor fetches, always retain the native VECTOR format. New or reset sessions
-default to `NATIVE`. Unsupported format names and GLOBAL assignments are errors.
+inherit the global setting, initially `NATIVE`. Unsupported names are errors.
 For a single readable result without changing the session, use `VECTOR_TO_STRING`.
 
 ## Distances and queries
@@ -116,7 +121,18 @@ neighbors. Full probing of unquantized IVF evaluates all lists with exact native
 scores. Quantized IVF still uses approximate candidate scores: full probing
 with a finite candidate pool does not guarantee global exact TopK.
 
-When evaluating recall on duplicated or zero vectors, allow interchangeable
+A rebound NULL probe gives a tied distance key. A second ordering key still
+resolves the ties. Expressions with side effects or per-row volatility
+stay on the relational path, including during static EXPLAIN.
+
+For stable pages, provide a unique secondary key. A vector scan that cannot
+prove a complete boundary for that key finishes with an exact SQL Top-K.
+For example, a single-list unquantized IVF scan must include every row tied
+at the cutoff before applying `id DESC`. This can require extra work even
+with iterative scanning off. Use `NO_VECTOR_INDEX` for an explicit exact
+comparison on the same snapshot.
+
+When ordering solely by distance, allow interchangeable
 rows at the exact kth distance. Comparing only against one fixed set of row IDs
 can report low recall even when the returned distances are optimal. Strictly
 closer missing neighbors still count as misses; increase search breadth when
@@ -150,7 +166,11 @@ dimension at execution.
 The query's metric and dimension must match the index. The optimizer may
 choose exact scanning for small tables or selective predicates. Use
 `EXPLAIN` to check the actual path and `NO_VECTOR_INDEX` to compare with
-exact results.
+exact results. Filtered IVF Top-K queries without materialized column statistics
+use an exact path until statistics become available, unless an explicit
+`IVF_NPROBE` query hint or `wb_hnsw_brute_threshold=0` opts into ANN. A newly created empty table's
+statistics timestamp alone does not establish filter selectivity. `ANALYZE TABLE`
+can supply the column statistics used for subsequent cost decisions.
 
 Search effort resolves in this order: query hint (`HNSW_EF` or `IVF_NPROBE`),
 explicit session setting, index `ef_search` or `nprobe`, then the session
@@ -265,12 +285,13 @@ state is recoverable; a failed replacement preserves the valid previous graph.
 
 Datatype changes and dimension changes require COPY rewriting and index
 reconstruction. Invalid conversions fail atomically, including under IGNORE;
-vectors are not repaired by truncating or padding. This development format
-rejects older persistent databases; there is no automatic historical migration.
+vectors retain their declared dimensions. For databases with incompatible
+physical formats, use [logical migration](changing-versions.md) into a fresh
+directory so the destination rebuilds indexes with its recorded state format.
 
 The existing MySQL vector wire type and array text output are retained.
 `VECTOR_TO_BINARY` and `VECTOR_FROM_BINARY` expose explicit native payload
-I/O. ROW/FULL binlog values use the versioned `WBVEC2` BLOB envelope to
+I/O. ROW/FULL binlog values use the versioned `WBVEC3` BLOB envelope to
 preserve datatype and dimension.
 
 See the [vector function reference](function/vector/README.md).
@@ -357,7 +378,7 @@ ceil(d/8) (BQ). BQ adds amplitude/norm metadata. The actual index also contains
 row identities, graph edges or lists, page overhead, codebooks, and lossless
 exceptions. Small datasets and INT8/SQ8 may not become smaller or faster.
 For example, a normal 768-dimensional BQ payload has 96 sign bytes,
-24 amplitude/correction bytes and a 9-byte record header: 129 bytes before
+16 amplitude/correction bytes and a 9-byte record header, or 121 bytes before
 graph and page overhead. Original heap vectors remain stored separately.
 
 ### Interpreting recall
@@ -408,35 +429,103 @@ and restart to run WAL recovery. A persistent active-index maintenance failure
 requires preserving the failed data directory and restoring a verified backup;
 do not remove failure markers or index files to bypass the fence.
 
+## Rebuilding a vector index
+
+Rebuild one vector index without rewriting the table or rebuilding unrelated
+indexes. On a partitioned table, name exactly one physical leaf partition
+or subpartition. A parent spanning multiple subpartitions is rejected.
+
+```sql
+ALTER TABLE embeddings ALTER INDEX embedding_hnsw REBUILD;
+
+CREATE TABLE partitioned_vectors (
+    id INT PRIMARY KEY,
+    v VECTOR(2) NOT NULL,
+    KEY by_distance(v) USING IVF WITH (nlist=8)
+) PARTITION BY RANGE(id) (
+    PARTITION p0 VALUES LESS THAN (1000),
+    PARTITION p1 VALUES LESS THAN MAXVALUE
+);
+ALTER TABLE partitioned_vectors ALTER INDEX by_distance REBUILD PARTITION p0;
+```
+
+This is a standalone, synchronous ALTER operation. It requires exclusive
+table metadata access. Use the default options or specify
+`ALGORITHM=INPLACE, LOCK=EXCLUSIVE`. Allow space for the private replacement
+and the initial WAL image. Rebuilding uses committed rows and retains the
+declared configuration. It can change centers, codes, graph structure and
+approximate results. It cannot be used to bypass an unreadable index or a
+recovery fence. Physical replicas consume the published generation from WAL.
+
+The worker can retrain an undersized IVF index as its population grows.
+It also schedules recoding when a first paged model installation leaves
+at least 64 raw entries. Until replacement, the model can be READY while
+some entries still reference lossless overflow records. Loading the data
+before creating the index avoids this initial batch of raw entries.
+A cold index becomes eligible for background work after it is loaded.
+
 ## Diagnostics
 
-`SHOW CREATE TABLE` shows the persisted index options. `EXPLAIN` reports the
-chosen query path, quantization and effective re-ranking pool. A configured
-index can still execute exact scans, for example while PQ is pending training.
+`SHOW CREATE TABLE` shows persisted options. Static `EXPLAIN` reports
+the plan, requested effort and planned re-ranking pool. Execution can clamp
+the effort, widen the search or complete exactly. A pending quantizer
+requires exact completion even when a hint pins the algorithm.
+
+Use `EXPLAIN ANALYZE` for runtime work. Tree output includes nonzero
+`vector_lists_probed`, `vector_max_ef`, `vector_ann_candidates`,
+`vector_heap_reranks`, `vector_exact_fallbacks` and
+`vector_training_fallbacks`. List counts include repeated probes across
+searches and partitions. The largest HNSW frontier budget is distinct from
+the number of distances evaluated. JSON reports this work in
+`actual.filtered_vector_work` for both indexed execution paths.
+
+A secondary sort key, including one appended by [RRF](hybrid-search.md),
+can require an exact ordered scan. `vector_secondary_preflights` counts
+decisions to skip an index search whose candidate limit cannot establish
+the required ordering. `vector_secondary_incomplete` counts cases where
+the search ran but its coverage or distance bound proved insufficient.
+JSON exposes these as `secondary_preflights` and `secondary_incomplete`.
+Both decisions contribute to `exact_fallbacks`. For example, an exact
+fallback with zero ANN candidates can be the expected outcome of the
+coverage check.
 
 ```sql
 SHOW CREATE TABLE embeddings;
 
 SELECT INDEX_NAME, ALGORITHM, DISTANCE_METRIC, QUANTIZATION, QUANTIZATION_STATE,
        IS_LOADED, RERANK_MULTIPLIER, QUANTIZER_BYTES, COMPRESSED_BYTES,
-       QUANTIZATION_EXCEPTIONS, CANDIDATES_RETURNED, HEAP_RERANKS,
-       EXACT_FALLBACKS
+       PARTITIONS_LOADED, PARTITIONS_TOTAL, LISTS_LOADED, NONEMPTY_LISTS,
+       LIST_AVG_ENTRIES, LIST_MAX_ENTRIES, LIST_P95_ENTRIES,
+       INSERTS_SINCE_TRAINING, QUANTIZATION_EXCEPTIONS,
+       INCREMENTAL_EXCEPTIONS, RETRAIN_REQUESTED, PAGED_FILE_SIZE_BYTES,
+       CANDIDATES_RETURNED, HEAP_RERANKS, EXACT_FALLBACKS
 FROM information_schema.WB_VECTOR_INDEXES
 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'embeddings';
 ```
 
-`QUANTIZATION` and `RERANK_MULT` describe the stored configuration.
+`QUANTIZATION` and `RERANK_MULTIPLIER` describe the stored configuration.
 `QUANTIZATION_STATE` is `READY` or `PENDING_TRAINING` for a loaded quantized
-index; a cold index has `LOADED=0` and no runtime training state. `GENERATION`
+index; a cold index has `IS_LOADED=0` and no runtime training state. `GENERATION`
 identifies the built quantizer snapshot. Model/code bytes and query counters
 describe currently loaded accelerators, aggregated across loaded partitions;
-they are not durable lifetime totals. Check `LOADED` before interpreting an
+they are not durable lifetime totals. Check `IS_LOADED` before interpreting an
 empty runtime measurement. The candidate, heap re-ranking, and fallback
 counters are collected by quantized accelerators; zero counters on an
 unquantized index do not mean it has served no queries. `HEAP_RERANKS` counts
 heap scoring work and `EXACT_FALLBACKS` counts recorded exact fallback events;
 neither is a recall measurement. Compare results with `NO_VECTOR_INDEX` to
 measure recall on the application's actual data and queries.
+
+For IVF, `REQUESTED_NLIST=0` enables automatic sizing. `NLIST` is the largest
+loaded partition's list count. `LISTS_LOADED` counts all loaded lists,
+including empty ones. `NONEMPTY_LISTS` counts lists with live postings.
+The mean (rounded down), maximum and nearest-rank p95 use live postings
+over all loaded lists. `INSERTS_SINCE_TRAINING` includes postings added
+by updates since the last coarse build. `INCREMENTAL_EXCEPTIONS` counts
+exceptions added after calibration, including entries since retired.
+`RETRAIN_REQUESTED` is set when any loaded native partition requests
+retraining or recoding. `COMPRESSED_BYTES` counts fixed-size records only.
+Use the file size to include overflow, graph, model and page space.
 
 ## Result protocol
 

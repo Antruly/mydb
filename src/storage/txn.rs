@@ -21,7 +21,7 @@ use crate::wal::{PreparedLockEntry, WalPayload, WalRecordType};
 
 use super::core::{error, RowId};
 use super::naming::{current_unix_ms, normalize_name};
-use super::schema::{IndexBound, IndexKey};
+use super::schema::{IndexBound, IndexKey, KeyPart};
 use super::undo::{UndoCreatorState, UndoRecord};
 use crate::util::cache_pad::CachePadded;
 
@@ -1285,6 +1285,40 @@ impl IndexRepairState {
             .0
     }
 
+    /// FULLTEXT uses (term, payload) keys. A lower-bound seek in each
+    /// shard is enough to exclude unrelated term retirements. Never copy
+    /// the retirement history just to decide whether to use a shortcut.
+    pub(crate) fn has_fulltext_retirement(
+        &self,
+        table_id: u64,
+        index_name: &str,
+        term: &str,
+        exact: bool,
+    ) -> bool {
+        let start = IndexRepairKey {
+            table_id,
+            index_name: normalize_name(index_name),
+            key: IndexKey::from(vec![KeyPart::String(term.to_owned())]),
+        };
+        let first = Self::index_shard_start(table_id, &start.index_name);
+        self.entry_shards[first..first + Self::SHARDS_PER_INDEX]
+            .iter()
+            .any(|shard| {
+                let entries = shard.read();
+                let Some((key, _)) = entries.range(&start..).next() else {
+                    return false;
+                };
+                if key.table_id != table_id || key.index_name != start.index_name {
+                    return false;
+                }
+                match key.key.0.first() {
+                    Some(KeyPart::String(word)) if exact => word == term,
+                    Some(KeyPart::String(word)) => word.starts_with(term),
+                    _ => true,
+                }
+            })
+    }
+
     /// Incremental retirement snapshot. Capture the watermark before visiting
     /// shards: a registration allocates its sequence while holding its shard,
     /// so every earlier sequence is either observed or already compensated.
@@ -1385,6 +1419,14 @@ impl IndexRepairState {
             key: key.clone(),
         };
         self.exact_candidates_for(&repair_key, |_| true)
+    }
+
+    /// Probe a specific retirement without copying all owners of a common key.
+    pub(crate) fn has_retirement(&self, key: &IndexRepairKey, writer: u64, row: RowId) -> bool {
+        self.entry_shard(key)
+            .read()
+            .get(key)
+            .is_some_and(|entries| entries.contains(writer, row))
     }
 
     /// Physical placement hint for a replacement of this writer's retired key.
@@ -1584,6 +1626,22 @@ struct UniquePointSummary {
     version: u64,
 }
 
+impl UniquePointSummary {
+    fn add(&mut self, txn_id: u64) {
+        self.sole_owner = (self.count == 0).then_some(txn_id);
+        self.count += 1;
+        self.version = self.version.wrapping_add(1);
+    }
+
+    fn remove(&mut self) {
+        debug_assert!(self.count > 0, "unique reservation summary underflow");
+        self.count -= 1;
+        // A remaining colliding reservation can have a different owner.
+        self.sole_owner = None;
+        self.version = self.version.wrapping_add(1);
+    }
+}
+
 impl Default for UniqueReservationFilter {
     fn default() -> Self {
         Self {
@@ -1654,24 +1712,28 @@ impl UniqueReservationFilter {
         &self.point_keys[hash as usize & (UNIQUE_POINT_FILTER_BUCKETS - 1)]
     }
 
+    // Reuse the bounded point filter for composite runs. Collisions with
+    // other prefixes or individual keys can only force a directory lookup.
+    fn prefix_bucket(
+        &self,
+        table_id: u64,
+        index_name: &str,
+        prefix: &[KeyPart],
+    ) -> &parking_lot::RwLock<UniquePointSummary> {
+        let hash = self.hash.hash_one((table_id, index_name, prefix));
+        &self.point_keys[hash as usize & (UNIQUE_POINT_FILTER_BUCKETS - 1)]
+    }
+
     fn add_point(&self, key: &UniqueKeyLock, txn_id: u64) {
-        let mut state = self
-            .point_bucket(key.table_id, &key.index_name, &key.key)
-            .write();
-        state.sole_owner = (state.count == 0).then_some(txn_id);
-        state.count += 1;
-        state.version = state.version.wrapping_add(1);
+        self.point_bucket(key.table_id, &key.index_name, &key.key)
+            .write()
+            .add(txn_id);
     }
 
     fn remove_point(&self, key: &UniqueKeyLock) {
-        let mut state = self
-            .point_bucket(key.table_id, &key.index_name, &key.key)
-            .write();
-        debug_assert!(state.count > 0, "point reservation summary underflow");
-        state.count -= 1;
-        // A remaining colliding key can have a different owner. Do not guess.
-        state.sole_owner = None;
-        state.version = state.version.wrapping_add(1);
+        self.point_bucket(key.table_id, &key.index_name, &key.key)
+            .write()
+            .remove();
     }
 
     fn transfer_point(&self, key: &UniqueKeyLock, txn_id: u64) {
@@ -1687,13 +1749,25 @@ impl UniqueReservationFilter {
         &self.ranges[hash as usize % self.ranges.len()]
     }
 
-    fn add_range(&self, table_id: u64) {
+    fn add_range(&self, range: &UniqueKeyRangeLock, txn_id: u64) {
+        let table_id = range.table_id;
+        if !range.prefix.is_empty() {
+            self.prefix_bucket(table_id, &range.index_name, &range.prefix)
+                .write()
+                .add(txn_id);
+        }
         self.changed(table_id);
         self.add(table_id);
         self.range_bucket(table_id).fetch_add(1, Ordering::SeqCst);
     }
 
-    fn remove_range(&self, table_id: u64) {
+    fn remove_range(&self, range: &UniqueKeyRangeLock) {
+        let table_id = range.table_id;
+        if !range.prefix.is_empty() {
+            self.prefix_bucket(table_id, &range.index_name, &range.prefix)
+                .write()
+                .remove();
+        }
         self.changed(table_id);
         let previous = self.range_bucket(table_id).fetch_sub(1, Ordering::SeqCst);
         debug_assert!(previous > 0, "range reservation summary underflow");
@@ -1701,8 +1775,8 @@ impl UniqueReservationFilter {
     }
 
     /// An empty key bucket proves absence even while unrelated keys on the
-    /// same table are reserved. Collisions and all range reservations retain
-    /// the exact latched path. Publish counts before inserting a reservation
+    /// same table are reserved. Collisions and scalar ranges retain the
+    /// exact latched path. Publish counts before inserting a reservation
     /// and remove them only after removing its directory entry.
     pub(crate) fn may_reserve_key(
         &self,
@@ -1714,16 +1788,28 @@ impl UniqueReservationFilter {
         if !self.may_have_reservations(table_id) {
             return false;
         }
-        if self.range_bucket(table_id).load(Ordering::SeqCst) != 0 {
-            return true;
-        }
         let name = super::naming::normalize_name_cow(index_name);
         // Readers never wait or retain a bucket guard while entering the
         // lock manager. Writers hold the directory latch before this short
         // bucket latch, so there is no reverse latch order.
-        self.point_bucket(table_id, &name, key)
-            .try_read()
-            .is_none_or(|state| state.count != 0 && state.sole_owner != Some(txn_id))
+        let other = |bucket: &parking_lot::RwLock<UniquePointSummary>| {
+            bucket
+                .try_read()
+                .is_none_or(|state| state.count != 0 && state.sole_owner != Some(txn_id))
+        };
+        if self.range_bucket(table_id).load(Ordering::SeqCst) != 0 {
+            let Some((_, prefix)) = key.0.split_last() else {
+                return true;
+            };
+            if prefix.is_empty()
+                || !integer_range_prefix(prefix)
+                || other(self.prefix_bucket(table_id, &name, prefix))
+            {
+                return true;
+            }
+        }
+        // An unrelated point reservation may coexist with our own range.
+        other(self.point_bucket(table_id, &name, key))
     }
 
     /// `false` proves that no transaction reserves a unique key of `table_id`.
@@ -1927,6 +2013,7 @@ impl LockLogs {
 /// inline; larger sets retain hash lookup rather than an unbounded scan.
 #[derive(Debug, Default)]
 struct UniquePointTables {
+    budget: Arc<LockBudget>,
     inline: SmallVec<[(u64, usize); 4]>,
     spill: Option<FastHashMap<u64, usize>>,
     /// Lock-free mirror of these counters plus integer-range reservations.
@@ -1997,6 +2084,7 @@ impl UniquePointTables {
 #[derive(Debug, Default)]
 pub(crate) struct LockManager {
     pub(crate) sharded_rows: Option<Arc<crate::storage::core::ShardedRowLocks>>,
+    pub(crate) sharded_tables: Option<Arc<crate::storage::core::ShardedTableLocks>>,
     // Default false keeps detection enabled. This setting shares the graph's
     // latch, so runtime changes are ordered with every conflict check.
     pub(crate) deadlock_detection_disabled: bool,
@@ -2026,7 +2114,6 @@ pub(crate) struct LockManager {
     pub(crate) row_s_lock_acquires: u64,
     pub(crate) lock_upgrades: u64,
     pub(crate) lock_upgrade_failures: u64,
-    pub(crate) table_lock_acquires: u64,
     pub(crate) table_lock_waits: u64,
     // M2.3 - Released lock count for chunked-release diagnostics
     pub(crate) chunked_release_chunks: u64,
@@ -2931,16 +3018,71 @@ fn group_commit_stall_attribution_enabled() -> bool {
     })
 }
 
-/// Maximum number of row + unique-key locks the manager will hold across all
-/// transactions before refusing further bulk acquisitions. `0` (the default)
-/// means unlimited. Read fresh per batch — not cached in a `OnceLock` — so it
-/// honours runtime `WB_MAX_LOCKS` changes and test overrides; the lookup is
-/// one env read per *batch* (never per row), negligible next to locking N rows.
-fn max_locks() -> usize {
-    crate::util::env::var("WB_MAX_LOCKS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(0)
+/// Outside tests this is a startup setting. Unlimited instances avoid a
+/// contended counter on every grant and release.
+#[inline]
+pub(crate) fn max_locks() -> usize {
+    fn read_limit() -> usize {
+        crate::util::env::var("WB_MAX_LOCKS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    }
+    #[cfg(test)]
+    {
+        read_limit()
+    }
+    #[cfg(not(test))]
+    {
+        static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *LIMIT.get_or_init(read_limit)
+    }
+}
+
+pub(crate) fn lock_capacity_error() -> QueryError {
+    error(
+        crate::error::catalog::ER_LOCK_TABLE_FULL,
+        "The total number of locks exceeds the lock table size",
+    )
+}
+
+/// Shared by every row shard and the unique-key directory. Charge only
+/// vacant resources under their owner latch. A transfer is not a new key.
+#[derive(Default, Debug)]
+pub(crate) struct LockBudget(AtomicUsize);
+
+impl LockBudget {
+    #[inline]
+    pub(crate) fn reserve(&self, count: usize) -> Result<(), QueryError> {
+        let max = max_locks();
+        if max == 0 {
+            #[cfg(test)]
+            self.0.fetch_add(count, Ordering::Relaxed);
+            return Ok(());
+        }
+        self.0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(count).filter(|&n| n <= max)
+            })
+            .map(|_| ())
+            .map_err(|_| lock_capacity_error())
+    }
+
+    /// Recovery must retain every prepared resource, even above a lower
+    /// startup limit. Migration between directories keeps the original charge.
+    pub(crate) fn restore(&self, count: usize) {
+        if cfg!(test) || max_locks() != 0 {
+            self.0.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn release(&self, count: usize) {
+        if cfg!(test) || max_locks() != 0 {
+            let previous = self.0.fetch_sub(count, Ordering::Relaxed);
+            debug_assert!(previous >= count, "lock budget underflow");
+        }
+    }
 }
 
 impl GroupCommitCoordinator {
@@ -3331,6 +3473,11 @@ pub(crate) struct UniqueKeyLock {
     key: IndexKey,
 }
 
+enum UniqueReservationError {
+    Blocked(u64),
+    Capacity(QueryError),
+}
+
 type UniqueLockMap = hashbrown::HashMap<Arc<UniqueKeyLock>, u64, ahash::RandomState>;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3366,8 +3513,11 @@ impl std::fmt::Debug for UniqueLockWait {
     }
 }
 
+// The prefix is part of the lock identity. Share it between the ordered
+// directory and the undo log, and borrow it for individual key probes.
+type UniqueRangeIdentity = (u64, Arc<str>, bool, Arc<[KeyPart]>);
 type UniqueRangeMap = hashbrown::HashMap<
-    (u64, Arc<str>, bool),
+    UniqueRangeIdentity,
     BTreeMap<i128, (Arc<UniqueKeyRangeLock>, u64)>,
     ahash::RandomState,
 >;
@@ -3377,6 +3527,7 @@ pub(crate) struct UniqueKeyRangeLock {
     pub(crate) table_id: u64,
     pub(crate) index_name: Arc<str>,
     unsigned: bool,
+    prefix: Arc<[KeyPart]>,
     first: i128,
     last: i128,
 }
@@ -3384,11 +3535,14 @@ pub(crate) struct UniqueKeyRangeLock {
 impl UniqueKeyRangeLock {
     pub(crate) fn keys(&self) -> impl Iterator<Item = IndexKey> + '_ {
         (self.first..=self.last).map(|value| {
-            IndexKey::from(vec![if self.unsigned {
-                super::schema::KeyPart::UInt(value as u64)
+            let mut parts = SmallVec::<[KeyPart; 4]>::with_capacity(self.prefix.len() + 1);
+            parts.extend(self.prefix.iter().cloned());
+            parts.push(if self.unsigned {
+                KeyPart::UInt(value as u64)
             } else {
-                super::schema::KeyPart::Int(value as i64)
-            }])
+                KeyPart::Int(value as i64)
+            });
+            IndexKey::from(parts)
         })
     }
 
@@ -3398,11 +3552,14 @@ impl UniqueKeyRangeLock {
 }
 
 #[derive(Hash)]
-struct UniqueRangeScope<'a>(u64, &'a str, bool);
+struct UniqueRangeScope<'a>(u64, &'a str, bool, &'a [KeyPart]);
 
-impl hashbrown::Equivalent<(u64, Arc<str>, bool)> for UniqueRangeScope<'_> {
-    fn equivalent(&self, other: &(u64, Arc<str>, bool)) -> bool {
-        self.0 == other.0 && self.1 == other.1.as_ref() && self.2 == other.2
+impl hashbrown::Equivalent<UniqueRangeIdentity> for UniqueRangeScope<'_> {
+    fn equivalent(&self, other: &UniqueRangeIdentity) -> bool {
+        self.0 == other.0
+            && self.1 == other.1.as_ref()
+            && self.2 == other.2
+            && self.3 == other.3.as_ref()
     }
 }
 
@@ -3412,14 +3569,29 @@ fn unique_range_owner(
     name: &str,
     key: &IndexKey,
 ) -> Option<u64> {
-    let (unsigned, value) = match key.0.as_slice() {
-        [super::schema::KeyPart::Int(value)] => (false, i128::from(*value)),
-        [super::schema::KeyPart::UInt(value)] => (true, i128::from(*value)),
+    if ranges.is_empty() {
+        return None;
+    }
+    let (suffix, prefix) = key.0.split_last()?;
+    // A text or collated prefix is always point-locked. Avoid computing
+    // its collation keys while holding the global directory latch.
+    if !integer_range_prefix(prefix) {
+        return None;
+    }
+    let (unsigned, value) = match suffix {
+        KeyPart::Int(value) => (false, i128::from(*value)),
+        KeyPart::UInt(value) => (true, i128::from(*value)),
         _ => return None,
     };
-    let entries = ranges.get(&UniqueRangeScope(table, name, unsigned))?;
+    let entries = ranges.get(&UniqueRangeScope(table, name, unsigned, prefix))?;
     let (_, (range, owner)) = entries.range(..=value).next_back()?;
     (value <= range.last).then_some(*owner)
+}
+
+fn integer_range_prefix(prefix: &[KeyPart]) -> bool {
+    prefix
+        .iter()
+        .all(|part| matches!(part, KeyPart::Int(_) | KeyPart::UInt(_)))
 }
 
 /// Borrow the normalized identity for non-mutating uniqueness probes. Hash
@@ -3583,7 +3755,7 @@ pub(crate) enum LockWaitResource {
     /// tables under the new 8-byte layout.
     Row(u64, RowId),
     Unique(UniqueKeyLock),
-    Table(u64),
+    Table(u64, TableLockMode),
 }
 
 #[derive(Debug, Clone)]
@@ -4011,6 +4183,10 @@ impl TransactionManager {
 }
 
 impl LockManager {
+    pub(crate) fn lock_budget(&self) -> Arc<LockBudget> {
+        Arc::clone(&self.unique_point_tables.budget)
+    }
+
     pub(crate) fn unique_key_lock_count(&self) -> usize {
         self.unique_locks.len() + self.unique_range_keys
     }
@@ -4082,7 +4258,13 @@ impl LockManager {
             log.entries.pop();
         }
         if found {
-            Self::release_row_owner(&mut self.locks, table_id, row_id, txn_id);
+            Self::release_row_owner(
+                &mut self.locks,
+                &self.unique_point_tables.budget,
+                table_id,
+                row_id,
+                txn_id,
+            );
             self.clear_unblocked_waits_for_owner(txn_id);
         }
         found
@@ -4164,7 +4346,10 @@ impl LockManager {
                                 state.mode = LockMode::Exclusive;
                             }
                         })
-                        .or_insert_with(|| RowLockState::new(lock_mode, txn_id));
+                        .or_insert_with(|| {
+                            point_tables.budget.restore(1);
+                            RowLockState::new(lock_mode, txn_id)
+                        });
                     log.push(HeldLock::RowMode(*table_id, row_id, lock_mode));
                 }
                 PreparedLockEntry::UniqueKey {
@@ -4180,6 +4365,7 @@ impl LockManager {
                     })?;
                     let lock = Arc::new(UniqueKeyLock::new(*table_id, index_name.clone(), key));
                     if unique_locks.insert(lock.clone(), txn_id).is_none() {
+                        point_tables.budget.restore(1);
                         point_tables.filter.add_point(&lock, txn_id);
                         point_tables.increment(*table_id);
                     }
@@ -4664,7 +4850,30 @@ impl LockManager {
         first: i128,
         last: i128,
     ) -> Result<bool, QueryError> {
-        if self.unique_point_tables.contains_key(&table_id) || first > last {
+        self.try_lock_integer_suffix_range(
+            txn_id,
+            table_id,
+            index_name,
+            &[],
+            unsigned,
+            first..=last,
+        )
+    }
+
+    pub(crate) fn try_lock_integer_suffix_range(
+        &mut self,
+        txn_id: u64,
+        table_id: u64,
+        index_name: &str,
+        prefix: &[KeyPart],
+        unsigned: bool,
+        bounds: std::ops::RangeInclusive<i128>,
+    ) -> Result<bool, QueryError> {
+        let (first, last) = bounds.into_inner();
+        if self.unique_point_tables.contains_key(&table_id)
+            || first > last
+            || !integer_range_prefix(prefix)
+        {
             return Ok(false);
         }
         let valid = if unsigned {
@@ -4679,7 +4888,12 @@ impl LockManager {
             return Ok(false);
         };
         let name: Arc<str> = normalize_name(index_name).into();
-        let scope = (table_id, Arc::clone(&name), unsigned);
+        let prefix = if prefix.is_empty() {
+            Arc::<[KeyPart]>::default()
+        } else {
+            Arc::from(prefix)
+        };
+        let scope = (table_id, Arc::clone(&name), unsigned, Arc::clone(&prefix));
         if self.unique_ranges.get(&scope).is_some_and(|entries| {
             entries
                 .range(..=last)
@@ -4688,16 +4902,17 @@ impl LockManager {
         }) {
             return Ok(false);
         }
-        self.check_lock_capacity(count)?;
+        self.unique_point_tables.budget.reserve(count)?;
         let entries = self.unique_ranges.entry(scope).or_default();
         let range = Arc::new(UniqueKeyRangeLock {
             table_id,
             index_name: name,
             unsigned,
+            prefix,
             first,
             last,
         });
-        self.unique_point_tables.filter.add_range(table_id);
+        self.unique_point_tables.filter.add_range(&range, txn_id);
         entries.insert(first, (Arc::clone(&range), txn_id));
         self.unique_range_keys += count;
         self.lock_log
@@ -4738,11 +4953,11 @@ impl LockManager {
                 }
             }
             HeldLock::Row(table_id, row_id) | HeldLock::RowMode(table_id, row_id, _) => {
-                Self::release_row_owner(locks, table_id, row_id, txn_id);
+                Self::release_row_owner(locks, &point_tables.budget, table_id, row_id, txn_id);
             }
             HeldLock::Rows(table_id, row_ids) => {
                 for row_id in row_ids {
-                    Self::release_row_owner(locks, table_id, row_id, txn_id);
+                    Self::release_row_owner(locks, &point_tables.budget, table_id, row_id, txn_id);
                 }
             }
             HeldLock::Unique(lock) => {
@@ -4761,6 +4976,7 @@ impl LockManager {
                     range.table_id,
                     Arc::clone(&range.index_name),
                     range.unsigned,
+                    Arc::clone(&range.prefix),
                 );
                 if let Some(entries) = unique_ranges.get_mut(&scope) {
                     if entries
@@ -4768,7 +4984,8 @@ impl LockManager {
                         .is_some_and(|(_, owner)| *owner == txn_id)
                     {
                         entries.remove(&range.first);
-                        point_tables.filter.remove_range(range.table_id);
+                        point_tables.filter.remove_range(&range);
+                        point_tables.budget.release(range.len());
                         *unique_range_keys = unique_range_keys.saturating_sub(range.len());
                     }
                     if entries.is_empty() {
@@ -4788,11 +5005,13 @@ impl LockManager {
     }
 
     fn release_unique_point_count(tables: &mut UniquePointTables, table_id: u64) {
+        tables.budget.release(1);
         tables.decrement(table_id);
     }
 
     fn release_row_owner(
         locks: &mut FastHashMap<(u64, RowId), RowLockState>,
+        budget: &LockBudget,
         table_id: u64,
         row_id: RowId,
         txn_id: u64,
@@ -4810,6 +5029,7 @@ impl LockManager {
         }
         if remove {
             locks.remove(&key);
+            budget.release(1);
         }
     }
 }
@@ -4948,26 +5168,6 @@ impl LockManager {
         self.acquire_row_lock(txn_id, table_id, row_id, false)
     }
 
-    /// Lock-table capacity guard. `WB_MAX_LOCKS` caps the total number of
-    /// row + unique-key locks held across all transactions; `0` (the default)
-    /// means unlimited. A bulk acquisition that would exceed the cap fails with
-    /// MySQL 1206 rather than growing the in-memory lock table until the
-    /// process runs out of memory. Checked once per batch.
-    pub(crate) fn check_lock_capacity(&self, additional: usize) -> Result<(), QueryError> {
-        let max = max_locks();
-        if max == 0 {
-            return Ok(());
-        }
-        let current = self.locks.len() + self.unique_locks.len() + self.unique_range_keys;
-        if current.saturating_add(additional) > max {
-            return Err(error(
-                crate::error::catalog::ER_LOCK_TABLE_FULL,
-                "The total number of locks exceeds the lock table size",
-            ));
-        }
-        Ok(())
-    }
-
     pub(crate) fn lock_rows(
         &mut self,
         txn_id: u64,
@@ -4976,7 +5176,7 @@ impl LockManager {
     ) -> Result<(), QueryError> {
         let row_ids = row_ids.into_iter();
         let hint = row_ids.size_hint().0;
-        self.check_lock_capacity(hint)?;
+
         // Pre-size the lock table once for the whole batch so a bulk
         // UPDATE / DELETE / INSERT of N rows doesn't trigger a cascade of
         // incremental HashMap rehashes while inserting N entries.
@@ -5013,6 +5213,9 @@ impl LockManager {
         row_ids: &[RowId],
         mode: LockMode,
     ) -> Vec<RowId> {
+        if max_locks() != 0 {
+            return row_ids.to_vec();
+        }
         self.locks.reserve(row_ids.len());
         let mut acquired: Vec<RowId> = Vec::with_capacity(row_ids.len());
         let mut deferred: Vec<RowId> = Vec::new();
@@ -5030,6 +5233,8 @@ impl LockManager {
             }
             match self.lock_owner_compat(key, txn_id, mode) {
                 LockOwnerCheck::Free => {
+                    #[cfg(test)]
+                    self.unique_point_tables.budget.restore(1);
                     self.locks.insert(key, RowLockState::new(mode, txn_id));
                     acquired.push(row_id);
                     match mode {
@@ -5219,7 +5424,8 @@ impl LockManager {
             ) {
                 Ok(Some(lock)) => log.push(HeldLock::Unique(lock)),
                 Ok(None) => {}
-                Err(owner) => {
+                Err(UniqueReservationError::Capacity(err)) => return Err(err),
+                Err(UniqueReservationError::Blocked(owner)) => {
                     return self.record_unique_key_wait(
                         txn_id,
                         owner,
@@ -5302,7 +5508,8 @@ impl LockManager {
                 Ok(())
             }
             Ok(None) => Ok(()),
-            Err(owner) => {
+            Err(UniqueReservationError::Capacity(err)) => return Err(err),
+            Err(UniqueReservationError::Blocked(owner)) => {
                 self.record_unique_key_wait(txn_id, owner, lock.expect("blocked key retained"))
             }
         }
@@ -5319,7 +5526,7 @@ impl LockManager {
         lock: &mut Option<UniqueKeyLock>,
         insert_if_free: bool,
         status_of: &impl Fn(u64) -> Option<TxnStatus>,
-    ) -> Result<Option<Arc<UniqueKeyLock>>, u64> {
+    ) -> Result<Option<Arc<UniqueKeyLock>>, UniqueReservationError> {
         let key = lock.as_ref().expect("pending unique key");
         // Match the map's ordinary key hashing exactly; precomputed insertion
         // must remain compatible with borrowed probes and table growth.
@@ -5339,7 +5546,7 @@ impl LockManager {
                     status_of(owner),
                     Some(TxnStatus::Active | TxnStatus::Prepared)
                 ) {
-                    return Err(owner);
+                    return Err(UniqueReservationError::Blocked(owner));
                 }
                 if insert_if_free {
                     // The old owner's rollback log may retain this immutable
@@ -5357,6 +5564,10 @@ impl LockManager {
             }
             hashbrown::hash_map::RawEntryMut::Vacant(entry) => {
                 if insert_if_free {
+                    point_tables
+                        .budget
+                        .reserve(1)
+                        .map_err(UniqueReservationError::Capacity)?;
                     let lock = Arc::new(lock.take().expect("new unique key"));
                     point_tables.filter.add_point(&lock, txn_id);
                     point_tables.increment(lock.table_id);
@@ -5398,6 +5609,7 @@ impl LockManager {
             LockOwnerCheck::Free => {
                 self.try_acquire_waited_row(txn_id, table_id, row_id, LockMode::Exclusive)?;
                 self.waits_for.remove(&txn_id);
+                self.unique_point_tables.budget.reserve(1)?;
                 self.locks
                     .insert(key, RowLockState::new(LockMode::Exclusive, txn_id));
                 self.row_x_lock_acquires = self.row_x_lock_acquires.saturating_add(1);
@@ -5477,6 +5689,7 @@ impl LockManager {
                 self.try_acquire_waited_row(txn_id, table_id, row_id, mode)?;
                 self.waits_for.remove(&txn_id);
                 if insert_if_free {
+                    self.unique_point_tables.budget.reserve(1)?;
                     self.locks.insert(key, RowLockState::new(mode, txn_id));
                     self.lock_log
                         .entry(txn_id)
@@ -5547,6 +5760,7 @@ impl LockManager {
                 Ok(true)
             }
             LockOwnerCheck::Free => {
+                self.unique_point_tables.budget.reserve(1)?;
                 self.locks.insert(key, RowLockState::new(mode, txn_id));
                 self.lock_log
                     .entry(txn_id)
@@ -5607,14 +5821,15 @@ impl LockManager {
     pub(crate) fn record_table_lock_wait(
         &mut self,
         txn_id: u64,
-        owner: u64,
+        owners: LockBlockers,
         table_id: u64,
+        mode: TableLockMode,
     ) -> Result<(), QueryError> {
         self.table_lock_waits = self.table_lock_waits.saturating_add(1);
         self.record_resource_wait(
             txn_id,
-            smallvec::smallvec![owner],
-            LockWaitResource::Table(table_id),
+            owners,
+            LockWaitResource::Table(table_id, mode),
             None,
         )
     }
@@ -5884,14 +6099,18 @@ impl LockManager {
         if !self.deadlock_reachable(waiting_txn, owners, |_, wait| wait.owners.clone()) {
             return false;
         }
-        let Some(rows) = &self.sharded_rows else {
-            return true;
-        };
-        // A released owner can reenter behind its former waiter. Recorded
-        // edges then form a false cycle until that waiter retries. Verify all
-        // row edges against one stable physical-lock/FIFO snapshot, while
-        // unique reservations remain stable under this graph's own latch.
-        rows.with_deadlock_snapshot(|probe| {
+        let tables = self.sharded_tables.as_ref().map(|tables| {
+            tables.deadlock_probe(self.waits_for.values().filter_map(|wait| {
+                if let LockWaitResource::Table(table, _) = wait.resource {
+                    Some(table)
+                } else {
+                    None
+                }
+            }))
+        });
+        // A grant, downgrade or FIFO reentry can invalidate recorded edges.
+        // Verify the candidate cycle against the same live lock snapshot.
+        let inspect = |probe: &dyn Fn(u64, u64, RowId, LockMode) -> LockBlockers| {
             let blockers = |waiter, wait: &LockWait| match &wait.resource {
                 LockWaitResource::Row(table, row) => probe(
                     waiter,
@@ -5905,7 +6124,9 @@ impl LockManager {
                     .copied()
                     .filter(|owner| self.has_unique_reservation(lock, *owner))
                     .collect(),
-                LockWaitResource::Table(_) => wait.owners.clone(),
+                LockWaitResource::Table(table, mode) => tables
+                    .as_ref()
+                    .map_or_else(|| wait.owners.clone(), |probe| probe(waiter, *table, *mode)),
             };
             let current = self
                 .waits_for
@@ -5913,7 +6134,18 @@ impl LockManager {
                 .map(|wait| blockers(waiting_txn, wait))
                 .unwrap_or_else(|| LockBlockers::from_slice(owners));
             self.deadlock_reachable(waiting_txn, &current, blockers)
-        })
+        };
+        if let Some(rows) = &self.sharded_rows {
+            rows.with_deadlock_snapshot(inspect)
+        } else {
+            // Legacy row grants and FIFO changes already use the graph latch.
+            inspect(&|waiter, _, _, _| {
+                self.waits_for
+                    .get(&waiter)
+                    .map(|wait| wait.owners.clone())
+                    .unwrap_or_default()
+            })
+        }
     }
 
     fn deadlock_reachable(
@@ -6009,7 +6241,7 @@ impl LockManager {
                 "unique(table={}, index={}, key={:?})",
                 lock.table_id, lock.index_name, lock.key
             ),
-            LockWaitResource::Table(table_id) => format!("table({table_id})"),
+            LockWaitResource::Table(table_id, _) => format!("table({table_id})"),
         }
     }
 }
@@ -6121,7 +6353,7 @@ impl LockManager {
         }
         match wait.resource {
             LockWaitResource::Row(table_id, row_id) => Some((table_id, row_id)),
-            LockWaitResource::Unique(_) | LockWaitResource::Table(_) => None,
+            LockWaitResource::Unique(_) | LockWaitResource::Table(..) => None,
         }
     }
 
@@ -6138,6 +6370,17 @@ impl LockManager {
         owner: u64,
     ) -> bool {
         match &wait.resource {
+            LockWaitResource::Row(table_id, row_id) if self.sharded_rows.is_some() => self
+                .sharded_rows
+                .as_ref()
+                .expect("checked sharded row directory")
+                .diagnostic_blockers(
+                    waiter,
+                    *table_id,
+                    *row_id,
+                    wait.mode.unwrap_or(LockMode::Exclusive),
+                )
+                .contains(&owner),
             LockWaitResource::Row(table_id, row_id) => Self::row_lock_held_by(
                 &self.locks,
                 *table_id,
@@ -6156,10 +6399,16 @@ impl LockManager {
                     matches!((owner_pos, waiter_pos), (Some(owner), Some(waiter)) if owner < waiter)
                 }),
             LockWaitResource::Unique(lock) => self.has_unique_reservation(lock, owner),
-            LockWaitResource::Table(table_id) => self
-                .table_locks
-                .get(table_id)
-                .is_some_and(|state| state.holders.contains_key(&owner)),
+            LockWaitResource::Table(table_id, mode) => {
+                self.sharded_tables
+                    .as_ref()
+                    .is_some_and(|tables| tables.blocks(owner, *table_id, *mode))
+                    || self
+                        .table_locks
+                        .get(table_id)
+                        .and_then(|s| s.holders.get(&owner))
+                        .is_some_and(|held| !TableLockMode::is_compatible(*held, *mode))
+            }
         }
     }
 
@@ -7191,7 +7440,7 @@ mod group_commit_tests {
             2,
             LockWait {
                 owners: smallvec::smallvec![3],
-                resource: LockWaitResource::Table(20),
+                resource: LockWaitResource::Table(20, TableLockMode::Exclusive),
                 started_unix_ms: 0,
                 mode: None,
             },
@@ -7310,6 +7559,46 @@ mod group_commit_tests {
         assert!(manager
             .acquire_unique_key_lock(4, 9, "uk", &key(5), true, &active)
             .is_err());
+    }
+
+    #[test]
+    fn unique_key_summary_checks_composite_prefix_and_point_owners_independently() {
+        let mut manager = LockManager::default();
+        let summary = manager.unique_reservation_filter();
+        let prefix = [KeyPart::Int(-3), KeyPart::UInt(77)];
+        let key = |n| IndexKey::from(vec![KeyPart::Int(-3), KeyPart::UInt(77), KeyPart::Int(n)]);
+        let active = |_| Some(TxnStatus::Active);
+        assert!(manager
+            .try_lock_integer_suffix_range(1, 9, "Uk", &prefix, false, 1..=10)
+            .unwrap());
+        assert!(!summary.may_reserve_key(1, 9, "UK", &key(5)));
+        assert!(summary.may_reserve_key(2, 9, "uk", &key(5)));
+        let busy = summary.prefix_bucket(9, "uk", &prefix).write();
+        assert!(summary.may_reserve_key(1, 9, "uk", &key(1)));
+        drop(busy);
+        // Disjoint runs share one prefix bucket. Neither owner is unique.
+        assert!(manager
+            .try_lock_integer_suffix_range(2, 9, "uk", &prefix, false, 20..=30)
+            .unwrap());
+        assert!(summary.may_reserve_key(1, 9, "uk", &key(20)));
+        assert!(summary.may_reserve_key(2, 9, "uk", &key(1)));
+        manager.restore_savepoint_locks(2, 0);
+        assert!(summary.may_reserve_key(2, 9, "uk", &key(1)));
+        manager.unlock_txn(1);
+        assert!(!summary.may_have_reservations(9));
+
+        assert!(manager
+            .try_lock_integer_suffix_range(1, 9, "uk", &prefix, false, 1..=10)
+            .unwrap());
+        manager
+            .acquire_unique_key_lock(3, 9, "uk", &key(11), true, &active)
+            .unwrap();
+        assert!(summary.may_reserve_key(1, 9, "uk", &key(11)));
+        assert!(summary.may_reserve_key(3, 9, "uk", &key(1)));
+        manager.unlock_txn(1);
+        assert!(summary.may_reserve_key(1, 9, "uk", &key(11)));
+        manager.unlock_txn(3);
+        assert!(!summary.may_have_reservations(9));
     }
 
     #[test]
@@ -8374,7 +8663,7 @@ mod group_commit_tests {
 
     #[test]
     fn durability_worker_batches_private_completions_and_persists_high_water() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
         let mut log = crate::wal::LogManager::open(dir.path()).unwrap();
         let mut lsns = Vec::new();
         for txn_id in 1..=8 {
@@ -8392,19 +8681,28 @@ mod group_commit_tests {
         }
         let log = Arc::new(parking_lot::Mutex::new(log));
         let worker = Arc::new(DurabilityWorker::start(Arc::clone(&log)));
-        let barrier = Arc::new(std::sync::Barrier::new(lsns.len()));
+        // Keep the first sync from completing until every caller has queued.
+        // A start barrier alone permits a descheduled caller to arrive after
+        // the WAL high-water mark already covers it and skip the queue.
+        let wal_guard = log.lock();
         let handles = lsns
             .iter()
             .copied()
             .map(|lsn| {
                 let worker = Arc::clone(&worker);
-                let barrier = Arc::clone(&barrier);
-                thread::spawn(move || {
-                    barrier.wait();
-                    worker.sync_lsn(lsn, Duration::from_millis(10), 8)
-                })
+                thread::spawn(move || worker.sync_lsn(lsn, Duration::from_millis(10), 8))
             })
             .collect::<Vec<_>>();
+        let deadline =
+            Instant::now() + crate::util::file::test_wait_timeout(Duration::from_secs(5));
+        while worker.stats().requests < lsns.len() as u64 {
+            assert!(
+                Instant::now() < deadline,
+                "callers did not enter the durability queue"
+            );
+            thread::yield_now();
+        }
+        drop(wal_guard);
         for handle in handles {
             handle.join().unwrap().unwrap();
         }
@@ -8413,6 +8711,10 @@ mod group_commit_tests {
         assert!(stats.batches < 8, "{stats:?}");
         assert!(stats.batch_max > 1, "{stats:?}");
         assert!(log.lock().durable_lsn() >= *lsns.last().unwrap());
+        worker
+            .sync_lsn(*lsns.last().unwrap(), Duration::from_millis(10), 8)
+            .unwrap();
+        assert_eq!(worker.stats().requests, stats.requests);
     }
 
     #[test]

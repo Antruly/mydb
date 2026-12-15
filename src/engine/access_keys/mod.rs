@@ -333,7 +333,7 @@ fn result(records: Vec<(Record, Option<Zeroizing<String>>)>, reveal: bool) -> Qu
             row
         })
         .collect();
-    QueryResponse::ResultSet(ResultSet { columns, rows })
+    QueryResponse::ResultSet(ResultSet::new(columns, rows))
 }
 pub(crate) fn execute(
     db: &Arc<Database>,

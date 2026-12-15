@@ -68,6 +68,128 @@ fn tagged_calendar_values_use_scalar_order_and_do_not_loop_rebuilds() {
 }
 
 #[test]
+fn calendar_function_range_access_preserves_tagged_values_and_warnings() {
+    let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
+    let engine = open_strict_test_engine(dir.path());
+    let session = std::cell::RefCell::new(SessionContext::default());
+    let run = |sql: &str| {
+        engine
+            .execute_with_session(&mut session.borrow_mut(), sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"))
+            .materialize()
+            .unwrap()
+    };
+    run("SET sql_mode='ALLOW_INVALID_DATES'");
+    run(
+        "CREATE TABLE calendar_range (id INT PRIMARY KEY,d DATE,dt DATETIME(6), \
+         INDEX by_date(d), INDEX by_datetime(dt)) ZONE_MAP=ON ZONE_SIZE=64K",
+    );
+    run("INSERT INTO calendar_range VALUES
+        (1,'0000-00-00','0000-00-00 00:00:00'),
+        (2,'2026-11-00','2026-11-00 12:00:00'),
+        (3,'2026-10-31','2026-10-31 23:59:59.999999'),
+        (4,'2026-11-01','2026-11-01 00:00:00'),
+        (5,'2026-11-01','2026-11-01 23:59:59.999999'),
+        (6,'2026-11-02','2026-11-02 00:00:00'),
+        (7,'2026-11-31','2026-11-31 23:59:59.999999'),
+        (8,'9999-12-31','9999-12-31 23:59:59.999999'),
+        (9,NULL,NULL)");
+    run("ANALYZE TABLE calendar_range");
+    for mode in [
+        "ALLOW_INVALID_DATES",
+        "STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE",
+    ] {
+        run(&format!("SET sql_mode='{mode}'"));
+        for (function, index) in [
+            ("DATE(d)", "by_date"),
+            ("DATE(dt)", "by_datetime"),
+            ("DATE_FORMAT(dt,'%Y-%m-%d')", "by_datetime"),
+        ] {
+            for comparison in ["<", "<=", "=", ">", ">="] {
+                for day in ["2026-11-01", "9999-12-31"] {
+                    let predicate =
+                        format!("{function} {comparison} STR_TO_DATE('{day}','%Y-%m-%d')");
+                    let query = |access: &str, hint: &str| {
+                        let rows = result_rows(run(&format!(
+                            "SELECT /*+ {hint} */ id FROM calendar_range {access} \
+                             WHERE {predicate} ORDER BY id"
+                        )));
+                        let warnings = result_rows(run("SHOW WARNINGS"));
+                        (rows, warnings)
+                    };
+                    let oracle = query("", "FULL_SCAN(calendar_range)");
+                    assert_eq!(
+                        query(
+                            &format!("FORCE INDEX ({index})"),
+                            "NO_ZONE_MAP(calendar_range)"
+                        ),
+                        oracle,
+                        "{mode}: {predicate}"
+                    );
+                    assert_eq!(
+                        query(
+                            "IGNORE INDEX (by_date,by_datetime)",
+                            "ZONE_MAP(calendar_range)"
+                        ),
+                        oracle,
+                        "{mode}: {predicate}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn calendar_function_range_prunes_only_ordinary_calendar_zones() {
+    let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
+    let engine = open_strict_test_engine(dir.path());
+    engine
+        .execute(
+            "CREATE TABLE calendar_pages (id INT PRIMARY KEY,dt DATETIME(6), \
+                  pad VARCHAR(800), KEY by_datetime(dt)) ZONE_MAP=ON ZONE_SIZE=64K",
+        )
+        .unwrap();
+    let early = crate::storage::parse_datetime_to_micros("2026-01-01").unwrap();
+    let late = crate::storage::parse_datetime_to_micros("2026-11-01").unwrap();
+    insert_fixture_rows(
+        &engine,
+        "test.calendar_pages",
+        (1..=800).map(|id| {
+            vec![
+                Value::Int(id),
+                Value::DateTime(if id <= 700 { early } else { late }),
+                Value::String("p".repeat(700)),
+            ]
+        }),
+    );
+    engine.execute("ANALYZE TABLE calendar_pages").unwrap();
+    let table = engine.database().table("test.calendar_pages").unwrap();
+    let predicate = crate::parser::parse_expr_fragment(
+        "STR_TO_DATE('2026-11-01','%Y-%m-%d') <= DATE_FORMAT(dt,'%Y-%m-%d')",
+    )
+    .unwrap();
+    let estimate = engine
+        .database()
+        .zone_map_cost_details_forced(&table, &predicate)
+        .unwrap();
+    assert!(
+        estimate.surviving_pages < estimate.total_pages,
+        "{estimate:?}"
+    );
+    let QueryResponse::ResultSet(plan) = engine
+        .execute(
+            "EXPLAIN SELECT id FROM calendar_pages FORCE INDEX(by_datetime) \
+                  WHERE DATE(dt) < DATE '2026-02-01'",
+        )
+        .unwrap()
+    else {
+        panic!("expected EXPLAIN rows");
+    };
+    assert_eq!(plan.rows[0][4], Value::String("range".into()));
+}
+
+#[test]
 fn compiled_update_preserves_current_row_assignments_and_savepoints() {
     let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
     let engine = open_test_engine(dir.path());
@@ -186,6 +308,90 @@ fn timestamp_payload_predicate_output_reuse_is_initialized() {
 }
 
 #[test]
+fn date_payload_half_open_ranges_match_scalar_and_preserve_projected_values() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute_with_session(&mut session, "SET sql_mode=''")
+        .unwrap();
+    engine.execute("CREATE TABLE calendar_payload(id INT, d DATE, amount DECIMAL(18,4), note VARCHAR(30)) ZONE_MAP=ON").unwrap();
+    engine.execute_with_session(&mut session, "INSERT INTO calendar_payload VALUES (1,NULL,1.0000,'null'),(2,'0000-00-00',2.0000,'zero'),(3,'2020-00-15',3.0000,'tagged'),(4,'1995-12-31',4.0000,'before'),(5,'1996-01-01',5.2500,'low'),(6,'1996-02-29',6.1250,'leap'),(7,'1996-03-31',7.0000,'last'),(8,'1996-04-01',8.0000,'high')").unwrap();
+    engine.execute("ANALYZE TABLE calendar_payload").unwrap();
+    let table = engine.database().table("test.calendar_payload").unwrap();
+    let rows = engine
+        .database()
+        .scan_rows(
+            &table.qualified_name(),
+            crate::storage::TxnView::read_only(
+                u64::MAX,
+                crate::storage::IsolationLevel::ReadCommitted,
+            ),
+        )
+        .unwrap();
+    let hits = &crate::engine::executor::select::vec_bridge::NATIVE_TEMPORAL_RANGE_DECODE_HITS;
+    let before = hits.load(std::sync::atomic::Ordering::Relaxed);
+    for predicate in [
+        "d >= '1996-01-01' AND d < '1996-04-01'",
+        "'1996-04-01' > d AND '1996-01-01' <= d",
+        "d > '1996-02-28' AND d <= '1996-02-29'",
+        "d >= '1996-04-01' AND d < '1996-01-01'",
+        "d BETWEEN '0000-00-00' AND '2020-01-01'",
+        "d BETWEEN NULL AND '1996-04-01'",
+    ] {
+        let expression = crate::parser::parse_expr_fragment(predicate).unwrap();
+        let expected = crate::engine::expr::with_session_expr_info(&session, || {
+            rows.iter()
+                .filter(|row| {
+                    crate::engine::expr::eval_bool(&expression, &table, &row.values).unwrap()
+                })
+                .map(|row| {
+                    row.values
+                        .iter()
+                        .map(Value::to_display_string)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut run = |sql: &str| {
+            crate::engine::executor::vec::config::with_vec_mode(
+                crate::engine::executor::vec::config::VecMode::On,
+                || result_rows(engine.execute_with_session(&mut session, sql).unwrap()),
+            )
+        };
+        for hint in ["ZONE_MAP", "NO_ZONE_MAP"] {
+            let sql = format!("SELECT /*+ NO_PARALLEL {hint}(calendar_payload) */ id,d,amount,note FROM calendar_payload WHERE {predicate} ORDER BY id");
+            let actual = run(&sql);
+            assert_eq!(
+                actual
+                    .iter()
+                    .map(|row| row.iter().map(Value::to_display_string).collect::<Vec<_>>())
+                    .collect::<Vec<_>>(),
+                expected,
+                "{sql}"
+            );
+            let sql = format!("SELECT /*+ NO_PARALLEL {hint}(calendar_payload) */ d FROM calendar_payload WHERE {predicate} ORDER BY id");
+            let actual = run(&sql);
+            assert_eq!(
+                actual
+                    .iter()
+                    .map(|row| row[0].to_display_string())
+                    .collect::<Vec<_>>(),
+                expected
+                    .iter()
+                    .map(|row| row[1].clone())
+                    .collect::<Vec<_>>(),
+                "reused predicate lane: {sql}"
+            );
+        }
+    }
+    assert!(
+        hits.load(std::sync::atomic::Ordering::Relaxed) > before,
+        "DATE half-open predicates must use the native decode path"
+    );
+}
+
+#[test]
 fn temporal_typed_ranges_match_scalar_oracle_at_microsecond_boundaries() {
     let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
     let engine = open_test_engine(dir.path());
@@ -216,6 +422,8 @@ fn temporal_typed_ranges_match_scalar_oracle_at_microsecond_boundaries() {
         )
         .unwrap();
     for predicate in [
+        "dt > '9999-12-31 23:59:59.999998' AND dt <= '9999-12-31 23:59:59.999999'",
+        "tm > '-00:00:00.000001' AND tm < '00:00:00.000001'",
         "dt BETWEEN '9999-12-31 23:59:59.999998' AND '9999-12-31 23:59:59.999998'",
         "dt >= '9999-12-31 23:59:59.999999'",
         "'9999-12-31 23:59:59.999999' = dt",

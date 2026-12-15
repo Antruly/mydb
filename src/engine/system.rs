@@ -114,6 +114,7 @@ impl QueryEngine for StubQueryEngine {
 
         if upper == "SELECT VERSION()" {
             return Ok(QueryResponse::ResultSet(ResultSet {
+                memory: Default::default(),
                 columns: vec![Column {
                     source: Default::default(),
                     name: "VERSION()".to_string(),
@@ -127,6 +128,7 @@ impl QueryEngine for StubQueryEngine {
 
         if upper == "SELECT DATABASE()" || upper == "SELECT SCHEMA()" {
             return Ok(QueryResponse::ResultSet(ResultSet {
+                memory: Default::default(),
                 columns: vec![Column {
                     source: Default::default(),
                     name: "DATABASE()".to_string(),
@@ -372,6 +374,7 @@ pub(crate) fn references_diagnostics_count(sql: &str) -> bool {
 
 pub(crate) fn show_count_result(name: &str, count: u16) -> QueryResponse {
     QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: vec![Column {
             source: Default::default(),
             name: name.to_string(),
@@ -403,6 +406,7 @@ pub(crate) fn show_diagnostics_result(
         rows.collect()
     };
     QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: vec![
             Column {
                 source: Default::default(),
@@ -444,6 +448,7 @@ pub(crate) fn show_variables_result(
 
 fn variable_result(rows: Vec<(&'static str, String)>) -> ResultSet {
     ResultSet {
+        memory: Default::default(),
         columns: vec![
             Column {
                 source: Default::default(),
@@ -518,6 +523,7 @@ pub(crate) fn show_status_result(
                 });
             let Some(definition) = definition else {
                 return Ok(QueryResponse::ResultSet(ResultSet {
+                    memory: Default::default(),
                     columns: status_result_columns(),
                     rows: Vec::new(),
                 }));
@@ -529,6 +535,7 @@ pub(crate) fn show_status_result(
             ) {
                 if let Some(value) = quick_status_value(session, registry, scope, definition.name) {
                     return Ok(QueryResponse::ResultSet(ResultSet {
+                        memory: Default::default(),
                         columns: status_result_columns(),
                         rows: vec![vec![
                             Value::String(definition.name.to_string()),
@@ -547,7 +554,7 @@ pub(crate) fn show_status_result(
         .collect();
     let columns = status_result_columns();
     apply_show_filter(&mut rows, &columns, filter, "Variable_name")?;
-    Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
 fn quick_status_value(
@@ -723,7 +730,7 @@ pub(crate) fn show_collation_result(
     ];
     let mut rows = crate::charset::collations_rows();
     apply_show_filter(&mut rows, &columns, filter, "Collation")?;
-    Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
 #[cfg(test)]

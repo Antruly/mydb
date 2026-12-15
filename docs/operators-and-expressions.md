@@ -5,7 +5,7 @@ common limitations currently executable in wodenbase. See
 [`function/README.md`](function/README.md) for the function index and
 [`data-types.md`](data-types.md) for type declarations and conversion boundaries. wodenbase targets
 MySQL 8.0.46 as its primary compatibility goal; unsupported forms return explicit errors and
-are never silently ignored. See the [Feature Overview](feature-overview.md) for release maturity.
+are never silently ignored.
 
 ## 1. Where Expressions Can Appear
 
@@ -246,6 +246,18 @@ SELECT 2 NOT IN (1, NULL);  -- NULL
 If the business requires ignoring nulls, add an explicit `WHERE key IS NOT NULL` to the
 subquery, or rewrite it as `NOT EXISTS` with the intended null semantics.
 
+Hex/bit literals projected directly by an `IN` subquery retain their integer
+meaning when compared with a numeric operand. This also applies to individual
+`UNION` branches and corresponding fields of row comparisons. A binary column
+read from a derived table or CTE retains its string domain; selecting it with
+`*` does not restore literal semantics.
+
+```sql
+SELECT 5 IN (SELECT b'101' UNION SELECT 7);           -- 1
+SELECT (1, 5) IN (SELECT 1, b'101');                 -- 1
+SELECT 5 IN (SELECT * FROM (SELECT b'101' AS v) d);  -- 0
+```
+
 ### 6.4 `LIKE` and Regular Expressions
 
 ```sql
@@ -411,13 +423,15 @@ Keep in mind:
 - Window frames support `ROWS`, `RANGE`, `GROUPS`, and the corresponding bound/exclusion
   clauses, but individual functions may still restrict frames, argument constancy, or the
   number of ordering keys.
-- Unregistered functions, or recognized but not yet implemented ones, return explicit errors
+- Functions outside the supported scope return explicit errors
   of the 1305 or 1235 family.
 
 Full-text search with `MATCH (column, ...) AGAINST (query [mode])` is also an expression and
 can appear in projections or predicates. The default/`IN NATURAL LANGUAGE MODE` and
-`IN BOOLEAN MODE` are currently supported; `WITH QUERY EXPANSION` explicitly reports
-unsupported.
+`IN BOOLEAN MODE` support ordinary searches. `WITH QUERY EXPANSION` adds
+[bounded relevance feedback](fulltext-search.md#query-expansion) to natural-language mode.
+See [full-text functions](function/fulltext/README.md) for index-aware term
+inspection, highlighting, field weights and individual score contributions.
 
 ## 11. Subquery Expressions
 
@@ -471,9 +485,10 @@ SELECT (NOT 1) BETWEEN 0 AND 2;
 SELECT NOT (1 BETWEEN 0 AND 2);
 ```
 
-`PIPES_AS_CONCAT`, `HIGH_NOT_PRECEDENCE`, and `ANSI` (which implies these behaviors) all
-enter the parse semantics and the plan-cache key. Prepared statements fix the interpretation
-at prepare time and do not change when the mode is switched before execution.
+`ANSI` enables `PIPES_AS_CONCAT` and leaves `NOT` at its default precedence
+unless `HIGH_NOT_PRECEDENCE` is also enabled. These parsing choices enter
+the plan-cache key. Prepared statements retain their interpretation when
+the mode changes between preparation and execution.
 
 ## 13. NULL, Short-Circuit Evaluation, Type Inference, and Diagnostics
 
@@ -491,7 +506,12 @@ Ordinary arithmetic, bit operations, comparisons, `LIKE`, and regex operations u
 ### 13.2 Evaluation and Short-Circuiting
 
 - `AND` short-circuits when the left side is false, and `OR` when the left side is true.
-- `CASE` evaluates only the selected result branch.
+- `CASE` evaluates only the selected result branch. A simple CASE with
+  a SQL NULL operand skips the WHEN comparisons and selects ELSE, or
+  returns NULL when ELSE is absent.
+- A source-free SELECT with `LIMIT 0` still binds names and describes
+  columns. Its discarded projection does not execute. This also applies to
+  `FROM DUAL`. An unknown function in a skipped branch is a binding error.
 - Business side effects should not be built on ordinary function arguments, projection lists,
   or expression orderings without explicit guarantees.
 - Constant folding, compiled expressions, row-wise execution, and vectorized execution must

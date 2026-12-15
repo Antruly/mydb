@@ -18,6 +18,7 @@ extern crate self as wodenbase;
 #[cfg(test)]
 mod test_seed_setup;
 
+pub mod admin;
 pub mod backup;
 pub mod binlog;
 #[cfg(test)]
@@ -33,16 +34,12 @@ pub mod mcp;
 pub mod mysql;
 mod object_store;
 pub mod parser;
-pub mod parser_partition;
 pub mod planner;
 pub mod planner_decorrelate;
 pub(crate) mod platform;
 pub mod recyclebin;
 pub mod repl;
 pub mod replication;
-pub mod replication_columns;
-mod replication_sql;
-mod replication_types;
 pub mod rest;
 pub(crate) mod server_version;
 pub(crate) mod sql_lex;

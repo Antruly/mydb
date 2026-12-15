@@ -70,17 +70,6 @@ pub(crate) fn partition_reorg_streaming_enabled() -> bool {
     }
 }
 
-/// `WB_PARTITION_REORG_FORCE_RECOVER` (default off): when a reorg
-/// journal cannot be parsed at startup, skip it with a warning and keep
-/// opening (availability over completeness). Default hard-fails so a
-/// corrupt journal is surfaced rather than silently ignored. Mirrors
-/// `WB_WAL_FORCE_RECOVER` / `WB_UNDO_FORCE_RECOVER`.
-fn partition_reorg_force_recover() -> bool {
-    std::env::var("WB_PARTITION_REORG_FORCE_RECOVER")
-        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-        .unwrap_or(false)
-}
-
 /// Source-heap pages drained per streaming batch. Bounds peak memory to
 /// roughly `batch_pages * rows_per_page` rows. Overridable via
 /// `WB_PARTITION_REORG_BATCH_PAGES` (tests set it small to exercise the
@@ -128,6 +117,7 @@ enum PartitionDdlIntent {
 /// (possibly stale) catalog for path resolution.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct PartitionReorgJournal {
+    version: DdlJournalVersion,
     job_id: u64,
     /// Logical (catalog) table id — resolvable across the commit point.
     table_id: u64,
@@ -229,6 +219,7 @@ impl PartitionDdlPhase {
 /// completes any partial state idempotently.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct PartitionExchangeJournal {
+    version: DdlJournalVersion,
     /// Partitioned table's logical id (resolvable across the swap).
     table_id: u64,
     /// Index of the exchanged partition within that table.
@@ -552,6 +543,7 @@ impl Database {
                 .validate(&partitioning.storage_ids(), generation)?;
         }
         let mut journal = PartitionReorgJournal {
+            version: DdlJournalVersion,
             rebound_table_id: None,
             private_global_paths: Vec::new(),
             global_index_cleanup: Default::default(),
@@ -703,9 +695,9 @@ impl Database {
     pub(crate) fn partition_action_online_supported(
         &self,
         table_name: &str,
-        action: &crate::parser_partition::PartitionAction,
+        action: &crate::parser::partition::PartitionAction,
     ) -> Result<bool, QueryError> {
-        use crate::parser_partition::PartitionAction as A;
+        use crate::parser::partition::PartitionAction as A;
         if let A::ExchangePartition { table, .. } = action {
             let source = self.table(table_name)?;
             let (database, name) = split_table_name(&source.database, table);
@@ -752,9 +744,9 @@ impl Database {
 
     pub(crate) fn partition_action_shared_build_supported(
         &self,
-        action: &crate::parser_partition::PartitionAction,
+        action: &crate::parser::partition::PartitionAction,
     ) -> bool {
-        use crate::parser_partition::PartitionAction as A;
+        use crate::parser::partition::PartitionAction as A;
         match action {
             A::AddPartitions(_)
             | A::RebuildPartitions(_)
@@ -1152,6 +1144,7 @@ impl Database {
         let owner_name = table.name.clone();
 
         let mut journal = PartitionReorgJournal {
+            version: DdlJournalVersion,
             rebound_table_id: None,
             private_global_paths: Vec::new(),
             global_index_cleanup: Default::default(),
@@ -1868,29 +1861,7 @@ impl Database {
     }
 
     fn recover_one_partition_reorg(&self, path: &Path) -> Result<(), QueryError> {
-        let bytes = std::fs::read(path).map_err(io_err)?;
-        let intent: PartitionDdlIntent = match serde_json::from_slice(&bytes) {
-            Ok(j) => j,
-            Err(e) => {
-                if partition_reorg_force_recover() {
-                    log_message(format_args!(
-                        "partition reorg recovery: skipping unreadable journal {} ({e}) \
-                         under WB_PARTITION_REORG_FORCE_RECOVER",
-                        path.display()
-                    ));
-                    let _ = std::fs::remove_file(path);
-                    return Ok(());
-                }
-                return Err(error(
-                    crate::error::catalog::ER_GET_ERRNO,
-                    format!(
-                        "corrupt partition reorg journal {} ({e}); set \
-                         WB_PARTITION_REORG_FORCE_RECOVER=1 to discard and continue",
-                        path.display()
-                    ),
-                ));
-            }
-        };
+        let intent: PartitionDdlIntent = read_ddl_journal(path)?;
         match intent {
             PartitionDdlIntent::Reorg(journal) => self.recover_reorg_journal(path, journal),
             PartitionDdlIntent::Exchange(journal) => self.recover_exchange_journal(path, journal),

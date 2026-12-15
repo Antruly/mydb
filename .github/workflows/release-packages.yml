@@ -3,6 +3,10 @@ name: Release packages
 on:
   workflow_dispatch:
     inputs:
+      pgo:
+        description: Train and apply profile-guided optimization
+        type: boolean
+        default: true
       build_linux:
         description: Build the Linux package as well as Windows
         type: boolean
@@ -20,7 +24,7 @@ jobs:
   windows:
     name: Windows x64 package
     runs-on: windows-2022
-    timeout-minutes: 90
+    timeout-minutes: 150
     defaults:
       run:
         shell: pwsh
@@ -30,6 +34,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.95.0
+          components: llvm-tools-preview
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -45,7 +50,9 @@ jobs:
       - name: Build portable package
         run: |
           python -c "from pathlib import Path; Path('C:/tmp/mydb').mkdir(parents=True, exist_ok=True)"
-          python scripts/package_release.py --output C:/tmp/mydb/release-windows
+          $pgoArgs = @()
+          if ('${{ inputs.pgo }}' -eq 'true') { $pgoArgs += '--pgo' }
+          python scripts/package_release.py --output C:/tmp/mydb/release-windows --build-dir C:/tmp/mydb/release-windows-build @pgoArgs
       - uses: actions/cache/save@v4
         if: always()
         with:
@@ -58,11 +65,11 @@ jobs:
           python scripts/verify_release_package.py --package (Get-ChildItem C:/tmp/mydb/release-windows/wodenbase-*-windows-x86_64.zip).FullName --output C:/tmp/mydb/release-windows-smoke
       - uses: actions/upload-artifact@v4
         with:
-          name: release-windows-x64
+          name: wodenbase-release-windows-x86_64
           path: |
-            C:/tmp/mydb/release-windows/*.zip
-            C:/tmp/mydb/release-windows/*.build-manifest.json
-            C:/tmp/mydb/release-windows/*.Cargo.lock
+            C:/tmp/mydb/release-windows/wodenbase-*-windows-x86_64.zip
+            C:/tmp/mydb/release-windows/wodenbase-*.build-manifest.json
+            C:/tmp/mydb/release-windows/wodenbase-*.Cargo.lock
             C:/tmp/mydb/release-windows/SHA256SUMS
             C:/tmp/mydb/release-windows-smoke/result.json
           if-no-files-found: error
@@ -70,7 +77,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: release-windows-diagnostics
+          name: wodenbase-release-windows-diagnostics
           path: C:/tmp/mydb/release-windows-smoke/*.log
 
   linux:
@@ -106,11 +113,11 @@ jobs:
             --output /tmp/mydb/release-linux-smoke
       - uses: actions/upload-artifact@v4
         with:
-          name: release-linux-x86_64
+          name: wodenbase-release-linux-x86_64
           path: |
-            /tmp/mydb/release-linux/*.tar.gz
-            /tmp/mydb/release-linux/*.json
-            /tmp/mydb/release-linux/*.Cargo.lock
+            /tmp/mydb/release-linux/wodenbase-*-linux-x86_64.tar.gz
+            /tmp/mydb/release-linux/wodenbase-*.json
+            /tmp/mydb/release-linux/wodenbase-*.Cargo.lock
             /tmp/mydb/release-linux/SHA256SUMS
             /tmp/mydb/release-linux-smoke/result.json
             /tmp/mydb/linux-glibc217/abi.json
@@ -120,5 +127,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: release-linux-diagnostics
+          name: wodenbase-release-linux-diagnostics
           path: /tmp/mydb/release-linux-smoke/*.log

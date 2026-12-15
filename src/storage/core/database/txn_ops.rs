@@ -78,6 +78,14 @@ pub(crate) struct DeferredCommit {
     finished: bool,
 }
 
+impl DeferredCommit {
+    /// A later rotation or snapshot can wait for this publication. An applier
+    /// must finish the owner before staging another transaction on this thread.
+    pub(crate) fn needs_binlog_publication(&self) -> bool {
+        self.binlog_commit.is_some()
+    }
+}
+
 impl Drop for DeferredCommit {
     fn drop(&mut self) {
         if !self.finished {
@@ -1313,6 +1321,20 @@ impl Database {
     /// Arm the same bounded WAL buffer used by write-first transactions,
     /// retaining every earlier buffered record when this is called again.
     pub(crate) fn enable_txn_wal_buffering_for_write(&self, txn_id: u64) -> Result<(), QueryError> {
+        // Only a persistent read-write transaction can have an armed buffer.
+        // Mid-transaction drains retain that flag. Check the live slot as well:
+        // an outstanding buffer alone does not authorize writes after XA PREPARE.
+        let buffering = self.config.durability != DurabilityMode::Memory
+            && txn_wal_buffer_feature_enabled();
+        if buffering
+            && txn_wal_buffering_active(&self.log, txn_id)
+            && self
+                .slot_status_cache
+                .lookup(txn_id)
+                .is_some_and(|(status, _)| status == TxnStatus::Active)
+        {
+            return self.ensure_operational();
+        }
         // A temporary-table statement may have allocated this slot without
         // WAL. Serialize promotion with undo appends, including parallel DML.
         let head = self.undo_head_for_statement(txn_id)?;
@@ -1340,7 +1362,7 @@ impl Database {
                 true,
             )?;
         }
-        if self.config.durability == DurabilityMode::Memory || !txn_wal_buffer_feature_enabled() {
+        if !buffering {
             return Ok(());
         }
         let eligible = {
@@ -1705,7 +1727,15 @@ impl Database {
         let Some((table_id, row_id)) = blocked_row else {
             return self.wait_for_lock_signal(started);
         };
-        let signal = self.row_lock_signals.snapshot(row_id);
+        // Publish the wake target before rechecking eligibility. A release
+        // after the check leaves a token even if it precedes the park.
+        let direct = row_lock_direct_wake_enabled();
+        let _registration = direct.then(|| self.row_lock_parkers.register(txn_id));
+        let signal = if direct && row_lock_sharding_enabled() {
+            0
+        } else {
+            self.row_lock_signals.snapshot(row_id)
+        };
         let still_blocked = if row_lock_sharding_enabled() {
             self.row_locks_sharded.blocked_waiting_row(txn_id)
         } else {
@@ -1741,7 +1771,7 @@ impl Database {
             self.lock_wait_signal.notify_all();
         }
         let parked_row_waiters = self.row_lock_waiters.load(Ordering::SeqCst) != 0;
-        let registered_row_parkers = self.row_lock_parkers.active_count() != 0;
+        let registered_row_parkers = self.row_lock_parkers.registered_rows() != 0;
         if parked_row_waiters || registered_row_parkers {
             if row_lock_direct_wake_enabled() {
                 // Park-based waiters don't listen on the shard condvar; this
@@ -1957,7 +1987,7 @@ impl Database {
         let async_waiters = self.row_lock_async_registry.has_waiters();
         if row_lock_direct_wake_enabled() {
             let parked_row_waiters = self.row_lock_waiters.load(Ordering::SeqCst) != 0;
-            let direct_waiters = parked_row_waiters || self.row_lock_parkers.active_count() != 0;
+            let direct_waiters = parked_row_waiters || self.row_lock_parkers.registered_rows() != 0;
             if !direct_waiters && !async_waiters {
                 return;
             }
@@ -2044,6 +2074,7 @@ impl Database {
                     self.lock_manager().clear_wait(target.txn_id);
                 }
             }
+            RowAcquireOutcome::Capacity => unreachable!("subscription does not acquire a lock"),
             RowAcquireOutcome::Conflict { owners } => {
                 let result = self.lock_manager().record_row_lock_wait(
                     target.txn_id,
@@ -2107,11 +2138,13 @@ impl Database {
         }
         let started = Instant::now();
         let timeout = self.lock_wait_timeout();
-        // P4: register this thread so a lock release can `unpark` exactly this
-        // waiter (the guard unregisters on every exit path). No-op cost when
-        // direct wake is disabled — we simply never consult the registry.
-        let _park_guard =
-            row_lock_direct_wake_enabled().then(|| self.row_lock_parkers.register(txn_id));
+        // The sharded path rechecks this exact row after registration.
+        // Defer registering until a conflict, keeping an uncontended grant
+        // off both the parker map and the signal shard's mutex.
+        let direct = row_lock_direct_wake_enabled();
+        let sharded = row_lock_sharding_enabled();
+        let mut park_guard =
+            (direct && !sharded).then(|| self.row_lock_parkers.register(txn_id));
         let mut wait = None;
         loop {
             crate::engine::cancel::check_cancelled()?;
@@ -2120,8 +2153,12 @@ impl Database {
             // between the failed acquire and the call to wait. Without this,
             // a notify can be lost and the waiter sleeps a full slice with
             // the lock already free.
-            let signal = self.row_lock_signals.snapshot(row_id);
-            let acquire_result = if row_lock_sharding_enabled() {
+            let signal = if direct && sharded {
+                0
+            } else {
+                self.row_lock_signals.snapshot(row_id)
+            };
+            let acquire_result = if sharded {
                 self.row_lock_acquire_sharded(txn_id, table_id, row_id, mode, true)
             } else {
                 self.lock_manager()
@@ -2136,6 +2173,9 @@ impl Database {
                     self.clear_blocking_lock_wait(txn_id);
                     return Err(err);
                 }
+            }
+            if direct {
+                park_guard.get_or_insert_with(|| self.row_lock_parkers.register(txn_id));
             }
             wait.get_or_insert_with(|| {
                 crate::engine::cancel::enter_wait_since(
@@ -2186,7 +2226,6 @@ impl Database {
             self.row_lock_batch_sharded(txn_id, table_id, &row_ids, mode)?
         } else {
             let mut lm = self.lock_manager();
-            lm.check_lock_capacity(row_ids.len())?;
             lm.lock_rows_batch_nonblocking(txn_id, table_id, &row_ids, mode)
         };
         for row_id in deferred {
@@ -2260,7 +2299,7 @@ impl Database {
         let started = Instant::now();
         let timeout = budget.unwrap_or_else(|| self.lock_wait_timeout());
         let _park_guard =
-            row_lock_direct_wake_enabled().then(|| self.row_lock_parkers.register(txn_id));
+            row_lock_direct_wake_enabled().then(|| self.row_lock_parkers.register_target(txn_id));
         let mut waited = false;
         let mut _wait_trace = None;
         let mut wait = None;
@@ -2453,12 +2492,12 @@ impl Database {
             return Err(self.lock_wait_timeout_error(elapsed));
         }
         let remaining = timeout.saturating_sub(elapsed);
-        let _waiter = LockWaiterGuard::new(&self.lock_wait_waiters);
         let wait_started = Instant::now();
         let slice = remaining.min(Duration::from_millis(20));
         if row_lock_direct_wake_enabled() {
             std::thread::park_timeout(slice);
         } else {
+            let _waiter = LockWaiterGuard::new(&self.lock_wait_waiters);
             let guard = self.lock_wait_mutex.lock().map_err(|_| {
                 error(
                     crate::error::catalog::ER_GET_ERRNO,
@@ -2505,6 +2544,14 @@ impl Database {
             crate::error::catalog::ER_LOCK_WAIT_TIMEOUT,
             "lock wait timeout exceeded",
         )
+    }
+
+    pub fn buffer_pool_shard_count(&self) -> u64 {
+        self.buffer_pool.shards.len() as u64
+    }
+
+    pub fn buffer_pool_io_thread_count(&self) -> u64 {
+        self.config.buffer_pool_io_threads as u64
     }
 
     pub fn buffer_pool_pages(&self) -> u64 {
@@ -2631,6 +2678,10 @@ impl Database {
                 )
             })?;
         Ok(with_baseline(TxnView::historical(snapshot_scn)))
+    }
+
+    pub(crate) fn admin_wal_segment_bytes(&self) -> u64 {
+        self.config.wal_segment_bytes
     }
 
     pub fn undo_segment_bytes(&self) -> u64 {
@@ -3381,8 +3432,18 @@ impl Database {
         } else {
             Vec::new()
         };
-        // M1.4 - Atomic SCN allocation for commit_scn.
-        let binlog_commit_gate = crate::binlog::enabled().then(crate::binlog::commit_gate);
+        // Preserve the transaction reservation while encoding outside the
+        // ordered gate. The file range is still assigned in SCN order.
+        let binlog_source = crate::binlog::manager();
+        let preparing = binlog_source.as_ref().map(|_| std::time::Instant::now());
+        let prepared = binlog_source
+            .as_ref()
+            .map(|source| source.prepare_txn_commit(txn_id))
+            .transpose()?
+            .flatten();
+        let prepared_at = prepared.as_ref().map(|_| std::time::Instant::now());
+        let binlog_commit_gate = binlog_source.as_ref().map(|_| crate::binlog::commit_gate());
+        let acquired = prepared_at.map(|_| std::time::Instant::now());
         let commit_scn = self.next_scn_atomic.fetch_add(1, Ordering::AcqRel);
         // Test-only: open the allocate-before-publish visibility window so the
         // MVCC commit-visibility regression test can race a reader here. No-op
@@ -3393,7 +3454,10 @@ impl Database {
         // on the frontier. If any `?` below bails before publish, this guard's
         // Drop marks it done so the contiguous frontier can still advance.
         let mut frontier_guard = ScnFrontierGuard::new(self, commit_scn);
-        let binlog_commit = crate::binlog::stage_txn_commit(txn_id, commit_scn)?;
+        let (binlog_commit, staged_input) = prepared
+            .map(|txn| txn.stage(commit_scn))
+            .transpose()?
+            .unzip();
         // Capture the binlog end position for the optional MySQL semi-sync wait
         // below, before `publish_txn_commit` consumes the commit.
         let binlog_semi_sync_target = binlog_commit
@@ -3437,6 +3501,10 @@ impl Database {
         // across either durable syscall: staged peers must be able to join the
         // binlog fsync batch and then the WAL group-commit batch.
         drop(binlog_commit_gate);
+        if let (Some(start), Some(ready), Some(held)) = (preparing, prepared_at, acquired) {
+            crate::binlog::prepare::record(start, ready, held);
+        }
+        drop(staged_input);
         crate::binlog::sync_staged_txn_commit(binlog_commit.as_ref())?;
 
         // Preserve binlog order at the WAL boundary with a cheap process-local
@@ -5218,7 +5286,7 @@ impl Database {
                 locks.lock_wait_time_ms,
                 locks.lock_wait_time_max_ms,
                 locks.deadlock_count,
-                locks.table_lock_acquires,
+                self.table_locks_sharded.grant_count(),
                 locks.table_lock_waits,
             )
         };
@@ -5439,14 +5507,15 @@ impl Database {
             table_lock_waits,
             chunked_release_chunks,
         ) = {
+            let grants = self.row_locks_sharded.grant_stats();
             let lm = self.lock_manager_read();
             (
                 lm.lock_wait_histogram(),
-                lm.row_x_lock_acquires,
-                lm.row_s_lock_acquires,
-                lm.lock_upgrades,
-                lm.lock_upgrade_failures,
-                lm.table_lock_acquires,
+                lm.row_x_lock_acquires.saturating_add(grants.exclusive),
+                lm.row_s_lock_acquires.saturating_add(grants.shared),
+                lm.lock_upgrades.saturating_add(grants.upgrades),
+                lm.lock_upgrade_failures.saturating_add(grants.upgrade_conflicts),
+                self.table_locks_sharded.grant_count(),
                 lm.table_lock_waits,
                 lm.chunked_release_chunks,
             )
@@ -6858,7 +6927,7 @@ impl Database {
         {
             return Ok(());
         }
-        let result = crate::engine::executor::mem_budget::with_critical_memory_reservations(|| {
+        let result = crate::engine::executor::mem_budget::with_compensation_memory(|| {
             self.rollback_txn_inner(txn_id, &head, after_unlock)
         });
         match result {
@@ -7152,7 +7221,7 @@ impl Database {
     /// M1.2 - Rollback to a named savepoint, undoing changes after it.
     pub fn rollback_to_named_savepoint(&self, txn_id: u64, name: &str) -> Result<(), QueryError> {
         let savepoint = self.txns_read()?.lookup_named_savepoint(txn_id, name)?;
-        let result = (|| {
+        let result = crate::engine::executor::mem_budget::with_compensation_memory(|| {
             self.rollback_savepoint_changes(txn_id, &savepoint)?;
             self.restore_pending_live_row_deltas(txn_id, &savepoint.live_row_deltas);
             crate::binlog::truncate_txn(txn_id, savepoint.binlog_len);
@@ -7188,7 +7257,7 @@ impl Database {
                 self.notify_lock_waiters_for_rows(released);
             }
             Ok(())
-        })();
+        });
         result.map_err(|err: QueryError| {
             self.quarantine_mvcc(format!(
                 "savepoint compensation failed for transaction {txn_id}: {}",
@@ -7226,7 +7295,7 @@ impl Database {
         clear_wait: bool,
     ) -> Result<(), QueryError> {
         self.txns_read()?.undo_head(txn_id)?;
-        let result = (|| {
+        let result = crate::engine::executor::mem_budget::with_compensation_memory(|| {
             self.rollback_savepoint_changes(txn_id, &savepoint)?;
             self.restore_pending_live_row_deltas(txn_id, &savepoint.live_row_deltas);
             crate::binlog::truncate_txn(txn_id, savepoint.binlog_len);
@@ -7281,7 +7350,7 @@ impl Database {
                 self.notify_lock_waiters_for_rows(released);
             }
             Ok(())
-        })();
+        });
         result.map_err(|err: QueryError| {
             self.quarantine_mvcc(format!(
                 "statement compensation failed for transaction {txn_id}: {}",
@@ -8009,4 +8078,9 @@ mod audit1031_checkpoint_interval_tests {
             .store(0, Ordering::Release);
         assert_eq!(db.should_checkpoint(), Some(CHECKPOINT_TRIGGER_WAL));
     }
+}
+
+impl Database {
+    /// Native cached heap handles, including opened partition heaps.
+    pub(crate) fn open_table_handle_count(&self)->u64 {self.heap_cache.read().len() as u64}
 }

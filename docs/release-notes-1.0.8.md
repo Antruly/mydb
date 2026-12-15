@@ -1,9 +1,4 @@
-# MyDB 1.0.8 — Public Preview
-
-> Historical release: this page describes MyDB before the wodenbase rename.
-> Its commands, configuration names and physical formats apply to that release.
-> For this checkout, use [current source changes](current-source.md) and the
-> [namespace and storage boundary](wodenbase-renaming.md).
+# wodenbase 1.0.8
 
 ## Downloads
 
@@ -20,16 +15,14 @@ Verify the archive against `SHA256SUMS` before extracting it.
 
 ## Overview
 
-MyDB 1.0.8 adds cost-based SQL workload priority, reduces writer exclusion
+wodenbase 1.0.8 adds cost-based SQL workload priority, reduces writer exclusion
 during online DDL, and introduces an explicit lossy heap export mode for
 damaged data. It adds hybrid TLS key exchange, a Linux systemd installer,
 clearer startup diagnostics, and faster native prime factorization paths.
 SQL, character-set, index, replication, backup, and recovery fixes accompany
 these changes.
 
-This release remains a public preview for feature validation, compatibility
-testing, and evaluation in controlled environments. The MySQL compatibility
-baseline remains **8.0.46**.
+The MySQL compatibility baseline remains **8.0.46**.
 
 These notes cover changes since `v1.0.7`. See the
 [1.0.7 release notes](release-notes-1.0.7.md) for the preceding release.
@@ -60,15 +53,15 @@ format changes. See [Moving from 1.0.7 to 1.0.8](#moving-from-107-to-108).
   `workload_progress_bypasses`.
 - Extended process-list diagnostics expose `Workload_priority`. JSON `EXPLAIN`
   reports estimated priority, cost, and applicable fallback reasons.
-  `information_schema.MYDB_ENGINE_STATUS` and `SHOW GLOBAL STATUS` expose
+  `information_schema.WB_ENGINE_STATUS` and `SHOW GLOBAL STATUS` expose
   per-class classification, queueing, active execution, wait, completion, and
   cancellation counters.
 
 | Startup option | Environment variable | Default |
 | --- | --- | --- |
-| `workload_priority_enabled` | `MYDB_WORKLOAD_PRIORITY_ENABLED` | `ON` |
-| `workload_high_cost_limit` | `MYDB_WORKLOAD_HIGH_COST_LIMIT` | `100` |
-| `workload_normal_cost_limit` | `MYDB_WORKLOAD_NORMAL_COST_LIMIT` | `10000` |
+| `workload_priority_enabled` | `WB_WORKLOAD_PRIORITY_ENABLED` | `ON` |
+| `workload_high_cost_limit` | `WB_WORKLOAD_HIGH_COST_LIMIT` | `100` |
+| `workload_normal_cost_limit` | `WB_WORKLOAD_NORMAL_COST_LIMIT` | `10000` |
 
 Cost at or below 100 is `HIGH`; cost above 100 and at or below 10000 is
 `NORMAL`; larger or unavailable complete cost is `LOW`. Thresholds are
@@ -110,14 +103,14 @@ errors. See [ALTER TABLE](statement/ddl/alter-table.md) and
 
 ## Explicit lossy heap export
 
-The session-only `mydb_skip_corrupt_pages` option provides a restricted export
+The session-only `wb_skip_corrupt_pages` option provides a restricted export
 path for an isolated copy of damaged data:
 
 ```sql
-SET SESSION mydb_skip_corrupt_pages = ON;
+SET SESSION wb_skip_corrupt_pages = ON;
 SELECT * FROM damaged_table;
 SHOW WARNINGS;
-SET SESSION mydb_skip_corrupt_pages = OFF;
+SET SESSION wb_skip_corrupt_pages = OFF;
 ```
 
 - Changing the option requires `SYSTEM_VARIABLES_ADMIN` or equivalent,
@@ -158,12 +151,12 @@ complete session and query restrictions.
   [systemd installation](systemd.md).
 - Startup output includes product and compatibility versions, build date,
   recovery summary, listening address, total startup time, and the explicit
-  `mydb startup complete; ready for connections` message. Set
-  `startup_log_detail=debug` or `MYDB_STARTUP_LOG_DETAIL=debug` for detailed
+  `wodenbase startup complete; ready for connections` message. Set
+  `startup_log_detail=debug` or `WB_STARTUP_LOG_DETAIL=debug` for detailed
   initialization and recovery diagnostics; the default is `summary`.
-  `mydb --version` and `mydb -V` report the version without starting the server.
+  `wodenbase --version` and `wodenbase -V` report the version without starting the server.
   See [startup logging](configuration.md#startup-log).
-- `mydb-cli` normalizes CRLF from scripts and standard input, including inside
+- `wodenbase-cli` normalizes CRLF from scripts and standard input, including inside
   SQL string literals. Direct `-e` arguments retain their line endings. See
   [client input](wodenbase-cli.md).
 
@@ -175,7 +168,7 @@ complete session and query restrictions.
 - Automatic factorization can proceed to SIQS through 192 bits and native
   GNFS from 193 through 384 bits after initial probes; wider cofactors continue
   with ECM. The previous automatic route stopped at ECM.
-- SQL uses paired ECM stage 2. Rust `mydb-prime` callers can explicitly select
+- SQL uses paired ECM stage 2. Rust `wodenbase-prime` callers can explicitly select
   polynomial stage 2 through `FactorOptions`; its product/remainder trees and
   NTT/CRT reconstruction are native implementations. No external
   factorization executable or transform backend is invoked.
@@ -256,8 +249,8 @@ The recorded format registry is unchanged from `v1.0.7`, including:
 | B-tree index file / page | 26 / 18 | 26 / 18 |
 | Native replication protocol | 4 | 4 |
 | Native backup image | 6 | 6 |
-| Local backup repository | MYDB_BACKUP_REPOSITORY/3 | MYDB_BACKUP_REPOSITORY/3 |
-| Object backup repository | MYDB_OBJECT_BACKUP_REPOSITORY/1 | MYDB_OBJECT_BACKUP_REPOSITORY/1 |
+| Local backup repository | 3 | 3 |
+| Object backup repository | 1 | 1 |
 
 Those markers do not capture two semantic corrections in this release:
 
@@ -298,8 +291,8 @@ requires ROW/FULL; native promotion requires external fencing.
 
 Use [GitHub Releases](https://github.com/yzsind/wodenbase/releases) for published
 packages, build information, and checksums. Verify an archive against its
-matching `SHA256SUMS` before use. Release archives include `mydb`, `mydb-cli`,
-`mydb-backup`, licenses, third-party notices, and corresponding MPL source
+matching `SHA256SUMS` before use. Release archives include `wodenbase`, `wodenbase-cli`,
+`wodenbase-backup`, licenses, third-party notices, and corresponding MPL source
 archives; Linux archives also include the systemd installer.
 
 - [Documentation](README.md) and [issue reporting](reporting-issues.md)

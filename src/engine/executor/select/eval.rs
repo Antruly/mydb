@@ -1,5 +1,6 @@
 use super::super::*;
 use super::*;
+use crate::engine::executor::memory_footprint::AllocatedBytes;
 use crate::engine::session_registry::SessionRegistry;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -867,7 +868,14 @@ fn eval_plan_in_list(
                         &list[index],
                         value,
                         item,
-                        || crate::engine::expr::compare_nullable_values(value, item),
+                        || {
+                            crate::engine::expr::compare_hexbit_expr_values(
+                                expr,
+                                &list[index],
+                                value,
+                                item,
+                            )
+                        },
                     )
                 },
             )
@@ -994,7 +1002,20 @@ fn eval_plan_structural_expr(
             results,
             else_result,
         } => {
-            let value = eval_case(operand, conditions, results, else_result, eval)?;
+            let collation = operand.as_deref().and_then(|input| {
+                let inputs = std::iter::once(input)
+                    .chain(conditions)
+                    .collect::<smallvec::SmallVec<[_; 4]>>();
+                plan_operand_collation(&inputs, row, "case")
+            });
+            let value = crate::engine::expr::eval_case_bound(
+                operand,
+                conditions,
+                results,
+                else_result,
+                collation,
+                eval,
+            )?;
             crate::engine::expr::coerce_result_to_expr_type(
                 value,
                 super::plan::plan_bound_expr_type(expr, row),
@@ -1093,6 +1114,9 @@ fn eval_plan_scalar_function(
     } else {
         args
     };
+    let comparison = name.eq_ignore_ascii_case("NULLIF")
+        || name.eq_ignore_ascii_case("GREATEST")
+        || name.eq_ignore_ascii_case("LEAST");
     let mut evaluate = || {
         eval_function(name, args, |arg| {
             let value = eval(arg)?;
@@ -1113,7 +1137,17 @@ fn eval_plan_scalar_function(
             function_arg_with_source_octets(name, arg, row, value)
         })
     };
-    let value = if matches!(
+    let value = if name.eq_ignore_ascii_case("INSERT") {
+        let collation = args
+            .first()
+            .and_then(|input| plan_expr_collation(input, row))
+            .map(|c| c.id);
+        crate::engine::expr::with_compare_collation(collation, evaluate)?
+    } else if comparison {
+        let operands = args.iter().collect::<smallvec::SmallVec<[_; 4]>>();
+        let collation = plan_operand_collation(&operands, row, "comparison");
+        crate::engine::expr::with_compare_collation(collation, evaluate)?
+    } else if matches!(
         name.to_ascii_uppercase().as_str(),
         "ABS" | "CEIL" | "CEILING" | "FLOOR" | "ROUND" | "TRUNCATE"
     ) && args
@@ -1180,7 +1214,12 @@ fn eval_plan_expr_legacy_inner(expr: &Expr, row: &PlanRow) -> Result<Value, Quer
                 BinaryOp::Sub,
             )?;
             crate::engine::expr::duplicate_negated_int_div_zero_warning(expr, &value);
-            let evaluate = || crate::engine::expr::eval_negate(value);
+            let evaluate = || {
+                crate::engine::expr::eval_negate_typed(
+                    value,
+                    crate::engine::expr::negate_uses_runtime_integer_domain(expr),
+                )
+            };
             if plan_expr_uses_silent_implicit_string_conversion(expr, row) {
                 crate::engine::expr::with_suppressed_expression_warnings(evaluate)
             } else {
@@ -1240,10 +1279,16 @@ fn eval_plan_expr_legacy_inner(expr: &Expr, row: &PlanRow) -> Result<Value, Quer
         Expr::Function { name, .. } if name == crate::parser::FT_MATCH_FUNCTION => {
             resolve_fulltext_score(expr, row)
         }
-        Expr::Function { name, args, .. } if planner::is_aggregate_function(name) => Err(error(
-            crate::error::catalog::ER_INVALID_GROUP_FUNC_USE,
-            format!("invalid use of group function '{name}'"),
-        )),
+        Expr::Function { name, .. } if planner::is_aggregate_function(name) => {
+            if row.agg_values.is_some() || row.group.is_some() {
+                eval_aggregate_expr(expr, row.group.as_deref().unwrap_or(&[]), row)
+            } else {
+                Err(error(
+                    crate::error::catalog::ER_INVALID_GROUP_FUNC_USE,
+                    format!("invalid use of group function '{name}'"),
+                ))
+            }
+        }
         Expr::Function { name, args, .. } => {
             if name.eq_ignore_ascii_case("FIELD") {
                 let domain = plan_field_domain(args, row);
@@ -1575,6 +1620,291 @@ struct InSubqueryValueSet {
     values: Vec<Value>,
     class: Option<InSubqueryHashClass>,
     collation: Option<u16>,
+    numeric_domain: bool,
+}
+
+/// Only source-free parser wrappers expose a set/CTE query directly to IN.
+/// A real FROM-derived column has already lost literal coercibility, even
+/// when its projection happens to be a wildcard.
+fn in_subquery_query(select: &Select) -> Option<&crate::parser::QueryExpr> {
+    (select.from.is_empty()
+        && select.table.is_none()
+        && select.joins.is_empty()
+        && matches!(select.projection.as_slice(), [SelectItem::Wildcard]))
+    .then_some(select.derived.as_ref())
+    .flatten()
+}
+
+fn in_subquery_has_literal(select: &Select) -> bool {
+    use crate::parser::QueryExpr;
+    enum Pending<'a> {
+        Select(&'a Select),
+        Query(&'a QueryExpr),
+    }
+    let mut pending: smallvec::SmallVec<[Pending<'_>; 4]> =
+        smallvec::smallvec![Pending::Select(select)];
+    while let Some(node) = pending.pop() {
+        match node {
+            Pending::Query(QueryExpr::Select(select)) => pending.push(Pending::Select(select)),
+            Pending::Query(QueryExpr::SetOp(set)) => {
+                pending.push(Pending::Query(&set.left));
+                pending.push(Pending::Query(&set.right));
+            }
+            Pending::Query(QueryExpr::WithCte(with)) => pending.push(Pending::Query(&with.body)),
+            Pending::Query(QueryExpr::Rrf(_)) => {}
+            Pending::Select(select) => {
+                if let Some(query) = in_subquery_query(select) {
+                    pending.push(Pending::Query(query));
+                } else if select.projection.iter().any(|item| {
+                    matches!(item, SelectItem::Expr { expr, .. }
+                        if crate::engine::expr::expr_is_numeric_hexbit_literal(expr))
+                }) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn in_projection_literal_columns(
+    db: &Database,
+    select: &Select,
+) -> Result<smallvec::SmallVec<[bool; 4]>, QueryError> {
+    let mut expanded;
+    let select = if select.projection.iter().any(|item| {
+        matches!(
+            item,
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)
+        )
+    }) && select.projection.iter().any(|item| {
+        matches!(item, SelectItem::Expr { expr, .. }
+            if matches!(expr, Expr::Literal(Literal::Null))
+                || crate::engine::expr::expr_is_numeric_hexbit_literal(expr))
+    }) {
+        // Count bound output slots, not AST items: a wildcard may precede a
+        // literal and must never cause a binary source column to be coerced.
+        expanded = select.clone();
+        crate::planner::freeze_select_wildcards(db, &mut expanded)?;
+        &expanded
+    } else {
+        select
+    };
+    Ok(select
+        .projection
+        .iter()
+        .map(|item| {
+            matches!(item, SelectItem::Expr { expr, .. }
+            if matches!(expr, Expr::Literal(Literal::Null))
+                || crate::engine::expr::expr_is_numeric_hexbit_literal(expr))
+        })
+        .collect())
+}
+
+fn in_common_literal_columns(
+    db: &Database,
+    query: &crate::parser::QueryExpr,
+) -> Result<smallvec::SmallVec<[bool; 4]>, QueryError> {
+    use crate::parser::QueryExpr;
+    crate::util::stack::ensure_stack(
+        crate::engine::executor::mem_budget::ControlledMemoryCategory::Executor,
+        || match query {
+            QueryExpr::Select(select) => {
+                if let Some(query) = in_subquery_query(select) {
+                    in_common_literal_columns(db, query)
+                } else {
+                    in_projection_literal_columns(db, select)
+                }
+            }
+            QueryExpr::WithCte(with) => {
+                let stubs = super::super::cte::describe_definitions(&with.ctes, |query| {
+                    super::describe_subquery_columns(db, query)
+                })?;
+                super::super::cte::with_cte_registry_extended(stubs, || {
+                    in_common_literal_columns(db, &with.body)
+                })
+            }
+            QueryExpr::Rrf(_) => Ok(smallvec::SmallVec::new()),
+            QueryExpr::SetOp(set) => {
+                let mut left = in_common_literal_columns(db, &set.left)?;
+                let right = in_common_literal_columns(db, &set.right)?;
+                left.resize(left.len().max(right.len()), false);
+                for (index, value) in left.iter_mut().enumerate() {
+                    *value &= right.get(index).copied().unwrap_or(false);
+                }
+                Ok(left)
+            }
+        },
+    )
+}
+
+// One statement can probe the same uncorrelated subquery with NULL first
+// and a number later. Cache its normalized values per runtime comparison
+// domain as well as per outer binding; string probes retain the raw set.
+fn in_comparison_key(key: &mut Vec<ValueKey>, numeric: &[bool]) {
+    key.extend(numeric.iter().map(|flag| ValueKey::Int(i128::from(*flag))));
+}
+
+/// Coerce comparison values after SELECT has applied its own HAVING, aliases,
+/// DISTINCT and ordering. Do not change expressions inside that query block.
+fn normalize_in_projection(
+    db: &Database,
+    result: &mut ResultSet,
+    select: &Select,
+    numeric: &[bool],
+) -> Result<(), QueryError> {
+    if !numeric.iter().any(|flag| *flag) {
+        return Ok(());
+    }
+    let columns = in_projection_literal_columns(db, select)?;
+    for (index, literal) in columns.iter().enumerate() {
+        if !literal || numeric.get(index) != Some(&true) {
+            continue;
+        }
+        for row in &mut result.rows {
+            if let Some(value) = row.get_mut(index) {
+                *value = crate::engine::expr::coerce_hex_bytes_to_uint(std::mem::replace(
+                    value,
+                    Value::Null,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// UNION branches have their own literal comparison domains. Normalize each
+/// branch before the shared, budgeted set combiner merges their string types;
+/// a numeric probe must not reinterpret unrelated binary columns as integers.
+fn execute_in_query(
+    db: &Arc<Database>,
+    txn: TxnView,
+    query: crate::parser::QueryExpr,
+    source: &crate::parser::QueryExpr,
+    numeric: &[bool],
+) -> Result<QueryResponse, QueryError> {
+    use crate::parser::QueryExpr;
+    crate::util::stack::ensure_stack(
+        crate::engine::executor::mem_budget::ControlledMemoryCategory::Executor,
+        || match (query, source) {
+            (QueryExpr::SetOp(set), QueryExpr::SetOp(source))
+                if set.op == crate::parser::SetOp::Union =>
+            {
+                let left = execute_in_query(db, txn, set.left, &source.left, numeric)?
+                    .materialize_preserving_precision()?;
+                let right = execute_in_query(db, txn, set.right, &source.right, numeric)?
+                    .materialize_preserving_precision()?;
+                let (QueryResponse::ResultSet(left), QueryResponse::ResultSet(right)) =
+                    (left, right)
+                else {
+                    return Err(crate::engine::expr::operand_columns_error(numeric.len()));
+                };
+                super::super::dispatch::combine_set_operation_results(
+                    set.op,
+                    set.all,
+                    left,
+                    right,
+                    set.order_by,
+                    set.limit,
+                    set.offset,
+                    db.data_dir(),
+                )
+            }
+            (QueryExpr::Select(mut select), QueryExpr::Select(source))
+                if in_subquery_query(source).is_some() =>
+            {
+                execute_in_query(
+                    db,
+                    txn,
+                    select.derived.take().expect("synthetic query wrapper"),
+                    in_subquery_query(source).unwrap(),
+                    numeric,
+                )
+            }
+            (QueryExpr::WithCte(with), QueryExpr::WithCte(source)) => {
+                super::super::cte::describe_definitions(&with.ctes, |query| {
+                    super::describe_subquery_columns(db, query)
+                })?;
+                let ctes = super::super::cte::materialize_ctes_in_view(
+                    db,
+                    txn,
+                    &with.ctes,
+                    subquery_registry(),
+                )?;
+                super::super::cte::with_cte_registry_extended(ctes, || {
+                    execute_in_query(db, txn, with.body, &source.body, numeric)
+                })
+            }
+            (query, source) => {
+                let response = super::super::dispatch::execute_set_operation_branch_response(
+                    db,
+                    txn,
+                    query,
+                    subquery_registry(),
+                )?;
+                let mut response = response.materialize_preserving_precision()?;
+                if let QueryResponse::ResultSet(result) = &mut response {
+                    if let QueryExpr::Select(source) = source {
+                        normalize_in_projection(db, result, source, numeric)?;
+                    } else {
+                        // INTERSECT/EXCEPT must determine membership in their
+                        // original domain before any outer IN coercion. Only
+                        // a common literal domain survives that boundary.
+                        let columns = in_common_literal_columns(db, source)?;
+                        for row in &mut result.rows {
+                            for (index, value) in row.iter_mut().enumerate() {
+                                if numeric.get(index) == Some(&true)
+                                    && columns.get(index) == Some(&true)
+                                {
+                                    *value = crate::engine::expr::coerce_hex_bytes_to_uint(
+                                        std::mem::replace(value, Value::Null),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(response)
+            }
+        },
+    )
+}
+
+fn execute_in_subquery_call(
+    db: &Arc<Database>,
+    txn: TxnView,
+    call: SubqueryCall,
+    source: &Select,
+    numeric: &[bool],
+) -> Result<QueryResponse, QueryError> {
+    let call = match call {
+        SubqueryCall::Legacy {
+            mut bound,
+            outer_binding,
+        } if numeric.iter().any(|flag| *flag) && in_subquery_query(source).is_some() => {
+            // Derived set operations cannot use CachedSubqueryPlan. Keep
+            // ordinary SELECTs on their existing cached/compiled route.
+            if let Some(source) = in_subquery_query(source) {
+                if in_subquery_query(&bound).is_some() {
+                    let query = bound.derived.take().expect("synthetic query wrapper");
+                    let ctes = capture_subquery_ctes();
+                    return super::super::cte::with_cte_registry_extended(ctes, || {
+                        execute_in_query(db, txn, query, source, numeric)
+                    });
+                }
+            }
+            SubqueryCall::Legacy {
+                bound,
+                outer_binding,
+            }
+        }
+        call => call,
+    };
+    let mut response = execute_subquery_call(db, txn, call)?;
+    if let QueryResponse::ResultSet(result) = &mut response {
+        normalize_in_projection(db, result, source, numeric)?;
+    }
+    Ok(response)
 }
 /// Hash only within an equality domain. In particular, exact DECIMAL and
 /// finite floating inputs keep O(1) probes without rounding mixed domains.
@@ -1619,17 +1949,115 @@ type SubqueryMemo<V> = hashbrown::HashMap<SubqueryCacheKey, V, ahash::RandomStat
 /// outer-key combinations would not gain from per-key memoisation anyway.
 const SUBQUERY_CACHE_MAX_ENTRIES: usize = 4096;
 
-/// Insert into a per-query subquery memo, evicting one arbitrary entry
-/// at the soft cap. The previous policy — refuse inserts once full —
-/// meant that whichever 4096 outer keys arrived first stayed pinned and
-/// every later key re-executed its subquery for the rest of the query.
-fn memo_insert<V>(map: &mut SubqueryMemo<V>, key: SubqueryCacheKey, value: V) {
-    if map.len() >= SUBQUERY_CACHE_MAX_ENTRIES {
-        if let Some(victim) = map.keys().next().cloned() {
-            map.remove(&victim);
-        }
+impl AllocatedBytes for InSubqueryValueSet {
+    fn allocated_bytes(&self) -> usize {
+        let keys = crate::engine::executor::memory_footprint::hash_table_capacity_bytes::<ValueKey>(
+            self.keys.capacity(),
+        );
+        self.values
+            .allocated_bytes()
+            .saturating_add(keys)
+            .saturating_add(
+                self.keys
+                    .iter()
+                    .map(AllocatedBytes::allocated_bytes)
+                    .sum::<usize>(),
+            )
     }
-    map.insert(key, value);
+}
+impl AllocatedBytes for Arc<ResultSet> {
+    fn allocated_bytes(&self) -> usize {
+        self.rows
+            .allocated_bytes()
+            .saturating_add(
+                self.columns
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Column>()),
+            )
+            .saturating_add(
+                self.columns
+                    .iter()
+                    .map(|col| col.name.capacity())
+                    .sum::<usize>(),
+            )
+    }
+}
+impl AllocatedBytes for (Vec<Value>, Vec<Option<u16>>) {
+    fn allocated_bytes(&self) -> usize {
+        self.0.allocated_bytes().saturating_add(
+            self.1
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Option<u16>>()),
+        )
+    }
+}
+impl AllocatedBytes for bool {
+    fn allocated_bytes(&self) -> usize {
+        0
+    }
+}
+
+/// One retention grant across all six result maps. Optional entries may
+/// bypass the cache, but an independent table-function argument is a
+/// statement constant and must never be silently re-evaluated.
+#[derive(Default)]
+struct MemoBudget(Option<crate::engine::executor::mem_budget::ScopedCharge>);
+impl MemoBudget {
+    fn insert<V: AllocatedBytes>(
+        &mut self,
+        map: &mut SubqueryMemo<V>,
+        key: SubqueryCacheKey,
+        value: V,
+        required: bool,
+    ) -> Result<(), QueryError> {
+        use crate::engine::executor::mem_budget;
+        let charge = self
+            .0
+            .get_or_insert_with(|| mem_budget::ScopedCharge::new(0));
+        let cap = mem_budget::current_budget()
+            .map_or_else(mem_budget::query_mem_limit_bytes, |b| b.limit())
+            / 4;
+        let payload =
+            |k: &SubqueryCacheKey, v: &V| k.1.allocated_bytes().saturating_add(v.allocated_bytes());
+        let bytes = payload(&key, &value);
+        if !required && bytes > cap {
+            return Ok(());
+        }
+        if map.len() >= SUBQUERY_CACHE_MAX_ENTRIES && !required {
+            if let Some(victim) = map.keys().find(|k| !k.1.is_empty()).cloned() {
+                if let Some(old) = map.remove(&victim) {
+                    charge.release_bytes(payload(&victim, &old));
+                }
+            } else {
+                return Ok(());
+            }
+        }
+        // Reserve table growth before insertion. Retain bucket charges
+        // across evictions because removing a key does not shrink the map.
+        let mut bytes = bytes;
+        if map.len() == map.capacity() {
+            let current = map.capacity();
+            let next = match current {
+                0 => 3,
+                3 => 7,
+                _ => current.saturating_mul(2),
+            };
+            let table_bytes = crate::engine::executor::memory_footprint::hash_table_capacity_bytes::<
+                (SubqueryCacheKey, V),
+            >;
+            bytes = bytes.saturating_add(table_bytes(next).saturating_sub(table_bytes(current)));
+        }
+        if required {
+            charge.add_non_spillable(bytes)?;
+        } else if !charge.add_within(
+            bytes,
+            cap.min(charge.charged().saturating_add(charge.remaining())),
+        ) {
+            return Ok(());
+        }
+        map.insert(key, value);
+        Ok(())
+    }
 }
 
 /// Per-outer-key subquery result memoisation is on by default. Set
@@ -1663,7 +2091,9 @@ pub(super) struct EvalQueryContext {
     /// Effective comparison collation per binary AST node. This is likewise
     /// a row-schema property, not a row-value property.
     binary_collations: hashbrown::HashMap<usize, Option<u16>, ahash::RandomState>,
+    memo_budget: MemoBudget,
     in_subqueries: SubqueryMemo<InSubqueryValueSet>,
+    in_literal_projections: hashbrown::HashMap<usize, bool, ahash::RandomState>,
     tuple_in_subqueries: SubqueryMemo<Arc<ResultSet>>,
     quantified_subqueries: SubqueryMemo<Vec<Value>>,
     scalar_subqueries: SubqueryMemo<Value>,
@@ -1750,6 +2180,73 @@ struct CachedSubqueryPlan {
     parametric_stmt: Arc<Select>,
     compiled: Arc<crate::engine::cache::CompiledSelectPlan>,
     bindings: Vec<OuterBindingSpec>,
+}
+
+/// A statement-local parameterized LATERAL body. No outer values or results
+/// survive the enclosing join invocation, so catalog/statistics changes on
+/// the next statement cannot reuse stale state.
+pub(super) struct LateralPlan(Arc<CachedSubqueryPlan>);
+
+pub(super) fn compile_lateral_plan(
+    db: &Arc<Database>,
+    derived: &SubQuery,
+    sample: &PlanRow,
+) -> Option<LateralPlan> {
+    let SubQuery::Select(select) = derived else {
+        return None;
+    };
+    // Keep preflight-only sources and session-sensitive dispatch on their
+    // canonical path. The existing subquery builder performs further scope,
+    // locking, window, CTE and nested-subquery eligibility checks.
+    if select.from.len() != 1
+        || !select.joins.is_empty()
+        || select.from[0].has_table_function()
+        || select.from[0].sample.is_some()
+        || !select.from[0].partitions.is_empty()
+        || select.sql_calc_found_rows
+        || select.rls_security_context.is_some()
+        || select.rls_expression_settings.is_some()
+    {
+        return None;
+    }
+    let cached = try_build_cached_subquery_plan_inner(db, select, sample, true)?;
+    db.record_select_operator_compile();
+    Some(LateralPlan(cached))
+}
+
+pub(super) fn execute_lateral_plan(
+    db: &Arc<Database>,
+    txn: TxnView,
+    plan: &LateralPlan,
+    row: &PlanRow,
+) -> Result<QueryResponse, QueryError> {
+    let cached = &plan.0;
+    let (params, _) = collect_outer_params(&cached.bindings, row)?;
+    let internal_start = cached
+        .bindings
+        .iter()
+        .map(|b| b.param_index)
+        .min()
+        .unwrap_or(usize::MAX);
+    let auto_parameterized = crate::engine::params::auto_parameterized_active();
+    crate::engine::params::with_internal_param_start(internal_start, || {
+        crate::engine::params::with_params_slice_and_provenance(&params, auto_parameterized, || {
+            // Exhaust streams before restoring the binding scope. Every rescan
+            // receives the exact transaction view of the enclosing statement.
+            // This is an internal consumer, independent of whether the outer
+            // protocol route accepts shared metadata. Materialization below
+            // owns the columns before returning to that caller.
+            crate::engine::api::with_shared_result_metadata(|| {
+                super::plan::execute_compiled_select(
+                    db,
+                    txn,
+                    &cached.parametric_stmt,
+                    &cached.compiled,
+                )?
+                .materialize()
+            })
+        })
+    })
 }
 
 #[derive(Clone)]
@@ -1859,7 +2356,13 @@ fn in_subquery_result_3vl(
     values: &InSubqueryValueSet,
     value: &Value,
     negated: bool,
+    probe: &Expr,
+    subquery: &Select,
 ) -> Result<Value, QueryError> {
+    let numeric_probe = (crate::engine::expr::expr_is_numeric_hexbit_literal(probe)
+        && values.numeric_domain)
+        .then(|| crate::engine::expr::coerce_hex_bytes_to_uint(value.clone()));
+    let value = numeric_probe.as_ref().unwrap_or(value);
     let value_is_null = matches!(value, Value::Null);
     let set_has_null = values.keys.contains(&ValueKey::Null);
     let had_rows = !values.values.is_empty();
@@ -1870,10 +2373,23 @@ fn in_subquery_result_3vl(
                 .keys
                 .contains(&ValueKey::from_with_collation(value, values.collation));
         } else {
+            // Mixed domains cannot use the hash key. Preserve the same
+            // numeric context as a scalar comparison, including exact
+            // DECIMAL/string comparisons beyond double precision.
+            let rhs = match subquery.projection.first() {
+                Some(SelectItem::Expr { expr, .. }) => expr,
+                _ => &Expr::Literal(crate::parser::Literal::Null),
+            };
             for candidate in &values.values {
                 if !matches!(candidate, Value::Null)
                     && crate::engine::expr::with_compare_collation(values.collation, || {
-                        crate::engine::expr::compare_values(value, candidate)
+                        crate::engine::expr::with_numeric_comparison_context(
+                            probe,
+                            rhs,
+                            value,
+                            candidate,
+                            || crate::engine::expr::compare_values(value, candidate),
+                        )
                     })? == Ordering::Equal
                 {
                     found = true;
@@ -1954,25 +2470,41 @@ fn eval_plan_expr_with_db_inner(
             subquery,
             negated,
         } => {
+            let has_literal = *eval_ctx
+                .in_literal_projections
+                .entry(subquery.as_ref() as *const Select as usize)
+                .or_insert_with(|| in_subquery_has_literal(subquery));
+            let comparison_columns = |values: &[Value]| {
+                if !has_literal {
+                    return smallvec::SmallVec::<[bool; 4]>::new();
+                }
+                values
+                    .iter()
+                    .map(crate::engine::expr::value_is_numeric)
+                    .collect::<smallvec::SmallVec<[bool; 4]>>()
+            };
             if let Expr::Tuple(items) = expr.as_ref() {
                 let left = items
                     .iter()
                     .map(|item| eval_plan_expr_with_db(db, txn, item, row, eval_ctx))
                     .collect::<Result<Vec<_>, _>>()?;
                 let call = prepare_subquery_call(db, txn, eval_ctx, subquery, row)?;
-                let key = (
+                let numeric = comparison_columns(&left);
+                let mut key = (
                     subquery.as_ref() as *const Select as usize,
                     call.outer_binding().clone(),
                 );
                 let cacheable = !super::explain::select_is_uncacheable(subquery)
-                    && (subquery_cache_enabled() || key.1.is_empty());
+                    && (subquery_cache_enabled() || call.outer_binding().is_empty());
+                in_comparison_key(&mut key.1, &numeric);
                 let result = if let Some(result) = cacheable
                     .then(|| eval_ctx.tuple_in_subqueries.get(&key))
                     .flatten()
                 {
                     Arc::clone(result)
                 } else {
-                    let QueryResponse::ResultSet(result) = execute_subquery_call(db, txn, call)?
+                    let QueryResponse::ResultSet(result) =
+                        execute_in_subquery_call(db, txn, call, subquery, &numeric)?
                     else {
                         return Err(crate::engine::expr::operand_columns_error(items.len()));
                     };
@@ -1981,7 +2513,12 @@ fn eval_plan_expr_with_db_inner(
                     }
                     let result = Arc::new(result);
                     if cacheable {
-                        memo_insert(&mut eval_ctx.tuple_in_subqueries, key, Arc::clone(&result));
+                        eval_ctx.memo_budget.insert(
+                            &mut eval_ctx.tuple_in_subqueries,
+                            key,
+                            Arc::clone(&result),
+                            false,
+                        )?;
                     }
                     result
                 };
@@ -2009,6 +2546,7 @@ fn eval_plan_expr_with_db_inner(
                 });
             }
             let value = eval_plan_expr_with_db(db, txn, expr, row, eval_ctx)?;
+            let numeric = comparison_columns(std::slice::from_ref(&value));
             // `IN (...)` is pure set membership, so dedup an explosion-prone
             // subquery body via a pushed GROUP BY (see `build_dedup_in_subquery`).
             // Resolve the effective subquery once and memoise it.
@@ -2030,8 +2568,10 @@ fn eval_plan_expr_with_db_inner(
             // a constant result set, so skip the per-row prepare/clone and hit
             // the memo with the empty-binding key directly.
             if eval_ctx.uncorrelated_subqueries.contains(&sub_ptr) {
-                if let Some(values) = eval_ctx.in_subqueries.get(&(sub_ptr, Vec::new())) {
-                    return in_subquery_result_3vl(values, &value, *negated);
+                let mut domain = Vec::new();
+                in_comparison_key(&mut domain, &numeric);
+                if let Some(values) = eval_ctx.in_subqueries.get(&(sub_ptr, domain)) {
+                    return in_subquery_result_3vl(values, &value, *negated, expr, subquery);
                 }
             }
             let call = prepare_subquery_call(db, txn, eval_ctx, subquery, row)?;
@@ -2042,16 +2582,19 @@ fn eval_plan_expr_with_db_inner(
             // pre-cache behaviour.
             let use_cache = !super::explain::select_is_uncacheable(subquery)
                 && (subquery_cache_enabled() || is_uncorrelated);
-            let key: SubqueryCacheKey = (sub_ptr, call.outer_binding().clone());
+            let mut key: SubqueryCacheKey = (sub_ptr, call.outer_binding().clone());
+            in_comparison_key(&mut key.1, &numeric);
             if use_cache {
                 if let Some(values) = eval_ctx.in_subqueries.get(&key) {
                     if is_uncorrelated {
                         eval_ctx.uncorrelated_subqueries.insert(sub_ptr);
                     }
-                    return in_subquery_result_3vl(values, &value, *negated);
+                    return in_subquery_result_3vl(values, &value, *negated, expr, subquery);
                 }
             }
-            let QueryResponse::ResultSet(result) = execute_subquery_call(db, txn, call)? else {
+            let QueryResponse::ResultSet(result) =
+                execute_in_subquery_call(db, txn, call, subquery, &numeric)?
+            else {
                 return Err(error(
                     crate::error::catalog::ER_NOT_SUPPORTED_YET,
                     "IN subquery must return rows",
@@ -2088,10 +2631,20 @@ fn eval_plan_expr_with_db_inner(
                 values: raw,
                 class,
                 collation,
+                numeric_domain: matches!(
+                    right_type.kind,
+                    crate::engine::expr_type::ExprTypeKind::Integer { .. }
+                        | crate::engine::expr_type::ExprTypeKind::Decimal { .. }
+                        | crate::engine::expr_type::ExprTypeKind::Float { .. }
+                        | crate::engine::expr_type::ExprTypeKind::Bit { .. }
+                        | crate::engine::expr_type::ExprTypeKind::Year
+                ),
             };
-            let result = in_subquery_result_3vl(&values, &value, *negated)?;
+            let result = in_subquery_result_3vl(&values, &value, *negated, expr, subquery)?;
             if use_cache {
-                memo_insert(&mut eval_ctx.in_subqueries, key, values);
+                eval_ctx
+                    .memo_budget
+                    .insert(&mut eval_ctx.in_subqueries, key, values, false)?;
             }
             if is_uncorrelated {
                 eval_ctx.uncorrelated_subqueries.insert(sub_ptr);
@@ -2129,7 +2682,12 @@ fn eval_plan_expr_with_db_inner(
                     };
                     let result = Arc::new(result);
                     if use_cache {
-                        memo_insert(&mut eval_ctx.tuple_in_subqueries, key, result.clone());
+                        eval_ctx.memo_budget.insert(
+                            &mut eval_ctx.tuple_in_subqueries,
+                            key,
+                            result.clone(),
+                            false,
+                        )?;
                     }
                     result
                 };
@@ -2266,7 +2824,12 @@ fn eval_plan_expr_with_db_inner(
                         },
                     )?;
                     if use_cache {
-                        memo_insert(&mut eval_ctx.quantified_subqueries, key, values);
+                        eval_ctx.memo_budget.insert(
+                            &mut eval_ctx.quantified_subqueries,
+                            key,
+                            values,
+                            false,
+                        )?;
                     }
                     if is_uncorrelated {
                         eval_ctx.uncorrelated_subqueries.insert(sub_ptr);
@@ -2321,20 +2884,23 @@ fn eval_plan_expr_with_db_inner(
             if result.columns.len() != 1 {
                 return Err(crate::engine::expr::operand_columns_error(1));
             }
-            if result.rows.len() > 1 {
-                return Err(error(
-                    crate::error::catalog::ER_SUBQUERY_NO_1_ROW,
-                    "Subquery returns more than 1 row",
-                ));
-            }
-            let value = result
-                .rows
-                .first()
-                .and_then(|row| row.first())
-                .cloned()
-                .unwrap_or(Value::Null);
+            let value = if result.rows.len() > 1 {
+                crate::engine::expr::multiple_subquery_rows_value()?
+            } else {
+                result
+                    .rows
+                    .first()
+                    .and_then(|row| row.first())
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            };
             if use_cache {
-                memo_insert(&mut eval_ctx.scalar_subqueries, key, value.clone());
+                eval_ctx.memo_budget.insert(
+                    &mut eval_ctx.scalar_subqueries,
+                    key,
+                    value.clone(),
+                    is_uncorrelated && eval_ctx.materialize_independent_arguments,
+                )?;
             }
             if use_cache && is_uncorrelated {
                 eval_ctx.uncorrelated_subqueries.insert(sub_ptr);
@@ -2370,7 +2936,9 @@ fn eval_plan_expr_with_db_inner(
             };
             let exists = !result.rows.is_empty();
             if use_cache {
-                memo_insert(&mut eval_ctx.exists_subqueries, key, exists);
+                eval_ctx
+                    .memo_budget
+                    .insert(&mut eval_ctx.exists_subqueries, key, exists, false)?;
             }
             if is_uncorrelated {
                 eval_ctx.uncorrelated_subqueries.insert(sub_ptr);
@@ -2384,7 +2952,12 @@ fn eval_plan_expr_with_db_inner(
                     eval_plan_expr_with_db(db, txn, expr, row, eval_ctx)?,
                     BinaryOp::Sub,
                 )?;
-                let evaluate = || crate::engine::expr::eval_negate(value);
+                let evaluate = || {
+                    crate::engine::expr::eval_negate_typed(
+                        value,
+                        crate::engine::expr::negate_uses_runtime_integer_domain(expr),
+                    )
+                };
                 if eval_ctx
                     .row_expr_metadata(expr, row)
                     .silent_implicit_string_conversion
@@ -2560,10 +3133,16 @@ fn eval_plan_expr_with_db_inner(
         Expr::Function { name, .. } if name == crate::parser::FT_MATCH_FUNCTION => {
             resolve_fulltext_score(expr, row)
         }
-        Expr::Function { name, args, .. } if planner::is_aggregate_function(name) => Err(error(
-            crate::error::catalog::ER_INVALID_GROUP_FUNC_USE,
-            format!("invalid use of group function '{name}'"),
-        )),
+        Expr::Function { name, .. } if planner::is_aggregate_function(name) => {
+            if row.agg_values.is_some() || row.group.is_some() {
+                eval_aggregate_expr(expr, row.group.as_deref().unwrap_or(&[]), row)
+            } else {
+                Err(error(
+                    crate::error::catalog::ER_INVALID_GROUP_FUNC_USE,
+                    format!("invalid use of group function '{name}'"),
+                ))
+            }
+        }
         Expr::Function { name, args, .. } => eval_plan_scalar_function(name, args, row, |arg| {
             eval_plan_expr_with_db(db, txn, arg, row, eval_ctx)
         }),
@@ -2683,7 +3262,12 @@ fn eval_aggregate_expr_inner(
                     eval_aggregate_expr(expr, group, row)?,
                     BinaryOp::Sub,
                 )?;
-                let evaluate = || crate::engine::expr::eval_negate(value);
+                let evaluate = || {
+                    crate::engine::expr::eval_negate_typed(
+                        value,
+                        crate::engine::expr::negate_uses_runtime_integer_domain(expr),
+                    )
+                };
                 if plan_expr_uses_silent_implicit_string_conversion(expr, row) {
                     crate::engine::expr::with_suppressed_expression_warnings(evaluate)
                 } else {
@@ -2722,6 +3306,13 @@ fn eval_aggregate_expr_inner(
             };
             right_value =
                 crate::engine::expr::prepared_arithmetic_expr_value(right, right_value, *op)?;
+            (left_value, right_value) = crate::engine::expr::coerce_binary_literal_operands(
+                left,
+                *op,
+                right,
+                left_value,
+                right_value,
+            );
             if crate::parser::boolean::is_comparison!(*op) {
                 crate::engine::expr::coerce_json_boolean_comparison(
                     left,
@@ -2801,7 +3392,22 @@ fn eval_aggregate_expr_inner(
                     is_binary_bit_aggregate(right),
                 );
             }
-            let evaluate = || eval_binary_values(left_value, *op, right_value);
+            let evaluate = || {
+                if matches!(
+                    op,
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
+                ) {
+                    crate::engine::expr::eval_arithmetic_expression(
+                        left,
+                        right,
+                        &left_value,
+                        *op,
+                        &right_value,
+                    )
+                } else {
+                    eval_binary_values(left_value, *op, right_value)
+                }
+            };
             let value = if matches!(
                 op,
                 BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
@@ -2888,11 +3494,16 @@ fn eval_aggregate_expr_inner(
                 let mut values = values.into_iter();
                 return eval_function(name, args, |_| Ok(values.next().unwrap_or(Value::Null)));
             }
-            if name.eq_ignore_ascii_case("GREATEST") || name.eq_ignore_ascii_case("LEAST") {
-                validate_plan_string_combinator(args, row)?;
+            let source_row = group.first().unwrap_or(row);
+            if name.eq_ignore_ascii_case("GREATEST")
+                || name.eq_ignore_ascii_case("LEAST")
+                || name.eq_ignore_ascii_case("NULLIF")
+            {
+                return eval_plan_scalar_function(name, args, source_row, |arg| {
+                    eval_aggregate_expr(arg, group, row)
+                });
             }
             let bound_args;
-            let source_row = group.first().unwrap_or(row);
             let args = if name.eq_ignore_ascii_case("CHARSET")
                 || name.eq_ignore_ascii_case("COLLATION")
                 || name.eq_ignore_ascii_case("COERCIBILITY")
@@ -3099,28 +3710,31 @@ fn eval_row_subquery_comparison(
             if result.columns.len() != tuple.len() {
                 return Err(crate::engine::expr::operand_columns_error(tuple.len()));
             }
-            if result.rows.len() > 1 {
-                return Err(error(
-                    crate::error::catalog::ER_SUBQUERY_NO_1_ROW,
-                    "Subquery returns more than 1 row",
-                ));
+            let multiple_rows = result.rows.len() > 1;
+            if multiple_rows {
+                crate::engine::expr::multiple_subquery_rows_value()?;
             }
             let collations: Vec<Option<u16>> = result
                 .columns
                 .iter()
                 .map(|c| c.source.collation_id)
                 .collect();
-            let values = result
-                .rows
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| vec![Value::Null; tuple.len()]);
+            let values = if multiple_rows {
+                vec![Value::Null; tuple.len()]
+            } else {
+                result
+                    .rows
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| vec![Value::Null; tuple.len()])
+            };
             if use_cache {
-                memo_insert(
+                eval_ctx.memo_budget.insert(
                     &mut eval_ctx.row_subqueries,
                     key,
                     (values.clone(), collations.clone()),
-                );
+                    false,
+                )?;
             }
             (values, collations)
         }
@@ -3176,14 +3790,15 @@ where
     if litems.len() != ritems.len() {
         return Err(crate::engine::expr::operand_columns_error(litems.len()));
     }
-    let lv = litems
+    let mut lv = litems
         .iter()
         .map(&mut eval_item)
         .collect::<Result<Vec<_>, _>>()?;
-    let rv = ritems
+    let mut rv = ritems
         .iter()
         .map(&mut eval_item)
         .collect::<Result<Vec<_>, _>>()?;
+    crate::engine::expr::bind_row_literals(litems, ritems, op, &mut lv, &mut rv);
     Ok(Some(crate::engine::expr::eval_row_compare_collated(
         &lv,
         op,
@@ -3222,13 +3837,23 @@ where
         let Expr::Tuple(ritems) = item else {
             unreachable!("arity pre-validated above")
         };
-        let rv = ritems
+        let mut rv = ritems
             .iter()
             .map(&mut eval_item)
             .collect::<Result<Vec<_>, _>>()?;
-        match crate::engine::expr::eval_row_compare_collated(&lv, BinaryOp::Eq, &rv, |i| {
-            plan_binary_collation_id(&left_items[i], &ritems[i], row)
-        })? {
+        let comparison_left = crate::engine::expr::bind_row_in_candidate(
+            left_items,
+            ritems,
+            &lv,
+            &mut rv,
+            list.len() > 1,
+        )?;
+        match crate::engine::expr::eval_row_compare_collated(
+            &comparison_left,
+            BinaryOp::Eq,
+            &rv,
+            |i| plan_binary_collation_id(&left_items[i], &ritems[i], row),
+        )? {
             Value::Int(1) => {
                 found = true;
                 break;
@@ -3362,6 +3987,13 @@ pub(super) fn eval_plan_binary_legacy(
         eval_plan_expr_legacy(right, row)?
     };
     right_value = crate::engine::expr::prepared_arithmetic_expr_value(right, right_value, op)?;
+    (left_value, right_value) = crate::engine::expr::coerce_binary_literal_operands(
+        left,
+        op,
+        right,
+        left_value,
+        right_value,
+    );
     if comparison {
         crate::engine::expr::coerce_json_boolean_comparison(
             left,
@@ -3580,6 +4212,7 @@ pub(super) fn sort_plan_rows_by_order(
     if order_by.is_empty() || rows.is_empty() {
         return Ok(());
     }
+    crate::engine::perf_events::record_physical_sort(rows.len());
     sort_plan_rows_by_order_generic(rows, order_by)
 }
 
@@ -3842,17 +4475,6 @@ pub(super) fn plan_expr_collation(
             return operands
                 .iter()
                 .find_map(|arg| plan_expr_collation(arg, row));
-        }
-        if name.eq_ignore_ascii_case("CONCAT") || name.eq_ignore_ascii_case("CONCAT_WS") {
-            return args
-                .iter()
-                .find_map(|arg| plan_expr_collation(arg, row))
-                .or_else(|| {
-                    args.iter().find_map(|arg| {
-                        crate::engine::expr::expression_metadata_collation_id(arg)
-                            .and_then(crate::charset::resolve_collation_id)
-                    })
-                });
         }
         // Other built-ins share the bind-time result-domain algebra. In
         // particular, string transforms retain their argument's collation,
@@ -4631,6 +5253,21 @@ fn fold_legacy_nested_scalar_constants_expr(
     expr: &mut Expr,
     eval_ctx: &mut EvalQueryContext,
 ) -> Result<(), QueryError> {
+    // Nested query blocks can execute SELECT while their callers' folding
+    // frames remain live. Admit the next large frame before descending.
+    crate::util::stack::with_stack(
+        crate::engine::executor::mem_budget::ControlledMemoryCategory::Executor,
+        || fold_legacy_nested_scalar_constants_expr_inner(db, txn, expr, eval_ctx),
+    )?
+}
+
+#[inline(never)]
+fn fold_legacy_nested_scalar_constants_expr_inner(
+    db: &Arc<Database>,
+    txn: TxnView,
+    expr: &mut Expr,
+    eval_ctx: &mut EvalQueryContext,
+) -> Result<(), QueryError> {
     let visit = |child: &mut Expr, eval_ctx: &mut EvalQueryContext| {
         fold_legacy_nested_scalar_constants_expr(db, txn, child, eval_ctx)
     };
@@ -4676,18 +5313,16 @@ fn fold_legacy_nested_scalar_constants_expr(
             if result.columns.len() != 1 {
                 return Err(crate::engine::expr::operand_columns_error(1));
             }
-            if result.rows.len() > 1 {
-                return Err(error(
-                    crate::error::catalog::ER_SUBQUERY_NO_1_ROW,
-                    "Subquery returns more than 1 row",
-                ));
-            }
-            let value = result
-                .rows
-                .first()
-                .and_then(|row| row.first())
-                .cloned()
-                .unwrap_or(Value::Null);
+            let value = if result.rows.len() > 1 {
+                crate::engine::expr::multiple_subquery_rows_value()?
+            } else {
+                result
+                    .rows
+                    .first()
+                    .and_then(|row| row.first())
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            };
             *expr = bind_scalar_result(value, &result.columns[0]);
         }
         Expr::Unary { expr, .. }
@@ -5003,18 +5638,16 @@ pub(super) fn resolve_batch_constant_scalar_subqueries(
                 if result.columns.len() != 1 {
                     return Err(crate::engine::expr::operand_columns_error(1));
                 }
-                if result.rows.len() > 1 {
-                    return Err(error(
-                        crate::error::catalog::ER_SUBQUERY_NO_1_ROW,
-                        "Subquery returns more than 1 row",
-                    ));
-                }
-                let value = result
-                    .rows
-                    .first()
-                    .and_then(|row| row.first())
-                    .cloned()
-                    .unwrap_or(Value::Null);
+                let value = if result.rows.len() > 1 {
+                    crate::engine::expr::multiple_subquery_rows_value()?
+                } else {
+                    result
+                        .rows
+                        .first()
+                        .and_then(|row| row.first())
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                };
                 *expr = bind_scalar_result(value, &result.columns[0]);
             }
             Expr::Unary { expr, .. }
@@ -5425,10 +6058,7 @@ pub(in crate::engine::executor) fn execute_independent_scalar(
         return Err(crate::engine::expr::operand_columns_error(1));
     }
     if rows.len() > 1 {
-        return Err(error(
-            crate::error::catalog::ER_SUBQUERY_NO_1_ROW,
-            "Subquery returns more than 1 row",
-        ));
+        return crate::engine::expr::multiple_subquery_rows_value();
     }
     Ok(rows
         .into_iter()
@@ -5444,6 +6074,15 @@ fn try_build_cached_subquery_plan(
     db: &Arc<Database>,
     subquery: &Select,
     outer_row: &PlanRow,
+) -> Option<Arc<CachedSubqueryPlan>> {
+    try_build_cached_subquery_plan_inner(db, subquery, outer_row, false)
+}
+
+fn try_build_cached_subquery_plan_inner(
+    db: &Arc<Database>,
+    subquery: &Select,
+    outer_row: &PlanRow,
+    lateral: bool,
 ) -> Option<Arc<CachedSubqueryPlan>> {
     if super::super::temporal::select_has_system_time(subquery) {
         return None;
@@ -5547,6 +6186,33 @@ fn try_build_cached_subquery_plan(
         // No outer references — caching still pays off (avoids replanning
         // per outer row that hits us). Continue.
     }
+    // The first reusable LATERAL route admits declared integer columns only.
+    // Their index comparison domain is invariant even when the first value is
+    // NULL. Other domains retain the typed per-row oracle until their costing
+    // and deferred bounds can prove that same invariant (e.g. DST folds and
+    // lossy floating-point comparisons must not freeze a first-row decision).
+    if lateral
+        && bindings.iter().any(|binding| {
+            let OuterBindingSource::Column { qualifier, column } = &binding.source else {
+                return true;
+            };
+            let Ok(field) = resolve_plan_field(outer_row, qualifier.as_deref(), column) else {
+                return true;
+            };
+            !matches!(
+                field.column_type,
+                ColumnType::Tiny
+                    | ColumnType::Short
+                    | ColumnType::MediumInt
+                    | ColumnType::Long
+                    | ColumnType::LongLong
+            ) || field.source.flags
+                & (crate::mysql::protocol::ENUM_FLAG | crate::mysql::protocol::SET_FLAG)
+                != 0
+        })
+    {
+        return None;
+    }
     let mut restore_remainders = HashMap::new();
     for binding in bindings
         .iter_mut()
@@ -5608,21 +6274,111 @@ fn try_build_cached_subquery_plan(
         );
     }
     bind_outer_placeholder_collations(&mut sub, &bindings, outer_row);
+    if lateral && !lower_lateral_integer_bounds(db, &mut sub, active_param_count) {
+        return None;
+    }
     super::prepare_select_for_planning(db, &mut sub).ok()?;
-    let planned = crate::planner::plan_select(db, &sub).ok()?;
-    let physical = Arc::new(planned.physical);
-    let compiled = Arc::new(crate::engine::cache::CompiledSelectPlan::new(
-        Arc::new(sub.clone()),
-        physical,
-        smallvec::SmallVec::new(),
-        smallvec::SmallVec::new(),
-        0,
-    ));
+    let physical = Arc::new(if lateral {
+        let (params, _) = collect_outer_params(&bindings, outer_row).ok()?;
+        crate::planner::with_planning_params(&params, || {
+            crate::planner::plan_prepared_physical_select(db, &sub)
+        })
+        .ok()?
+    } else {
+        crate::planner::plan_select(db, &sub).ok()?.physical
+    });
+    let compile = || {
+        crate::engine::cache::CompiledSelectPlan::new(
+            Arc::new(sub.clone()),
+            physical,
+            smallvec::SmallVec::new(),
+            smallvec::SmallVec::new(),
+            0,
+        )
+    };
+    let compiled = Arc::new(if lateral {
+        let (params, _) = collect_outer_params(&bindings, outer_row).ok()?;
+        let auto_parameterized = crate::engine::params::auto_parameterized_active();
+        crate::engine::params::with_internal_param_start(active_param_count, || {
+            crate::engine::params::with_params_slice_and_provenance(
+                &params,
+                auto_parameterized,
+                compile,
+            )
+        })
+    } else {
+        compile()
+    });
     Some(Arc::new(CachedSubqueryPlan {
         parametric_stmt: Arc::new(sub),
         compiled,
         bindings,
     }))
+}
+
+/// Remove the type wrapper only where both operands have the same declared
+/// integer domain. A plain placeholder then uses the planner's existing deferred
+/// key representation. Keep every projection wrapper and reject other correlated
+/// predicate shapes rather than letting constant extraction capture a first row.
+fn lower_lateral_integer_bounds(db: &Database, select: &mut Select, internal_start: usize) -> bool {
+    let Some(predicate) = select.selection.as_mut() else {
+        return true;
+    };
+    let Some(table) = select.table.as_deref().and_then(|name| db.table(name).ok()) else {
+        return false;
+    };
+    fn lower(column: &Expr, value: &mut Expr, table: &TableSchema, internal_start: usize) {
+        let Some(slot) = expr_column_index(column, table) else {
+            return;
+        };
+        let Expr::Function { name, args, .. } = value else {
+            return;
+        };
+        if !name.eq_ignore_ascii_case("__TYPED_CONST") {
+            return;
+        }
+        let Some(domain) = crate::engine::expr_type::typed_constant_descriptor(args) else {
+            return;
+        };
+        let Some(Expr::Placeholder(index)) = args.first() else {
+            return;
+        };
+        if *index < internal_start {
+            return;
+        }
+        let column = &table.columns[slot];
+        let target = crate::engine::expr_type::ExprType::from_data_type(
+            &column.data_type,
+            column.unsigned,
+            column.nullable,
+            None,
+            None,
+        );
+        if matches!(
+            domain.kind,
+            crate::engine::expr_type::ExprTypeKind::Integer { .. }
+        ) && domain.kind == target.kind
+        {
+            *value = Expr::Placeholder(*index);
+        }
+    }
+    crate::parser::visit::rewrite_value_expr(predicate, |expr| {
+        if let Expr::Binary { left, op, right } = expr {
+            if matches!(
+                op,
+                BinaryOp::Eq | BinaryOp::Gt | BinaryOp::GtEq | BinaryOp::Lt | BinaryOp::LtEq
+            ) {
+                lower(left, right, &table, internal_start);
+                lower(right, left, &table, internal_start);
+            }
+        }
+        true
+    });
+    !crate::parser::visit::any_expr(predicate, |expr| {
+        matches!(expr, Expr::Function { name, args, .. }
+            if name.eq_ignore_ascii_case("__TYPED_CONST") &&
+            matches!(args.first(), Some(Expr::Placeholder(index)) if *index >= internal_start))
+    })
 }
 
 /// A lifted outer string column keeps its collation, exactly like the
@@ -7538,4 +8294,94 @@ mod compiled_plan_expr_tests {
             rows.len() as u64
         );
     }
+}
+
+#[cfg(test)]
+mod lateral_rescan_tests {
+    use super::*;
+
+    #[test]
+    fn lateral_ordered_json_rescans_reuse_integer_predicate_across_display_widths() {
+        let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        let engine = StorageQueryEngine::open_with_storage_config_without_background_workers(
+            dir.path(),
+            crate::engine::executor::tests::memory_test_storage_config(),
+        )
+        .unwrap();
+        engine.execute("CREATE TABLE history(id INT PRIMARY KEY,k INT,kind VARCHAR(12),ts INT,payload JSON,KEY latest(k,kind,ts,id))").unwrap();
+        engine.execute("INSERT INTO history SELECT n,n,'status',1,JSON_OBJECT('v',n) FROM generate_series(1,100) g(n)").unwrap();
+        let crate::parser::Statement::Select(select) = crate::parser::parse_statement(
+            "SELECT JSON_EXTRACT(h.payload,'$.v') v FROM history h FORCE INDEX(latest) WHERE h.k=s.id AND h.kind='status' ORDER BY h.ts DESC,h.id DESC LIMIT 1").unwrap() else { unreachable!() };
+        let body = SubQuery::Select(Box::new(select));
+        let row = |key| {
+            PlanRow::from_fields(vec![PlanField::new(
+                "sources",
+                Some("s".into()),
+                "id",
+                ColumnType::Long,
+                Value::Int(key),
+            )])
+        };
+        let db = engine.db_for_tests();
+        let plan = compile_lateral_plan(db, &body, &row(1)).expect("parameterized body");
+        let recipe = plan
+            .0
+            .compiled
+            .compact_range
+            .as_ref()
+            .unwrap_or_else(|| panic!("ordered index recipe: {:?}", plan.0.compiled.physical));
+        let txn = db.begin_read_only_txn().unwrap();
+        for key in [1, 9, 10, 99, 100, 2] {
+            let (params, _) = collect_outer_params(&plan.0.bindings, &row(key)).unwrap();
+            let result = crate::engine::params::with_internal_param_start(0, || {
+                crate::engine::params::with_params_slice(&params, || {
+                    super::super::simple::execute_compact_range_recipe(
+                        db,
+                        txn,
+                        &plan.0.parametric_stmt,
+                        &plan.0.compiled.physical,
+                        recipe,
+                    )
+                })
+            })
+            .unwrap()
+            .unwrap_or_else(|| {
+                panic!(
+                    "rescan {key} rebuilt its pipeline: {:?}",
+                    plan.0.compiled.physical
+                )
+            });
+            let QueryResponse::ResultSet(result) = result.materialize().unwrap() else {
+                unreachable!()
+            };
+            assert_eq!(
+                result.rows,
+                vec![vec![Value::Json(
+                    crate::engine::json::parse_text_opt(&key.to_string()).unwrap()
+                )]]
+            );
+        }
+        db.commit_txn(txn.txn_id).unwrap();
+    }
+}
+
+#[test]
+fn subquery_memo_grant_is_shared_and_released() {
+    use crate::engine::executor::mem_budget::{with_query_budget, MemBudget};
+    let budget = Arc::new(MemBudget::new(64 * 1024));
+    with_query_budget(budget.clone(), || {
+        let mut grant = MemoBudget::default();
+        let mut a = SubqueryMemo::default();
+        let mut b = SubqueryMemo::default();
+        let wide = || Value::String("x".repeat(10 * 1024));
+        grant.insert(&mut a, (1, vec![]), wide(), false).unwrap();
+        assert_eq!(a.len(), 1);
+        assert!((10 * 1024..=16 * 1024).contains(&budget.used()));
+        grant.insert(&mut b, (2, vec![]), wide(), false).unwrap();
+        assert!(b.is_empty());
+        grant.insert(&mut b, (2, vec![]), wide(), true).unwrap();
+        assert_eq!(b.len(), 1);
+        assert!(budget.used() >= 20 * 1024);
+    });
+    assert_eq!(budget.used(), 0);
 }
