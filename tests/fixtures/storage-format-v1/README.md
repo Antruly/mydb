@@ -26,6 +26,15 @@ be rejected before recovery. Current version 7 combines JSON_UNQUOTE/`->>`
 result derivation with exact mainstream native/ASCII weights and virtual
 PAD SPACE ordering, including functional keys and partial-index membership.
 
+The current control file records catalog 80. The previous control fixture,
+`catalog-v79-control.bin`, predates functional key evaluation settings.
+The `catalog-v77-control.bin` and `catalog-v78-control.bin` fixtures
+cover older FULLTEXT counter keys or posting formats. All three must be
+rejected before recovery. Graph and collation samples
+also carry catalog 77. Their tests exercise both the original bytes and a
+test-only copy with the current catalog field and a corrected CRC, so the
+fingerprint check remains independently covered.
+
 Run the following on each supported architecture to check the frozen bytes
 and verify architecture-independent encoding:
 

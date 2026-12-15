@@ -78,6 +78,14 @@ pub(crate) struct DeferredCommit {
     finished: bool,
 }
 
+impl DeferredCommit {
+    /// A later rotation or snapshot can wait for this publication. An applier
+    /// must finish the owner before staging another transaction on this thread.
+    pub(crate) fn needs_binlog_publication(&self) -> bool {
+        self.binlog_commit.is_some()
+    }
+}
+
 impl Drop for DeferredCommit {
     fn drop(&mut self) {
         if !self.finished {
@@ -2066,6 +2074,7 @@ impl Database {
                     self.lock_manager().clear_wait(target.txn_id);
                 }
             }
+            RowAcquireOutcome::Capacity => unreachable!("subscription does not acquire a lock"),
             RowAcquireOutcome::Conflict { owners } => {
                 let result = self.lock_manager().record_row_lock_wait(
                     target.txn_id,
@@ -2217,7 +2226,6 @@ impl Database {
             self.row_lock_batch_sharded(txn_id, table_id, &row_ids, mode)?
         } else {
             let mut lm = self.lock_manager();
-            lm.check_lock_capacity(row_ids.len())?;
             lm.lock_rows_batch_nonblocking(txn_id, table_id, &row_ids, mode)
         };
         for row_id in deferred {
@@ -2536,6 +2544,14 @@ impl Database {
             crate::error::catalog::ER_LOCK_WAIT_TIMEOUT,
             "lock wait timeout exceeded",
         )
+    }
+
+    pub fn buffer_pool_shard_count(&self) -> u64 {
+        self.buffer_pool.shards.len() as u64
+    }
+
+    pub fn buffer_pool_io_thread_count(&self) -> u64 {
+        self.config.buffer_pool_io_threads as u64
     }
 
     pub fn buffer_pool_pages(&self) -> u64 {
@@ -3416,8 +3432,18 @@ impl Database {
         } else {
             Vec::new()
         };
-        // M1.4 - Atomic SCN allocation for commit_scn.
-        let binlog_commit_gate = crate::binlog::enabled().then(crate::binlog::commit_gate);
+        // Preserve the transaction reservation while encoding outside the
+        // ordered gate. The file range is still assigned in SCN order.
+        let binlog_source = crate::binlog::manager();
+        let preparing = binlog_source.as_ref().map(|_| std::time::Instant::now());
+        let prepared = binlog_source
+            .as_ref()
+            .map(|source| source.prepare_txn_commit(txn_id))
+            .transpose()?
+            .flatten();
+        let prepared_at = prepared.as_ref().map(|_| std::time::Instant::now());
+        let binlog_commit_gate = binlog_source.as_ref().map(|_| crate::binlog::commit_gate());
+        let acquired = prepared_at.map(|_| std::time::Instant::now());
         let commit_scn = self.next_scn_atomic.fetch_add(1, Ordering::AcqRel);
         // Test-only: open the allocate-before-publish visibility window so the
         // MVCC commit-visibility regression test can race a reader here. No-op
@@ -3428,7 +3454,10 @@ impl Database {
         // on the frontier. If any `?` below bails before publish, this guard's
         // Drop marks it done so the contiguous frontier can still advance.
         let mut frontier_guard = ScnFrontierGuard::new(self, commit_scn);
-        let binlog_commit = crate::binlog::stage_txn_commit(txn_id, commit_scn)?;
+        let (binlog_commit, staged_input) = prepared
+            .map(|txn| txn.stage(commit_scn))
+            .transpose()?
+            .unzip();
         // Capture the binlog end position for the optional MySQL semi-sync wait
         // below, before `publish_txn_commit` consumes the commit.
         let binlog_semi_sync_target = binlog_commit
@@ -3472,6 +3501,10 @@ impl Database {
         // across either durable syscall: staged peers must be able to join the
         // binlog fsync batch and then the WAL group-commit batch.
         drop(binlog_commit_gate);
+        if let (Some(start), Some(ready), Some(held)) = (preparing, prepared_at, acquired) {
+            crate::binlog::prepare::record(start, ready, held);
+        }
+        drop(staged_input);
         crate::binlog::sync_staged_txn_commit(binlog_commit.as_ref())?;
 
         // Preserve binlog order at the WAL boundary with a cheap process-local
@@ -5253,7 +5286,7 @@ impl Database {
                 locks.lock_wait_time_ms,
                 locks.lock_wait_time_max_ms,
                 locks.deadlock_count,
-                locks.table_lock_acquires,
+                self.table_locks_sharded.grant_count(),
                 locks.table_lock_waits,
             )
         };
@@ -5474,14 +5507,15 @@ impl Database {
             table_lock_waits,
             chunked_release_chunks,
         ) = {
+            let grants = self.row_locks_sharded.grant_stats();
             let lm = self.lock_manager_read();
             (
                 lm.lock_wait_histogram(),
-                lm.row_x_lock_acquires,
-                lm.row_s_lock_acquires,
-                lm.lock_upgrades,
-                lm.lock_upgrade_failures,
-                lm.table_lock_acquires,
+                lm.row_x_lock_acquires.saturating_add(grants.exclusive),
+                lm.row_s_lock_acquires.saturating_add(grants.shared),
+                lm.lock_upgrades.saturating_add(grants.upgrades),
+                lm.lock_upgrade_failures.saturating_add(grants.upgrade_conflicts),
+                self.table_locks_sharded.grant_count(),
                 lm.table_lock_waits,
                 lm.chunked_release_chunks,
             )
@@ -6893,7 +6927,7 @@ impl Database {
         {
             return Ok(());
         }
-        let result = crate::engine::executor::mem_budget::with_critical_memory_reservations(|| {
+        let result = crate::engine::executor::mem_budget::with_compensation_memory(|| {
             self.rollback_txn_inner(txn_id, &head, after_unlock)
         });
         match result {
@@ -7187,7 +7221,7 @@ impl Database {
     /// M1.2 - Rollback to a named savepoint, undoing changes after it.
     pub fn rollback_to_named_savepoint(&self, txn_id: u64, name: &str) -> Result<(), QueryError> {
         let savepoint = self.txns_read()?.lookup_named_savepoint(txn_id, name)?;
-        let result = (|| {
+        let result = crate::engine::executor::mem_budget::with_compensation_memory(|| {
             self.rollback_savepoint_changes(txn_id, &savepoint)?;
             self.restore_pending_live_row_deltas(txn_id, &savepoint.live_row_deltas);
             crate::binlog::truncate_txn(txn_id, savepoint.binlog_len);
@@ -7223,7 +7257,7 @@ impl Database {
                 self.notify_lock_waiters_for_rows(released);
             }
             Ok(())
-        })();
+        });
         result.map_err(|err: QueryError| {
             self.quarantine_mvcc(format!(
                 "savepoint compensation failed for transaction {txn_id}: {}",
@@ -7261,7 +7295,7 @@ impl Database {
         clear_wait: bool,
     ) -> Result<(), QueryError> {
         self.txns_read()?.undo_head(txn_id)?;
-        let result = (|| {
+        let result = crate::engine::executor::mem_budget::with_compensation_memory(|| {
             self.rollback_savepoint_changes(txn_id, &savepoint)?;
             self.restore_pending_live_row_deltas(txn_id, &savepoint.live_row_deltas);
             crate::binlog::truncate_txn(txn_id, savepoint.binlog_len);
@@ -7316,7 +7350,7 @@ impl Database {
                 self.notify_lock_waiters_for_rows(released);
             }
             Ok(())
-        })();
+        });
         result.map_err(|err: QueryError| {
             self.quarantine_mvcc(format!(
                 "statement compensation failed for transaction {txn_id}: {}",
@@ -8044,4 +8078,9 @@ mod audit1031_checkpoint_interval_tests {
             .store(0, Ordering::Release);
         assert_eq!(db.should_checkpoint(), Some(CHECKPOINT_TRIGGER_WAL));
     }
+}
+
+impl Database {
+    /// Native cached heap handles, including opened partition heaps.
+    pub(crate) fn open_table_handle_count(&self)->u64 {self.heap_cache.read().len() as u64}
 }

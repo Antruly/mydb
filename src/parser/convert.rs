@@ -164,8 +164,16 @@ pub(super) fn convert_statement(sql: &str, stmt: SqlStatement) -> Result<Stateme
             temporary,
             table,
             if_exists,
-            ..
+            purge,
         } => match object_type {
+            _ if purge => unsupported("DROP ... PURGE"),
+            _ if temporary && object_type != ObjectType::Table => {
+                unsupported("DROP TEMPORARY requires TABLE")
+            }
+            _ if table.is_some() && object_type != ObjectType::Index => {
+                unsupported("DROP ... ON requires INDEX")
+            }
+            ObjectType::Index if cascade || restrict => unsupported("DROP INDEX CASCADE/RESTRICT"),
             ObjectType::Table => Ok(Statement::DropTable {
                 names: names
                     .into_iter()
@@ -273,7 +281,21 @@ pub(super) fn convert_statement(sql: &str, stmt: SqlStatement) -> Result<Stateme
             }
             let mut algorithm = AlterAlgorithm::Default;
             let mut lock = AlterLock::Default;
+            let (mut seen_algorithm, mut seen_lock) = (false, false);
             for option in alter_options {
+                match &option {
+                    sqlparser::ast::AlterTableOperation::Algorithm { .. }
+                        if std::mem::replace(&mut seen_algorithm, true) =>
+                    {
+                        return Err(parse_error_at_zero("duplicate ALGORITHM clause"))
+                    }
+                    sqlparser::ast::AlterTableOperation::Lock { .. }
+                        if std::mem::replace(&mut seen_lock, true) =>
+                    {
+                        return Err(parse_error_at_zero("duplicate LOCK clause"))
+                    }
+                    _ => {}
+                }
                 match option {
                     sqlparser::ast::AlterTableOperation::Algorithm { algorithm: a, .. } => {
                         algorithm = match a {
@@ -302,6 +324,11 @@ pub(super) fn convert_statement(sql: &str, stmt: SqlStatement) -> Result<Stateme
                 return unsupported(&format!("CREATE INDEX USING {index_type}"));
             }
             let included_columns: Vec<String> = include.into_iter().map(ident_value).collect();
+            if index_type != "BTREE" && !included_columns.is_empty() {
+                return Err(parse_error_at_zero(
+                    "INCLUDE columns are only supported on BTREE indexes",
+                ));
+            }
             if unique && !included_columns.is_empty() {
                 return unsupported("UNIQUE INDEX cannot declare INCLUDE columns");
             }
@@ -339,7 +366,7 @@ pub(super) fn convert_statement(sql: &str, stmt: SqlStatement) -> Result<Stateme
                 comment,
                 // The FULLTEXT keyword is stripped in [`strip_create_index_fulltext`];
                 // here we convert as a plain index first; the parser name is injected later by [`apply_fulltext_parsers`].
-                fulltext_parser: String::new(),
+                fulltext_parser: Default::default(),
                 vector_options: None,
             }))
         }
@@ -1150,6 +1177,19 @@ fn convert_create_table(
             sql: sql.to_string(),
         });
     }
+    if table.like.is_some()
+        && (table.query.is_some()
+            || table.clone.is_some()
+            || table.partition_of.is_some()
+            || !matches!(
+                &table.table_options,
+                sqlparser::ast::CreateTableOptions::None
+            ) && !matches!(&table.table_options, sqlparser::ast::CreateTableOptions::Plain(options) if options.is_empty()))
+    {
+        return Err(parse_error_at_zero(
+            "CREATE TABLE LIKE cannot include a query or table options",
+        ));
+    }
     if let Some(query) = table.query.take() {
         let explicit_definition = !table.columns.is_empty() || !table.constraints.is_empty();
         // Run every CTAS target through the full plain CREATE conversion,
@@ -1243,7 +1283,7 @@ fn convert_create_table(
                 index_type: "BTREE".to_string(),
                 visible: true,
                 comment: String::new(),
-                fulltext_parser: String::new(),
+                fulltext_parser: Default::default(),
                 vector_options: None,
             });
         }
@@ -1304,7 +1344,7 @@ fn convert_create_table(
                         index_type,
                         visible: true,
                         comment,
-                        fulltext_parser: String::new(),
+                        fulltext_parser: Default::default(),
                         vector_options: None,
                     });
                 } else {
@@ -1345,7 +1385,7 @@ fn convert_create_table(
                     index_type,
                     visible: true,
                     comment,
-                    fulltext_parser: String::new(),
+                    fulltext_parser: Default::default(),
                     vector_options: None,
                 });
             }
@@ -1377,7 +1417,7 @@ fn convert_create_table(
                     index_type,
                     visible: true,
                     comment,
-                    fulltext_parser: String::new(),
+                    fulltext_parser: Default::default(),
                     vector_options: None,
                 });
             }
@@ -1386,8 +1426,8 @@ fn convert_create_table(
             }
             TableConstraint::FulltextOrSpatial(constraint) if constraint.fulltext => {
                 let mut columns = convert_index_columns(constraint.columns)?;
-                // MySQL accepts and ignores prefix lengths / ASC|DESC on FULLTEXT key parts
-                // (a prefix is meaningless for an inverted index); we align with that behavior. Expression keys are still rejected.
+                // The token pass rejects explicit directions. Prefix lengths
+                // do not limit the text processed by a FULLTEXT index.
                 columns.prefix_lengths.iter_mut().for_each(|p| *p = None);
                 columns.descending.iter_mut().for_each(|d| *d = false);
                 if columns.has_expressions() {
@@ -1410,7 +1450,7 @@ fn convert_create_table(
                     index_type: "FULLTEXT".to_string(),
                     visible: true,
                     comment: String::new(),
-                    fulltext_parser: String::new(),
+                    fulltext_parser: Default::default(),
                     vector_options: None,
                 });
             }
@@ -1434,7 +1474,7 @@ fn convert_create_table(
                     index_type: "SPATIAL".to_string(),
                     visible: true,
                     comment: String::new(),
-                    fulltext_parser: String::new(),
+                    fulltext_parser: Default::default(),
                     vector_options: None,
                 });
             }
@@ -1652,7 +1692,7 @@ fn column_alter_actions(
                     index_type: "BTREE".to_string(),
                     visible: true,
                     comment: String::new(),
-                    fulltext_parser: String::new(),
+                    fulltext_parser: Default::default(),
                     vector_options: None,
                 }));
             }
@@ -1731,7 +1771,7 @@ fn convert_alter_table_action(
                     index_type,
                     visible: true,
                     comment,
-                    fulltext_parser: String::new(),
+                    fulltext_parser: Default::default(),
                     vector_options: None,
                 })
             }
@@ -1769,7 +1809,7 @@ fn convert_alter_table_action(
                     index_type,
                     visible: true,
                     comment,
-                    fulltext_parser: String::new(),
+                    fulltext_parser: Default::default(),
                     vector_options: None,
                 })
             }
@@ -1793,7 +1833,7 @@ fn convert_alter_table_action(
                     index_type,
                     visible: true,
                     comment,
-                    fulltext_parser: String::new(),
+                    fulltext_parser: Default::default(),
                     vector_options: None,
                 })
             }
@@ -1812,8 +1852,7 @@ fn convert_alter_table_action(
             TableConstraint::FulltextOrSpatial(constraint) => {
                 let mut columns = convert_index_columns(constraint.columns)?;
                 let index_type = if constraint.fulltext {
-                    // Prefix length / direction are meaningless for an
-                    // inverted index; MySQL accepts and ignores them.
+                    // Explicit directions were rejected by the token pass.
                     columns.prefix_lengths.iter_mut().for_each(|p| *p = None);
                     columns.descending.iter_mut().for_each(|d| *d = false);
                     if columns.has_expressions() {
@@ -1841,7 +1880,7 @@ fn convert_alter_table_action(
                     index_type: index_type.to_string(),
                     visible: true,
                     comment: String::new(),
-                    fulltext_parser: String::new(),
+                    fulltext_parser: Default::default(),
                     vector_options: None,
                 })
             } // NB: `TableConstraint` is matched exhaustively — a new
@@ -3028,7 +3067,13 @@ fn convert_select(
                     } else {
                         // sqlparser 0.61 gives RLIKE an empty span. Its left
                         // operand still identifies the source expression.
-                        let start = match sql_expr {
+                        // A binary expression starting with RLIKE inherits
+                        // only the RHS span. Recover the leftmost real token.
+                        let mut first = sql_expr;
+                        while let SqlExpr::BinaryOp { left, .. } = first {
+                            first = left;
+                        }
+                        let start = match first {
                             SqlExpr::RLike { expr, .. } => expr.span().start,
                             _ => sql_expr.span().start,
                         };
@@ -3993,10 +4038,16 @@ fn convert_column_parts(
             ColumnOption::Srid(expr) => {
                 set_column_srid(&mut srid, &expr)?;
             }
-            // Inline column-level `REFERENCES other(col)` is parsed but
-            // ignored — matching MySQL/InnoDB, which only enforces
-            // table-level `FOREIGN KEY (...) REFERENCES ...` clauses.
-            ColumnOption::ForeignKey(_) => {}
+            ColumnOption::ForeignKey(_) => {
+                return Err(ParseError::unsupported_at(
+                    sql,
+                    Span {
+                        start: 0,
+                        end: sql.len(),
+                    },
+                    "column-level REFERENCES is not enforced; use a table-level FOREIGN KEY",
+                ));
+            }
             _ => {
                 return Err(ParseError::unsupported_at(
                     sql,
@@ -6053,13 +6104,19 @@ fn convert_expr_inner(expr: &SqlExpr) -> Result<Expr, ParseError> {
                 Some(sqlparser::ast::SearchModifier::InBooleanMode) => FtMode::Boolean,
                 Some(sqlparser::ast::SearchModifier::InNaturalLanguageModeWithQueryExpansion)
                 | Some(sqlparser::ast::SearchModifier::WithQueryExpansion) => {
-                    return parse_error_from_sql_span(
-                        expr.span(),
-                        "MATCH ... AGAINST WITH QUERY EXPANSION is not supported",
-                        vec![],
-                    )
+                    FtMode::QueryExpansion
                 }
             };
+            if mode == FtMode::Boolean {
+                if let Expr::Literal(Literal::String(text)) = &query {
+                    crate::storage::fulltext::boolean::validate_syntax(text).map_err(|err| {
+                        parse_error_with_spec_at_zero(
+                            err.spec().unwrap_or(crate::error::catalog::ER_PARSE_ERROR),
+                            err.message(),
+                        )
+                    })?;
+                }
+            }
             // Normalize into the internal scalar function __match_against(mode, query, col1, col2, ...):
             // columns are passed as Identifier args so existing column-reference collection / column pruning handles them automatically.
             let mut args = Vec::with_capacity(columns.len() + 2);

@@ -2910,7 +2910,7 @@ impl IndexFile {
         if path
             .with_extension("idx.corrupt")
             .try_exists()
-            .map_err(io_err)?
+            .map_err(index_read_error)?
         {
             return Err(error(
                 crate::error::catalog::ER_INDEX_CORRUPT,
@@ -2922,7 +2922,7 @@ impl IndexFile {
         }
 
         let marker = path.with_extension("idx.failed");
-        if marker.try_exists().map_err(io_err)? {
+        if marker.try_exists().map_err(index_read_error)? {
             // Crash recovery plans a heap rebuild instead of replaying a long
             // logical-redo tail (`precheck_recovery_index`). Report that as
             // planned so operators do not mistake it for a structural failure.
@@ -3377,7 +3377,7 @@ impl IndexFile {
         }
         Self::check_rebuild_marker(&path)?;
         let remote = crate::storage::image_io::remote_file(&path);
-        let mut file = OpenOptions::new().read(true).open(path).map_err(io_err)?;
+        let mut file = OpenOptions::new().read(true).open(path).map_err(index_read_error)?;
         let meta = decode_index_meta(&read_image_index_page(
             &mut file,
             INDEX_META_PAGE,
@@ -3440,10 +3440,10 @@ impl IndexFile {
         }
         Self::check_rebuild_marker(&path)?;
         let remote = crate::storage::image_io::remote_file(&path);
-        let mut file = OpenOptions::new().read(true).open(path).map_err(io_err)?;
+        let mut file = OpenOptions::new().read(true).open(path).map_err(index_read_error)?;
         let len = match &remote {
             Some(file) => file.len(),
-            None => file.metadata().map_err(io_err)?.len(),
+            None => file.metadata().map_err(index_read_error)?.len(),
         };
         if len == 0 || len % PAGE_SIZE as u64 != 0 {
             return Err(error(
@@ -3636,7 +3636,6 @@ impl IndexFile {
                 .build_sorted(entries.into_iter().map(Ok))?;
             return index.finish_rebuilt_index();
         }
-        let _ = fs::remove_file(&path);
         let index = Self::open_rebuilt_with_durability(path, log, durability, buffer_pool)?;
         if entries.is_empty() {
             // Direct (non-WAL) meta write: rebuilds are whole-file
@@ -3677,7 +3676,6 @@ impl IndexFile {
             return index.finish_rebuilt_index();
         }
 
-        let _ = fs::remove_file(&path);
         let index = Self::open_rebuilt_with_durability(path, log, durability, buffer_pool)?;
         let started = Instant::now();
         if durability == DurabilityMode::Memory {
@@ -3699,7 +3697,6 @@ impl IndexFile {
     where
         I: Iterator<Item = Result<(i64, RowId), QueryError>>,
     {
-        let _ = fs::remove_file(&path);
         let index = Self::open_rebuilt_with_durability(path, log, durability, buffer_pool)?;
         let started = Instant::now();
         if durability == DurabilityMode::Memory {
@@ -3725,7 +3722,6 @@ impl IndexFile {
     where
         I: Iterator<Item = Result<(i32, RowId), QueryError>>,
     {
-        let _ = fs::remove_file(&path);
         let index = Self::open_rebuilt_with_durability(path, log, durability, buffer_pool)?;
         let started = Instant::now();
         if durability == DurabilityMode::Memory {
@@ -3751,7 +3747,6 @@ impl IndexFile {
     where
         I: Iterator<Item = Result<((i64, i64), RowId), QueryError>>,
     {
-        let _ = fs::remove_file(&path);
         let index = Self::open_rebuilt_with_durability(path, log, durability, buffer_pool)?;
         let started = Instant::now();
         if durability == DurabilityMode::Memory {
@@ -3783,7 +3778,6 @@ impl IndexFile {
         buffer_pool: Arc<BufferPool>,
         degree: usize,
     ) -> Result<Self, QueryError> {
-        let _ = fs::remove_file(&path);
         let index = Self::open_rebuilt_with_durability(path, log, durability, buffer_pool)?;
         let started = Instant::now();
         if durability == DurabilityMode::Memory {
@@ -3825,7 +3819,6 @@ impl IndexFile {
     where
         F: FnOnce(&mut dyn FnMut(&[u8], RowId) -> Result<(), QueryError>) -> Result<(), QueryError>,
     {
-        let _ = fs::remove_file(&path);
         let index = Self::open_rebuilt_with_durability(path, log, durability, buffer_pool)?;
         let started = Instant::now();
         index.bulk_load_encoded_keys(txn_id_for_ddl(), degree, produce)?;
@@ -3971,6 +3964,12 @@ impl IndexFile {
         durability: DurabilityMode,
         buffer_pool: Arc<BufferPool>,
     ) -> Result<Self, QueryError> {
+        // Rebuild callers exclude physical writers. Online capture handles
+        // only append to their change log, but may still own this file.
+        // Unlinking first makes the path delete-pending on older Windows,
+        // where reopening it fails until every capture handle is closed.
+        // Invalidate old pages and truncate the same private file instead.
+        buffer_pool.discard_pages_for_path(&path)?;
         if let Some(parent) = path.parent() {
             if !crate::storage::image_io::immutable_path(&path) {
                 fs::create_dir_all(parent).map_err(io_err)?;
@@ -8092,6 +8091,7 @@ impl IndexFile {
         let _structure = self.structure_lock.read_recursive();
         self.ensure_healthy()?;
         let mut rows = Vec::new();
+        let mut workspace = RowIdWorkspace::new();
         let mut seen = dedup_row_ids.then(crate::util::fast_hash::ah_hash_set);
         let mut pinned = self.pin_lookup_leaf(key)?;
         let mut leaf_id = pinned.frame.key.page_id;
@@ -8102,6 +8102,7 @@ impl IndexFile {
                 None => pinned.with_index_raw_bytes(|buf| lookup_leaf_page_bytes(buf, key))?,
             };
             drop(pinned);
+            workspace.reserve(&mut rows, &mut seen, result.rows.len())?;
             for rid in result.rows {
                 push_row_id(&mut rows, &mut seen, rid);
             }
@@ -8158,6 +8159,7 @@ impl IndexFile {
         let _structure = self.structure_lock.read_recursive();
         self.ensure_healthy()?;
         let mut rows = Vec::new();
+        let mut workspace = RowIdWorkspace::new();
         let mut seen = dedup_row_ids.then(crate::util::fast_hash::ah_hash_set);
         let mut pinned = self.pin_lookup_leaf(prefix)?;
         let mut leaf_id = pinned.frame.key.page_id;
@@ -8165,6 +8167,7 @@ impl IndexFile {
         loop {
             let result = pinned.with_index_raw_bytes(|buf| prefix_leaf_page_bytes(buf, prefix))?;
             drop(pinned);
+            workspace.reserve(&mut rows, &mut seen, result.rows.len())?;
             for rid in result.rows {
                 push_row_id(&mut rows, &mut seen, rid);
             }
@@ -8256,9 +8259,27 @@ impl IndexFile {
     /// The visitor is called in B-tree order (i.e. sorted by payload bytes
     /// within one token, which is *not* row-id order — callers that need a
     /// row-id-sorted stream must sort post-scan).
+    #[cfg(test)]
     pub(crate) fn fulltext_scan_token<F>(&self, token: &str, mut visit: F) -> Result<(), QueryError>
     where
         F: FnMut(RowId, &[u8]) -> Result<(), QueryError>,
+    {
+        self.fulltext_scan_token_visible(token, |_| true, |id, payload, _| {
+            visit(id, payload)?;
+            Ok(true)
+        }).map(drop)
+    }
+
+    /// On uncertified leaves the visitor must retain the complete key for
+    /// validation after releasing the tree lock or request a restart (false).
+    pub(crate) fn fulltext_scan_token_visible<F>(
+        &self,
+        token: &str,
+        visible: impl Fn(u64) -> bool,
+        mut visit: F,
+    ) -> Result<bool, QueryError>
+    where
+        F: FnMut(RowId, &[u8], Option<&IndexKey>) -> Result<bool, QueryError>,
     {
         let _structure = self.structure_lock.read_recursive();
         self.ensure_healthy()?;
@@ -8275,6 +8296,8 @@ impl IndexFile {
                     ))
                 }
             };
+            crate::engine::cancel::check_cancelled()?;
+            let certified = visible(leaf.page_max_trx_id);
             if let Some(next) = leaf.next_leaf {
                 if Self::fulltext_prefetch_may_continue(
                     leaf.entries.last().map(|entry| &entry.key),
@@ -8293,13 +8316,15 @@ impl IndexFile {
                             Some(KeyPart::Bytes(b)) => b.as_slice(),
                             _ => &[][..],
                         };
-                        visit(entry.row_id, payload)?;
+                        if !visit(entry.row_id, payload, (!certified).then_some(&entry.key))? {
+                            return Ok(false);
+                        }
                     }
-                    _ => return Ok(()),
+                    _ => return Ok(true),
                 }
             }
             let Some(next_leaf) = leaf.next_leaf else {
-                return Ok(());
+                return Ok(true);
             };
             leaf_id = next_leaf;
         }
@@ -8312,12 +8337,19 @@ impl IndexFile {
     /// prefix expansion can group by concrete token for BM25 scoring.
     /// Same allocation savings vs. `range_entries` as
     /// [`Self::fulltext_scan_token`].
-    pub(crate) fn fulltext_scan_prefix<F>(
+    #[cfg(test)]
+    pub(crate) fn fulltext_scan_prefix<F>(&self, prefix: &str, prefix_upper: Option<&str>, visit: F) -> Result<(), QueryError>
+    where F: FnMut(&str, RowId, &[u8]) -> Result<(), QueryError> {
+        self.fulltext_scan_prefix_visible(prefix, prefix_upper, |_| true, visit).map(drop)
+    }
+
+    pub(crate) fn fulltext_scan_prefix_visible<F>(
         &self,
         prefix: &str,
         prefix_upper: Option<&str>,
+        visible: impl Fn(u64) -> bool,
         mut visit: F,
-    ) -> Result<(), QueryError>
+    ) -> Result<bool, QueryError>
     where
         F: FnMut(&str, RowId, &[u8]) -> Result<(), QueryError>,
     {
@@ -8337,6 +8369,10 @@ impl IndexFile {
                     ))
                 }
             };
+            crate::engine::cancel::check_cancelled()?;
+            if !visible(leaf.page_max_trx_id) {
+                return Ok(false);
+            }
             if let Some(next) = leaf.next_leaf {
                 if Self::fulltext_prefetch_may_continue(
                     leaf.entries.last().map(|entry| &entry.key),
@@ -8363,11 +8399,11 @@ impl IndexFile {
                     continue;
                 }
                 if !token.starts_with(prefix) {
-                    return Ok(());
+                    return Ok(true);
                 }
                 if let Some(upper) = prefix_upper {
                     if token >= upper {
-                        return Ok(());
+                        return Ok(true);
                     }
                 }
                 let payload = match entry.key.0.get(1) {
@@ -8377,7 +8413,7 @@ impl IndexFile {
                 visit(token, entry.row_id, payload)?;
             }
             let Some(next_leaf) = leaf.next_leaf else {
-                return Ok(());
+                return Ok(true);
             };
             leaf_id = next_leaf;
         }
@@ -9337,6 +9373,7 @@ impl IndexFile {
         let _structure = self.structure_lock.read_recursive();
         self.ensure_healthy()?;
         let mut rows = Vec::new();
+        let mut workspace = RowIdWorkspace::new();
         let mut seen = dedup_row_ids.then(crate::util::fast_hash::ah_hash_set);
         let mut leaf_id = match low {
             Some(bound) => self.find_leaf_for_key_lower_bound(&bound.key)?,
@@ -9366,6 +9403,18 @@ impl IndexFile {
             entry_idx = pulled.next_entry_idx;
             positioned = pulled.positioned;
             last_row_id = pulled.last_row_id;
+            if seen.is_none() && rows.is_empty() {
+                let _latch =
+                    crate::engine::executor::mem_budget::StorageLatchAdmissionScope::enter();
+                workspace.rows.add_force(
+                    pulled
+                        .rows
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<RowId>()),
+                )?;
+            } else {
+                workspace.reserve(&mut rows, &mut seen, pulled.rows.len())?;
+            }
             if seen.is_none() {
                 // The first leaf already owns the result buffer. Take it
                 // directly and append subsequent runs in index order.
@@ -12773,6 +12822,70 @@ pub(super) fn index_key_in_bounds(
     true
 }
 
+/// A single leaf is bounded by PAGE_SIZE. Pre-admit growth of the
+/// cross-leaf accumulator and its optional dedup table before extending
+/// either one. Never re-enter global eviction under the structure latch.
+struct RowIdWorkspace {
+    rows: crate::engine::executor::mem_budget::ScopedCharge,
+    seen: crate::engine::executor::mem_budget::ScopedCharge,
+}
+
+impl RowIdWorkspace {
+    fn new() -> Self {
+        use crate::engine::executor::mem_budget::ScopedCharge;
+        let rows = ScopedCharge::new(0);
+        Self {
+            seen: rows.sibling(),
+            rows,
+        }
+    }
+
+    fn reserve(
+        &mut self,
+        rows: &mut Vec<RowId>,
+        seen: &mut Option<BtreeDedupSet>,
+        additional: usize,
+    ) -> Result<(), QueryError> {
+        if additional == 0 {
+            return Ok(());
+        }
+        use crate::engine::executor::mem_budget::{
+            try_reserve_vec_hard, StorageLatchAdmissionScope,
+        };
+        let _latch = StorageLatchAdmissionScope::enter();
+        if additional > rows.capacity().saturating_sub(rows.len()) {
+            let growth =
+                additional.max(rows.capacity().saturating_mul(2).saturating_sub(rows.len()));
+            try_reserve_vec_hard(rows, growth, &mut self.rows, "B-tree row identities")?;
+        }
+        if let Some(seen) = seen {
+            if additional > seen.capacity().saturating_sub(seen.len()) {
+                let old = self.seen.charged();
+                // Include hash-table load factor, power-of-two rounding and control bytes.
+                let slots = seen
+                    .len()
+                    .saturating_add(additional)
+                    .saturating_mul(8)
+                    .div_ceil(7)
+                    .max(4)
+                    .checked_next_power_of_two()
+                    .unwrap_or(usize::MAX);
+                self.seen.add_force(
+                    slots
+                        .saturating_mul(std::mem::size_of::<RowId>() + 1)
+                        .saturating_add(32),
+                )?;
+                seen.try_reserve(additional).map_err(|_| {
+                    crate::error::catalog::ER_OUTOFMEMORY
+                        .error("cannot reserve B-tree identity set")
+                })?;
+                self.seen.release_bytes(old);
+            }
+        }
+        Ok(())
+    }
+}
+
 fn push_row_id(rows: &mut Vec<RowId>, seen: &mut Option<BtreeDedupSet>, row_id: RowId) {
     if seen.as_mut().is_none_or(|seen| seen.insert(row_id)) {
         rows.push(row_id);
@@ -13336,11 +13449,25 @@ fn index_identity_from_path(path: &Path) -> (u64, String) {
     (table.parse().unwrap_or(0), name.to_string())
 }
 
+// An absent or truncated derived file can be rebuilt. A failed read
+// (permissions, device error, resource pressure) proves no corruption.
+fn index_read_error(err: std::io::Error) -> QueryError {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::NotFound | ErrorKind::UnexpectedEof => io_err(err),
+        _ => QueryError::internal_control(
+            crate::error::InternalErrorKind::IndexReadUnavailable,
+            crate::error::catalog::ER_GET_ERRNO,
+            format!("index read failed: {err}"),
+        ),
+    }
+}
+
 fn read_index_page(file: &mut File, page_id: u64) -> Result<Vec<u8>, QueryError> {
     let mut buf = vec![0; PAGE_SIZE];
     file.seek(SeekFrom::Start(page_id * PAGE_SIZE as u64))
-        .map_err(io_err)?;
-    file.read_exact(&mut buf).map_err(io_err)?;
+        .map_err(index_read_error)?;
+    file.read_exact(&mut buf).map_err(index_read_error)?;
     Ok(buf)
 }
 
@@ -13353,7 +13480,7 @@ fn read_image_index_page(
         let mut bytes = vec![0; PAGE_SIZE];
         remote
             .read_at(&mut bytes, page_id * PAGE_SIZE as u64)
-            .map_err(io_err)?;
+            .map_err(index_read_error)?;
         Ok(bytes)
     } else {
         read_index_page(file, page_id)
@@ -13395,9 +13522,10 @@ fn decode_index_meta(buf: &[u8]) -> Result<IndexMeta, QueryError> {
     }
     if read_u32(buf, 0) != INDEX_META_MAGIC {
         if buf.len() == PAGE_SIZE && &buf[..INDEX_MAGIC.len()] == INDEX_MAGIC {
-            return Err(error(
+            return Err(QueryError::internal_control(
+                crate::error::InternalErrorKind::UnsupportedIndexFormat,
                 crate::error::catalog::ER_GET_ERRNO,
-                "unsupported legacy index format; remove .idx files or rebuild the data directory",
+                "unsupported legacy index format; rebuild in a fresh data directory",
             ));
         }
         return Err(error(
@@ -13406,7 +13534,8 @@ fn decode_index_meta(buf: &[u8]) -> Result<IndexMeta, QueryError> {
         ));
     }
     if read_u16(buf, 4) != INDEX_PAGE_VERSION {
-        return Err(error(
+        return Err(QueryError::internal_control(
+            crate::error::InternalErrorKind::UnsupportedIndexFormat,
             crate::error::catalog::ER_GET_ERRNO,
             "unsupported index meta page version",
         ));
@@ -13422,7 +13551,8 @@ fn decode_index_meta(buf: &[u8]) -> Result<IndexMeta, QueryError> {
     let version = read_u32(buf, 20);
     let page_size = read_u32(buf, 24);
     if version != INDEX_VERSION || page_size != PAGE_SIZE as u32 {
-        return Err(error(
+        return Err(QueryError::internal_control(
+            crate::error::InternalErrorKind::UnsupportedIndexFormat,
             crate::error::catalog::ER_GET_ERRNO,
             "unsupported index file version",
         ));
@@ -18997,6 +19127,9 @@ pub(crate) trait IndexRepairFeed: Send {
 struct CursorRepairs {
     feed: Box<dyn IndexRepairFeed>,
     engaged: bool,
+    /// FULLTEXT has multiple keys per row. A retired key must not mask
+    /// neighboring, unchanged terms from the same document.
+    fulltext: bool,
     /// Retired keys not yet returned, in output order.
     pending: std::collections::VecDeque<(IndexKey, RowId)>,
     /// RowIds with a visible retired key. Their physical entries are newer
@@ -19025,6 +19158,7 @@ impl CursorRepairs {
         Self {
             feed,
             engaged: false,
+            fulltext: false,
             pending: std::collections::VecDeque::new(),
             row_ids: std::collections::HashSet::new(),
             seen: std::collections::HashSet::new(),
@@ -19136,7 +19270,11 @@ impl CursorRepairs {
         reverse: bool,
     ) -> Vec<(IndexKey, RowId)> {
         let order = Self::order(reverse);
-        physical.retain(|entry| !self.row_ids.contains(&entry.1));
+        if self.fulltext {
+            physical.retain(|entry| !self.seen.contains(entry));
+        } else {
+            physical.retain(|entry| !self.row_ids.contains(&entry.1));
+        }
         let mut out = Vec::with_capacity(physical.len());
         let mut physical = physical.into_iter().peekable();
         loop {
@@ -19214,9 +19352,16 @@ fn first_key_part_as_i128(key: &IndexKey) -> Option<i128> {
 /// Forward-only range cursor that remembers the current leaf and slot
 /// position so repeated chunk pulls keep walking the sibling chain
 /// instead of re-descending from the root on every refill.
+/// Row cardinality of the native cursor result, independent of batch calls.
+trait ObservedCursorRows { fn observed_rows(&self)->u64; }
+impl<T> ObservedCursorRows for Vec<T> {fn observed_rows(&self)->u64 {self.len() as u64}}
+impl<T> ObservedCursorRows for (Vec<T>,u64) {fn observed_rows(&self)->u64 {self.0.len() as u64}}
+impl<T> ObservedCursorRows for (Vec<T>,u64,usize,usize) {fn observed_rows(&self)->u64 {self.0.len() as u64}}
+
 #[derive(Debug)]
 pub(crate) struct IndexRangeCursor {
     index: IndexHandle,
+    observation: Option<Arc<crate::engine::perf_io::Entry>>,
     low: Option<IndexBound>,
     high: Option<IndexBound>,
     leaf_id: Option<u64>,
@@ -19314,6 +19459,8 @@ impl IndexRangeCursor {
         low: Option<IndexBound>,
         high: Option<IndexBound>,
     ) -> Result<Self, QueryError> {
+        crate::engine::perf_events::record_work(if low.is_some() {crate::engine::perf_events::WorkField::HandlerReadKey} else {crate::engine::perf_events::WorkField::HandlerReadFirst}, 1);
+        crate::engine::perf_events::record_work(if low.is_some()||high.is_some() {crate::engine::perf_events::WorkField::SelectRange} else {crate::engine::perf_events::WorkField::SelectScan}, 1);
         let (leaf_id, observed_mutation_generation) = {
             let index_file = index.read();
             let _structure = index_file.structure_lock.read_recursive();
@@ -19332,6 +19479,7 @@ impl IndexRangeCursor {
         };
         let positioned = low.is_none();
         Ok(Self {
+            observation: None,
             index,
             low,
             high,
@@ -19354,6 +19502,7 @@ impl IndexRangeCursor {
     /// (see `Database::resolve_index_bound`).
     pub(crate) fn empty(index: IndexHandle, unique: bool) -> Self {
         Self {
+            observation: None,
             index,
             low: None,
             high: None,
@@ -19371,6 +19520,14 @@ impl IndexRangeCursor {
 
     /// Merge MVCC repairs for `txn`'s snapshot into everything this cursor
     /// returns (see [`IndexRepairFeed`]).
+    pub(crate) fn with_fulltext_repair_feed(self, feed: Box<dyn IndexRepairFeed>) -> Self {
+        let mut cursor = self.with_repair_feed(feed);
+        if let Some(repairs) = &mut cursor.repairs {
+            repairs.fulltext = true;
+        }
+        cursor
+    }
+
     pub(crate) fn with_repair_feed(mut self, feed: Box<dyn IndexRepairFeed>) -> Self {
         if !self.finished {
             self.repairs = Some(CursorRepairs::new(feed));
@@ -19385,12 +19542,18 @@ impl IndexRangeCursor {
     /// Run a physical-only read unless repairs must be merged. A key retired
     /// during the read itself is detected afterwards: the read is discarded
     /// and the caller repeats it through [`Self::repaired_chunk`].
-    fn physical_read<T>(
+    pub(crate) fn with_observation(mut self, observation: Option<Arc<crate::engine::perf_io::Entry>>) -> Self {
+        self.observation=observation;self
+    }
+
+    fn physical_read<T: ObservedCursorRows>(
         &mut self,
         read: impl FnOnce(&mut Self) -> Result<T, QueryError>,
     ) -> Result<Option<T>, QueryError> {
+        let _io=crate::engine::perf_io::Observation::new(self.observation.clone(),0,1,0);
+        crate::engine::perf_events::record_work(crate::engine::perf_events::WorkField::HandlerReadNext, 1);
         if self.repairs.is_none() {
-            return read(self).map(Some);
+            return read(self).map(|value| {_io.rows(value.observed_rows());Some(value)});
         }
         if self.repairs_active() {
             return Ok(None);
@@ -19398,6 +19561,7 @@ impl IndexRangeCursor {
         let before = self.resume_after.clone();
         let epoch = self.repair_rollback_epoch();
         let value = read(self)?;
+        _io.rows(value.observed_rows());
         if self.repairs_active() || self.repair_rollback_epoch() != epoch {
             self.rewind_to(before);
             return Ok(None);
@@ -20160,6 +20324,7 @@ impl IndexRangeCursor {
 #[derive(Debug)]
 pub(crate) struct IndexRangeReverseCursor {
     index: IndexHandle,
+    observation: Option<Arc<crate::engine::perf_io::Entry>>,
     low: Option<IndexBound>,
     high: Option<IndexBound>,
     leaf_id: Option<u64>,
@@ -20218,6 +20383,8 @@ impl IndexRangeReverseCursor {
         low: Option<IndexBound>,
         high: Option<IndexBound>,
     ) -> Result<Self, QueryError> {
+        crate::engine::perf_events::record_work(if high.is_some() {crate::engine::perf_events::WorkField::HandlerReadKey} else {crate::engine::perf_events::WorkField::HandlerReadLast}, 1);
+        crate::engine::perf_events::record_work(if low.is_some()||high.is_some() {crate::engine::perf_events::WorkField::SelectRange} else {crate::engine::perf_events::WorkField::SelectScan}, 1);
         let (leaf_id, observed_mutation_generation) = {
             let index_file = index.read();
             let _structure = index_file.structure_lock.read_recursive();
@@ -20229,6 +20396,7 @@ impl IndexRangeReverseCursor {
             )
         };
         Ok(Self {
+            observation: None,
             index,
             low,
             high,
@@ -20249,6 +20417,7 @@ impl IndexRangeReverseCursor {
     /// touching the index. See [`IndexRangeCursor::empty`].
     pub(crate) fn empty(index: IndexHandle, unique: bool) -> Self {
         Self {
+            observation: None,
             index,
             low: None,
             high: None,
@@ -20278,12 +20447,18 @@ impl IndexRangeReverseCursor {
     }
 
     /// Reverse counterpart of [`IndexRangeCursor::physical_read`].
-    fn physical_read<T>(
+    pub(crate) fn with_observation(mut self, observation: Option<Arc<crate::engine::perf_io::Entry>>) -> Self {
+        self.observation=observation;self
+    }
+
+    fn physical_read<T: ObservedCursorRows>(
         &mut self,
         read: impl FnOnce(&mut Self) -> Result<T, QueryError>,
     ) -> Result<Option<T>, QueryError> {
+        let _io=crate::engine::perf_io::Observation::new(self.observation.clone(),0,1,0);
+        crate::engine::perf_events::record_work(crate::engine::perf_events::WorkField::HandlerReadPrev, 1);
         if self.repairs.is_none() {
-            return read(self).map(Some);
+            return read(self).map(|value| {_io.rows(value.observed_rows());Some(value)});
         }
         if self.repairs_active() {
             return Ok(None);
@@ -20291,6 +20466,7 @@ impl IndexRangeReverseCursor {
         let before = self.resume_before.clone();
         let epoch = self.repair_rollback_epoch();
         let value = read(self)?;
+        _io.rows(value.observed_rows());
         if self.repairs_active() || self.repair_rollback_epoch() != epoch {
             self.rewind_to(before);
             return Ok(None);
@@ -22472,7 +22648,8 @@ fn validate_index_page_structure(buf: &[u8]) -> Result<(), QueryError> {
         ));
     }
     if read_u16(buf, 4) != INDEX_PAGE_VERSION {
-        return Err(error(
+        return Err(QueryError::internal_control(
+            crate::error::InternalErrorKind::UnsupportedIndexFormat,
             crate::error::catalog::ER_GET_ERRNO,
             "unsupported index page version",
         ));
@@ -22603,7 +22780,8 @@ fn validate_index_tree_page_checksum(buf: &[u8]) -> Result<(), QueryError> {
         ));
     }
     if read_u16(buf, 4) != INDEX_PAGE_VERSION {
-        return Err(error(
+        return Err(QueryError::internal_control(
+            crate::error::InternalErrorKind::UnsupportedIndexFormat,
             crate::error::catalog::ER_GET_ERRNO,
             "unsupported index page version",
         ));
@@ -22936,7 +23114,7 @@ fn validate_index_freelist(
 ) -> Result<(), QueryError> {
     let page_count = match remote {
         Some(file) => file.len(),
-        None => file.metadata().map_err(io_err)?.len(),
+        None => file.metadata().map_err(index_read_error)?.len(),
     } / PAGE_SIZE as u64;
     let mut visited = HashSet::new();
     let mut current = head;
@@ -22967,7 +23145,7 @@ fn validate_index_page_tree(
 ) -> Result<(), QueryError> {
     let page_count = match remote {
         Some(file) => file.len(),
-        None => file.metadata().map_err(io_err)?.len(),
+        None => file.metadata().map_err(index_read_error)?.len(),
     } / PAGE_SIZE as u64;
     validate_index_tree(root_page, page_count, &mut |page_id| {
         decode_index_tree_page(&read_image_index_page(file, page_id, remote)?)
@@ -22984,10 +23162,13 @@ fn validate_index_tree(
         PAGE_SIZE * 4,
     )?;
     let mut visited = HashSet::new();
-    let mut leaves_via_tree = HashMap::new();
-    let mut stack: Vec<(u64, Option<IndexEntry>, Option<IndexEntry>)> =
-        vec![(root_page, None, None)];
-    while let Some((page_id, low, high)) = stack.pop() {
+    // Children are pushed in ascending order. LIFO descent therefore visits
+    // leaves right-to-left, so the exact expected successor is already known.
+    let mut successor = None;
+    let mut leaf_depth = None;
+    let mut stack: Vec<(u64, usize, Option<IndexEntry>, Option<IndexEntry>)> =
+        vec![(root_page, 0, None, None)];
+    while let Some((page_id, depth, low, high)) = stack.pop() {
         crate::engine::cancel::check_cancelled()?;
         charge.try_grow(256)?;
         if page_id == INDEX_META_PAGE || page_id >= page_count {
@@ -23004,7 +23185,7 @@ fn validate_index_tree(
         }
         match read_page(page_id)? {
             IndexPage::Leaf(leaf) => {
-                if leaf.entries.windows(2).any(|pair| pair[0] > pair[1])
+                if leaf.entries.windows(2).any(|pair| pair[0] >= pair[1])
                     || leaf
                         .entries
                         .first()
@@ -23019,13 +23200,19 @@ fn validate_index_tree(
                         "corrupt index: leaf keys violate parent separator bounds",
                     ));
                 }
-                leaves_via_tree.insert(page_id, leaf.next_leaf);
-            }
-            IndexPage::Internal(page) => {
-                if page.children.is_empty() {
+                if leaf.next_leaf != successor || *leaf_depth.get_or_insert(depth) != depth {
                     return Err(error(
                         crate::error::catalog::ER_GET_ERRNO,
-                        "corrupt index: empty internal page",
+                        "corrupt index: leaf chain order or depth disagrees with tree descent",
+                    ));
+                }
+                successor = Some(page_id);
+            }
+            IndexPage::Internal(page) => {
+                if page.children.len() != page.keys.len() + 1 {
+                    return Err(error(
+                        crate::error::catalog::ER_GET_ERRNO,
+                        "corrupt index: invalid internal page fanout",
                     ));
                 }
                 if page.keys.windows(2).any(|pair| pair[0] >= pair[1]) {
@@ -23060,7 +23247,7 @@ fn validate_index_tree(
                         .cloned()
                         .or_else(|| low.clone());
                     let child_high = page.keys.get(ordinal).cloned().or_else(|| high.clone());
-                    stack.push((child, child_low, child_high));
+                    stack.push((child, depth + 1, child_low, child_high));
                 }
             }
             IndexPage::Free(_) => {
@@ -23072,106 +23259,35 @@ fn validate_index_tree(
         }
     }
 
-    // Phase 6: cross-check the leaf chain (next_leaf links) against the set
-    // of leaves reachable via tree descent. After a crash mid-split, the new
-    // sibling leaf may be linked into the chain but not yet inserted into
-    // its parent — or vice versa. Either case yields a divergent set here
-    // and triggers an index rebuild on the next startup pass.
-    let mut leaves_via_chain = HashSet::new();
-    let mut current = leftmost_leaf_via_descent(read_page, root_page, page_count)?;
-    let mut hops: u64 = 0;
-    while let Some(page_id) = current {
-        if !leaves_via_chain.insert(page_id) {
-            return Err(error(
-                crate::error::catalog::ER_GET_ERRNO,
-                "corrupt index: leaf chain contains a cycle",
-            ));
-        }
-        hops = hops.saturating_add(1);
-        if hops > page_count.saturating_mul(2) {
-            return Err(error(
-                crate::error::catalog::ER_GET_ERRNO,
-                "corrupt index: leaf chain length exceeds page count",
-            ));
-        }
-        // Every reachable leaf was fully decoded above. Reuse its validated
-        // link instead of reading/checksumming/allocating all keys twice.
-        current = match leaves_via_tree.get(&page_id) {
-            Some(next) => *next,
-            None => match read_page(page_id)? {
-                IndexPage::Leaf(leaf) => leaf.next_leaf,
-                _ => {
-                    return Err(error(
-                        crate::error::catalog::ER_GET_ERRNO,
-                        "corrupt index: leaf chain reached non-leaf page",
-                    ))
-                }
-            },
-        };
-        if let Some(next) = current {
-            if next >= page_count || next == INDEX_META_PAGE {
-                return Err(error(
-                    crate::error::catalog::ER_GET_ERRNO,
-                    "corrupt index: next_leaf points outside file",
-                ));
-            }
-        }
-    }
-    if leaves_via_tree.len() != leaves_via_chain.len()
-        || leaves_via_chain
-            .iter()
-            .any(|id| !leaves_via_tree.contains_key(id))
-    {
-        return Err(error(
-            crate::error::catalog::ER_GET_ERRNO,
-            "corrupt index: leaf chain and tree descent disagree on leaf set",
-        ));
-    }
     Ok(())
 }
 
-/// Walk down the leftmost spine of the tree to find the first leaf. Used by
-/// `validate_index_page_tree` to seed the leaf-chain check without depending
-/// on a live `IndexFile` instance.
-fn leftmost_leaf_via_descent(
-    read_page: &mut impl FnMut(u64) -> Result<IndexPage, QueryError>,
-    root_page: u64,
-    page_count: u64,
-) -> Result<Option<u64>, QueryError> {
-    let mut page_id = root_page;
-    let mut hops: u64 = 0;
-    loop {
-        if page_id == INDEX_META_PAGE || page_id >= page_count {
-            return Err(error(
-                crate::error::catalog::ER_GET_ERRNO,
-                "corrupt index: descent hit out-of-range page",
-            ));
-        }
-        hops = hops.saturating_add(1);
-        if hops > page_count {
-            return Err(error(
-                crate::error::catalog::ER_GET_ERRNO,
-                "corrupt index: descent depth exceeds page count",
-            ));
-        }
-        match read_page(page_id)? {
-            IndexPage::Leaf(_) => return Ok(Some(page_id)),
-            IndexPage::Internal(page) => {
-                page_id = *page.children.first().ok_or_else(|| {
-                    error(
-                        crate::error::catalog::ER_GET_ERRNO,
-                        "corrupt index: internal page has no child",
-                    )
-                })?;
-            }
-            IndexPage::Free(_) => {
-                return Err(error(
-                    crate::error::catalog::ER_GET_ERRNO,
-                    "corrupt index: descent hit free page",
-                ));
-            }
-        }
-    }
+#[test]
+fn btree_validation_requires_ordered_leaf_links_and_strict_entries() {
+    let entry = |slot_id| IndexEntry {
+        key: IndexKey::from(vec![KeyPart::Int(7)]),
+        row_id: RowId { page_id: 1, slot_id },
+    };
+    let leaf = |n, next| IndexPage::Leaf(IndexLeafPage::new(vec![entry(n)], next));
+    let mut pages = [
+        IndexPage::Internal(IndexInternalPage::new_generic(vec![entry(2), entry(3)], vec![2,3,4])),
+        leaf(1, Some(3)), leaf(2, Some(4)), leaf(3, None),
+    ];
+    let validate = |pages: &[IndexPage]| validate_index_tree(1, 1 + pages.len() as u64, &mut |id| Ok(pages[id as usize - 1].clone()));
+    // Equal logical keys spanning pages with distinct RowIds are legal.
+    validate(&pages).unwrap();
+    pages[1] = leaf(1, Some(4));
+    pages[3] = leaf(3, Some(3));
+    pages[2] = leaf(2, None);
+    assert!(validate(&pages).is_err());
+    assert!(validate(&[IndexPage::Leaf(IndexLeafPage::new(vec![entry(1), entry(1)], None))]).is_err());
+    let uneven = [
+        IndexPage::Internal(IndexInternalPage::new_generic(vec![entry(2)], vec![2,3])),
+        leaf(1, Some(4)),
+        IndexPage::Internal(IndexInternalPage::new_generic(vec![], vec![4])),
+        leaf(2, None),
+    ];
+    assert!(validate(&uneven).is_err());
 }
 
 fn encode_index_entry_into_page(

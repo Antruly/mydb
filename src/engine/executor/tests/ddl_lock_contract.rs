@@ -1654,3 +1654,171 @@ fn mixed_online_check_replays_violation_and_keeps_catalog_unchanged() {
         .unwrap();
     assert!(engine.execute("UPDATE t SET flag=9 WHERE id=1").is_err());
 }
+
+#[cfg(unix)]
+struct CandidateDirectoryPermissions(std::path::PathBuf, std::fs::Permissions);
+
+#[cfg(unix)]
+impl Drop for CandidateDirectoryPermissions {
+    fn drop(&mut self) {
+        std::fs::set_permissions(&self.0, self.1.clone()).unwrap();
+    }
+}
+
+fn failed_unique_index_candidate(
+    engine: &Arc<StorageQueryEngine>,
+    dir: &std::path::Path,
+    fault: impl FnOnce(&std::path::Path),
+) -> (std::path::PathBuf, crate::types::QueryError) {
+    engine
+        .execute("CREATE TABLE t(id INT PRIMARY KEY,v INT)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO t VALUES(1,1),(2,999),(3,999)")
+        .unwrap();
+    let hook = engine
+        .database()
+        .install_online_index_validation_test_hook();
+    let worker = engine.clone();
+    let ddl = std::thread::spawn(move || {
+        let mut session = SessionContext::default();
+        session.connection_id = 30701;
+        worker.execute_with_session(&mut session, "CREATE UNIQUE INDEX uv ON t(v) LOCK=NONE")
+    });
+    let timeout = crate::util::file::test_wait_timeout(Duration::from_secs(10));
+    assert!(hook.wait_until_reached(timeout));
+    let diagnostic = engine
+        .database()
+        .install_online_index_validation_test_hook();
+    hook.release();
+    assert!(diagnostic.wait_until_reached(timeout));
+    let table = engine.database().table("t").unwrap();
+    let index = table.indexes.iter().find(|i| i.name == "uv").unwrap();
+    let path = crate::storage::naming::index_object_path_by_id(
+        dir,
+        table.id,
+        table.active_generation.max(1),
+        index.index_id,
+        "idx",
+    );
+    assert!(path.exists());
+    fault(&path);
+    diagnostic.release();
+    (path, ddl.join().unwrap().unwrap_err())
+}
+
+#[test]
+fn online_index_cleanup_propagates_cache_invalidation_failure() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = Arc::new(open_strict_test_engine(dir.path()));
+    let (_, err) = failed_unique_index_candidate(&engine, dir.path(), |path| {
+        engine
+            .database()
+            .fail_next_candidate_discard_for_test(path.to_owned());
+    });
+    assert_eq!(err.code(), 1030);
+    assert!(err
+        .message()
+        .contains("injected buffer page discard failure"));
+    assert_eq!(engine.execute("SELECT 1").unwrap_err().code(), 1053);
+}
+
+#[test]
+#[cfg(unix)]
+fn online_index_cleanup_retries_unlink_and_preserves_same_name_replacement() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = Arc::new(open_strict_test_engine(dir.path()));
+    let mut restore = None;
+    let (old_path, err) = failed_unique_index_candidate(&engine, dir.path(), |path| {
+        let parent = path.parent().unwrap();
+        restore = Some(CandidateDirectoryPermissions(
+            parent.to_owned(),
+            std::fs::metadata(parent).unwrap().permissions(),
+        ));
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+    });
+    assert_eq!(err.code(), 1062);
+    assert!(old_path.exists());
+    assert_eq!(engine.database().catalog_retirement_count_for_test(), 1);
+    assert!(!engine
+        .database()
+        .table("t")
+        .unwrap()
+        .indexes
+        .iter()
+        .any(|i| i.name == "uv"));
+    // The worker retains an inaccessible file and its durable identity.
+    for _ in 0..2 {
+        engine
+            .database()
+            .maintain_catalog_retirements_until(|| false)
+            .unwrap();
+    }
+    assert!(old_path.exists());
+    assert_eq!(engine.database().catalog_retirement_count_for_test(), 1);
+    drop(restore);
+    engine.execute("DELETE FROM t WHERE id=3").unwrap();
+    engine
+        .execute("CREATE UNIQUE INDEX uv ON t(v) LOCK=NONE")
+        .unwrap();
+    let table = engine.database().table("t").unwrap();
+    let index = table.indexes.iter().find(|i| i.name == "uv").unwrap();
+    let replacement = crate::storage::naming::index_object_path_by_id(
+        dir.path(),
+        table.id,
+        table.active_generation.max(1),
+        index.index_id,
+        "idx",
+    );
+    assert_ne!(old_path, replacement);
+    for _ in 0..2 {
+        engine
+            .database()
+            .maintain_catalog_retirements_until(|| false)
+            .unwrap();
+    }
+    assert!(!old_path.exists());
+    assert!(replacement.exists());
+    assert_eq!(engine.database().catalog_retirement_count_for_test(), 0);
+    assert_eq!(
+        query_rows(&engine, "SELECT id FROM t FORCE INDEX(uv) WHERE v=999"),
+        vec![vec![Value::Int(2)]]
+    );
+    engine.shutdown().unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn online_index_cleanup_retirement_survives_checkpoint_and_reopen() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let old_path;
+    {
+        let engine = Arc::new(open_strict_test_engine(dir.path()));
+        let mut restore = None;
+        let (path, err) = failed_unique_index_candidate(&engine, dir.path(), |path| {
+            let parent = path.parent().unwrap();
+            restore = Some(CandidateDirectoryPermissions(
+                parent.to_owned(),
+                std::fs::metadata(parent).unwrap().permissions(),
+            ));
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+        });
+        assert_eq!(err.code(), 1062);
+        assert_eq!(engine.database().catalog_retirement_count_for_test(), 1);
+        engine.execute("INSERT INTO t VALUES(4,1000)").unwrap();
+        engine.database().checkpoint().unwrap();
+        assert!(path.exists());
+        drop(restore);
+        old_path = path;
+    }
+    let engine = open_strict_test_engine(dir.path());
+    assert_eq!(
+        query_rows(&engine, "SELECT COUNT(*) FROM t"),
+        vec![vec![Value::Int(4)]]
+    );
+    assert!(!old_path.exists());
+    assert_eq!(engine.database().catalog_retirement_count_for_test(), 0);
+    engine.shutdown().unwrap();
+}

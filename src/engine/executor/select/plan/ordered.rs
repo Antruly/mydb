@@ -457,6 +457,157 @@ pub(super) fn try_execute_parallel_compact_topwindow(
     Ok(Some(rows))
 }
 
+/// One direction change can be implemented by enumerating distinct
+/// prefixes in the first direction and scanning each prefix in the other
+/// direction. Both cursors use the same snapshot and repair machinery.
+/// Keep this path for small covering windows over dense prefix groups.
+pub(in crate::engine::executor::select) fn try_mixed_index_topk(
+    db: &Arc<Database>,
+    txn: TxnView,
+    input: &PhysicalPlan,
+    order_by: &[OrderBy],
+    k: usize,
+) -> Result<Option<Vec<PlanRow>>, QueryError> {
+    use super::super::analyze_stats;
+    use crate::engine::executor::memory_footprint::AllocatedBytes;
+    use crate::storage::DataTypeKind;
+    if k == 0 || k > 4096 || order_by.len() < 2 {
+        return Ok(None);
+    }
+    let (table, index, projected_columns) = match input {
+        PhysicalPlan::IndexFastScan {
+            table,
+            index,
+            low: None,
+            high: None,
+            filter: None,
+            projected_columns,
+            ..
+        }
+        | PhysicalPlan::IndexRangeScan {
+            table,
+            index,
+            low: None,
+            high: None,
+            filter: None,
+            covering: true,
+            projected_columns,
+            ..
+        } => (table, index, projected_columns),
+        _ => return Ok(None),
+    };
+    let asc = order_by[0].asc;
+    let Some(prefix) = order_by.iter().position(|item| item.asc != asc) else {
+        return Ok(None);
+    };
+    if order_by[prefix..].iter().any(|item| item.asc == asc)
+        || order_by.len() > index.columns.len()
+        || table.schema.is_partitioned()
+        || table.schema.row_security.enabled
+        || !index.supports_scalar_access()
+        || index.has_prefix_columns()
+        || index.has_expression_parts()
+        || index.predicate.is_some()
+        || index.is_global()
+        || table
+            .schema
+            .index_prefix_cardinality(&index.name, prefix)
+            .is_none_or(|groups| {
+                groups == 0 || groups.saturating_mul(8) > table.schema.stats.row_count
+            })
+        || table.schema.stats.row_count < (k as u64).saturating_mul(4)
+    {
+        return Ok(None);
+    }
+    for (pos, item) in order_by.iter().enumerate() {
+        let Some(name) = simple_order_column_name(&item.expr) else {
+            return Ok(None);
+        };
+        if item.has_custom_nulls() || !name.eq_ignore_ascii_case(&index.columns[pos]) {
+            return Ok(None);
+        }
+        let column = &table.schema.columns[table.schema.column_index(name)?];
+        // A direction change requires SQL ties to coincide with a stored
+        // prefix. Exclude approximate values, collations and wall times.
+        if !matches!(
+            column.data_type,
+            DataTypeKind::TinyInt
+                | DataTypeKind::SmallInt
+                | DataTypeKind::MediumInt
+                | DataTypeKind::Int
+                | DataTypeKind::BigInt
+                | DataTypeKind::Year
+                | DataTypeKind::Decimal { .. }
+                | DataTypeKind::Bool
+        ) {
+            return Ok(None);
+        }
+    }
+    let txn = crate::engine::executor::temporal::txn_for_table(txn, table);
+    if txn.historical || db.has_pending_index_repairs_for(table.schema.id, &index.name) {
+        return Ok(None);
+    }
+    let projection = projected_columns.as_deref().map(Vec::as_slice);
+    let started = analyze_stats::is_recording().then(std::time::Instant::now);
+    let io = started.map(|_| db.buffer_stats_counts());
+    let mut charge = mem_budget::ScopedCharge::new(0);
+    let mut rows = Vec::new();
+    mem_budget::try_reserve_vec_hard(&mut rows, k, &mut charge, "mixed index TopK")?;
+    analyze_stats::with_range_scan_plan(input, || -> Result<(), QueryError> {
+        let mut next = None;
+        while rows.len() < k {
+            crate::engine::cancel::check_cancelled()?;
+            let (low, high) = if asc {
+                (next.take(), None)
+            } else {
+                (None, next.take())
+            };
+            let mut cursor = AnyRangeCursor::open(db, txn, &table.schema, index, low, high, !asc)?;
+            let Some((mut key, _)) = cursor.next_chunk(1)?.pop() else {
+                break;
+            };
+            drop(cursor);
+            analyze_stats::add_range_scan_work(1, 0, 0);
+            key.0.truncate(prefix);
+            let bound = IndexBound {
+                key,
+                inclusive: true,
+            };
+            let group = read_plan_table_entries_windowed(
+                db,
+                txn,
+                table,
+                index,
+                Some(bound.clone()),
+                Some(bound.clone()),
+                asc,
+                &None,
+                projection,
+                0,
+                k - rows.len(),
+            )?;
+            charge.add(group.iter().map(AllocatedBytes::allocated_bytes).sum())?;
+            rows.extend(group);
+            next = Some(IndexBound {
+                inclusive: false,
+                ..bound
+            });
+        }
+        Ok(())
+    })?;
+    if let (Some(started), Some(io)) = (started, io) {
+        analyze_stats::record_with_io_snapshot(
+            db,
+            input,
+            started.elapsed().as_nanos(),
+            rows.len() as u64,
+            io,
+        );
+    }
+    commit_transient_materialization_charge(charge);
+    Ok(Some(rows))
+}
+
 /// Phase B: bounded-memory ORDER BY + LIMIT operator. Maintains a
 /// max-heap of size at most `k` so peak memory is O(k) rather than
 /// O(input_row_count). The result is sorted ascending per `order_by`.
@@ -477,6 +628,10 @@ pub(in crate::engine::executor::select) fn execute_topk(
         // Drain the input for any side effects, return empty.
         let _ = execute_plan_rows(db, txn, input)?;
         return Ok(Vec::new());
+    }
+
+    if let Some(rows) = try_mixed_index_topk(db, txn, input, order_by, k)? {
+        return Ok(rows);
     }
 
     if let Some(rows) = try_execute_compact_topk_simple_scan(db, txn, input, order_by, k)? {
@@ -502,7 +657,8 @@ pub(in crate::engine::executor::select) fn execute_topk(
 
     let fields = crate::engine::executor::sort::fields_from_order_by(order_by);
     let mut topk = crate::engine::executor::sort::BoundedTopK::new(&fields, k)?;
-    let mut stream = execute_plan_stream(db, txn, input)?;
+    let rank = fulltext_stream::Rank::for_order(input, order_by, k);
+    let mut stream = execute_plan_stream_ranked(db, txn, input, rank)?;
     let mut bound_collations = false;
     // Scratch buffer for the candidate's sort keys. We reuse it across
     // rows so a stream of N rows allocates O(K) key buffers instead of
@@ -1181,6 +1337,12 @@ pub(in crate::engine::executor::select) fn execute_topwindow(
         return Ok(rows);
     }
 
+    if let Some(k) = limit.checked_add(offset).filter(|_| limit > 0) {
+        if fulltext_stream::Rank::for_order(input, order_by, k).is_some() {
+            let winners = execute_topk(db, txn, input, order_by, k)?;
+            return Ok(winners.into_iter().skip(offset).take(limit).collect());
+        }
+    }
     // TopWindow is blocking in both traced and untraced execution.  Keep the
     // direct materialising child path identical; tracing is observational.
     let rows = execute_plan_rows_inner(db, txn, input)?;

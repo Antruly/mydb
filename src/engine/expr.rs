@@ -149,13 +149,30 @@ impl PolicyExpressionSettings {
         }
     }
     pub(crate) fn matches_session(&self, session: &crate::engine::api::SessionContext) -> bool {
+        self.matches_borrowed(session, false)
+    }
+
+    fn matches_zone(&self, zone: &str, normalize_system: bool) -> bool {
+        self.time_zone == zone
+            || (normalize_system
+                && (zone.is_empty()
+                    || zone.eq_ignore_ascii_case("SYSTEM")
+                    || zone.eq_ignore_ascii_case("LOCAL"))
+                && persistent_index_system_zone() == Some(self.time_zone.as_str()))
+    }
+
+    fn matches_borrowed(
+        &self,
+        session: &crate::engine::api::SessionContext,
+        normalize_system: bool,
+    ) -> bool {
         self.sql_mode == session.sql_mode
             && self.temporal_sql_mode_bits == session.temporal_sql_mode_bits
             && self.character_set_client == session.character_set_client
             && self.character_set_connection == session.character_set_connection
             && self.collation_connection == session.collation_connection
             && self.div_precision_increment == session.sysvars.div_precision_increment.min(30) as u8
-            && self.time_zone == session.sysvars.time_zone
+            && self.matches_zone(&session.sysvars.time_zone, normalize_system)
             && self.lc_time_names == session.sysvars.lc_time_names
             && self.default_week_format == session.sysvars.default_week_format as u32
             && self.block_encryption_mode == session.sysvars.block_encryption_mode
@@ -163,8 +180,19 @@ impl PolicyExpressionSettings {
                 == session.sysvars.explicit_defaults_for_timestamp
     }
     pub(crate) fn matches_current(&self) -> bool {
+        self.matches_view(false)
+    }
+
+    // Avoid rebuilding a full settings snapshot for each key under SYSTEM.
+    pub(crate) fn matches_index_session(&self) -> bool {
+        self.matches_view(true)
+    }
+
+    fn matches_view(&self, normalize_system: bool) -> bool {
         with_session_view(|view| match view {
-            Some(SessionView::Borrowed(session)) => self.matches_session(session),
+            Some(SessionView::Borrowed(session)) => {
+                self.matches_borrowed(session, normalize_system)
+            }
             Some(SessionView::Owned(info)) => {
                 self.sql_mode == info.sql_mode
                     && self.temporal_sql_mode_bits == info.temporal_sql_mode_bits
@@ -172,13 +200,13 @@ impl PolicyExpressionSettings {
                     && self.character_set_connection == info.character_set_connection
                     && self.collation_connection == info.collation_connection
                     && self.div_precision_increment == info.div_precision_increment
-                    && self.time_zone == info.time_zone
+                    && self.matches_zone(&info.time_zone, normalize_system)
                     && self.lc_time_names == info.lc_time_names
                     && self.default_week_format == info.default_week_format
                     && self.block_encryption_mode == info.block_encryption_mode
                     && self.explicit_defaults_for_timestamp == info.explicit_defaults_for_timestamp
             }
-            None => false,
+            None => normalize_system && *self == capture_index_settings(),
         })
     }
     fn apply(&self, info: &mut SessionExprInfo) {
@@ -303,7 +331,7 @@ pub(crate) fn with_index_settings<R>(
     settings: &PolicyExpressionSettings,
     f: impl FnOnce() -> R,
 ) -> R {
-    if settings.matches_current() || *settings == capture_index_settings() {
+    if settings.matches_index_session() {
         return f();
     }
     let mut info = current_session_expr_info().unwrap_or_else(|| {
@@ -311,6 +339,35 @@ pub(crate) fn with_index_settings<R>(
     });
     settings.apply(&mut info);
     with_session_expr_info_snapshot_arc(std::sync::Arc::new(info), f)
+}
+
+/// Keep the writer's diagnostic policy when evaluating a stored function.
+/// Value-producing settings (week mode, time zone, precision, etc.) still
+/// come from the definition. Compensation supplies a permissive policy for
+/// an already accepted row image.
+pub(crate) fn with_functional_key_settings<R>(
+    settings: &PolicyExpressionSettings,
+    f: impl FnOnce() -> R,
+) -> R {
+    use crate::engine::api::{
+        SQL_MODE_ERROR_FOR_DIVISION_BY_ZERO, SQL_MODE_STRICT_ALL_TABLES, TEMPORAL_MODE_EXPLICIT,
+        TEMPORAL_MODE_STRICT,
+    };
+    const POLICY: u16 =
+        TEMPORAL_MODE_STRICT | SQL_MODE_STRICT_ALL_TABLES | SQL_MODE_ERROR_FOR_DIVISION_BY_ZERO;
+    let caller = session_temporal_sql_mode_bits();
+    let creation = settings.temporal_sql_mode_bits;
+    if (caller ^ creation) & (POLICY | TEMPORAL_MODE_EXPLICIT) == 0 {
+        return with_index_settings(settings, f);
+    }
+    let mut effective = settings.clone();
+    let policy = if caller & TEMPORAL_MODE_EXPLICIT == 0 {
+        TEMPORAL_MODE_STRICT | SQL_MODE_ERROR_FOR_DIVISION_BY_ZERO
+    } else {
+        caller & POLICY
+    };
+    effective.temporal_sql_mode_bits = (creation & !POLICY) | TEMPORAL_MODE_EXPLICIT | policy;
+    with_index_settings(&effective, f)
 }
 
 pub(crate) fn with_policy_query_settings<R>(
@@ -2389,6 +2446,15 @@ fn quantize_datetime_micros(micros: i64, fsp: u8) -> i64 {
     }
 }
 
+fn numeric_zero_date(value: &Value) -> bool {
+    match value {
+        Value::Float(v) => *v == 0.0,
+        Value::Double(v) => *v == 0.0,
+        Value::DecimalWide(v) => v.magnitude.sign() == num_bigint::Sign::NoSign,
+        _ => exact_parts_i128(value).is_some_and(|(mag, _)| mag == 0),
+    }
+}
+
 pub(crate) fn cast_value_to_date(value: &Value) -> Result<Value, QueryError> {
     if let Value::Json(bytes) = value {
         return cast_value_to_date(&Value::String(crate::engine::json::unquote_text(bytes)));
@@ -2406,7 +2472,7 @@ pub(crate) fn cast_value_to_date(value: &Value) -> Result<Value, QueryError> {
         }
         _ => {}
     }
-    if is_zero_datetime_value(value) {
+    if is_zero_datetime_value(value) || numeric_zero_date(value) {
         if !cast_zero_date_policy("DATE", value)? {
             return Ok(Value::Null);
         }
@@ -2538,7 +2604,7 @@ pub(crate) fn cast_value_to_datetime(value: &Value, fsp: u8) -> Result<Value, Qu
         }
         _ => {}
     }
-    if is_zero_datetime_value(value) {
+    if is_zero_datetime_value(value) || numeric_zero_date(value) {
         if !cast_zero_date_policy("DATETIME", value)? {
             return Ok(Value::Null);
         }
@@ -4718,14 +4784,21 @@ fn eval_const_inner(expr: &Expr) -> Result<Value, QueryError> {
                 if left_items.len() != right_items.len() {
                     return Err(operand_columns_error(left_items.len()));
                 }
-                let left_values = left_items
+                let mut left_values = left_items
                     .iter()
                     .map(eval_const)
                     .collect::<Result<Vec<_>, _>>()?;
-                let right_values = right_items
+                let mut right_values = right_items
                     .iter()
                     .map(eval_const)
                     .collect::<Result<Vec<_>, _>>()?;
+                bind_row_literals(
+                    left_items,
+                    right_items,
+                    *op,
+                    &mut left_values,
+                    &mut right_values,
+                );
                 return eval_row_compare_collated(&left_values, *op, &right_values, |i| {
                     aggregate_expr_collations(
                         [&left_items[i], &right_items[i]].into_iter(),
@@ -5310,9 +5383,19 @@ fn eval_expr_legacy_inner(
             crate::engine::expr_type::validate_vector_control_flow(case_expr, &|branch| {
                 crate::engine::expr_type::infer_expr_type_in_table(branch, table)
             })?;
-            let result = eval_case(operand, conditions, results, else_result, |e| {
-                eval_expr_legacy(e, table, values)
-            })?;
+            let collation = if let Some(input) = operand {
+                aggregate_expr_collations(
+                    std::iter::once(input.as_ref()).chain(conditions),
+                    table,
+                    "case",
+                )?
+            } else {
+                None
+            };
+            let result =
+                eval_case_bound(operand, conditions, results, else_result, collation, |e| {
+                    eval_expr_legacy(e, table, values)
+                })?;
             coerce_result_to_expr_type(
                 result,
                 crate::engine::expr_type::infer_expr_type_in_table(case_expr, table),
@@ -5347,7 +5430,9 @@ fn eval_expr_legacy_inner(
                     eval_field_values(&field_values, domain)
                 });
             }
-            let function_collation = if is_case_map_function(name) {
+            let function_collation = if is_case_map_function(name)
+                || name.eq_ignore_ascii_case("INSERT")
+            {
                 args.first()
                     .and_then(|arg| expr_collation(arg, table))
                     .map(|c| c.collation_id)
@@ -5357,7 +5442,7 @@ fn eval_expr_legacy_inner(
                 aggregate_expr_collations(args.iter(), table, "least")?
             } else if name.eq_ignore_ascii_case("FIND_IN_SET") {
                 aggregate_expr_collations(args.iter(), table, "find_in_set")?
-            } else if name.eq_ignore_ascii_case("STRCMP") {
+            } else if name.eq_ignore_ascii_case("STRCMP") || name.eq_ignore_ascii_case("NULLIF") {
                 aggregate_expr_collations(args.iter(), table, "comparison")?
             } else if xml::is_xml(name) {
                 aggregate_expr_collations(args.iter(), table, name)?
@@ -6401,7 +6486,8 @@ pub(crate) fn validate_native_function_arity(name: &str, args: &[Expr]) -> Resul
         "CONV" => expect_arg_count(name, args, 3),
         "DATE_ADD" | "ADDDATE" | "DATE_SUB" | "SUBDATE" => expect_arg_range(name, args, 2, 2),
         "STR_TO_DATE" => expect_arg_count(name, args, 2),
-        "WEEK" | "WEEKOFYEAR" => expect_arg_range(name, args, 1, 2),
+        "WEEK" => expect_arg_range(name, args, 1, 2),
+        "WEEKOFYEAR" => expect_arg_count(name, args, 1),
         "MAKEDATE" => expect_arg_count(name, args, 2),
         "MAKETIME" => expect_arg_count(name, args, 3),
         "TIMEDIFF" => expect_arg_count(name, args, 2),
@@ -6459,6 +6545,8 @@ pub(crate) fn validate_native_function_arity(name: &str, args: &[Expr]) -> Resul
         "VERSION_MAJOR" | "VERSION_MINOR" | "VERSION_PATCH" => expect_arg_count(name, args, 0),
         "PS_IS_ACCOUNT_ENABLED" | "PS_IS_THREAD_INSTRUMENTED" => expect_min_args(name, args, 1),
         "PS_CURRENT_THREAD_ID" => expect_arg_count(name, args, 0),
+        "SOURCE_POS_WAIT" | "MASTER_POS_WAIT" => expect_arg_range(name, args, 2, 4),
+        "WAIT_FOR_EXECUTED_GTID_SET" => expect_arg_range(name, args, 1, 2),
         "GTID_SUBSET" => expect_arg_count(name, args, 2),
         "GTID_SUBTRACT" => expect_arg_count(name, args, 2),
         "STATEMENT_DIGEST" | "STATEMENT_DIGEST_TEXT" => expect_arg_count(name, args, 1),
@@ -6904,6 +6992,10 @@ fn eval_function_inner(
             let value = eval_one(name, args, &mut eval_arg)?;
             eval_reverse_value(value)
         }
+        "BM25F" | "FT_EXPLAIN" | "FT_TOKENS" | "FT_TOKEN_TRACE" | "FT_HIGHLIGHT" => {
+            let values = eval_args(args, &mut eval_arg)?;
+            crate::engine::executor::select::fulltext_functions::evaluate(upper, args, &values)
+        }
         "__MATCH_AGAINST" => {
             let expr = Expr::Function {
                 name: crate::parser::FT_MATCH_FUNCTION.to_owned(),
@@ -7055,7 +7147,10 @@ fn eval_function_inner(
             // the string domain even when the bound runtime value happens to
             // be DATETIME; treating that value as a temporal literal emits a
             // spurious ER_WRONG_VALUE warning.
-            let collation = aggregate_static_expr_collations(&[&args[0], &args[1]], "nullif")?;
+            let collation = match current_compare_collation_id() {
+                Some(id) => Some(id),
+                None => aggregate_static_expr_collations(&[&args[0], &args[1]], "nullif")?,
+            };
             let equal = with_compare_collation(collation, || -> Result<bool, QueryError> {
                 Ok(
                     if crate::engine::params::has_active_params()
@@ -7296,7 +7391,7 @@ fn eval_function_inner(
             } else {
                 eval_arg(&args[0])?
             };
-            let value = if matches!(target.as_str(), "DECIMAL" | "DOUBLE" | "FLOAT")
+            let value = if matches!(target.as_str(), "DECIMAL" | "DOUBLE" | "FLOAT" | "YEAR")
                 && expr_is_numeric_hexbit_literal(&args[0])
             {
                 coerce_hex_bytes_to_uint(value)
@@ -7599,9 +7694,7 @@ fn eval_function_inner(
                         | Value::Decimal(_)
                         | Value::DecimalCompact(..)
                         | Value::Decimal128(..)
-                        | Value::DecimalWide(..) => {
-                            int_value(&round_or_truncate_value(&value, 0, true)?)?
-                        }
+                        | Value::DecimalWide(..) => integer_arg_value(&value)?,
                         _ => int_value(&value)?,
                     };
                     let expanded = match year {
@@ -8064,6 +8157,9 @@ fn eval_function_inner(
                 if value_is_stringish(&value) && str_value(&value).is_empty() {
                     return Ok(Value::Null);
                 }
+                if let Some(n) = radix_string_prefix(&value, &args[0]) {
+                    return Ok(Value::String(format!("{n:b}")));
+                }
                 if matches!(value, Value::Time(micros) if micros < 0) {
                     return Ok(Value::String("0".into()));
                 }
@@ -8078,6 +8174,9 @@ fn eval_function_inner(
             null_or(value, |value| {
                 if value_is_stringish(&value) && str_value(&value).is_empty() {
                     return Ok(Value::Null);
+                }
+                if let Some(n) = radix_string_prefix(&value, &args[0]) {
+                    return Ok(Value::String(format!("{n:o}")));
                 }
                 let rounded = round_or_truncate_value(&value, 0, false)?;
                 let n = uint_value(&cast_to_integer(&rounded, true)?)?;
@@ -8119,12 +8218,24 @@ fn eval_function_inner(
                 }
                 let s = string_value(&values[0]);
                 let new_str = string_value(&values[3]);
-                // MySQL: pos outside 1..=CHAR_LENGTH(str) returns the
-                // original string; a negative length replaces through
-                // the end of the string.
+                // A negative length replaces through the end of the string.
                 let Some(range) = insert_text_range(&s, pos, len) else {
                     return Ok(Value::String(s));
                 };
+                // The multibyte end boundary must be measured in the source
+                // charset, even though the evaluator holds decoded UTF-8.
+                if range.start == s.len() {
+                    if let Some(info) = current_compare_collation_id()
+                        .or_else(|| expression_metadata_collation_id(&args[0]))
+                        .and_then(crate::charset::resolve_collation_id)
+                    {
+                        if !matches!(info.charset, "utf8mb4" | "utf8mb3" | "binary")
+                            && pos as usize > crate::charset::encode_string(info.charset, &s)?.len()
+                        {
+                            return Ok(Value::String(s));
+                        }
+                    }
+                }
                 let size = (s.len() - range.len()).saturating_add(new_str.len());
                 if string_result_exceeds_packet("insert", size as u64) {
                     return Ok(Value::Null);
@@ -8736,7 +8847,7 @@ fn eval_function_inner(
             null_or(value, |value| eval_weekday_value(&value))
         }
         "WEEK" | "WEEKOFYEAR" => {
-            expect_arg_range(name, args, 1, 2)?;
+            validate_native_function_arity(upper, args)?;
             let values = eval_args(args, &mut eval_arg)?;
             if values.first().is_none_or(|v| matches!(v, Value::Null)) {
                 return Ok(Value::Null);
@@ -8924,14 +9035,17 @@ fn eval_function_inner(
                     }
                     let text = string_value(value);
                     let bytes = text.trim_ascii().as_bytes();
-                    if bytes.get(4).is_some_and(|b| b.is_ascii_punctuation())
+                    if bytes
+                        .get(4)
+                        .is_some_and(|b| b.is_ascii_punctuation() && *b != b':')
                         && bytes.get(7).is_some_and(|b| b.is_ascii_punctuation())
                     {
                         return u8::from(bytes.len() > 10);
                     }
                     2
                 };
-                if temporal_kind(&values[0]) != temporal_kind(&values[1]) {
+                let kind = temporal_kind(&values[0]);
+                if kind != temporal_kind(&values[1]) {
                     return Ok(Value::Null);
                 }
                 // MySQL: both args must be the same kind (both TIME or
@@ -8939,21 +9053,16 @@ fn eval_function_inner(
                 // compute a signed microsecond diff. Extended TIME
                 // operands (>24h, negative) must not error — the old
                 // path used `parse_datetime` and rejected them (1366).
-                fn to_micros(v: &Value) -> Result<i64, QueryError> {
+                fn to_micros(v: &Value, duration: bool) -> Result<i64, QueryError> {
                     // TIME lane (typed or string that looks like TIME
                     // and parses via parse_time_components)
                     if let Value::Time(t) = v {
                         return Ok(*t);
                     }
-                    if matches!(v, Value::Date(_) | Value::DateTime(_)) {
-                        return parse_datetime(v).map(|dt| dt.and_utc().timestamp_micros());
-                    }
-                    let s = str_value(v);
-                    let bytes = s.as_bytes();
-                    let looks_datetime = bytes.contains(&b' ')
-                        || bytes.contains(&b'T')
-                        || (bytes.get(4) == Some(&b'-') && bytes.get(7) == Some(&b'-'));
-                    if !looks_datetime {
+                    // Use the same trimmed classification for both stages.
+                    // A duration may contain a day count followed by a space.
+                    if duration {
+                        let s = str_value(v);
                         // Try TIME parse first for extended / negative TIME.
                         if let Ok((neg, h, m, s2, us)) = parse_time_components(&s) {
                             let mag: i64 = h as i64 * 3_600_000_000
@@ -8967,14 +9076,14 @@ fn eval_function_inner(
                     let dt = parse_datetime(v)?;
                     Ok(dt.and_utc().timestamp_micros())
                 }
-                let a = match to_micros(&values[0]) {
+                let a = match to_micros(&values[0], kind == 2) {
                     Ok(value) => value,
                     Err(err) if !strict_dml_expression() => {
                         return Ok(warn_invalid_temporal_function("time", &values[0], err));
                     }
                     Err(err) => return Err(err),
                 };
-                let b = match to_micros(&values[1]) {
+                let b = match to_micros(&values[1], kind == 2) {
                     Ok(value) => value,
                     Err(err) if !strict_dml_expression() => {
                         return Ok(warn_invalid_temporal_function("time", &values[1], err));
@@ -10164,6 +10273,9 @@ where
             expect_arg_range(name, args, 1, 2)?;
             let values = eval_args(args, eval_arg)?;
             null_if_any(values, |values| {
+                if values.len() == 1 && numeric_zero_date(&values[0]) {
+                    return cast_value_to_datetime(&values[0], 6);
+                }
                 // Numeric temporal conversion first truncates toward the
                 // compact YYYYMMDDHHMMSS integer. Fractional values in
                 // (-1, 1), including RAND(), therefore denote MySQL's zero
@@ -11093,6 +11205,52 @@ where
                 let _ = eval_arg(arg)?;
             }
             Ok(Value::Null)
+        }
+        "WAIT_FOR_EXECUTED_GTID_SET" | "SOURCE_POS_WAIT" | "MASTER_POS_WAIT" => {
+            let gtid = upper == "WAIT_FOR_EXECUTED_GTID_SET";
+            let required = if gtid { 1 } else { 2 };
+            expect_arg_range(name, args, required, if gtid { 2 } else { 4 })?;
+            let values = eval_args(args, eval_arg)?;
+            if upper == "MASTER_POS_WAIT" {
+                crate::engine::api::push_statement_warning(crate::error::ConditionLevel::Warning,
+                    crate::error::catalog::ER_WARN_DEPRECATED_SYNTAX,
+                    "'MASTER_POS_WAIT' is deprecated and will be removed in a future release. Please use SOURCE_POS_WAIT instead");
+            }
+            if !gtid && values.iter().any(|v| matches!(v, Value::Null)) {
+                return Ok(Value::Null);
+            }
+            let invalid = || {
+                crate::error::catalog::ER_WRONG_ARGUMENTS
+                    .error(format!("Incorrect arguments to {upper}."))
+            };
+            let seconds = match values.get(required) {
+                None => 0.0,
+                Some(Value::Null) => return Err(invalid()),
+                Some(value) => numeric(value)?,
+            };
+            let mut timeout = Duration::try_from_secs_f64(seconds).map_err(|_| invalid())?;
+            if seconds > 0. && timeout.is_zero() {
+                timeout = Duration::from_nanos(1);
+            }
+            if gtid {
+                if matches!(values[0], Value::Null) {
+                    return Err(crate::error::catalog::ER_MALFORMED_GTID_SET_SPECIFICATION
+                        .error("Malformed GTID set specification 'NULL'."));
+                }
+                crate::replication::wait::executed(&string_value(&values[0]), timeout)
+            } else {
+                let pos = numeric(&values[1])?;
+                if !pos.is_finite() || pos < 0. || pos > u32::MAX as f64 {
+                    return Ok(Value::Null);
+                }
+                let channel = values.get(3).map(string_value).unwrap_or_default();
+                crate::replication::wait::position(
+                    &string_value(&values[0]),
+                    pos as u64,
+                    &channel,
+                    timeout,
+                )
+            }
         }
         "GTID_SUBSET" => {
             expect_arg_count(name, args, 2)?;
@@ -12483,6 +12641,23 @@ pub(crate) fn append_conv_digits(value: u64, to_base: i64, out: &mut Vec<u8>) {
     out.extend_from_slice(&digits[start..]);
 }
 
+// BIN/OCT consume decimal digits from text. A real prepared parameter
+// instead has the numeric domain inferred during preparation.
+fn radix_string_prefix(value: &Value, expr: &Expr) -> Option<u64> {
+    if !value_is_stringish(value)
+        || (matches!(expr, Expr::Placeholder(_))
+            && !crate::engine::params::auto_parameterized_active())
+    {
+        return None;
+    }
+    let text = str_value(value);
+    let digits = text.trim_start().trim_start_matches(['+', '-']);
+    if !digits.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    parse_conv(&text, 10).map(|(n, _)| n)
+}
+
 fn eval_conv(n: &str, from_base: u32, to_base: i64) -> Value {
     let Some((value, warning)) = parse_conv(n, from_base) else {
         return Value::Null;
@@ -12505,7 +12680,16 @@ pub(crate) fn insert_text_range(s: &str, pos: i64, len: i64) -> Option<std::ops:
     if pos < 1 {
         return None;
     }
-    let start = s.char_indices().nth(usize::try_from(pos - 1).ok()?)?.0;
+    // MySQL first checks the byte bound, then resolves the character
+    // offset. A multibyte source can admit the boundary just past its end.
+    if pos as u64 > s.len() as u64 {
+        return None;
+    }
+    let start = s
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(s.len()))
+        .nth(usize::try_from(pos - 1).ok()?)?;
     let end = if len < 0 {
         s.len()
     } else {
@@ -12634,6 +12818,24 @@ where
                 Value::String(_) | Value::SmallString(_) | Value::Bytes(_)
             )
         });
+        // Promote the candidates before comparing. Returning the winning integer
+        // unchanged would let a parent expression perform exact arithmetic even
+        // though this node has a DOUBLE domain.
+        if !string_context
+            && values
+                .iter()
+                .any(|v| matches!(v, Value::Float(_) | Value::Double(_)))
+            && values.iter().all(value_is_numeric)
+        {
+            let mut winner = numeric(&values[0])?;
+            for value in &values[1..] {
+                let candidate = numeric(value)?;
+                if (greatest && candidate > winner) || (!greatest && candidate < winner) {
+                    winner = candidate;
+                }
+            }
+            return Ok(Value::Double(winner));
+        }
         let binary_string_context =
             string_context && values.iter().any(|value| matches!(value, Value::Bytes(_)));
         for value in values.into_iter().skip(1) {
@@ -14079,19 +14281,35 @@ pub(crate) fn eval_locate_values(needle: &Value, haystack: &Value, start: i64) -
     Value::Int(find_position_collated(&haystack, &needle, start, collation_id) as i64)
 }
 
+/// MySQL returns the one-based encoded byte position for an empty
+/// search string. Other text searches return character positions.
+pub(crate) fn empty_search_position(haystack: &str, first: usize, collation_id: u16) -> usize {
+    let Some(offset) = haystack
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(haystack.len()))
+        .nth(first)
+    else {
+        return 0;
+    };
+    let charset =
+        crate::charset::resolve_collation_id(collation_id).map_or("utf8mb4", |info| info.charset);
+    match charset {
+        "utf8mb4" | "utf8mb3" | "binary" => offset + 1,
+        _ => crate::charset::encode_string(charset, &haystack[..offset])
+            .map_or(0, |encoded| encoded.len() + 1),
+    }
+}
+
 fn find_position_collated(haystack: &str, needle: &str, start: i64, collation_id: u16) -> usize {
     if start <= 0 {
         return 0;
     }
-    let char_count = haystack.chars().count();
     let start_index = start as usize - 1;
     if needle.is_empty() {
-        return if start_index <= char_count {
-            start_index + 1
-        } else {
-            0
-        };
+        return empty_search_position(haystack, start_index, collation_id);
     }
+    let char_count = haystack.chars().count();
     if start_index >= char_count {
         return 0;
     }
@@ -19876,12 +20094,14 @@ where
             ]) {
                 return Err(err);
             }
-            if args.len() == 2 {
-                return Ok(Value::Null);
-            }
             if on_error.eq_ignore_ascii_case("ERROR") {
                 return Err(err);
             }
+            // Invalid documents retain their diagnostic even with NULL/DEFAULT ON ERROR.
+            crate::engine::api::push_statement_condition(
+                crate::error::ConditionLevel::Warning,
+                &err,
+            );
             return json_value_response(&on_error, error_default, false);
         }
     };
@@ -19925,10 +20145,7 @@ where
                     err.message()
                 )));
             }
-            crate::engine::api::push_statement_condition(
-                crate::error::ConditionLevel::Warning,
-                &err,
-            );
+            // The conversion failure is handled by the selected ON ERROR policy.
             json_value_response(&on_error, error_default, false)
         }
     }
@@ -21534,6 +21751,7 @@ pub(crate) fn expression_metadata_length(expr: &Expr) -> Option<u32> {
                     .unwrap_or(u32::MAX)
                     .saturating_mul(2)
             }
+            Some(Expr::Function { .. }) => return None,
             _ => 16,
         },
         "CONV" => 65,
@@ -22079,7 +22297,10 @@ fn expr_collation_checked(
                 coercibility: derive_coercibility(expr) as u8,
             });
         }
-        if name.eq_ignore_ascii_case("TRIM") {
+        if name.eq_ignore_ascii_case("TRIM")
+            || name.eq_ignore_ascii_case("QUOTE")
+            || name.eq_ignore_ascii_case("INSERT")
+        {
             // Parser argument 0 is the source string; argument 1 is the
             // removal substring and argument 2 is an internal direction
             // marker. Neither can change the result charset/collation.
@@ -22773,20 +22994,17 @@ fn validate_constant_string_conversion(
     }
 }
 
-fn unsupported_function(name: &str) -> QueryError {
+pub(crate) fn unsupported_function(name: &str) -> QueryError {
     error(
         crate::error::catalog::ER_NOT_SUPPORTED_YET,
         format!("function '{name}' is recognized but not supported by wodenbase yet"),
     )
 }
 
-fn is_known_unsupported_function(name: &str) -> bool {
+pub(crate) fn is_known_unsupported_function(name: &str) -> bool {
     matches!(
         name,
-        "MASTER_POS_WAIT"
-            | "SOURCE_POS_WAIT"
-            | "WAIT_FOR_EXECUTED_GTID_SET"
-            | "CAN_ACCESS_COLUMN"
+        "CAN_ACCESS_COLUMN"
             | "CAN_ACCESS_DATABASE"
             | "CAN_ACCESS_TABLE"
             | "CAN_ACCESS_USER"
@@ -22800,6 +23018,21 @@ pub(crate) fn eval_case<F>(
     conditions: &[Expr],
     results: &[Expr],
     else_result: &Option<Box<Expr>>,
+    eval: F,
+) -> Result<Value, QueryError>
+where
+    F: FnMut(&Expr) -> Result<Value, QueryError>,
+{
+    eval_case_bound(operand, conditions, results, else_result, None, eval)
+}
+
+/// The comparison domain is bound from the operand and WHEN inputs, never the result branches.
+pub(crate) fn eval_case_bound<F>(
+    operand: &Option<Box<Expr>>,
+    conditions: &[Expr],
+    results: &[Expr],
+    else_result: &Option<Box<Expr>>,
+    bound_collation: Option<u16>,
     mut eval: F,
 ) -> Result<Value, QueryError>
 where
@@ -22807,6 +23040,9 @@ where
 {
     if let Some(operand) = operand {
         let op_val = eval(operand)?;
+        if matches!(op_val, Value::Null) {
+            return else_result.as_deref().map_or(Ok(Value::Null), eval);
+        }
         for (cond, result) in conditions.iter().zip(results.iter()) {
             let cond_val = eval(cond)?;
             let converted = ((expr_is_numeric_hexbit_literal(operand)
@@ -22824,7 +23060,10 @@ where
             let (left, right) = converted
                 .as_ref()
                 .map_or((&op_val, &cond_val), |(left, right)| (left, right));
-            let collation = aggregate_static_expr_collations(&[operand.as_ref(), cond], "case")?;
+            let collation = match bound_collation {
+                Some(id) => Some(id),
+                None => aggregate_static_expr_collations(&[operand.as_ref(), cond], "case")?,
+            };
             if with_compare_collation(collation, || compare_case_values(left, right))?
                 == Ordering::Equal
             {
@@ -23198,14 +23437,15 @@ pub(crate) fn eval_binary_legacy(
         for (left_item, right_item) in litems.iter().zip(ritems) {
             aggregate_expr_collations([left_item, right_item].into_iter(), table, "comparison")?;
         }
-        let lv = litems
+        let mut lv = litems
             .iter()
             .map(|e| eval_expr_legacy(e, table, values))
             .collect::<Result<Vec<_>, _>>()?;
-        let rv = ritems
+        let mut rv = ritems
             .iter()
             .map(|e| eval_expr_legacy(e, table, values))
             .collect::<Result<Vec<_>, _>>()?;
+        bind_row_literals(litems, ritems, op, &mut lv, &mut rv);
         return eval_row_compare_collated(&lv, op, &rv, |i| {
             aggregate_expr_collations([&litems[i], &ritems[i]].into_iter(), table, "comparison")
                 .ok()
@@ -23431,6 +23671,28 @@ fn concat_values(
                 .error("Invalid CONCAT character string")
         })?)
     })
+}
+
+/// Tuple comparison has the same literal conversion as a scalar comparison
+/// for each pair. Explicit binary values remain byte strings.
+pub(crate) fn bind_row_literals(
+    left: &[Expr],
+    right: &[Expr],
+    op: BinaryOp,
+    lv: &mut [Value],
+    rv: &mut [Value],
+) {
+    for ((l, r), (a, b)) in left.iter().zip(right).zip(lv.iter_mut().zip(rv)) {
+        if expr_is_numeric_hexbit_literal(l) || expr_is_numeric_hexbit_literal(r) {
+            (*a, *b) = coerce_binary_literal_operands(
+                l,
+                op,
+                r,
+                std::mem::replace(a, Value::Null),
+                std::mem::replace(b, Value::Null),
+            );
+        }
+    }
 }
 
 /// MySQL row-constructor comparison: `(a,b,…) op (x,y,…)`.
@@ -23797,6 +24059,39 @@ where
     Ok(Value::Int((if negated { !found } else { found }) as i64))
 }
 
+/// A multi-row IN list builds its comparators from the tested row's
+/// domains. A singleton uses ordinary pairwise comparison. Preserve the
+/// original row for subsequent candidates and avoid cloning text payloads.
+pub(crate) fn bind_row_in_candidate<'a>(
+    left_items: &[Expr],
+    right_items: &[Expr],
+    left: &'a [Value],
+    right: &mut [Value],
+    multi: bool,
+) -> Result<std::borrow::Cow<'a, [Value]>, QueryError> {
+    let mut left = std::borrow::Cow::Borrowed(left);
+    for (i, (lhs, rhs)) in left_items.iter().zip(right_items).enumerate() {
+        if multi && value_is_stringish(&left[i]) && value_is_numeric(&right[i]) {
+            let text = string_value(&right[i]);
+            right[i] = if matches!(left[i], Value::Bytes(_)) {
+                Value::Bytes(text.into_bytes())
+            } else {
+                Value::String(text)
+            };
+        } else if multi
+            && matches!(left[i], Value::String(_) | Value::SmallString(_))
+            && matches!(right[i], Value::Bytes(_))
+        {
+            right[i] = Value::String(string_value_for_connection(&right[i])?);
+        } else if expr_is_numeric_hexbit_literal(rhs) && value_is_numeric(&left[i]) {
+            right[i] = coerce_hex_bytes_to_uint(std::mem::replace(&mut right[i], Value::Null));
+        } else if !multi && expr_is_numeric_hexbit_literal(lhs) && value_is_numeric(&right[i]) {
+            left.to_mut()[i] = coerce_hex_bytes_to_uint(left[i].clone());
+        }
+    }
+    Ok(left)
+}
+
 /// Row-constructor `IN`: `(a,b) IN ((1,2),(3,4))`. Equivalent to
 /// `(a,b)=(1,2) OR (a,b)=(3,4)` with scalar-IN NULL semantics (a NULL row
 /// equality with no TRUE match yields NULL).
@@ -23826,11 +24121,13 @@ fn eval_row_in_list(
         let Expr::Tuple(ritems) = item else {
             unreachable!("arity pre-validated above")
         };
-        let rv = ritems
+        let mut rv = ritems
             .iter()
             .map(|e| eval_expr_legacy(e, table, values))
             .collect::<Result<Vec<_>, _>>()?;
-        match eval_row_compare_collated(&lv, BinaryOp::Eq, &rv, |i| {
+        let comparison_left =
+            bind_row_in_candidate(left_items, ritems, &lv, &mut rv, list.len() > 1)?;
+        match eval_row_compare_collated(&comparison_left, BinaryOp::Eq, &rv, |i| {
             aggregate_expr_collations(
                 [&left_items[i], &ritems[i]].into_iter(),
                 table,
@@ -23912,6 +24209,16 @@ pub(crate) fn eval_bool(
 }
 
 pub(crate) fn expr_is_constant(expr: &Expr) -> bool {
+    expr_is_constant_in_scope(expr, false)
+}
+
+/// Execution-only proofs can use an installed binding. Plan-time folding
+/// must still reject placeholders so a cached plan never freezes a value.
+pub(crate) fn expr_is_constant_for_binding(expr: &Expr) -> bool {
+    expr_is_constant_in_scope(expr, true)
+}
+
+fn expr_is_constant_in_scope(expr: &Expr, bound: bool) -> bool {
     crate::parser::visit::try_inspect_value_expr(expr, |node| {
         match node {
             Expr::Function { name, args, .. } => {
@@ -23938,6 +24245,8 @@ pub(crate) fn expr_is_constant(expr: &Expr) -> bool {
                     return Err(());
                 }
             }
+            Expr::Placeholder(index)
+                if bound && crate::engine::params::has_active_param(*index) => {}
             Expr::Placeholder(_)
             | Expr::Wildcard
             | Expr::Identifier(_)
@@ -24009,6 +24318,7 @@ fn function_is_runtime_dependent(upper: &str) -> bool {
             | "SCHEMA"
             | "VERSION"
             | "SLEEP"
+            | "WAIT_FOR_EXECUTED_GTID_SET" | "SOURCE_POS_WAIT" | "MASTER_POS_WAIT"
             | "GET_LOCK"
             | "RELEASE_LOCK"
             | "RELEASE_ALL_LOCKS"
@@ -29069,7 +29379,7 @@ fn with_string_search_binary<T>(binary: bool, f: impl FnOnce() -> T) -> T {
 }
 
 #[inline]
-fn compare_strings_with_scope(l: &str, r: &str) -> Ordering {
+pub(crate) fn compare_strings_with_scope(l: &str, r: &str) -> Ordering {
     compare_strings_with_collation(l, r, current_compare_collation_id())
 }
 

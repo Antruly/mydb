@@ -86,6 +86,7 @@ pub enum SpillHint {
 /// target, the running allocation total, and aggregated counters for
 /// the advisor view.
 pub struct WorkAreaManager {
+    follows_config: bool,
     target_bytes: AtomicUsize,
     allocated_bytes: AtomicUsize,
     high_water_bytes: AtomicUsize,
@@ -111,6 +112,7 @@ pub struct WorkAreaManager {
 impl WorkAreaManager {
     fn new(target_bytes: usize) -> Self {
         Self {
+            follows_config: false,
             target_bytes: AtomicUsize::new(target_bytes),
             allocated_bytes: AtomicUsize::new(0),
             high_water_bytes: AtomicUsize::new(0),
@@ -148,13 +150,14 @@ impl WorkAreaManager {
     }
 
     pub fn target_bytes(&self) -> usize {
+        if self.follows_config {
+            return mem_budget::executor_memory_target_bytes();
+        }
         self.target_bytes.load(Ordering::Relaxed)
     }
-    pub fn set_target_bytes(&self, bytes: usize) {
-        self.target_bytes.store(
-            bytes.max(crate::engine::executor::mem_budget::min_executor_target_bytes()),
-            Ordering::Relaxed,
-        );
+    #[cfg(test)]
+    fn set_target_bytes(&self, bytes: usize) {
+        self.target_bytes.store(bytes, Ordering::Relaxed);
     }
     pub fn allocated_bytes(&self) -> usize {
         self.allocated_bytes.load(Ordering::Relaxed)
@@ -349,17 +352,10 @@ static GLOBAL: OnceLock<Arc<WorkAreaManager>> = OnceLock::new();
 /// `mem_budget::executor_memory_target_bytes()`.
 pub fn global_manager() -> &'static Arc<WorkAreaManager> {
     GLOBAL.get_or_init(|| {
-        Arc::new(WorkAreaManager::new(
-            mem_budget::executor_memory_target_bytes(),
-        ))
+        let mut manager = WorkAreaManager::new(mem_budget::executor_memory_target_bytes());
+        manager.follows_config = true;
+        Arc::new(manager)
     })
-}
-
-/// Re-sync the manager's target from `mem_budget::executor_memory_target_bytes()`.
-/// Called after `SET GLOBAL wb_executor_memory_target_mb = ...`.
-pub fn refresh_target_from_env() {
-    let m = global_manager();
-    m.set_target_bytes(mem_budget::executor_memory_target_bytes());
 }
 
 /// Public snapshot accessor — used by advisor view and SHOW ENGINE.

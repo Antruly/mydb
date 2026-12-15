@@ -116,6 +116,7 @@ macro_rules! define_walk {
                 | Statement::AnalyzeTable { .. }
                 | Statement::CheckTable { .. }
                 | Statement::RepairTable { .. }
+                | Statement::RepairZoneMap { .. }
                 | Statement::OptimizeTable { .. }
                 | Statement::ChecksumTable { .. }
                 | Statement::CreateTablespace { .. }
@@ -147,6 +148,7 @@ macro_rules! define_walk {
                 | Statement::ShowPlugins
                 | Statement::ShowProcesslist { .. }
                 | Statement::ShowGrants
+                | Statement::ShowWbAuth(_)
                 | Statement::ShowGrantsFor { .. }
                 | Statement::ShowCreateUser { .. }
                 | Statement::Kill { .. }
@@ -524,6 +526,7 @@ let crate::parser::WindowSpec { partition_by, order_by, frame, .. } = & $($mutab
                         ..
                     } => walk_expr(visitor, expr),
                     AlterAction::Rebuild
+                    | AlterAction::RebuildVectorIndex { .. }
                     | AlterAction::AddIndex(_)
                     | AlterAction::AddForeignKey(_)
                     | AlterAction::MoveColumn { .. }

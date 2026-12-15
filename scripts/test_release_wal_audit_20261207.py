@@ -276,14 +276,14 @@ def logical_checks(cluster, mysql_socket, mysql_port):
         execute(target, "STOP REPLICA FOR CHANNEL 'audit_logical'")
         path = cluster.root / "1/system/replication/audit_logical.relay.jsonl"
         original = path.read_bytes()
-        marker = b'"source_pos":'
-        offset = original.rfind(marker) + len(marker)
-        assert offset >= len(marker) and original[offset : offset + 1].isdigit()
-        damaged = (
-            original[:offset]
-            + (b"8" if original[offset : offset + 1] == b"9" else b"9")
-            + original[offset + 1 :]
-        )
+        # Each frame stores the source position at byte 8 in its header.
+        pos = 0
+        while pos < len(original):
+            assert original[pos:pos+4] == b"WBRL"
+            offset = pos + 8
+            pos += 48 + sum(int.from_bytes(original[i:i+4], "little") for i in range(pos + 16, pos + 40, 4))
+        assert pos == len(original) and pos > 0
+        damaged = original[:offset] + bytes([original[offset] ^ 1]) + original[offset+1:]
         path.write_bytes(damaged)
         try:
             execute(target, "START REPLICA FOR CHANNEL 'audit_logical'")

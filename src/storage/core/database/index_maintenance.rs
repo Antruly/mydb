@@ -2916,11 +2916,7 @@ impl Database {
                             Self::index_write_address(table, index, storage_id, old_key)?;
                         repairs.push((
                             IndexRepairKey {
-                                table_id: if index.is_spatial() {
-                                    storage_id
-                                } else {
-                                    table.id
-                                },
+                                table_id: index.repair_owner_id(table.id, storage_id),
                                 index_name: normalize_name(&index.name),
                                 key,
                             },
@@ -2980,11 +2976,7 @@ impl Database {
             let (_, key) = Self::index_write_address(table, index, storage_id, old_key)?;
             repairs.push((
                 IndexRepairKey {
-                    table_id: if index.is_spatial() {
-                        storage_id
-                    } else {
-                        table.id
-                    },
+                    table_id: index.repair_owner_id(table.id, storage_id),
                     index_name: normalize_name(&index.name),
                     key,
                 },
@@ -3150,6 +3142,7 @@ impl Database {
         table: &TableSchema,
         rows: &[Vec<Value>],
         row_ids: &[RowId],
+        fulltext: &mut FulltextWriteBatch,
     ) -> Result<(), QueryError> {
         debug_assert_eq!(rows.len(), row_ids.len());
         if table.indexes.is_empty() {
@@ -3254,7 +3247,9 @@ impl Database {
             let mut entries = Vec::with_capacity(rows.len());
             if index.predicate.is_some() || index.is_fulltext() || index.has_multi_valued_parts() {
                 for (values, row_id) in rows.iter().zip(row_ids.iter().copied()) {
-                    for key in table.index_keys(index, values)? {
+                    let keys = table.index_keys(index, values)?;
+                    fulltext.observe(index, &keys, 1)?;
+                    for key in keys {
                         entries.push((key, row_id));
                     }
                 }
@@ -3530,6 +3525,7 @@ impl Database {
         table: &TableSchema,
         updates: &[DmlUpdate],
         changed_columns: Option<&[usize]>,
+        fulltext: &mut FulltextWriteBatch,
     ) -> Result<(), QueryError> {
         if updates.is_empty() {
             return Ok(());
@@ -3556,6 +3552,8 @@ impl Database {
                     // Token/MVI-set diff per updated row (see the single-row path).
                     let old_keys = table.stored_index_keys(index, &update.old_values)?;
                     let new_keys = table.index_keys(index, &update.new_values)?;
+                    fulltext.observe(index, &old_keys, -1)?;
+                    fulltext.observe(index, &new_keys, 1)?;
                     let old_set: std::collections::HashSet<&IndexKey> = old_keys.iter().collect();
                     let new_set: std::collections::HashSet<&IndexKey> = new_keys.iter().collect();
                     for key in &old_keys {
@@ -4493,7 +4491,7 @@ impl Database {
     }
 
     /// Drops the index entry from the per-partition index file at
-    /// `storage_id`. Spatial repairs use that same physical identity.
+    /// `storage_id`. Spatial and FULLTEXT repairs use the physical identity.
     pub(crate) fn delete_indexes_deferred_at(
         &self,
         txn_id: u64,
@@ -4509,11 +4507,7 @@ impl Database {
                 let (owner, key) = Self::index_write_address(table, index, storage_id, key)?;
                 repairs.push((
                     IndexRepairKey {
-                        table_id: if index.is_spatial() {
-                            storage_id
-                        } else {
-                            table.id
-                        },
+                        table_id: index.repair_owner_id(table.id, storage_id),
                         index_name: normalize_name(&index.name),
                         key: key.clone(),
                     },
@@ -4546,6 +4540,7 @@ impl Database {
         txn_id: u64,
         table: &TableSchema,
         deletes: &[DmlDelete],
+        fulltext: &mut FulltextWriteBatch,
     ) -> Result<(), QueryError> {
         if deletes.is_empty() {
             return Ok(());
@@ -4567,7 +4562,9 @@ impl Database {
                 let batch = by_index
                     .get_mut(&index.name)
                     .expect("index should have a batch entry");
-                for key in table.stored_index_keys(index, &delete.values)? {
+                let keys = table.stored_index_keys(index, &delete.values)?;
+                fulltext.observe(index, &keys, -1)?;
+                for key in keys {
                     batch.push(IndexBatchEntry {
                         kind: WalIndexOpKind::Delete,
                         key: key.clone(),
@@ -5268,7 +5265,6 @@ impl Database {
         path: PathBuf,
     ) -> Result<(), QueryError> {
         self.remove_index_cache_entry(table_id, index_name)?;
-        let _ = fs::remove_file(&path);
         let empty = IndexFile::create_rebuilt_from_sorted_with_durability(
             path,
             Vec::new(),

@@ -800,16 +800,16 @@ fn fulltext_comments_follow_their_index_and_preserve_literals() {
             };
             assert_eq!(indexes[0].comment, "ordinary");
             assert_eq!(indexes[1].comment, "全文 'FULLTEXT' WITH PARSER fake");
-            assert_eq!(indexes[1].fulltext_parser, "ngram");
+            assert_eq!(indexes[1].fulltext_parser.name, "ngram");
             assert_eq!(indexes[2].comment, "second");
-            assert_eq!(indexes[2].fulltext_parser, "");
+            assert_eq!(indexes[2].fulltext_parser.name, "");
         }
         let sql = format!("CREATE FULLTEXT INDEX ft ON t (body) {suffix}");
         let Statement::CreateIndex(index) = parse_statement(&sql).unwrap() else {
             panic!("expected CreateIndex");
         };
         assert_eq!(index.comment, "全文 'FULLTEXT' WITH PARSER fake");
-        assert_eq!(index.fulltext_parser, "ngram");
+        assert_eq!(index.fulltext_parser.name, "ngram");
     }
 }
 
@@ -885,9 +885,18 @@ fn parses_fulltext_ddl_and_match() {
     parse_statement("SELECT id FROM docs WHERE MATCH(body) AGAINST('+a -b' IN BOOLEAN MODE)")
         .unwrap();
 
-    // WITH QUERY EXPANSION is explicitly unsupported.
+    for modifier in [
+        "WITH QUERY EXPANSION",
+        "IN NATURAL LANGUAGE MODE WITH QUERY EXPANSION",
+    ] {
+        let stmt = parse_statement(&format!(
+            "SELECT id FROM docs WHERE MATCH(body) AGAINST('x' {modifier})"
+        ))
+        .unwrap();
+        assert!(format!("{stmt:?}").contains("expansion"));
+    }
     assert!(parse_statement(
-        "SELECT id FROM docs WHERE MATCH(body) AGAINST('x' WITH QUERY EXPANSION)"
+        "SELECT MATCH(body) AGAINST('x' IN BOOLEAN MODE WITH QUERY EXPANSION) FROM docs"
     )
     .is_err());
 
@@ -904,7 +913,7 @@ fn parses_fulltext_ddl_and_match() {
         .iter()
         .find(|i| i.is_fulltext())
         .expect("fulltext index");
-    assert_eq!(ft.fulltext_parser, "ngram");
+    assert_eq!(ft.fulltext_parser.name, "ngram");
 }
 
 #[test]
@@ -916,7 +925,7 @@ fn parses_standalone_create_fulltext_index() {
         panic!("expected CreateIndex, got {stmt:?}");
     };
     assert_eq!(index.index_type, "FULLTEXT");
-    assert_eq!(index.fulltext_parser, "ngram");
+    assert_eq!(index.fulltext_parser.name, "ngram");
     assert_eq!(index.columns, vec!["body".to_string()]);
 
     // Without WITH PARSER, select the default tokenizer represented by an empty string.
@@ -926,14 +935,14 @@ fn parses_standalone_create_fulltext_index() {
         panic!("expected CreateIndex");
     };
     assert_eq!(index.index_type, "FULLTEXT");
-    assert_eq!(index.fulltext_parser, "");
+    assert_eq!(index.fulltext_parser.name, "");
 
     // Preprocessing leaves ordinary BTREE indexes unaffected.
     let Statement::CreateIndex(index) = parse_statement("CREATE INDEX bt ON t (a)").unwrap() else {
         panic!("expected CreateIndex");
     };
     assert_eq!(index.index_type, "BTREE");
-    assert_eq!(index.fulltext_parser, "");
+    assert_eq!(index.fulltext_parser.name, "");
 
     // FULLTEXT prefix lengths are ignored; explicit index order is rejected (1221).
     let Statement::CreateIndex(index) =

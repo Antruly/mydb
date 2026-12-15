@@ -41,17 +41,15 @@ pub(crate) fn equality_fixes_order_value(
     if matches!(target, ParamTarget::JsonScalar) {
         return false;
     }
-    let target = if matches!(target, ParamTarget::Bytes) {
-        ParamTarget::String
-    } else {
-        target
-    };
     super::index_in_lookup_preserves_comparison(target, std::slice::from_ref(value))
 }
 /// Whether a known operand stays in DECIMAL's exact comparison domain.
 /// None denotes an unbound template parameter, not proof of a safe key.
-pub(super) fn exact_decimal_comparison(value: &ConstraintValue) -> Option<bool> {
-    fn exact(value: &Value) -> bool {
+pub(super) fn exact_decimal_comparison(
+    target: ParamTarget,
+    value: &ConstraintValue,
+) -> Option<bool> {
+    let exact = |value: &Value| {
         matches!(
             value,
             Value::Null
@@ -61,8 +59,8 @@ pub(super) fn exact_decimal_comparison(value: &ConstraintValue) -> Option<bool> 
                 | Value::DecimalCompact(..)
                 | Value::Decimal128(..)
                 | Value::DecimalWide(_)
-        )
-    }
+        ) && KeyPart::for_target(value.clone(), target).is_ok()
+    };
     match value {
         ConstraintValue::Concrete(value) => Some(exact(value)),
         ConstraintValue::Param(index) => super::PLANNING_PARAMS
@@ -89,12 +87,56 @@ impl ConstraintValue {
             Self::Statement(value) => Some(KeyPart::Statement { value, target }),
         }
     }
-    // The read planner retains its existing failed-conversion sentinel. Write
-    // candidate selection instead keeps an absent bound and a residual filter.
-    pub(super) fn into_key_part(self, target: ParamTarget) -> KeyPart {
-        self.try_into_key_part(target).unwrap_or(KeyPart::Null)
+}
+
+/// Character truncation and collation equivalence do not commute. For
+/// example, UCA can equate "ss" and "ß" while their first characters have
+/// different weights. A residual can remove false positives, never recover
+/// missed keys. Binary prefixes and NULL probes retain their usual path.
+pub(super) fn prefix_equality_preserved(
+    index: &IndexSchema,
+    pos: usize,
+    target: ParamTarget,
+    value: &ConstraintValue,
+) -> bool {
+    if index.column_prefix_len(pos).is_none()
+        || matches!(value, ConstraintValue::Concrete(Value::Null))
+    {
+        return true;
+    }
+    match target {
+        ParamTarget::CollatedString { collation_id }
+        | ParamTarget::CollatedCharString { collation_id } => {
+            crate::charset::resolve_collation_id_checked(collation_id).is_ok_and(|info| info.binary)
+        }
+        ParamTarget::CharString | ParamTarget::String => {
+            crate::charset::default_collation_info().binary
+        }
+        _ => true,
     }
 }
+
+#[inline]
+pub(crate) fn constraint_key_part_for_index(
+    value: &ConstraintValue,
+    target: ParamTarget,
+    index: &IndexSchema,
+    pos: usize,
+) -> Option<KeyPart> {
+    if !prefix_equality_preserved(index, pos, target, value) {
+        return None;
+    }
+    let part = value.clone().try_into_key_part(target)?;
+    // The storage boundary applies prefix widths after deferred binding.
+    Some(
+        if index.column_prefix_lengths.is_empty() || part.is_deferred() {
+            part
+        } else {
+            index.apply_prefix_to_key_part(pos, part)
+        },
+    )
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ColumnRange {
     pub(crate) low: Option<(ConstraintValue, bool)>,
@@ -483,6 +525,11 @@ pub(crate) fn build_range_bounds(
             })
         })
     };
+    if (range.low.is_some() && low.is_none())
+        || (range.high.is_some() && high.is_none() && prefix_parts.is_none())
+    {
+        return None;
+    }
     if !parts.is_empty() {
         let prefix = IndexBound {
             key: IndexKey::from(parts.to_vec()),
@@ -505,7 +552,7 @@ pub(crate) fn build_range_bounds(
 pub(crate) fn concrete_comparison_preserved(target: ParamTarget, value: &ConstraintValue) -> bool {
     match (target, value) {
         (ParamTarget::Decimal { .. }, ConstraintValue::Param(_)) => {
-            exact_decimal_comparison(value).unwrap_or(true)
+            exact_decimal_comparison(target, value).unwrap_or(true)
         }
         (_, ConstraintValue::Param(index)) => crate::engine::params::current_param(*index)
             .or_else(|| {

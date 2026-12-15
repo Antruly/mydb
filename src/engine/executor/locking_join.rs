@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 struct Source {
     table: Arc<TableSchema>,
     rows: Vec<crate::storage::DmlRowRef>,
+    _origin_memory: super::mem_budget::ScopedCharge,
 }
 
 fn unsupported() -> QueryError {
@@ -83,6 +84,164 @@ fn expand_projection(db: &Arc<Database>, select: &mut Select) -> Result<(), Quer
     Ok(())
 }
 
+// Private score columns follow the same lifetime as source provenance.
+// Resolve them before replacing base tables with CTEs. A separate list
+// per alias is required for self-joins and FOR UPDATE OF.
+type LockScores = Vec<(String, Expr)>;
+
+fn bind_match_columns(
+    db: &Arc<Database>,
+    query: &mut Select,
+) -> Result<Vec<LockScores>, QueryError> {
+    let references = query
+        .from
+        .iter()
+        .chain(query.joins.iter().map(|j| &j.table))
+        .map(|t| (visible_name(t), t.name.clone()))
+        .collect::<Vec<_>>();
+    let mut scores = vec![LockScores::new(); references.len()];
+    let mut rewrite = |expr: &mut Expr| {
+        crate::parser::visit::try_rewrite_value_expr(expr, |node| {
+            let Expr::Function { name, args, .. } = node else {
+                return Ok(true);
+            };
+            if name != crate::parser::FT_MATCH_FUNCTION {
+                return Ok(true);
+            }
+            if args.len() < 3 {
+                return Err(unsupported());
+            }
+            let mut source = None;
+            for arg in &args[2..] {
+                let pos = match arg {
+                    Expr::CompoundIdentifier(parts) if parts.len() >= 2 => references
+                        .iter()
+                        .position(|(alias, _)| alias.eq_ignore_ascii_case(&parts[parts.len() - 2])),
+                    Expr::Identifier(col) => {
+                        let mut matching =
+                            references.iter().enumerate().filter(|(_, (_, name))| {
+                                db.table(name).is_ok_and(|t| t.column_index(col).is_ok())
+                            });
+                        let first = matching.next().map(|(i, _)| i);
+                        if matching.next().is_some() {
+                            return Err(unsupported());
+                        }
+                        first
+                    }
+                    _ => None,
+                }
+                .ok_or_else(unsupported)?;
+                if source.replace(pos).is_some_and(|last| last != pos) {
+                    return Err(crate::error::catalog::ER_FT_MATCHING_KEY_NOT_FOUND
+                        .error("MATCH columns must belong to one FULLTEXT index"));
+                }
+            }
+            let i = source.ok_or_else(unsupported)?;
+            let list = &mut scores[i];
+            let column = if let Some((column, _)) = list.iter().find(|(_, e)| e == node) {
+                column.clone()
+            } else {
+                let name = format!("\0wb_lock_score_{i}_{}", list.len());
+                list.push((name.clone(), node.clone()));
+                name
+            };
+            *node = Expr::Function {
+                name: "COALESCE".into(),
+                args: vec![
+                    Expr::CompoundIdentifier(vec![references[i].0.clone(), column]),
+                    Expr::BoundValue(Value::Double(0.0)),
+                ],
+                distinct: false,
+            };
+            Ok(false)
+        })
+    };
+    for item in &mut query.projection {
+        if let SelectItem::Expr { expr, alias } = item {
+            let name = alias.is_none().then(|| crate::parser::expr_to_sql(expr));
+            let original = expr.clone();
+            rewrite(expr)?;
+            if alias.is_none() && *expr != original {
+                *alias = name;
+            }
+        }
+    }
+    for expr in query
+        .selection
+        .iter_mut()
+        .chain(query.joins.iter_mut().filter_map(|j| j.condition.as_mut()))
+        .chain(query.order_by.iter_mut().map(|item| &mut item.expr))
+        .chain(query.group_by.iter_mut())
+        .chain(query.having.iter_mut())
+    {
+        rewrite(expr)?;
+    }
+    Ok(scores)
+}
+
+/// Limit private provenance stores to the two exact input keys only when
+/// the ordinary planner has proved both point lookups. Re-run the original
+/// predicates and join after locking, just like a full source scan.
+fn point_inputs(db: &Database, stmt: &Select) -> Result<Option<[(u64, IndexKey); 2]>, QueryError> {
+    let [join] = stmt.joins.as_slice() else {
+        return Ok(None);
+    };
+    if stmt.derived.is_some()
+        || join.derived.is_some()
+        || stmt.selection.is_none()
+        || join.join_type != crate::parser::JoinType::Inner
+        || stmt.from[0].sample.is_some()
+        || join.table.sample.is_some()
+        || db.has_active_write_txns()
+    {
+        return Ok(None);
+    }
+    let mut plain = stmt.clone();
+    plain.for_update = false;
+    plain.lock_clause = None;
+    let plan = crate::planner::plan_select(db, &plain)?.physical;
+    let root = match &plan {
+        PhysicalPlan::Projection { input, .. } => input.as_ref(),
+        other => other,
+    };
+    let PhysicalPlan::HashJoin {
+        left,
+        right,
+        join_type: crate::parser::JoinType::Inner,
+        ..
+    } = root
+    else {
+        return Ok(None);
+    };
+    let probe = |plan: &PhysicalPlan| {
+        let PhysicalPlan::IndexLookup {
+            table,
+            index,
+            key,
+            exact: true,
+            ..
+        } = plan
+        else {
+            return None;
+        };
+        (index.primary
+            && index.columns.len() == key.0.len()
+            && !table.schema.is_partitioned()
+            && !table.schema.system
+            && !table.schema.row_security.enabled
+            && !index.has_prefix_columns()
+            && index.key_expressions.iter().all(Option::is_none)
+            && !key.contains_null())
+        .then(|| (table.table_id, key.clone()))
+    };
+    let (Some(a), Some(b)) = (probe(left), probe(right)) else {
+        return Ok(None);
+    };
+    // Distinct table identities avoid confusing aliases after join reordering.
+    Ok((a.0 != b.0).then_some([a, b]))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn bind_source(
     db: &Arc<Database>,
     txn: TxnView,
@@ -92,9 +251,14 @@ fn bind_source(
     stores: &mut HashMap<String, Arc<crate::engine::api::CteResult>>,
     skipped: &HashSet<(usize, crate::storage::DmlRowRef)>,
     require_update: bool,
+    scores: &[(String, Expr)],
+    points: Option<&[(u64, IndexKey); 2]>,
 ) -> Result<String, QueryError> {
     let alias = visible_name(reference);
     if let Some(derived) = derived {
+        if !scores.is_empty() {
+            return Err(unsupported());
+        }
         let SubQuery::Select(inner) = derived else {
             return Err(unsupported());
         };
@@ -133,6 +297,8 @@ fn bind_source(
                 stores,
                 skipped,
                 require_update,
+                &[],
+                None,
             )
         };
         let token = match context {
@@ -190,6 +356,24 @@ fn bind_source(
         });
     }
     let mut columns = super::select::single_table_result_columns(&query, &table, Some(&alias))?;
+    for (name, expression) in scores {
+        columns.push(Column {
+            name: name.clone(),
+            column_type: ColumnType::Double,
+            ..Default::default()
+        });
+        query.projection.push(SelectItem::Expr {
+            expr: expression.clone(),
+            alias: Some(name.clone()),
+        });
+    }
+    let providers = super::select::fulltext_row::Providers::at_snapshot(
+        db,
+        txn,
+        &table,
+        &query,
+        scores.iter().map(|(_, e)| e.clone()).collect(),
+    )?;
     let token = format!("\0wb_lock_origin_{}", sources.len());
     columns.push(Column {
         name: token.clone(),
@@ -198,6 +382,7 @@ fn bind_source(
     });
     let mut builder = super::cte::CteSpillBuilder::new(columns, db.data_dir().to_path_buf());
     let mut origins = Vec::new();
+    let mut origin_memory = super::mem_budget::ScopedCharge::new(0);
     let mut append =
         |origin: crate::storage::DmlRowRef, values: &[Value]| -> Result<(), QueryError> {
             if skipped.contains(&(sources.len(), origin)) {
@@ -230,11 +415,44 @@ fn bind_source(
             if include_rowid {
                 values.push(Value::UInt(crate::storage::rowid::for_row(&table, origin)?));
             }
+            providers.append_scores(origin, &mut values);
             values.push(Value::UInt(origins.len() as u64));
+            if origins.len() == origins.capacity() {
+                let extra = origins.capacity().max(4);
+                origin_memory.add_non_spillable(
+                    extra.saturating_mul(std::mem::size_of::<crate::storage::DmlRowRef>()),
+                )?;
+                super::mem_budget::try_reserve_vec_exact(
+                    &mut origins,
+                    extra,
+                    "locking join row origins",
+                )?;
+            }
             origins.push(origin);
             builder.push(values)
         };
-    if reference.sample.is_some() {
+    let point = points
+        .and_then(|inputs| inputs.iter().find(|(id, _)| *id == table.id))
+        .and_then(|(_, key)| {
+            table
+                .indexes
+                .iter()
+                .find(|i| i.primary)
+                .map(|index| (index, key))
+        });
+    if let Some((index, key)) = point {
+        for row_id in db.lookup_index_visible(&table, index, key.clone(), txn)? {
+            if let Some(row) = db.read_row_at(&table, table.id, row_id, txn)? {
+                append(
+                    crate::storage::DmlRowRef {
+                        storage_id: table.id,
+                        row_id,
+                    },
+                    &row.values,
+                )?;
+            }
+        }
+    } else if reference.sample.is_some() {
         let (refs, _charge) = super::select::sampling::selected_refs(db, txn, reference)?;
         for row in db.dml_candidate_rows_with_origin_for_write(&table, txn, Some(refs))? {
             append(row.row_ref, &row.values)?;
@@ -258,8 +476,21 @@ fn bind_source(
     sources.push(Source {
         table,
         rows: origins,
+        _origin_memory: origin_memory,
     });
     Ok(token)
+}
+
+pub(super) fn grouped_input(stmt: &Select) -> bool {
+    stmt.distinct
+        || !stmt.group_by.is_empty()
+        || !stmt.grouping_sets.is_empty()
+        || stmt.having.is_some()
+        || select_projection_has_aggregate(&stmt.projection)
+        || stmt
+            .order_by
+            .iter()
+            .any(|o| expr_has_toplevel_aggregate(&o.expr))
 }
 
 /// Returns a fully consumed result at the snapshot whose participating rows
@@ -280,7 +511,9 @@ pub(super) fn execute(
         || stmt.projection.iter().any(select_item_has_subquery)
         || stmt.order_by.iter().any(|o| expr_has_subquery(&o.expr));
     let windowed = select_has_window_functions(stmt);
-    if stmt.joins.is_empty() && !has_subquery && !windowed {
+    // Page limits apply to output groups, never to their input locks.
+    let grouped = grouped_input(stmt);
+    if stmt.from.is_empty() || (stmt.joins.is_empty() && !has_subquery && !windowed && !grouped) {
         return Ok(None);
     }
     // Resolve merged columns before adding private provenance fields. The
@@ -302,7 +535,7 @@ pub(super) fn execute(
         stmt
     };
     if stmt.from.len() != 1
-        || (stmt.distinct && !windowed)
+        || (stmt.distinct && !windowed && !stmt.joins.is_empty())
         || stmt
             .joins
             .iter()
@@ -318,7 +551,7 @@ pub(super) fn execute(
     crate::planner::validate_select_column_references(db, stmt)?;
     // Rechecking a volatile filter or a fresh sample could add an input
     // after the lock set was fixed, allowing an unlocked row into a frame.
-    if windowed
+    if (windowed || grouped)
         && (stmt
             .selection
             .iter()
@@ -331,23 +564,12 @@ pub(super) fn execute(
                 .any(|t| t.sample.is_some()))
     {
         return Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
-            .error("locking window queries require repeatable base row predicates"));
+            .error("locking window or grouped queries require repeatable base row predicates"));
     }
     // A frame depends on every participating input row, even with a final
     // LIMIT. Lock and recheck the input, then evaluate the window once on
     // the stable stores, after excluding SKIP LOCKED rows.
-    let aggregate = windowed
-        || crate::planner::select_has_aggregate(db, stmt)
-        || !stmt.group_by.is_empty()
-        || !stmt.grouping_sets.is_empty()
-        || stmt
-            .having
-            .as_ref()
-            .is_some_and(expr_has_toplevel_aggregate)
-        || stmt
-            .order_by
-            .iter()
-            .any(|order| expr_has_toplevel_aggregate(&order.expr));
+    let aggregate = windowed || grouped || crate::planner::select_has_aggregate(db, stmt);
     super::dml::validate_lock_targets(stmt)?;
     if aggregate && super::select::optional_limit_value(stmt.limit.as_ref())? == Some(0) {
         let mut query = stmt.clone();
@@ -388,6 +610,25 @@ pub(super) fn execute(
     // LIMIT 0 must keep the original empty query, even with OFFSET: widening
     // it would acquire locks for a statement that cannot return any rows.
     let skip_locked = skip_locked && output_limit != Some(0);
+    let has_match = !crate::planner::collect_fulltext_matches_in_select(stmt).is_empty()
+        || stmt
+            .joins
+            .iter()
+            .filter_map(|j| j.condition.as_ref())
+            .any(|e| {
+                crate::parser::visit::any_expr_matching(
+                    e,
+                    |node| matches!(node, Expr::Function { name, .. } if name == crate::parser::FT_MATCH_FUNCTION),
+                    |_| true,
+                )
+            });
+    // MATCH binds per-source scores at the locking snapshot. The plain
+    // point plan runs before that binding and cannot prove those inputs.
+    let points = if !has_match && !aggregate && !has_subquery && !txn.dirty_read {
+        point_inputs(db, stmt)?
+    } else {
+        None
+    };
     let mut held = HashSet::new();
     let mut newly_held = HashSet::new();
     let mut skipped = HashSet::new();
@@ -443,16 +684,30 @@ pub(super) fn execute(
         }
         expand_projection(db, &mut query)?;
         let visible_width = query.projection.len();
+        // Pin one current frontier across the heap and every score provider
+        // for lock targets. Sources outside FOR UPDATE OF retain their own
+        // consistent read. Rebuild all private stores on the next lock pass.
+        let latest = has_match
+            .then(|| db.session_statement_view_with_guard(txn.txn_id, txn.isolation, None, false));
+        let lock_view = latest.as_ref().map_or(
+            TxnView {
+                snapshot_scn: u64::MAX,
+                ..current
+            },
+            |v| v.0,
+        );
+        let scores = if has_match {
+            bind_match_columns(db, &mut query)?
+        } else {
+            Vec::new()
+        };
         let mut sources = Vec::new();
         let mut stores = HashMap::new();
         let alias = visible_name(&query.from[0]);
         let token = bind_source(
             db,
             if clauses[0].is_some() {
-                TxnView {
-                    snapshot_scn: u64::MAX,
-                    ..current
-                }
+                lock_view
             } else {
                 current
             },
@@ -464,6 +719,8 @@ pub(super) fn execute(
             clauses[0]
                 .as_ref()
                 .is_some_and(|clause| clause.mode == crate::parser::LockClauseMode::ForUpdate),
+            scores.first().map_or(&[], Vec::as_slice),
+            points.as_ref(),
         )?;
         query.table = Some(query.from[0].name.clone());
         query.projection.push(SelectItem::Expr {
@@ -475,10 +732,7 @@ pub(super) fn execute(
             let token = bind_source(
                 db,
                 if clauses[index + 1].is_some() {
-                    TxnView {
-                        snapshot_scn: u64::MAX,
-                        ..current
-                    }
+                    lock_view
                 } else {
                     current
                 },
@@ -490,6 +744,8 @@ pub(super) fn execute(
                 clauses[index + 1]
                     .as_ref()
                     .is_some_and(|clause| clause.mode == crate::parser::LockClauseMode::ForUpdate),
+                scores.get(index + 1).map_or(&[], Vec::as_slice),
+                points.as_ref(),
             )?;
             query.projection.push(SelectItem::Expr {
                 expr: Expr::CompoundIdentifier(vec![alias, token.clone()]),
@@ -576,12 +832,16 @@ pub(super) fn execute(
                             _ => None,
                         };
                         if let Some(position) = position {
-                            needed.insert((index, source.rows[position]));
+                            // Aliases retain separate candidate sets, but
+                            // release is by physical identity across aliases.
+                            if clauses[index].is_some() {
+                                needed.insert(source.rows[position]);
+                            }
                         }
                     }
                 }
-                for &(index, origin) in &newly_held {
-                    if !needed.contains(&(index, origin)) {
+                for &origin in &newly_held {
+                    if !needed.contains(&origin) {
                         db.release_new_row_lock(txn.txn_id, origin.storage_id, origin.row_id);
                     }
                 }
@@ -611,7 +871,7 @@ pub(super) fn execute(
                 super::dml::apply_lock_clause(db, current, &source.table, &rows, clause)?;
             for row in &acquired {
                 if !previously_held.contains(row) {
-                    newly_held.insert((i, *row));
+                    newly_held.insert(*row);
                 }
                 held.insert((i, *row));
             }

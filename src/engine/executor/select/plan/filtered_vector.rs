@@ -68,7 +68,7 @@ pub(super) fn execute_filtered_vector_topk(
     let Some(query) =
         resolve_knn_query_vector(table, *column_index, query_vector, query_vector_expr)?
     else {
-        return super::scan::execute_ordered_vector_fallback(
+        return super::scan::execute_null_vector_fallback(
             db,
             txn,
             table,
@@ -421,6 +421,11 @@ pub(super) fn execute_filtered_vector_topk(
             )?);
         }
     }
+    if stats.fallbacks != 0 && *strategy != FilteredVectorStrategy::Exact {
+        if let (Some(index), Some(sid)) = (index, db.scan_storage_ids(&table.schema).first()) {
+            db.record_vector_query_work(&table.schema, index, *sid, 0, true);
+        }
+    }
     stats.materialized += out.len() as u64;
     super::super::analyze_stats::add_vector_runtime(plan, 0, 0, 1);
     super::super::analyze_stats::add_filtered_vector_stats(plan, stats);
@@ -625,6 +630,10 @@ fn search_filtered_ann(
         }
         let mut cursor =
             db.vector_index_open_cursor(&table.schema, index, sid, query, selection.clone())?;
+        if cursor.graph.training_pending() {
+            stats.training_fallbacks += 1;
+            return Ok(false);
+        }
         cursor.max_navigation = max_scan;
         cursor.allow_predicate_navigation = mode != IterativeScan::Off && selection.is_some();
         let mut effort = base_effort;
@@ -635,11 +644,14 @@ fn search_filtered_ann(
                 all_complete = false;
                 break;
             }
+            let previous_probe = cursor.probe_position;
             let Some(batch) = db.vector_index_cursor_next(
                 &table.schema,
                 index,
                 &mut cursor,
-                effort.min(max_scan),
+                // nprobe limits lists. The independent row budget applies to
+                // delivery from the cursor, even in single-pass mode.
+                if is_ivf { effort } else { effort.min(max_scan) },
                 budget.next_batch(remaining, mode == IterativeScan::Off),
                 budget.nearing_completion(),
             )?
@@ -653,6 +665,11 @@ fn search_filtered_ann(
                 return Ok(false);
             };
             stats.batches += 1;
+            if is_ivf {
+                stats.lists_probed += cursor.probe_position.saturating_sub(previous_probe) as u64;
+            } else {
+                stats.max_ef = stats.max_ef.max(cursor.admitted_ef as u64);
+            }
             let examined = batch.len();
             let mut ids = Vec::with_capacity(batch.len());
             for (id, _) in batch {
@@ -662,7 +679,8 @@ fn search_filtered_ann(
                     ids.push(id);
                 }
             }
-            stats.ann_candidates += ids.len() as u64;
+            let candidate_count = ids.len() as u64;
+            stats.ann_candidates += candidate_count;
             let fused_progress = if let Some((compiled, row_bound)) = fused_predicate {
                 fused::try_score_ann_batch(
                     db,
@@ -722,11 +740,15 @@ fn search_filtered_ann(
                     }
                     kept
                 };
-                stats.reranks += ids.len() as u64;
-                score_filtered_ids_progress(
+                let progress = score_filtered_ids_progress(
                     db, txn, table, sid, &ids, column, query, metric, null_score, k, best, charge,
-                )?
+                )?;
+                stats.reranks += progress.0 as u64;
+                progress
             };
+            cursor
+                .graph
+                .record_query_stats(candidate_count, accepted as u64, false);
             let checks = budget.checks();
             budget.observe(examined, accepted, changes);
             stats.quality_rounds += budget.checks() - checks;
@@ -749,8 +771,8 @@ fn search_filtered_ann(
             }
             // Let the HNSW cursor refine its retained frontier incrementally
             // when the next validation batch can end candidate collection.
-            if (is_ivf || !budget.nearing_completion()) && cursor.hnsw.pending_len() == 0 {
-                if effort >= max_scan {
+            if (is_ivf || !budget.nearing_completion()) && cursor.pending_len() == 0 {
+                if !is_ivf && effort >= max_scan {
                     all_complete = false;
                     break;
                 }
@@ -762,7 +784,7 @@ fn search_filtered_ann(
                 let distance =
                     (query.dimension as f64 / 8.0).max(1.0) * constants.cpu_operator_cost();
                 let decode = crate::engine::cbo::operator_cost::per_row_decode_cost(16.0);
-                let navigation = if cursor.hnsw.pending_len() as f64 >= remaining {
+                let navigation = if cursor.pending_len() as f64 >= remaining {
                     0.0
                 } else {
                     remaining * cursor.work.distances as f64 / seen.len().max(1) as f64

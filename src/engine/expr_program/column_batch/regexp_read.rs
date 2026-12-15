@@ -37,6 +37,7 @@ enum Kind {
     Like,
     Instr,
     Substr,
+    ReplacementLength(usize),
 }
 pub(super) struct RegexpRead<'a> {
     column: usize,
@@ -50,6 +51,46 @@ pub(super) struct RegexpRead<'a> {
 }
 impl<'a> RegexpRead<'a> {
     pub(super) fn bind(node: &'a ExprNode, schema: &BatchSchema) -> Option<Self> {
+        // LENGTH consumes bytes. For a literal replacement without capture
+        // expansion, count the emitted spans instead of building a text lane.
+        if let ExprNode::Function {
+            kernel: FunctionKernel::Length,
+            args,
+            ..
+        } = node
+        {
+            let [ExprNode::Function {
+                kernel: FunctionKernel::RegexpReplace,
+                args,
+                collation_id,
+                ..
+            }] = args.as_slice()
+            else {
+                return None;
+            };
+            let [ExprNode::Column(column), pattern, replacement] = args.as_slice() else {
+                return None;
+            };
+            character_column(schema, *column)?;
+            let info = crate::charset::resolve_collation_id(
+                collation_id.unwrap_or_else(crate::engine::expr::connection_collation_id),
+            )?;
+            if info.charset != "utf8mb4" || crate::engine::expr::connection_charset() != "utf8mb4" {
+                return None;
+            }
+            let bytes =
+                Text::node(replacement)?.with(|s| (!s.contains(['$', '\\'])).then_some(s.len()))?;
+            return Some(Self {
+                column: *column,
+                pattern: Text::node(pattern)?,
+                flags: None,
+                collation: *collation_id,
+                kind: Kind::ReplacementLength(bytes),
+                pos: 1,
+                occurrence: 0,
+                return_end: false,
+            });
+        }
         // INSTR/SUBSTR remain legacy escapes for strict compilation probes.
         // Recognize only a borrowed column plus scalar constant/parameter args.
         if let ExprNode::LegacyEscape {
@@ -310,7 +351,34 @@ impl<'a> RegexpRead<'a> {
             let mut number = 0;
             if !input.is_null(row) {
                 let text = std::str::from_utf8(bytes_at(input, row)?).ok()?;
-                if matches!(self.kind, Kind::Like) {
+                if let Kind::ReplacementLength(bytes) = self.kind {
+                    let mut last = 0;
+                    let mut search = 0;
+                    let mut length = 0usize;
+                    while let Some(matched) = regex.find_at(text, search) {
+                        length = length
+                            .checked_add(matched.start() - last)?
+                            .checked_add(bytes)?;
+                        last = matched.end();
+                        search = last;
+                        // Keep the replacement engine's handling of adjacent
+                        // empty matches, including the match at end-of-input.
+                        if matched.is_empty() {
+                            if last == text.len() {
+                                break;
+                            }
+                            search += text[last..].chars().next()?.len_utf8();
+                        }
+                    }
+                    length = length.checked_add(text.len() - last)?;
+                    if length as u64
+                        > crate::engine::sysvar::builtin::connection::max_allowed_packet_bytes()
+                    {
+                        // The row evaluator publishes the warning exactly once.
+                        return None;
+                    }
+                    number = i64::try_from(length).ok()?;
+                } else if matches!(self.kind, Kind::Like) {
                     number = i64::from(if line_free {
                         regex.is_match_line_free(text)
                     } else {

@@ -81,6 +81,7 @@ pub mod password_policy;
 pub(crate) mod perf_digest;
 pub(crate) mod perf_errors;
 pub(crate) mod perf_events;
+pub(crate) mod perf_io;
 pub(crate) mod perf_schema;
 pub(crate) mod perf_setup;
 mod perf_statement_stats;

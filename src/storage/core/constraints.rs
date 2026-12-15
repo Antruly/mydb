@@ -507,18 +507,34 @@ fn check_constraint_names_in_schema(
         {
             continue;
         }
-        let table = if header.columns.is_empty() {
-            db.load_table_descriptor_from_dd(header.id)?
-                .ok_or_else(|| ddl_table_not_found(key))?
+        if header.columns.is_empty() {
+            // Only the constraint name is relevant here. Loading a cold
+            // descriptor also reads every column, index, statistic and FK.
+            let rows = db.catalog_rows_for_selector_at(
+                crate::storage::data_dictionary::DD_CHECK_CONSTRAINTS,
+                CatalogRowSelector::PrefixValues(vec![Value::UInt(header.id)]),
+                TxnView::read_only(db.visible_scn(), IsolationLevel::ReadCommitted),
+            )?;
+            for row in rows {
+                let name = row
+                    .get(1)
+                    .and_then(crate::types::value_str)
+                    .ok_or_else(|| {
+                        error(
+                            crate::error::catalog::ER_GET_ERRNO,
+                            "invalid CHECK constraint name in dictionary",
+                        )
+                    })?;
+                names.insert(normalize_name(name));
+            }
         } else {
-            header.clone()
-        };
-        names.extend(
-            table
-                .check_constraints
-                .iter()
-                .map(|check| normalize_name(&check.name)),
-        );
+            names.extend(
+                header
+                    .check_constraints
+                    .iter()
+                    .map(|check| normalize_name(&check.name)),
+            );
+        }
     }
     Ok(names)
 }
@@ -4865,6 +4881,7 @@ fn validate_index_key_parts(
         validate_spatial_columns_not_null(columns, table_columns)?;
     }
     if index_type.eq_ignore_ascii_case("FULLTEXT") {
+        let mut collation = None;
         for name in columns {
             let column = table_columns
                 .iter()
@@ -4875,6 +4892,12 @@ fn validate_index_key_parts(
                         format!("Column '{name}' cannot be part of FULLTEXT index"),
                     )
                 })?;
+            let current = column.collation.as_deref().map(crate::charset::collation_id);
+            if collation.replace(current).is_some_and(|first| first != current) {
+                return Err(crate::error::catalog::ER_BAD_FT_COLUMN.error(format!(
+                    "Column '{name}' has a different collation from the other FULLTEXT columns"
+                )));
+            }
             if !matches!(
                 column.data_type,
                 DataTypeKind::Char { .. }

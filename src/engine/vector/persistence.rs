@@ -45,7 +45,7 @@ impl<W: Write> Writer<W> {
             out,
             crc: crc32fast::Hasher::new(),
         };
-        writer.put(b"WBVEC2\0\0")?;
+        writer.put(b"WBVEC3\0\0")?;
         writer.put(&crate::storage::format_versions::VECTOR_STATE_VERSION.to_le_bytes())?;
         writer.u8(kind)?;
         Ok(writer)
@@ -95,7 +95,7 @@ impl<'a> Reader<'a> {
             return Err(corrupt());
         }
         let (data, crc) = bytes.split_at(bytes.len() - 4);
-        if &data[..8] != b"WBVEC2\0\0"
+        if &data[..8] != b"WBVEC3\0\0"
             || u16::from_le_bytes(data[8..10].try_into().map_err(|_| corrupt())?)
                 != crate::storage::format_versions::VECTOR_STATE_VERSION
             || data[10] != kind
@@ -160,5 +160,67 @@ impl<'a> Reader<'a> {
             return Err(corrupt());
         }
         Ok(())
+    }
+}
+
+/// Immutable per-generation watermarks. Entries include tombstones, so
+/// deletions do not erase prior drift or turn calibrated exceptions into
+/// newly out-of-range values when the index is reopened.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct TrainingBaseline {
+    pub build_entries: usize,
+    pub model_exceptions: usize,
+    pub raw_training_rows: bool,
+}
+
+impl TrainingBaseline {
+    pub(super) fn write(self, out: &mut Writer<impl Write>) -> io::Result<()> {
+        out.u64(self.build_entries as u64)?;
+        out.u64(self.model_exceptions as u64)?;
+        out.u8(u8::from(self.raw_training_rows))
+    }
+
+    pub(super) fn read(input: &mut Reader<'_>) -> Result<Self, QueryError> {
+        Ok(Self {
+            build_entries: usize::try_from(input.u64()?).map_err(|_| corrupt())?,
+            model_exceptions: usize::try_from(input.u64()?).map_err(|_| corrupt())?,
+            raw_training_rows: match input.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(corrupt()),
+            },
+        })
+    }
+
+    pub(super) fn incremental(
+        self,
+        entries: usize,
+        exceptions: usize,
+    ) -> Result<usize, QueryError> {
+        if self.build_entries > entries || exceptions > entries {
+            return Err(corrupt());
+        }
+        exceptions
+            .checked_sub(self.model_exceptions)
+            .ok_or_else(corrupt)
+    }
+
+    pub(super) fn needs_refresh(
+        self,
+        model: &super::quantization::Quantizer,
+        entries: usize,
+        live: usize,
+        incremental: usize,
+    ) -> bool {
+        if self.raw_training_rows && self.model_exceptions >= 64 {
+            return true;
+        }
+        match model.name() {
+            "sq4" | "sq8" => incremental >= 64.max(live.div_ceil(20)),
+            "pq" | "bq" => {
+                entries.saturating_sub(model.trained_rows()) >= 256.max(model.trained_rows() / 4)
+            }
+            _ => false,
+        }
     }
 }

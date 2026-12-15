@@ -313,7 +313,8 @@ shaping uses 1 slot on hosts with at most 2 cores, otherwise
 
 wodenbase has no fixed maximum-memory setting; memory is governed in layers:
 
-1. **Effective limit** = `min(physical memory, cgroup memory.max)`.
+1. **Effective limit** = the smallest of physical memory and visible finite
+   Linux cgroup v1/v2 memory limits from the leaf through its ancestors.
 2. **Operational limit** = 80% of effective — hard admission ceiling for
    ordinary SQL work.
 3. **Managed limit** = 90% — rollback/compensation may use up to this; the
@@ -330,7 +331,8 @@ Key configurable ranges:
 | --- | --- | --- |
 | Buffer pool pages (`WB_BUFFER_POOL_PAGES`) | adaptive 20–60% of memory target | Automatic sizing floor **1024 pages (16 MiB)**; a positive direct page override bypasses this floor; startup/runtime memory validation still applies |
 | Buffer pool pct (`WB_BUFFER_POOL_PCT`) | adaptive | 1 – 100 |
-| Executor work-area target | 30% of memory target | floor 16 MiB |
+| Executor work-area target | 30% of memory target | Derived floor 16 MiB. Explicit positive targets can be smaller |
+| Per-connection materialized read responses (`WB_SESSION_RESULT_LIMIT`) | 0 = no extra limit | Positive byte values cap live materialized read responses |
 | Per-query spill watermark | 42% of executor target | Derived default floor 8 MiB; explicit positive MiB settings can be smaller |
 | Process-wide query spill watermark | = executor target | Setter rejects 0; this is not the process hard memory ceiling |
 | Work-area oversubscription | 100% | 100 – 100,000% |
@@ -352,8 +354,11 @@ The classic MySQL buffer sysvars — `sort_buffer_size` (256 KiB),
 `range_optimizer_max_mem_size` (8 MiB) — are registered with 0 – 18,446,744,073,709,551,615
 ranges but are **advisory**;
 actual enforcement uses the unified memory and work-area budgets described above.
-Query/process spill watermarks can be crossed by non-spillable work; governed
-allocations still have to pass the operational hard-admission limit.
+Non-spillable work, including required row ID sets for writes, may cross the
+query and process spill watermarks. Governed allocations must still pass
+hard admission. Target and watermark settings expressed in MiB must fit the
+internal byte range. Both spill byte settings accept the full unsigned 64-bit
+range, including its maximum value.
 
 ## Network and Packets
 
@@ -485,9 +490,22 @@ has its own bounded request limits, independent of the SQL engine.
 
 ### Full-text
 
-- Token length: `min_token_size` 3, `max_token_size` 84, `ngram_size` 2
-  (`WB_FT_{MIN,MAX}_TOKEN_SIZE`, `WB_FT_NGRAM_SIZE`); all ≥ 1, no upper clamp.
-- Boolean-mode term count: unlimited.
+- The default minimum and maximum token lengths are 3 and 84 characters.
+  The default ngram width is 2. `WB_FT_{MIN,MAX}_TOKEN_SIZE`, `WB_FT_NGRAM_SIZE`
+  and `WB_FT_POSITION_GAP` must be within 1–4,294,967,295. The minimum
+  token length must not exceed the maximum.
+- Postings and scoring counters both limit each normalized term to 4 KiB.
+  Collation weights can expand a word, so a term within the character
+  limit can still exceed the byte limit. Writes and index builds that
+  exceed it return error 1118.
+  [Long position streams](fulltext-search.md#ranking-and-configuration)
+  use 3,584-byte fragments in the same B-tree.
+- Flat Boolean term lists use the query memory budget. Grouping, proximity
+  and weights allow up to 256 clauses and 16 nested group levels. A
+  proximity operand accepts up to 256 words.
+- Custom stopword lists accept 128 unique words in 2,048 bytes.
+  [Query expansion](fulltext-search.md#query-expansion) uses up to 20 feedback
+  documents and adds up to 32 terms.
 - BM25 parameters: k1 ≥ 0, b ∈ [0,1].
 
 ## Replication
@@ -523,7 +541,8 @@ has its own bounded request limits, independent of the SQL engine.
   `max_binlog_size` is a real GLOBAL runtime control for transaction-boundary
   rotation, range 4,096–1,073,741,824 bytes; `SET GLOBAL` updates the live
   threshold without splitting transactions.
-- GTID: 128-bit server UUID + u64 GNO.
+- A GTID contains a 128-bit server UUID and a transaction number from 1 through 9,223,372,036,854,775,806. The wire protocol also needs to represent the exclusive interval end. An explicit `WB_SERVER_UUID` must be a canonical nonzero UUID matching the stored instance identity.
+- File position calculations reserve space for the final ROTATE event and its checksum. See [binlog history checks and purge previews](statement/replication/show-binary-logs.md#history-and-purge-preview).
 
 ## LOAD DATA and Backup
 

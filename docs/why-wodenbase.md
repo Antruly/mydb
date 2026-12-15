@@ -36,8 +36,9 @@ store.
 | Native `VECTOR` with FLOAT32, FLOAT16, BFLOAT16, INT8, and BINARY | Choose a representation for the precision and storage needs of the application |
 | Exact nearest-neighbor search plus HNSW and IVF | Select between exact results and approximate search, with tunable recall and cost |
 | SQ8, SQ4, PQ, and BQ index quantization for numeric vectors | Reduce numeric vector index payload size with explicit quantization choices |
-| Full-text search with BM25, boolean mode, and ngram | Retrieve by keywords as well as semantic similarity |
+| Full-text search with BM25/BM25F, boolean mode, query expansion and mixed tokenization | Tune keyword relevance with field weights, token inspection, score explanations and highlighting |
 | SQL RRF and weighted RRF | Combine independently ranked retrieval branches and inspect their score contributions |
+| Property graphs with SQL seeds, unique-key merges and bounded weighted paths | Expand retrieved entities through transactional relationships and join the results to business data |
 | `AI_GENERATE` and `AI_EMBED` | Call external generation and embedding services from SQL; embeddings return a native vector |
 
 SQL RRF supports two to eight ordered
@@ -57,6 +58,8 @@ See the [Vector Search Guide](vector-search.md),
 [Vector Index Reference](vector-indexes.md),
 [Full-Text Search](fulltext-search.md), [Hybrid Search](hybrid-search.md), and
 [LLM and Embedding Calls](ai.md).
+The [graph query guide](graph-queries.md) shows composite keys, online edge
+ranges, weighted paths and SQL-seeded traversal for GraphRAG workflows.
 
 ### Direct access with shared permissions
 
@@ -117,8 +120,8 @@ PITR described under [HTAP mixed workloads](#htap-mixed-workloads).
 
 ### Published vector-search evidence
 
-The November 24, 2026 Cohere HNSW benchmark measured a MyDB build before the
-wodenbase rename, using one million 768-dimensional FLOAT32 vectors with
+The November 24, 2026 Cohere HNSW benchmark used one million
+768-dimensional FLOAT32 vectors with
 cosine Top-100 retrieval and query-candidate memoization disabled.
 At 16 clients, that build delivered
 **5,121 vs 2,142 queries/s (2.39x)** under a 32 GiB database memory
@@ -128,7 +131,7 @@ compared with PostgreSQL 18.6 and pgvector 0.8.7.
 Recall@100 was 94.741% vs 94.395% at 32 GiB and
 95.331% vs 94.341% at 2 GiB. Both engines used the same
 16-vCPU host, `m=16`, `ef_construction=64`, effective `ef_search=200`, and
-durable commits. The tested MyDB build used auxiliary 8-bit navigation codes
+durable commits. The tested wodenbase build used auxiliary 8-bit navigation codes
 with exact candidate rescoring. See the [Cohere 1M benchmark](vector-cohere-1m-hnsw-benchmark-2026-11-24.md) for build times,
 latency, measurement details, and per-round results.
 
@@ -217,21 +220,23 @@ See [Time Travel Queries](mysql80-compatibility.md#time-travel-queries),
 ### Published workload measurements
 
 Published benchmarks measure transactional, analytical, and import workloads
-individually. The comparisons below use MyDB 1.0.5, before the wodenbase rename,
-measured on December 1, 2026, on the same 16-vCPU host, with 10 GiB per-database
-cgroup memory limits and synchronous durable commits. Concurrent HTAP performance
+individually. The comparisons below use wodenbase 1.1.0, measured on
+December 13, 2026, and the retained December 1/7 MySQL 8.0.46 baseline.
+Both sets used 16-vCPU Intel Xeon Platinum 8369B hosts, 10 GiB per-database
+cgroup memory limits, and synchronous durable commits. Concurrent HTAP performance
 requires a separate mixed-workload evaluation.
 
-| Workload | MyDB 1.0.5 | MySQL 8.0.46 | Measured advantage |
+| Workload | wodenbase 1.1.0 | MySQL 8.0.46 | Measured advantage |
 | --- | ---: | ---: | ---: |
-| Point queries, 100M rows, 20 clients | 362,229 queries/s | 209,711 queries/s | **1.73x throughput** |
-| Read-only transactions, 100M rows, 20 clients | 15,422 transactions/s | 7,951 transactions/s | **1.94x throughput** |
-| TPC-H-derived analytics, SF=10, sum of 22 matching query medians | 51.334 s | 1,216.016 s | **23.69x speedup** |
-| TPC-DS-derived analytics, SF=10, 87/99 matching query files | 98.098 s | 4,614.178 s | **47.04x speedup on that subset** |
-| TPC-H-derived bulk import, SF=10, LOAD DATA LOCAL INFILE | 35.617 s | 370.317 s | **10.40x speedup** |
+| Point queries, 100M rows, 20 clients | 407,052 queries/s | 209,711 queries/s | **1.94x throughput** |
+| Read-only transactions, 100M rows, 20 clients | 16,839 transactions/s | 7,951 transactions/s | **2.12x throughput** |
+| TPC-H-derived analytics, SF=10, sum of 22 matching query medians | 51.031 s | 1,216.016 s | **23.83x speedup** |
+| TPC-DS-derived analytics, SF=10, 85/99 verified query files | 107.243 s | 4,594.374 s | **42.84x speedup on that subset** |
+| TPC-H-derived bulk import, SF=10, LOAD DATA LOCAL INFILE | 25.346 s | 370.317 s | **14.61x speedup** |
 
-TPC-derived results are unaudited. The TPC-DS figure covers only matching query
-files, and the import figure excludes secondary-index creation and ANALYZE.
+TPC-derived results are unaudited. MySQL was not rerun. The TPC-DS figure
+covers verified query pairs and excludes SF=10 Q30 and Q81. The import figure
+excludes secondary-index creation and ANALYZE.
 See the [Performance Comparison](performance-comparison.md) for build identities,
 correctness checks, conditions, per-query timings, and limitations.
 
@@ -240,8 +245,8 @@ correctness checks, conditions, per-query timings, and limitations.
 ### Familiar tools and integration
 
 wodenbase targets MySQL classic-protocol clients, common SQL, prepared statements,
-stored programs, and ROW/FULL binlog integration. Applications can evaluate
-new capabilities through familiar tools and drivers.
+stored programs, and ROW/FULL binlog integration. Applications can adopt
+native retrieval and analytical capabilities through familiar tools and drivers.
 
 ### More expressive SQL
 
@@ -269,7 +274,7 @@ native replication rather than a MySQL receiver. The
 including extended TIMESTAMP replication limits and unsupported ecosystem
 components.
 
-### Evaluate with your application
+### Get started with your application
 
 Start with the [Quick Start](../README.md#quick-start), choose a representative
 application workload, and check its SQL and isolation requirements against the

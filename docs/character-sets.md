@@ -76,7 +76,7 @@ field. Registration does not authorize approximate comparisons. Unsupported
 ## Storage compatibility
 
 Collation keys affect indexes, summaries and physical replication. Correcting a
-persisted key's semantics changes the storage compatibility fingerprint. Older
-development data directories must be recreated and reimported from logical data;
-they are rejected before recovery rather than read under changed ordering.
+persisted key's semantics changes the storage compatibility fingerprint. For
+earlier key semantics, use logical migration into a fresh directory. Format
+validation rejects incompatible directories before recovery.
 Physical backups and replicas must use matching format semantics.

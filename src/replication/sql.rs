@@ -7,6 +7,7 @@ use crate::types::{Column, ColumnType, QueryError};
 pub(crate) enum ReplicationShow {
     Status { legacy: bool },
     RelaylogEvents,
+    RelaylogStatus,
 }
 
 impl ReplicationShow {
@@ -21,8 +22,10 @@ impl ReplicationShow {
             Some(Self::Status { legacy: false })
         } else if starts("SHOW SLAVE STATUS") {
             Some(Self::Status { legacy: true })
-        } else if starts("SHOW RELAYLOG EVENTS") {
+        } else if relay_tail(sql, "EVENTS").is_some() {
             Some(Self::RelaylogEvents)
+        } else if relay_tail(sql, "STATUS").is_some() {
+            Some(Self::RelaylogStatus)
         } else {
             None
         }
@@ -34,6 +37,7 @@ impl ReplicationShow {
                 crate::replication::types::ReplicationStatus::columns(legacy)
             }
             Self::RelaylogEvents => show_relaylog_events_columns(),
+            Self::RelaylogStatus => super::relay_status::columns(),
         }
     }
 
@@ -55,6 +59,42 @@ pub(crate) fn admin_result_columns(sql: &str) -> Vec<Column> {
         .unwrap_or_default()
 }
 
+fn strip_words<'a>(mut input: &'a str, words: &[&str]) -> Option<&'a str> {
+    for word in words {
+        let token = input.split_ascii_whitespace().next()?;
+        if !token.eq_ignore_ascii_case(word) {
+            return None;
+        }
+        input = input.get(token.len()..)?.trim_start();
+    }
+    Some(input)
+}
+
+fn relay_tail<'a>(input: &'a str, kind: &str) -> Option<&'a str> {
+    strip_words(input, &["SHOW", "RELAYLOG", kind])
+}
+
+pub(super) fn parse_relay_status(sql: &str) -> Result<Option<String>, QueryError> {
+    let syntax = || {
+        crate::error::catalog::ER_PARSE_ERROR
+            .error("expected SHOW RELAYLOG STATUS [FOR CHANNEL 'name']")
+    };
+    let tail = relay_tail(sql, "STATUS").ok_or_else(syntax)?;
+    if tail.is_empty() {
+        return Ok(None);
+    }
+    let quoted = strip_words(tail, &["FOR", "CHANNEL"]).ok_or_else(syntax)?;
+    let (channel, rest) = extract_quoted_string(quoted)?;
+    if !rest.trim().is_empty() {
+        return Err(syntax());
+    }
+    if channel.is_empty() {
+        return Ok(Some(super::DEFAULT_CHANNEL.into()));
+    }
+    super::validate_channel_name(&channel)?;
+    Ok(Some(channel))
+}
+
 #[derive(Debug)]
 pub(crate) struct ShowRelaylogEventsRequest {
     pub(crate) log_name: Option<String>,
@@ -68,13 +108,9 @@ pub(crate) fn parse_show_relaylog_events_clause(
     sql: &str,
 ) -> Result<ShowRelaylogEventsRequest, QueryError> {
     let trimmed = sql.trim().trim_end_matches(';').trim();
-    let upper = trimmed.to_ascii_uppercase();
-    if !upper.starts_with("SHOW RELAYLOG EVENTS") {
-        return Err(error(
-            crate::error::catalog::ER_PARSE_ERROR,
-            "expected SHOW RELAYLOG EVENTS prefix",
-        ));
-    }
+    let mut tail = relay_tail(trimmed, "EVENTS").ok_or_else(|| {
+        crate::error::catalog::ER_PARSE_ERROR.error("expected SHOW RELAYLOG EVENTS prefix")
+    })?;
     let mut req = ShowRelaylogEventsRequest {
         log_name: None,
         from: 0,
@@ -82,7 +118,6 @@ pub(crate) fn parse_show_relaylog_events_clause(
         limit: None,
         channel: None,
     };
-    let mut tail = trimmed["SHOW RELAYLOG EVENTS".len()..].trim();
 
     let upper_tail = tail.to_ascii_uppercase();
     if let Some(rest) = upper_tail.strip_prefix("IN ") {
@@ -265,6 +300,41 @@ mod tests {
         ] {
             assert!(admin_result_columns(sql).is_empty());
         }
+    }
+
+    #[test]
+    fn relaylog_status_and_events_share_their_prefix_with_prepare() {
+        let sql = "SHOW   RELAYLOG\nSTATUS   FOR   CHANNEL 'named'";
+        assert_eq!(parse_relay_status(sql).unwrap().as_deref(), Some("named"));
+        let columns = admin_result_columns(sql);
+        assert_eq!(
+            columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            [
+                "Channel_name",
+                "Received_bytes",
+                "Durable_bytes",
+                "Applied_bytes",
+                "Pending_bytes",
+                "Pending_transactions",
+                "Oldest_pending_seconds",
+                "Connection_compression",
+                "Relay_segments",
+                "Reclaimed_bytes",
+                "Apply_workers",
+                "Parallel_waves",
+                "Parallel_transactions",
+                "Max_parallel_width",
+            ]
+        );
+        assert_eq!(
+            parse_relay_status("SHOW RELAYLOG STATUS FOR CHANNEL ''")
+                .unwrap()
+                .as_deref(),
+            Some("default")
+        );
+        assert!(parse_relay_status("SHOW RELAYLOG STATUS FOR CHANNEL 'a' extra").is_err());
+        assert!(parse_relay_status("SHOW RELAYLOG STATUS LIMIT 1").is_err());
+        assert!(parse_show_relaylog_events_clause("SHOW   RELAYLOG  EVENTS LIMIT 1").is_ok());
     }
 
     #[test]

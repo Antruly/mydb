@@ -29,6 +29,9 @@ fn manual_auth_route(
         return Ok(cursor.eat_keyword(b"DEFAULT")? && cursor.eat_keyword(b"ROLE")?);
     }
     if cursor.eat_keyword(b"SHOW")? {
+        if cursor.eat_keyword(b"WB")? {
+            return cursor.eat_keyword(b"AUTH");
+        }
         if cursor.eat_keyword(b"GRANTS")? {
             return Ok(true);
         }
@@ -1826,9 +1829,6 @@ pub(super) fn parse_manual_auth_statement(sql: &str) -> Option<Statement> {
         return None;
     }
     let trimmed = sql.trim().trim_end_matches(';').trim();
-    if let Some(statement) = parse_user_statement(trimmed).ok()? {
-        return Some(statement);
-    }
     if let Some(statement) = parse_account_statement(trimmed).ok()? {
         return Some(statement);
     }
@@ -1893,6 +1893,62 @@ pub(super) fn parse_manual_lock_tables_statement(
     }
     cursor.finish()?;
     Ok(Some(Statement::LockTables(specs)))
+}
+
+fn parse_zone_map_repair(body: &str) -> Option<Statement> {
+    fn number(cursor: &mut GrammarCursor<'_>) -> Option<u64> {
+        let token = cursor.next().ok()??;
+        let text = cursor.text(&token);
+        text.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| text.parse().ok())
+            .flatten()
+    }
+    let mut cursor = GrammarCursor::new(body);
+    let table = cursor.qualified_name().ok()?.to_string();
+    let target = if cursor.keyword(b"PARTITION").ok()? {
+        ZoneRepairTarget::Partition(cursor.identifier().ok()?)
+    } else if cursor.keyword(b"STORAGE").ok()? {
+        ZoneRepairTarget::Storage(number(&mut cursor)?)
+    } else {
+        ZoneRepairTarget::Table
+    };
+    let action = if cursor.keyword(b"PAUSE").ok()? {
+        ZoneRepairAction::Pause
+    } else if cursor.keyword(b"CANCEL").ok()? {
+        ZoneRepairAction::Cancel
+    } else if cursor.keyword(b"STATUS").ok()? {
+        ZoneRepairAction::Status
+    } else {
+        let resume = cursor.keyword(b"RESUME").ok()?;
+        let zones = if !resume && cursor.keyword(b"ZONES").ok()? {
+            let first = number(&mut cursor)?;
+            cursor.expect_keyword(b"TO").ok()?;
+            let last = number(&mut cursor)?;
+            if last < first {
+                return None;
+            }
+            Some((first, last))
+        } else {
+            None
+        };
+        let limit = if cursor.keyword(b"LIMIT").ok()? {
+            Some(number(&mut cursor).filter(|n| *n > 0)?)
+        } else {
+            None
+        };
+        if resume {
+            ZoneRepairAction::Resume { limit }
+        } else {
+            ZoneRepairAction::Start { zones, limit }
+        }
+    };
+    cursor.finish().ok()?;
+    Some(Statement::RepairZoneMap {
+        table,
+        target,
+        action,
+    })
 }
 
 fn parse_admin_object_name_list(sql: &str) -> Option<Vec<String>> {
@@ -2274,6 +2330,14 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
         });
     }
 
+    if upper.starts_with("REPAIR ZONE MAP ") {
+        return Some(
+            parse_zone_map_repair(&normalized["REPAIR ZONE MAP ".len()..]).unwrap_or_else(|| {
+                unsupported_admin(sql, "malformed REPAIR ZONE MAP target, range or action")
+            }),
+        );
+    }
+
     // P0-C1: CHECK / REPAIR TABLE <name1>, <name2>, ...
     // MySQL accepts a comma-separated table list and optional trailing
     // options (LOCAL / NO_WRITE_TO_BINLOG / EXTENDED / FAST / MEDIUM /
@@ -2295,6 +2359,8 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
             " LOCAL",
         ];
         let mut body = rest.to_string();
+        let mut extended = false;
+        let mut no_write_to_binlog = false;
         loop {
             let upper_body = body.to_ascii_uppercase();
             let mut stripped = false;
@@ -2303,6 +2369,8 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
                     if remaining.trim_end().ends_with(',') || remaining.trim().is_empty() {
                         continue;
                     }
+                    extended |= *opt == " EXTENDED";
+                    no_write_to_binlog |= matches!(*opt, " NO_WRITE_TO_BINLOG" | " LOCAL");
                     body = body[..remaining.len()].trim_end().to_string();
                     stripped = true;
                     break;
@@ -2319,8 +2387,15 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
             });
         };
         return Some(match *head {
-            "CHECK TABLE " => Statement::CheckTable { tables },
-            "REPAIR TABLE " => Statement::RepairTable { tables },
+            "CHECK TABLE " => Statement::CheckTable {
+                tables,
+                extended,
+                no_write_to_binlog,
+            },
+            "REPAIR TABLE " => Statement::RepairTable {
+                tables,
+                no_write_to_binlog,
+            },
             _ => unreachable!(),
         });
     }

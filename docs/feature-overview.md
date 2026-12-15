@@ -14,7 +14,7 @@ supported SQL and protocols and their differences from MySQL.
 ## 1. Capability Map
 
 This page describes the current source checkout. See [current source changes](current-source.md)
-for current behavior and the required fresh-directory migration from pre-rename MyDB builds.
+for current behavior and physical compatibility requirements.
 
 | Area | Current implementation |
 | --- | --- |
@@ -33,7 +33,7 @@ for current behavior and the required fresh-directory migration from pre-rename 
 - Databases, tables, temporary tables, indexes, views, sequences, stored procedures/functions, triggers, and events all have CREATE/ALTER/DROP or corresponding lifecycle statements.
 - `CREATE TABLE` supports column-level and table-level primary keys, unique keys, CHECK, foreign keys, generated columns, invisible columns, default expressions, `ON UPDATE`, column positions, and common table options.
 - CTAS supports explicit column definitions, table options, and partitioning; plain SELECT sources are loaded block by block in streaming fashion. Persistent CTAS stays crash-atomic through DDL intents and data dictionary generations.
-- Compound `ALTER TABLE` supports column, index, constraint, option, rename and partition changes, including repeated EXCHANGE with multiple standalone tables. Eligible DEFAULT/COPY plans with LOCK=NONE permit reads and writes during private generation construction. Review the [known table DDL limitations](mysql80-compatibility.md#known-table-ddl-limitations) before combining operations.
+- Compound `ALTER TABLE` supports column, index, constraint, option, rename and partition changes, including repeated EXCHANGE with multiple standalone tables. Eligible DEFAULT/COPY plans with LOCK=NONE permit reads and writes during private generation construction. Use [EXPLAIN ALTER TABLE](statement/ddl/alter-table.md#previewing-an-alter) to preview the plan and check [DDL validation](mysql80-compatibility.md#table-ddl-validation).
 - `ALTER TABLE` supports ADD/DROP/RENAME/MODIFY/CHANGE COLUMN, index, and constraint actions, and recognizes `ALGORITHM=INSTANT|INPLACE|COPY|DEFAULT`. Online ADD INDEX permits concurrent access during the Building phase, but the SQL statement returns only at Public or on failure; internal workers never report OK early.
 - RANGE, LIST, HASH, and KEY partitioning plus their COLUMNS variants can be created, pruned, and reorganized; repartitioning uses build-then-swap with an intent log.
 - `ANALYZE TABLE` supports sampling across multiple tables; a single table supports UPDATE/DROP HISTOGRAM.
@@ -94,7 +94,7 @@ a conservative proof that the query implies the predicate; hints cannot bypass i
 | B-tree | Primary key, unique, composite, covering with INCLUDE, prefix, descending declarations, invisible, functional/expression indexes |
 | Zone Map | Table/partition-level typed min/max, NULL, string-prefix, and selective-membership summaries; serial/parallel/vectorized scans all retain the heap residual |
 | JSON MVI | Multi-valued keys via `CAST(json_expr AS ... ARRAY)`; one MVI part can combine with a regular part to form a composite key |
-| FULLTEXT | Natural-language BM25, boolean mode, ngram parser; MATCH and safe LIKE ngram pre-filtering; [immutable backup queries](backup-and-recovery.md#51-fulltext-queries) |
+| [FULLTEXT](fulltext-search.md) | BM25, BM25F, score details, token inspection, highlighting, query expansion, boolean groups, weights and proximity, mixed tokenization, ngram LIKE prefiltering, [immutable backup queries](backup-and-recovery.md#51-fulltext-queries) |
 | SPATIAL | Page-backed persistent R-tree, with WAL recovery, physical replication, partition-local searches, and final heap predicate rechecks |
 | HNSW | Graph-based ANN over native numeric/BINARY vectors; explicit none/SQ8/SQ4/PQ/BQ payloads, visible heap re-ranking, memory/paged backends |
 | IVF | Inverted-file ANN over native numeric/BINARY vectors; nlist/nprobe, explicit none/SQ8/SQ4/PQ/BQ payloads, retraining, memory/paged backends |
@@ -105,13 +105,14 @@ a conservative proof that the query implies the predicate; hints cannot bypass i
 - [Prime functions](prime-functions.md) provide three wodenbase extensions: `IS_PRIME`, `PRIME`, and `PRIME_FACTORS`, with arbitrary-precision integer inputs, explicit probable-prime results, generation modes, and interruptible factorization including native SIQS and GNFS.
 - GIS uses `SRID + WKB`, supporting Geometry subtypes, column-level SRIDs, construction/access/measurement/MBR and exact predicates, GeoJSON/Geohash, spatial indexes, and `ST_COLLECT`. Projection transforms support EPSG:4326 to/from EPSG:3857 and identity transforms. Geographic `ST_AREA`/`ST_LENGTH`/`ST_DISTANCE`, buffering, and polygon set operations are outside the supported scope and return explicit errors; see the [spatial function reference](function/spatial/README.md).
 - `VECTOR(n, datatype)` supports FLOAT32, FLOAT16, BFLOAT16, INT8, and BINARY. Numeric vectors support L2/COSINE/DOT; BINARY supports HAMMING/JACCARD with `quantization=none`. Numeric index quantization is explicit and defaults to `none`; PQ indexes without enough training rows execute exact scans. See [vector datatypes and indexes](vector-indexes.md).
-- Vector supports exact brute-force KNN plus HNSW/IVF ANN. The planner recognizes `ORDER BY distance LIMIT k` and supports prepared parameters, partitioning, transaction deltas, visible native heap re-ranking, and the `NO_VECTOR_INDEX` differential oracle. `EXPLAIN` reports quantization and the effective re-ranking pool; `information_schema.WB_VECTOR_INDEXES` exposes configuration, training state, and runtime counters.
+- Vector supports exact brute-force KNN plus HNSW/IVF ANN. The planner recognizes `ORDER BY distance LIMIT k` and supports prepared parameters, partitioning, transaction deltas, visible native heap re-ranking, and the `NO_VECTOR_INDEX` differential oracle. `EXPLAIN ANALYZE` reports actual work. `information_schema.WB_VECTOR_INDEXES` exposes training, list occupancy, and query counters. [Targeted rebuild](vector-indexes.md#rebuilding-a-vector-index) replaces an index or one physical leaf.
 - [Hybrid search](hybrid-search.md) supports SQL RRF and weighted RRF for two to eight independently ordered inputs, with typed composite identities, relational output, prepared parameters, and per-branch score explanations. The guide includes Python examples for retrieval, reranking, and evidence lookup.
 
 ## 4. Query Optimization and Execution
 
 - The CBO uses table/column statistics, histograms, selectivities, function costs, a cache model, a spill model, and subquery costs to choose access paths, join orders, and physical operators.
 - Scan paths include sequential scans, primary/secondary index lookups and ranges, covering/index-only scans, index merge, FULLTEXT, SPATIAL, Zone Map, and vector indexes.
+- Full Zone Map rebuilds can use recent equality and IN probes to select membership filters. [REPAIR ZONE MAP](statement/admin/repair-zone-map.md) rebuilds a heap or a range of zones without refreshing optimizer statistics.
 - Zone Map v8 uses 16 KiB buffer-pool pages (page version 3), typed endpoints, selective membership summaries, physical full-page images and WAL page deltas, and background partition-level rebuilds. Missing, type-incompatible, untrusted, or inadmissible optional summaries cause conservative heap scanning; summaries cannot exclude visible qualifying rows, including a transaction's own changes. Incompatible physical formats and storage failures retain their admission/recovery checks. See [Zone Maps](zone-maps.md).
 - Joins include Hash Join, Grace Hash Join, Nested Loop, Index Nested Loop, semi/anti, and outer joins, with adaptive selection where appropriate.
 - Sort, Top-N, Hash Aggregate, Hash Join, DISTINCT, window, and CTE operators support budget-bounded in-memory execution with disk spill.
@@ -130,7 +131,8 @@ a conservative proof that the query implies the predicate; hints cannot bypass i
 - Persistent user base tables support `FOR SYSTEM_TIME AS OF <expr>`. Each table reference can bind an independent point in time; JOIN, subquery, CTE, UNION, view definitions, and prepared parameters all work. The commit timeline is recovered from WAL and `commit-ledger.v1`, and old B-tree keys can be accelerated by `history-index.v1`; historical index-only paths and current-state Zone Map/HNSW/IVF/FULLTEXT/SPATIAL paths are never misused for historical results. The history window is controlled by `wb_undo_retention_ms`, default `0`; targets crossing a structural epoch are rejected explicitly. See [time travel](time-travel.md) and the [current format registry](storage-format-versions.md).
 - Heap, B-tree, LOB overflow, vector page, and temporary files use versioned formats. Builds validate supported versions explicitly; moving data from an incompatible version requires logical migration into a fresh data directory.
 - Cost-based workload priority assigns HIGH/NORMAL/LOW execution classes from plan cost, with weighted dispatch, bounded analytical admission, and shared class identity across parallel operators and cursor FETCH. Short HIGH statements retain fast execution paths; unused opportunities are shared. Transaction progress remains protected. This is non-preemptive scheduling with shared memory and I/O, not physical resource isolation. See [resource configuration](configuration-resources.md#cost-based-workload-priority).
-- `WB_MEMORY_TARGET` is an advisory working-set target for caches and spill watermarks. Ordinary governed SQL admission has a separate hard boundary of 80% of effective OS/cgroup memory, with the next 10% reserved for rollback/compensation. Long-lived or bulk allocations such as buffer raw pages, storage scratch, undo, SQL caches, and the executor go through unified reservations billed by allocation capacity; optional caches can be skipped or evicted, spillable operators spill at their watermarks, and unreclaimable admission failures return 1037/HY001.
+- [Memory governance](configuration-resources.md#memory-target) uses `WB_MEMORY_TARGET` for cache sizing and spill watermarks. Ordinary SQL admission stops at 80% of effective host or cgroup memory. Rollback may use up to 90%, including required page reads during savepoint recovery.
+- The governor accounts for page frames, storage scratch, undo, executor workspace, selected cache estimates, materialized responses and protocol buffers. Optional caches can decline admission. Spillable operators can switch to disk. Required allocations can return 1037/HY001. `WB_SESSION_RESULT_LIMIT` optionally caps retained materialized read results per connection.
 
 Memory diagnostics entry points are `SHOW WB MEMORY`, `SHOW WB MEMORY SESSIONS`, and `SHOW ENGINE WB STATUS`.
 
@@ -155,7 +157,7 @@ The default build can emit MySQL row-based binlog, supporting GTID, checksums, r
 
 ### 7.2 MySQL as source, wodenbase as replica
 
-Every build includes the MySQL replica receiver. The IO thread pulls binlog into the relay log and the SQL thread applies it in order; they can be started and stopped independently and support file/position and GTID sources, filtering, `SOURCE_DELAY`, UNTIL, TLS, and status queries. The source must use ROW/FULL; `binlog_row_value_options` may be empty or `PARTIAL_JSON` (the receiver applies JSON_DIFF to the full before-image). There is currently a single SQL applier; MySQL MTS parallel apply is not implemented.
+Every build includes the MySQL replica receiver. The IO thread pulls binlog into the relay log and the SQL thread applies it in order; they can be started and stopped independently and support file/position and GTID sources, filtering, `SOURCE_DELAY`, UNTIL, TLS, and status queries. The source must use ROW/FULL; `binlog_row_value_options` may be empty or `PARTIAL_JSON` (the receiver applies JSON_DIFF to the full before-image). The default applier is serial. Optional parallel workers execute independent row changes and commit in order. The receiver supports segmented relay storage and zlib or zstd packet compression. A [full backup with a GTID baseline](backup-and-recovery.md#62-restore-to-a-full-base) can bootstrap a replica.
 
 ### 7.3 Native wodenbase physical replication
 
@@ -177,7 +179,7 @@ cargo build --release
 
 Deployment planning:
 
-- The current release focuses on feature validation, application compatibility testing, and workload evaluation. Validate representative transactions, recovery procedures, and operational requirements in a controlled environment before deployment.
+- Choose a deployment around the application's transaction, retrieval and analytical workloads. The [deployment requirements](hardware-and-os-requirements.md), [security guide](security-deployment.md) and [recovery procedures](backup-and-recovery.md) cover platform selection, access controls, capacity planning and recovery rehearsals.
 - MySQL compatibility covers the classic protocol, common SQL, and tooling. Native storage and locking use wodenbase's own implementation; the [compatibility reference](mysql80-compatibility.md) documents differences from InnoDB and supported ecosystem components.
 - Metadata compatibility options retain their documented declarations and emit warnings where required; use the owning reference to check their physical effects.
 - Unsupported syntax, protocols, replication formats, and function shapes return explicit errors.

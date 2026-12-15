@@ -55,6 +55,52 @@ class HybridContractTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 retriever.search("q", [1], "v1", rerank=lambda *_: scores)
 
+    def test_independent_windows_and_source_names(self):
+        class RecordingRetriever(HybridRetriever):
+            def _rows(self, sql, params):
+                self.params = params
+                return []
+
+        retriever = RecordingRetriever(None, Principal(1, 7))
+        retriever.retrieve("q", [1], "v1", branch_limit=(20, 60), fusion_limit=7)
+        self.assertEqual((retriever.params[4], retriever.params[9], retriever.params[-1]), (20, 60, 7))
+        for value in ((), [1], (1, True), (0, 1), [10, 10001], [5, 6, 7]):
+            with self.assertRaises(ValueError):
+                retriever.retrieve("q", [1], "v1", branch_limit=value)
+        self.assertIsNone(candidate(1).sources)
+        result = replace(candidate(1), rrf_details=[dict(name="a", rank=1), dict(name="b", rank=None)])
+        self.assertEqual(result.sources, ("a",))
+
+    def test_refill_replaces_the_old_view_and_reranks_once(self):
+        calls, reranks = [], []
+
+        class GrowingRetriever(HybridRetriever):
+            def retrieve(self, *args, **kwargs):
+                calls.append((kwargs["branch_limit"], kwargs["fusion_limit"]))
+                rows = (candidate(1), candidate(2)) if len(calls) == 1 else (
+                    candidate(3, 2), candidate(4, 3), candidate(5, 3))
+                return SearchResult(rows, len(rows), True, False, "v1")
+
+        def rerank(query, candidates):
+            reranks.append([r.chunk_id for r in candidates])
+            return [0, 1, 2]
+
+        retriever = GrowingRetriever(None, Principal(1, 7))
+        result = retriever.search("q", [1], "v1", limit=2, per_document=1, branch_limit=(2, 3),
+                                  fusion_limit=2, max_refills=3, max_window=5, rerank=rerank)
+        self.assertEqual(calls, [((2, 3), 2), ((4, 5), 4)])
+        self.assertEqual(reranks, [[3, 4, 5]])
+        self.assertEqual((result.attempts, result.candidate_count, result.returned_count), (2, 3, 2))
+        self.assertEqual([r.chunk_id for r in result.candidates], [5, 3])
+        self.assertFalse(result.insufficient_candidates)
+        with self.assertRaises(ValueError):
+            retriever.search("q", [1], "v1", max_refills=-1)
+        with self.assertRaises(ValueError):
+            retriever.search("q", [1], "v1", max_refills=1, max_window=50)
+        result = retriever.search("q", [1], "v1", limit=5, max_refills=5, max_window=150)
+        self.assertTrue(result.insufficient_candidates)
+        self.assertEqual(result.attempts, 2)
+
     def test_evidence_checks_each_version_even_for_repeated_identity(self):
         class EvidenceRetriever(HybridRetriever):
             def _rows(self, *_):

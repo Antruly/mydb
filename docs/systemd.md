@@ -5,10 +5,6 @@ toolchain. The host must run systemd as its system manager and provide Bash,
 `useradd`, `getent`, `runuser`, and standard Linux core utilities. Run it with
 `sudo` or as root.
 
-Use binaries built or packaged from this checkout for the wodenbase service
-names below. Historical MyDB release archives use different executable names
-and physical formats; see the [namespace boundary](wodenbase-renaming.md).
-
 ## Install
 
 Verify the downloaded archive against the release's `SHA256SUMS`, extract it,

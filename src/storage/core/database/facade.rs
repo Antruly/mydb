@@ -268,6 +268,7 @@ impl Database {
         crate::repl::replica::progress::load_progress(data_dir).map_err(io_err)?;
         if !read_only {
             Self::validate_ctas_intents(data_dir)?;
+            validate_ddl_journals(data_dir)?;
         }
         Ok(())
     }
@@ -278,6 +279,7 @@ impl Database {
         context: RecoveryContext,
         runtime_directory: Option<PathBuf>,
     ) -> Result<Self, QueryError> {
+        crate::storage::fulltext::tokenizer::validate_defaults()?;
         // Fixtures bypass main.rs, which configures this before opening storage.
         // Match the server's process limits before bootstrap or replica recovery.
         #[cfg(test)]
@@ -770,7 +772,10 @@ impl Database {
         let row_lock_signals = Arc::new(RowLockSignals::new());
         let row_lock_parkers = Arc::new(RowLockParkers::new());
         let row_lock_async_registry = Arc::new(crate::engine::api::AsyncRowLockRegistry::default());
+        let table_locks_sharded = Arc::new(ShardedTableLocks::new());
+        lock_manager.sharded_tables = Some(Arc::clone(&table_locks_sharded));
         let row_locks_sharded = Arc::new(ShardedRowLocks::with_notifications(
+            lock_manager.lock_budget(),
             Arc::clone(&row_lock_signals),
             Arc::clone(&row_lock_parkers),
             Arc::clone(&row_lock_async_registry),
@@ -972,7 +977,7 @@ impl Database {
             read_only_txn_count: AtomicU64::new(0),
             row_lock_signals,
             row_lock_parkers,
-            table_locks_sharded: crate::storage::core::ShardedTableLocks::new(),
+            table_locks_sharded,
             row_locks_sharded,
             row_lock_waiters: AtomicU64::new(0),
             commit_gc_counter: AtomicU64::new(0),

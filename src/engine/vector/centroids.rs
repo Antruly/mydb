@@ -587,7 +587,17 @@ impl PreparedCentroids {
 
     /// Ranking keys of every centroid for one row (smaller is nearer), or
     /// `false` when the row needs exact scoring.
+    #[cfg(test)]
     pub(crate) fn keys(&self, row: RowRef<'_>, out: &mut Vec<f32>) -> bool {
+        self.probe_keys(row, out, false)
+    }
+
+    pub(crate) fn probe_keys(
+        &self,
+        row: RowRef<'_>,
+        out: &mut Vec<f32>,
+        inner_product: bool,
+    ) -> bool {
         out.clear();
         if !self.row_in_domain(row) {
             return false;
@@ -600,7 +610,11 @@ impl PreparedCentroids {
             // SAFETY: as in `nearest_with`.
             let dots = unsafe { dot_row4(isa, row.ptr, centers, self.dim) };
             for (b, dot) in dots.iter().enumerate().take(width) {
-                let key = self.bias[c + b] + self.scale[c + b] * dot;
+                let key = if inner_product {
+                    -*dot
+                } else {
+                    self.bias[c + b] + self.scale[c + b] * dot
+                };
                 if !key.is_finite() {
                     out.clear();
                     return false;

@@ -229,7 +229,7 @@ fn metadata_naming_new_names_are_exclusive_and_have_comments() {
             support::execute_materialized(&engine, &mut session, &sql)
                 .unwrap_err()
                 .code(),
-            1146,
+            1109,
             "{sql}"
         );
     }

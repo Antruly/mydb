@@ -1501,16 +1501,16 @@ impl TableSchema {
     pub fn build_column_index(&mut self) {
         for index in &mut self.indexes {
             if let Some(meta) = &mut index.fulltext {
-                if meta.collation_id.is_some() {
-                    if let Some(column) = index.columns.first().and_then(|name| {
-                        self.columns
-                            .iter()
-                            .find(|column| column.name.eq_ignore_ascii_case(name))
-                    }) {
-                        meta.collation_id = Some(crate::charset::collation_id(
-                            column.collation.as_deref().unwrap_or(&self.collation),
-                        ));
-                    }
+                // COPY and compound ALTER can introduce a new definition
+                // before the target column's collation has been resolved.
+                if let Some(column) = index.columns.first().and_then(|name| {
+                    self.columns
+                        .iter()
+                        .find(|column| column.name.eq_ignore_ascii_case(name))
+                }) {
+                    meta.collation_id = Some(crate::charset::collation_id(
+                        column.collation.as_deref().unwrap_or(&self.collation),
+                    ));
                 }
             }
         }
@@ -1857,10 +1857,10 @@ impl TableSchema {
                     .map(|slot| match slot {
                         Some(expr_part) => {
                             let ast = crate::parser::parse_catalog_expr(&expr_part.expr_sql).ok();
-                            let program = ast.as_ref().map(|ast| {
-                                crate::engine::expr_program::CompiledTableExpr::compile_once(
-                                    ast, self,
-                                )
+                            let program = ast.as_ref().and_then(|ast| {
+                                expr_part.context.with(|| {
+                                    crate::engine::expr_program::CompiledTableExpr::compile_once(ast, self)
+                                }).ok()
                             });
                             let refs = if expr_part.referenced_columns.is_empty() {
                                 ast.as_ref()
@@ -1931,7 +1931,24 @@ impl TableSchema {
             .collect();
         let compiled: Vec<Vec<Option<IndexExpression>>> = snapshots
             .iter()
-            .map(|(cols, slots)| compile_index_key_expressions(self, cols, slots))
+            .zip(&self.indexes)
+            .map(|((cols, slots), index)| {
+                let Some(part) = index.key_expressions.iter().flatten().next() else {
+                    return Ok(Vec::new());
+                };
+                if index
+                    .key_expressions
+                    .iter()
+                    .flatten()
+                    .any(|p| p.context != part.context)
+                {
+                    return Err(error(
+                        crate::error::catalog::ER_GET_ERRNO,
+                        "inconsistent functional index expression settings",
+                    ));
+                }
+                compile_index_parts_in_context(self, cols, slots, &part.context)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         for (index, mut new_slots) in self.indexes.iter_mut().zip(compiled) {
             if !new_slots.is_empty() {
@@ -2529,6 +2546,8 @@ pub struct FulltextMeta {
     /// Whether default stopword filtering is enabled. `None` uses the global default (legacy-index compat).
     #[serde(default)]
     pub use_stopwords: Option<bool>,
+    /// Sorted custom dictionary frozen in the catalog. None uses the built-in list.
+    pub stopword_list: Option<Vec<String>>,
     /// Whether posting keys contain positions. Persisted so key reconstruction
     /// remains byte-identical after process defaults change.
     #[serde(default)]
@@ -2536,6 +2555,26 @@ pub struct FulltextMeta {
     /// Nonzero position gap between indexed columns. Part of the key format.
     #[serde(default)]
     pub position_gap: Option<u32>,
+}
+
+impl FulltextMeta {
+    pub(crate) fn from_parser(parser: &crate::parser::FulltextParser) -> Self {
+        let mut meta = Self {
+            parser: parser.name.clone(),
+            ..Default::default()
+        };
+        if let Some(options) = parser.settings.as_deref() {
+            meta.min_token_size = options.min_token_size;
+            meta.max_token_size = options.max_token_size;
+            meta.ngram_size = options.ngram_size;
+            meta.use_stopwords = options.use_stopwords;
+            meta.stopword_list.clone_from(&options.stopword_list);
+            meta.positions = options.positions;
+            meta.position_gap = options.position_gap;
+        }
+        crate::storage::fulltext::snapshot_tokenizer_config_into(&mut meta);
+        meta
+    }
 }
 
 // Logical tokenizer equality excludes physical corpus/publication identity.
@@ -2548,6 +2587,7 @@ impl PartialEq for FulltextMeta {
             self.min_token_size,
             self.max_token_size,
             self.use_stopwords,
+            &self.stopword_list,
             self.positions,
             self.position_gap,
         ) == (
@@ -2557,6 +2597,7 @@ impl PartialEq for FulltextMeta {
             other.min_token_size,
             other.max_token_size,
             other.use_stopwords,
+            &other.stopword_list,
             other.positions,
             other.position_gap,
         )
@@ -2631,6 +2672,43 @@ pub enum IndexColumnDirection {
     Desc,
 }
 
+/// Shared by all functional parts of a single index. Capture SYSTEM by name
+/// so background rebuilds and recovery never inherit the worker's session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IndexExpressionContext {
+    settings: crate::engine::expr::PolicyExpressionSettings,
+    system_zone: Option<String>,
+}
+
+impl IndexExpressionContext {
+    pub(crate) fn capture() -> Arc<Self> {
+        Arc::new(Self {
+            settings: crate::engine::expr::capture_index_settings(),
+            system_zone: crate::engine::expr::persistent_index_system_zone().map(str::to_owned),
+        })
+    }
+
+    fn matches_current(&self) -> bool {
+        self.settings.matches_index_session()
+            && self.system_zone.as_deref().is_none_or(|name| {
+                Some(name) == crate::engine::expr::persistent_index_system_zone()
+            })
+    }
+
+    fn evaluate<R>(&self, f: impl FnOnce() -> R) -> Result<R, QueryError> {
+        crate::engine::expr::with_index_system_zone(self.system_zone.as_deref(), || {
+            crate::engine::expr::with_functional_key_settings(&self.settings, f)
+        })
+    }
+
+    fn with<R>(&self, f: impl FnOnce() -> R) -> Result<R, QueryError> {
+        crate::engine::expr::with_index_system_zone(self.system_zone.as_deref(), || {
+            crate::engine::expr::with_index_settings(&self.settings, f)
+        })
+    }
+}
+
 /// Persisted descriptor for a single MySQL 8.0 functional index key part
 /// — `INDEX i ((LOWER(c)))`. Captures only the persistent state on disk:
 /// the canonical SQL text and the declared result type that drives key
@@ -2639,6 +2717,7 @@ pub enum IndexColumnDirection {
 /// to serialize an `Expr` value.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexExpression {
+    pub(crate) context: Arc<IndexExpressionContext>,
     /// Canonical SQL text of the expression, used both for persistence
     /// and for matching equivalent expressions in WHERE/ORDER BY.
     pub expr_sql: String,
@@ -2888,10 +2967,25 @@ impl IndexSchema {
         self.unique && self.state == IndexState::Public
     }
 
+    /// One scalar key per row, ordered by the declared key parts.
+    pub(crate) fn supports_scalar_access(&self) -> bool {
+        self.index_type.eq_ignore_ascii_case("BTREE") && !self.has_multi_valued_parts()
+    }
+
     /// Whether this is a MySQL FULLTEXT index. A fulltext index reuses the B-tree underneath,
     /// but its keys come from text tokenization (multiple tokens per row); DML / backfill / queries take dedicated branches.
     pub fn is_fulltext(&self) -> bool {
         self.index_type.eq_ignore_ascii_case("FULLTEXT")
+    }
+
+    /// A local FULLTEXT or spatial cursor reads only one physical leaf.
+    /// Identical (key, RowId) pairs in other partitions are independent.
+    pub(crate) fn repair_owner_id(&self, logical: u64, physical: u64) -> u64 {
+        if self.is_spatial() || (self.is_fulltext() && !self.is_global()) {
+            physical
+        } else {
+            logical
+        }
     }
 
     /// Whether this index uses the persistent page-backed spatial R-tree.
@@ -3998,14 +4092,22 @@ impl IndexKey {
     /// accents or PAD SPACE). Maintenance must preserve the original text.
     #[inline]
     pub(crate) fn same_stored_value(&self, other: &Self) -> bool {
-        self == other
+        // String payload equality is stronger than collation equality. In
+        // particular an INCLUDE-only update must preserve the original text.
+        self.0.len() == other.0.len()
             && self.0.iter().zip(&other.0).all(|(a, b)| match (a, b) {
                 (KeyPart::String(a), KeyPart::String(b)) => a == b,
                 (
-                    KeyPart::CollatedString { value: a, .. },
-                    KeyPart::CollatedString { value: b, .. },
-                ) => a == b,
-                _ => true,
+                    KeyPart::CollatedString {
+                        collation_id: left,
+                        value: a,
+                    },
+                    KeyPart::CollatedString {
+                        collation_id: right,
+                        value: b,
+                    },
+                ) => left == right && a == b,
+                _ => a == b,
             })
     }
 
@@ -5003,6 +5105,12 @@ impl TableSchema {
         self.indexes.iter().filter(move |index| {
             !index.is_global()
                 && self.index_readable_without_predicate(index, include_invisible)
+                && index
+                    .key_expressions
+                    .iter()
+                    .flatten()
+                    .next()
+                    .is_none_or(|part| part.context.matches_current())
                 && partial_index_queryable(self, index)
         })
     }
@@ -5012,6 +5120,12 @@ impl TableSchema {
         self.indexes.iter().filter(move |index| {
             index.is_global()
                 && self.index_readable_without_predicate(index, include_invisible)
+                && index
+                    .key_expressions
+                    .iter()
+                    .flatten()
+                    .next()
+                    .is_none_or(|part| part.context.matches_current())
                 && partial_index_queryable(self, index)
         })
     }
@@ -5433,43 +5547,60 @@ impl TableSchema {
                     err
                 }
             })?;
-        let mut keys = Vec::new();
-        for element in elements {
-            let mut parts = SmallVec::<[KeyPart; 4]>::new();
-            for pos in 0..index.columns.len() {
-                let part = if pos == multi_pos {
-                    let target = index_expression_param_target(expr_part);
-                    KeyPart::for_target(element.clone(), target)?
-                } else {
-                    match index.key_part(pos) {
-                        Some(IndexKeyPart::Column(name)) => {
-                            let column_idx = self.column_index(name)?;
-                            let column = self.columns.get(column_idx).ok_or_else(|| {
-                                error(
-                                    crate::error::catalog::ER_BAD_FIELD_ERROR,
-                                    "index column is out of range",
-                                )
-                            })?;
-                            KeyPart::from_column_value_with_collation(
-                                &values[column_idx],
-                                &column.data_type,
-                                column.collation.as_deref(),
-                            )
-                        }
-                        Some(IndexKeyPart::Expression(expr)) => {
-                            let value = self.eval_index_expression(expr, values, &index.name)?;
-                            KeyPart::for_target(value, index_expression_param_target(expr))?
-                        }
-                        None => {
-                            return Err(error(
+        if elements.is_empty() {
+            return Ok(Vec::new());
+        }
+        // All entries for one row share the scalar parts. Materialize
+        // those once, preserving the empty-array membership rule above.
+        let mut common = SmallVec::<[KeyPart; 4]>::with_capacity(index.columns.len());
+        for pos in 0..index.columns.len() {
+            let part = if pos == multi_pos {
+                KeyPart::Null
+            } else {
+                match index.key_part(pos) {
+                    Some(IndexKeyPart::Column(name)) => {
+                        let column_idx = self.column_index(name)?;
+                        let column = self.columns.get(column_idx).ok_or_else(|| {
+                            error(
                                 crate::error::catalog::ER_BAD_FIELD_ERROR,
-                                "index key part is out of range",
-                            ))
-                        }
+                                "index column is out of range",
+                            )
+                        })?;
+                        KeyPart::from_column_value_with_collation(
+                            &values[column_idx],
+                            &column.data_type,
+                            column.collation.as_deref(),
+                        )
                     }
-                };
-                parts.push(index.apply_prefix_to_key_part(pos, part));
+                    Some(IndexKeyPart::Expression(expr)) => {
+                        let value = self.eval_index_expression(expr, values, &index.name)?;
+                        KeyPart::for_target(value, index_expression_param_target(expr))?
+                    }
+                    None => {
+                        return Err(error(
+                            crate::error::catalog::ER_BAD_FIELD_ERROR,
+                            "index key part is out of range",
+                        ))
+                    }
+                }
+            };
+            common.push(index.apply_prefix_to_key_part(pos, part));
+        }
+        let target = index_expression_param_target(expr_part);
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(elements.len()).map_err(|_| {
+            error(
+                crate::error::catalog::ER_OUTOFMEMORY,
+                "cannot reserve multi-valued index keys",
+            )
+        })?;
+        for (ordinal, element) in elements.into_iter().enumerate() {
+            if ordinal % 256 == 0 {
+                crate::engine::cancel::check_cancelled()?;
             }
+            let mut parts = common.clone();
+            parts[multi_pos] =
+                index.apply_prefix_to_key_part(multi_pos, KeyPart::for_target(element, target)?);
             keys.push(IndexKey::from(parts));
         }
         keys.sort_unstable();
@@ -5601,13 +5732,15 @@ impl TableSchema {
         index_name: &str,
     ) -> Result<Value, QueryError> {
         let conversion = crate::engine::expr::FunctionalIndexExpressionGuard::new();
-        let result = if let Some(program) = expr.program.as_ref() {
-            Some(program.eval(self, values))
-        } else {
-            expr.ast
-                .as_ref()
-                .map(|ast| crate::engine::expr::eval_expr_legacy(ast, self, values))
-        };
+        let result = expr.context.evaluate(|| {
+            if let Some(program) = expr.program.as_ref() {
+                Some(program.eval(self, values))
+            } else {
+                expr.ast
+                    .as_ref()
+                    .map(|ast| crate::engine::expr::eval_expr_legacy(ast, self, values))
+            }
+        })?;
         let condition = conversion.finish();
         let index_condition = |code| {
             crate::engine::expr::functional_index_conversion_spec(code).map(|spec| {
@@ -5660,25 +5793,28 @@ impl TableSchema {
                 &self.eval_index_expression(expr, values, index_name)?,
             );
         }
-        let source = crate::engine::expr::eval_expr_legacy(&args[0], self, values)?;
-        let target = match &args[1] {
-            Expr::Literal(crate::parser::Literal::String(s)) => {
-                cast_target_with_params(s, &args[2..])
+        expr.context.evaluate(|| {
+            let source = crate::engine::expr::eval_expr_legacy(&args[0], self, values)?;
+            let target = match &args[1] {
+                Expr::Literal(crate::parser::Literal::String(s)) => {
+                    cast_target_with_params(s, &args[2..])
+                }
+                _ => "JSON".to_string(),
+            };
+            let mut out = Vec::new();
+            for element in multi_valued_index_elements(&source)? {
+                out.push(cast_multi_valued_index_element(element, &target)?);
             }
-            _ => "JSON".to_string(),
-        };
-        let mut out = Vec::new();
-        for element in multi_valued_index_elements(&source)? {
-            out.push(cast_multi_valued_index_element(element, &target)?);
-        }
-        Ok(out)
+            Ok(out)
+        })?
     }
 
     pub fn best_index_for_columns(&self, columns: &[String]) -> Option<&IndexSchema> {
         // Only queryable indexes are eligible: `Building` entries may be
         // incomplete, and invisible indexes must be ignored by the optimizer.
         self.iter_queryable_indexes().find(|index| {
-            columns.len() <= index.columns.len()
+            index.supports_scalar_access()
+                && columns.len() <= index.columns.len()
                 && columns
                     .iter()
                     .zip(index.columns.iter())
@@ -5689,6 +5825,7 @@ impl TableSchema {
     pub(crate) fn index_on_column_prefix(&self, column: &str) -> Option<&IndexSchema> {
         let column = normalize_name(column);
         self.iter_queryable_indexes()
+            .filter(|index| index.supports_scalar_access())
             .find(|index| index.columns.first().is_some_and(|left| left == &column))
     }
 
@@ -6165,13 +6302,19 @@ fn multi_valued_index_elements(value: &Value) -> Result<Vec<Value>, QueryError> 
     if matches!(value, Value::Null) {
         return Ok(Vec::new());
     }
+    let converted;
     let bytes = match value {
-        Value::Json(bytes) => bytes.clone(),
+        Value::Json(bytes) => bytes,
         other => {
-            crate::engine::json::parse_text(&other.to_display_string(), 1, "multi-valued index")?
+            converted = crate::engine::json::parse_text(
+                &other.to_display_string(),
+                1,
+                "multi-valued index",
+            )?;
+            &converted
         }
     };
-    let root = crate::engine::json::JsonbRef::new(&bytes)?;
+    let root = crate::engine::json::JsonbRef::new(bytes)?;
     if root.is_array() {
         if root.array_iter().any(|node| node.is_null()) {
             return Err(mvi_cast_error("ARRAY"));
@@ -6202,7 +6345,7 @@ fn multi_valued_index_elements(value: &Value) -> Result<Vec<Value>, QueryError> 
             "CAST-ing JSON OBJECT type to array is not supported",
         ));
     }
-    Ok(vec![Value::Json(bytes)])
+    Ok(vec![Value::Json(bytes.clone())])
 }
 
 fn cast_multi_valued_index_element(value: Value, target: &str) -> Result<Value, QueryError> {
@@ -6518,6 +6661,35 @@ pub fn compile_index_key_expressions(
     {
         return Ok(Vec::new());
     }
+    compile_index_parts_in_context(
+        table,
+        columns,
+        parser_key_expressions,
+        &IndexExpressionContext::capture(),
+    )
+}
+
+fn compile_index_parts_in_context(
+    table: &TableSchema,
+    columns: &[String],
+    parser_key_expressions: &[(Option<String>, bool)],
+    context: &Arc<IndexExpressionContext>,
+) -> Result<Vec<Option<IndexExpression>>, QueryError> {
+    if !crate::engine::expr::index_settings_have_portable_zone(&context.settings) {
+        return Err(error(
+            crate::error::catalog::ER_NOT_SUPPORTED_YET,
+            "Functional indexes require a resolvable SYSTEM time zone or an explicit time_zone",
+        ));
+    }
+    context.with(|| compile_functional_parts(table, columns, parser_key_expressions, context))?
+}
+
+fn compile_functional_parts(
+    table: &TableSchema,
+    columns: &[String],
+    parser_key_expressions: &[(Option<String>, bool)],
+    context: &Arc<IndexExpressionContext>,
+) -> Result<Vec<Option<IndexExpression>>, QueryError> {
     let mut out: Vec<Option<IndexExpression>> = Vec::with_capacity(parser_key_expressions.len());
     let mut multi_valued_count = 0usize;
     for (pos, (slot, multi_valued)) in parser_key_expressions.iter().enumerate() {
@@ -6577,6 +6749,7 @@ pub fn compile_index_key_expressions(
         }
         let nullable = infer_index_expression_nullable(&ast, table);
         out.push(Some(IndexExpression {
+            context: context.clone(),
             expr_sql: expr_sql.clone(),
             data_type,
             nullable,
@@ -6592,6 +6765,25 @@ pub fn compile_index_key_expressions(
             crate::error::catalog::ER_NOT_SUPPORTED_YET,
             "only one multi-valued index key part is supported",
         ));
+    }
+    let needs_system_zone = out.iter().flatten().any(|part| {
+        part.ast
+            .as_ref()
+            .is_some_and(|ast| expr_contains_function_named(ast, "CONVERT_TZ"))
+    });
+    if needs_system_zone && context.system_zone.is_none() {
+        return Err(error(
+            crate::error::catalog::ER_NOT_SUPPORTED_YET,
+            "CONVERT_TZ in a functional index requires a resolvable SYSTEM time zone",
+        ));
+    }
+    if !needs_system_zone && context.system_zone.is_some() {
+        let mut fixed = context.as_ref().clone();
+        fixed.system_zone = None;
+        let fixed = Arc::new(fixed);
+        for part in out.iter_mut().flatten() {
+            part.context = fixed.clone();
+        }
     }
     Ok(out)
 }

@@ -58,6 +58,7 @@ pub(super) fn authorize_view_references_and_collect_security(
     let auth = db.auth_catalog();
     let ctx = session.authorization_context();
     let mut overrides = Vec::new();
+    let recipe = StatementRecipe::new();
     for view in views {
         let required = crate::engine::auth::RequiredPrivilege {
             privilege: Privilege::Select,
@@ -67,7 +68,7 @@ pub(super) fn authorize_view_references_and_collect_security(
             },
         };
         if !auth.account_has_privilege(&ctx, &required, false)
-            && !column_privilege_fallback(db, &auth, &ctx, session, statement, &required)
+            && !column_privilege_fallback(db, &auth, &ctx, session, statement, &required, &recipe)
         {
             return Err(privilege_denied(&required.privilege, &required.scope));
         }
@@ -700,6 +701,11 @@ fn add_account_mdl_targets(
                 add(account_key(to), MdlLockType::Exclusive);
             }
         }
+        Statement::SetDefaultRole(stmt) => {
+            for key in default_role_targets(stmt, session) {
+                add(key, MdlLockType::Exclusive);
+            }
+        }
         Statement::SetPassword { account, .. } => {
             add(
                 account
@@ -856,6 +862,15 @@ fn add_ddl_table_mdl_targets(
         }
     };
     match statement {
+        Statement::Explain {
+            target,
+            analyze: false,
+            ..
+        } => {
+            if let Statement::AlterTable(stmt) = target.as_ref() {
+                add(&stmt.table, MdlLockType::SharedRead);
+            }
+        }
         Statement::CreateTable(stmt) if !stmt.temporary => add(&stmt.name, MdlLockType::Exclusive),
         Statement::CreateTableLike {
             name,
@@ -865,8 +880,8 @@ fn add_ddl_table_mdl_targets(
         } => {
             if !temporary {
                 add(name, MdlLockType::Exclusive);
-                add(source, MdlLockType::SharedRead);
             }
+            add(source, MdlLockType::SharedRead);
         }
         Statement::CreateTableAsSelect { table, query, .. } if !table.temporary => {
             add(&table.name, MdlLockType::Exclusive);
@@ -936,7 +951,7 @@ fn add_ddl_table_mdl_targets(
                 add(name, MdlLockType::SharedUpgradable);
             }
         }
-        Statement::CheckTable { tables } => {
+        Statement::CheckTable { tables, .. } => {
             for tbl in tables {
                 add(tbl, MdlLockType::SharedRead);
             }
@@ -951,7 +966,17 @@ fn add_ddl_table_mdl_targets(
                 add(tbl, MdlLockType::SharedUpgradable);
             }
         }
-        Statement::RepairTable { tables } => {
+        Statement::RepairZoneMap { table, action, .. } => {
+            // Control requests must reach a running repair while its shared
+            // upgradable ticket serializes it with ANALYZE and structural DDL.
+            let mode = match action {
+                crate::parser::ZoneRepairAction::Start { .. }
+                | crate::parser::ZoneRepairAction::Resume { .. } => MdlLockType::SharedUpgradable,
+                _ => MdlLockType::SharedRead,
+            };
+            add(table, mode);
+        }
+        Statement::RepairTable { tables, .. } => {
             for tbl in tables {
                 add(tbl, MdlLockType::SharedUpgradable);
             }
@@ -1599,8 +1624,15 @@ pub(super) fn collect_statement_table_uses_scoped<'q>(
                 alias: None,
                 write: true,
             });
-            if let InsertSource::Query(select) = &stmt.source {
-                collect_statement_table_uses_scoped(select, cte_names, out);
+            match &stmt.source {
+                InsertSource::Query(select) => {
+                    collect_statement_table_uses_scoped(select, cte_names, out)
+                }
+                InsertSource::Values(rows) => {
+                    for expr in rows.iter().flatten() {
+                        collect_expr_table_uses(expr, cte_names, out);
+                    }
+                }
             }
             if let Some(assignments) = &stmt.on_duplicate_key_update {
                 for assignment in assignments {
@@ -1820,7 +1852,8 @@ pub(super) fn collect_statement_table_uses_scoped<'q>(
                 write: true,
             })
         }
-        crate::parser::QueryRef::Other(Statement::DropIndex { table, .. }) => {
+        crate::parser::QueryRef::Other(Statement::RepairZoneMap { table, .. })
+        | crate::parser::QueryRef::Other(Statement::DropIndex { table, .. }) => {
             out.push(StatementTableUse {
                 table: table.clone(),
                 alias: None,
@@ -1828,7 +1861,7 @@ pub(super) fn collect_statement_table_uses_scoped<'q>(
             })
         }
         crate::parser::QueryRef::Other(Statement::OptimizeTable { tables, .. })
-        | crate::parser::QueryRef::Other(Statement::RepairTable { tables }) => {
+        | crate::parser::QueryRef::Other(Statement::RepairTable { tables, .. }) => {
             for table in tables {
                 out.push(StatementTableUse {
                     table: table.clone(),
@@ -1846,7 +1879,7 @@ pub(super) fn collect_statement_table_uses_scoped<'q>(
                 });
             }
         }
-        crate::parser::QueryRef::Other(Statement::CheckTable { tables })
+        crate::parser::QueryRef::Other(Statement::CheckTable { tables, .. })
         | crate::parser::QueryRef::Other(Statement::ChecksumTable { tables, .. }) => {
             for table in tables {
                 out.push(StatementTableUse {
@@ -1998,12 +2031,12 @@ pub(in crate::engine::executor) fn acquire_serializable_select_table_locks<'q>(
     let cte_names = std::collections::HashSet::new();
     let query = select.into();
     collect_statement_table_uses_scoped(query, &cte_names, &mut uses);
-    struct Unlocked<'a> {
+    struct Dependencies<'a> {
         db: &'a Database,
-        tables: Vec<StatementTableUse>,
+        nowait: BTreeSet<u64>,
         ids: Result<std::collections::BTreeSet<u64>, QueryError>,
     }
-    impl crate::parser::visit::AstVisitor for Unlocked<'_> {
+    impl crate::parser::visit::AstVisitor for Dependencies<'_> {
         fn enter_table_ref(&mut self, table: &crate::parser::TableRef) {
             // A table function has no ordinary table use. Acquire the graph
             // lock here, before a lazy source can escape the retry loop.
@@ -2018,34 +2051,31 @@ pub(in crate::engine::executor) fn acquire_serializable_select_table_locks<'q>(
         }
 
         fn enter_select(&mut self, select: &Select) {
-            if !select.for_update {
+            let Some(clause) = select.lock_clause.as_ref() else {
                 return;
-            }
+            };
             for table in select
                 .from
                 .iter()
-                .chain(select.joins.iter().map(|join| &join.table))
+                .chain(select.joins.iter().map(|j| &j.table))
             {
-                let locked = select
-                    .lock_clause
-                    .as_ref()
-                    .map_or(true, |clause| clause.for_reference(table).is_some());
-                if !locked {
-                    self.tables.push(StatementTableUse {
-                        table: table.name.clone(),
-                        alias: table.alias.clone(),
-                        write: false,
-                    });
+                if clause
+                    .for_reference(table)
+                    .is_some_and(|c| c.wait == crate::parser::LockWaitMode::NoWait)
+                {
+                    if let Ok(schema) = self.db.table(&table.name) {
+                        self.nowait.insert(schema.id);
+                    }
                 }
             }
         }
     }
-    let mut extra = Unlocked {
+    let mut extra = Dependencies {
         db,
-        tables: Vec::new(),
+        nowait: BTreeSet::new(),
         ids: Ok(Default::default()),
     };
-    fn inspect(visitor: &mut Unlocked<'_>, query: crate::parser::QueryRef<'_>) {
+    fn inspect(visitor: &mut Dependencies<'_>, query: crate::parser::QueryRef<'_>) {
         use crate::parser::QueryRef as Q;
         match query {
             Q::Select(select) => crate::parser::visit::visit_select(visitor, select),
@@ -2065,10 +2095,15 @@ pub(in crate::engine::executor) fn acquire_serializable_select_table_locks<'q>(
         }
     }
     inspect(&mut extra, query);
-    uses.extend(extra.tables);
     let mut locked = extra.ids?;
-    for table_use in uses {
-        if table_use.write || is_session_temp_table_ref(session, &table_use.table) {
+    // INSERT's destination is not a predicate read. UPDATE, DELETE and
+    // locking SELECT targets *are* read sets, even for a missing key.
+    let insert = matches!(query, crate::parser::QueryRef::Other(Statement::Insert(_)));
+    for (position, table_use) in uses.into_iter().enumerate() {
+        if insert && position == 0 && table_use.write {
+            continue;
+        }
+        if is_session_temp_table_ref(session, &table_use.table) {
             continue;
         }
         let Ok(table) = db.table(&table_use.table) else {
@@ -2080,7 +2115,11 @@ pub(in crate::engine::executor) fn acquire_serializable_select_table_locks<'q>(
         locked.insert(table.id);
     }
     for id in locked {
-        db.acquire_table_shared(txn.txn_id, id)?;
+        if extra.nowait.contains(&id) {
+            db.acquire_table_shared_nowait(txn.txn_id, id)?;
+        } else {
+            db.acquire_table_shared(txn.txn_id, id)?;
+        }
     }
     Ok(())
 }

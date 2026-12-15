@@ -657,6 +657,8 @@ impl BufferPool {
             file_generations: RwLock::new(BufferFileGenerationMap::default()),
             next_file_generation: AtomicU64::new(1),
             file_cache: RwLock::new(BufferFileCacheMap::default()),
+            #[cfg(test)]
+            discard_path_failure_for_test: Mutex::new(None),
             file_cache_reclaim_lock: parking_lot::Mutex::new(()),
             log,
             durability,
@@ -1068,14 +1070,12 @@ impl BufferPool {
         );
     }
 
-    fn try_allocate_raw_page_lease(&self) -> Result<Option<RawPageLease>, QueryError> {
-        use crate::engine::executor::mem_budget::{
-            ControlledMemoryCategory, ControlledMemoryCharge,
-        };
-        let Some(mut charge) = ControlledMemoryCharge::try_new_optional(
-            ControlledMemoryCategory::BufferRaw,
-            PAGE_SIZE,
-        ) else {
+    fn try_allocate_raw_page_lease(
+        &self,
+        required: bool,
+    ) -> Result<Option<RawPageLease>, QueryError> {
+        use crate::engine::executor::mem_budget::ControlledMemoryCharge;
+        let Some(mut charge) = ControlledMemoryCharge::try_buffer_page(PAGE_SIZE, required) else {
             return Ok(None);
         };
         let bytes = RawPageBytes::try_zeroed(PAGE_SIZE).map_err(|_| {
@@ -1085,8 +1085,12 @@ impl BufferPool {
             )
         })?;
         let extra = bytes.capacity().saturating_sub(PAGE_SIZE);
-        if !charge.try_grow_optional(extra) {
-            return Ok(None);
+        if extra != 0 {
+            let Some(mut additional) = ControlledMemoryCharge::try_buffer_page(extra, required)
+            else {
+                return Ok(None);
+            };
+            charge.absorb(&mut additional);
         }
         self.raw_page_allocations.fetch_add(1, Ordering::Relaxed);
         Ok(Some(RawPageLease {
@@ -1100,14 +1104,25 @@ impl BufferPool {
         &self,
         preferred_shard: usize,
         scan_file: Option<&Arc<BufferPageFileKey>>,
+        required: bool,
     ) -> Result<RawPageLease, QueryError> {
         let started = Instant::now();
         loop {
             if let Some(lease) = self.pop_recycled_raw_page(preferred_shard) {
-                return Ok(lease);
+                use crate::engine::executor::mem_budget;
+                // A formerly critical frame stays charged until eviction.
+                // Never recycle excess emergency ownership into a normal load.
+                if (required && mem_budget::compensating_pages())
+                    || mem_budget::controlled_bytes()
+                        <= mem_budget::operational_memory_limit_bytes()
+                {
+                    return Ok(lease);
+                }
+                discard_raw_page_lease(lease);
+                continue;
             }
             self.raw_page_reuse_misses.fetch_add(1, Ordering::Relaxed);
-            if let Some(lease) = self.try_allocate_raw_page_lease()? {
+            if let Some(lease) = self.try_allocate_raw_page_lease(required)? {
                 return Ok(lease);
             }
 
@@ -1117,7 +1132,9 @@ impl BufferPool {
                 continue;
             }
             if started.elapsed() >= self.lock_wait {
-                return Err(self.capacity_exhausted_error());
+                return Err(self.capacity_exhausted_error().map_message(|message| {
+                    format!("{message}; raw page reservation unavailable after waiting for reuse")
+                }));
             }
             let remaining = self.lock_wait.saturating_sub(started.elapsed());
             self.waits.fetch_add(1, Ordering::Relaxed);
@@ -2527,7 +2544,8 @@ impl BufferPool {
             // One map lookup serves both the pre-load generation stamp
             // and the post-load re-check below.
             let generation_cell = self.file_generation_cell(&key.file)?;
-            let raw_page = self.claim_raw_page_lease(shard_idx, scan_file)?;
+            let raw_page =
+                self.claim_raw_page_lease(shard_idx, scan_file, intent != AccessIntent::Prefetch)?;
             let load_generation = generation_cell.load(Ordering::Acquire);
             let frame = Arc::new(Frame::new_loading(
                 key.clone(),
@@ -3352,7 +3370,7 @@ impl BufferPool {
             // Reuse the allocation as well as its memory charge. On Linux,
             // replacing a recycled mapping would unmap, remap, and fault a
             // whole page image again for every write admitted to a full pool.
-            let mut raw_page = self.claim_raw_page_lease(shard_idx, None)?;
+            let mut raw_page = self.claim_raw_page_lease(shard_idx, None, true)?;
             raw_page.bytes.copy_from_slice(&bytes);
             let mut shard = self.shards[shard_idx].frames.write().map_err(|_| {
                 error(
@@ -3838,6 +3856,17 @@ impl BufferPool {
     }
 
     pub(crate) fn discard_pages_for_path(&self, target: &Path) -> Result<(), QueryError> {
+        #[cfg(test)]
+        {
+            let mut failure = self.discard_path_failure_for_test.lock().unwrap();
+            if failure.as_deref() == Some(target) {
+                failure.take();
+                return Err(error(
+                    crate::error::catalog::ER_GET_ERRNO,
+                    "injected buffer page discard failure",
+                ));
+            }
+        }
         // Remove tombstones after publishing a globally unique replacement
         // generation. A later re-open gets another unique value, so stale
         // in-flight frames can never ABA-match a recreated map entry.
@@ -6330,7 +6359,9 @@ impl BufferPool {
         }
         let file = self.open_cached_file(&first_key.file)?;
         let offset = first_key.page_id * PAGE_SIZE as u64;
+        let mut observation = crate::engine::perf_io::Observation::new(file.observation.clone(), 1, 1, 0);
         write_all_at(&file.file, bytes, offset).map_err(io_err)?;
+        observation.completed(bytes.len() as u64);
         file.update_len_at_least(offset + bytes.len() as u64);
         file.mark_needs_sync();
         if self.durability != DurabilityMode::Memory {
@@ -6578,6 +6609,7 @@ impl BufferPool {
             self.file_sync_skipped.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
+        let _io = crate::engine::perf_io::Observation::new(file.observation.clone(), 2, 1, 0);
         let result = sync_buffer_file_data(&file.file);
         match result {
             Ok(()) => {
@@ -6651,6 +6683,7 @@ impl BufferPool {
             None => file.metadata().map_err(io_err)?.len(),
         };
         let mut opened = CachedFile::new(file, len);
+        opened.observation = crate::engine::perf_io::file(&file_key.path);
         if remote.is_some() {
             opened.needs_sync.store(false, Ordering::Relaxed);
         }
@@ -6858,8 +6891,45 @@ impl BufferPool {
         Ok(shard.get(&key).cloned())
     }
 
-    /// Metadata-only per-file residency, without cloning one Arc for every
-    /// resident frame. Used by diagnostics and bounded summary costing.
+    /// One pass per diagnostic query. Full file identity prevents a
+    /// dropped/recreated heap from inheriting its predecessor's counters.
+    fn zone_file_residency(&self) -> Result<ZoneFileResidency, QueryError> {
+        let mut residency = ZoneFileResidency::default();
+        for shard in &self.shards {
+            crate::engine::cancel::check_cancelled()?;
+            let frames = shard.frames.read().map_err(|_| {
+                error(
+                    crate::error::catalog::ER_GET_ERRNO,
+                    "buffer pool shard lock poisoned",
+                )
+            })?;
+            for (key, frame) in frames.iter() {
+                if matches!(key.file.kind, BufferPageFileKind::ZoneMap { .. }) {
+                    let counts = &mut residency.counts;
+                    let entry = if let Some(entry) = counts.get_mut(&key.file) {
+                        entry
+                    } else {
+                        // Optional scratch admission does not reclaim while
+                        // the shard read guard is held. Include hash slack.
+                        if counts.len() == counts.capacity() {
+                            let extra = counts.capacity().max(4);
+                            residency.lease.reserve(extra.saturating_mul(64))?;
+                            counts
+                                .try_reserve(extra)
+                                .map_err(|_| ZoneScratchLease::denied())?;
+                        }
+                        counts.entry(Arc::clone(&key.file)).or_default()
+                    };
+                    entry.0 += 1;
+                    entry.1 += u64::from(frame.dirty.load(Ordering::Acquire));
+                }
+            }
+        }
+        Ok(residency)
+    }
+
+    /// Inspect a single heap for the online exchange fixtures.
+    #[cfg(test)]
     fn file_residency_stats(&self, file: &BufferPageFileKey) -> Result<(u64, u64), QueryError> {
         let mut resident = 0u64;
         let mut dirty = 0u64;
@@ -7900,7 +7970,8 @@ impl BufferPool {
             }
             self.ensure_capacity_for_insert(capacity_wait, scan_file)?;
             let shard_idx = self.shard_index_ref(key);
-            let raw_page = self.claim_raw_page_lease(shard_idx, scan_file)?;
+            let raw_page =
+                self.claim_raw_page_lease(shard_idx, scan_file, intent != AccessIntent::Prefetch)?;
             let frame = Arc::new(Frame::new_loading(
                 key.into_owned(),
                 initial_generation,
@@ -8511,6 +8582,13 @@ impl BufferPool {
 /// read. The scratch allocation remains governed and has ordinary Vec
 /// ownership: only a suitably aligned subslice is passed to the kernel.
 fn read_cached_page_at(file: &CachedFile, buf: &mut [u8], offset: u64) -> std::io::Result<u64> {
+    let mut io = crate::engine::perf_io::Observation::new(file.observation.clone(), 0, 1, 0);
+    let result = read_cached_page_at_inner(file, buf, offset);
+    if result.is_ok() { io.completed(buf.len() as u64); }
+    result
+}
+
+fn read_cached_page_at_inner(file: &CachedFile, buf: &mut [u8], offset: u64) -> std::io::Result<u64> {
     let _wait = crate::engine::cancel::enter_wait(
         crate::engine::process_diagnostics::WaitEvent::BufferRead,
     );
@@ -8648,6 +8726,13 @@ fn read_cached_pages_at(
 }
 
 fn write_cached_page_at(file: &CachedFile, bytes: &[u8], offset: u64) -> std::io::Result<()> {
+    let mut io = crate::engine::perf_io::Observation::new(file.observation.clone(), 1, 1, 0);
+    let result = write_cached_page_at_inner(file, bytes, offset);
+    if result.is_ok() { io.completed(bytes.len() as u64); }
+    result
+}
+
+fn write_cached_page_at_inner(file: &CachedFile, bytes: &[u8], offset: u64) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     if let Some(direct) = file
         .direct_read

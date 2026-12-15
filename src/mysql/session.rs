@@ -3807,12 +3807,8 @@ where
             return Ok(());
         }
         let _dump_lease = manager.lease_dump();
-        let start = match manager.position_for_gtid_dump(
-            &request.file,
-            request.position,
-            &request.executed_gtid_set,
-        ) {
-            Ok(position) => position,
+        let (request, start) = match manager.locate_dump(request).await {
+            Ok(pair) => pair,
             Err(err) => {
                 self.write_error_packet(self.command_response_sequence, &err)
                     .await?;
@@ -3938,7 +3934,7 @@ where
             return Ok(());
         }
         let mut sequence_id = self.command_response_sequence;
-        if let Err(err) = manager.events_after_bounded(&file, position, 0, 0) {
+        if let Err(err) = manager.dump_batch(&file, position, 0, 0).await {
             self.write_error_packet(sequence_id, &err).await?;
             return Ok(());
         }
@@ -4026,14 +4022,16 @@ where
             let notified = manager.wait_for_new_events();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let mut events =
-                match manager.events_after_bounded(&file, position, 256, 8 * 1024 * 1024) {
-                    Ok(events) => events,
-                    Err(err) => {
-                        self.write_error_packet(sequence_id, &err).await?;
-                        return Ok(());
-                    }
-                };
+            let (mut events, _batch_memory) = match manager
+                .dump_batch(&file, position, 256, 8 * 1024 * 1024)
+                .await
+            {
+                Ok(events) => events,
+                Err(err) => {
+                    self.write_error_packet(sequence_id, &err).await?;
+                    return Ok(());
+                }
+            };
             if !events.is_empty() {
                 let tail = events
                     .last()
@@ -4945,6 +4943,7 @@ where
         &mut self,
         result: Result<QueryResponse, QueryError>,
     ) -> io::Result<()> {
+        let result = result.and_then(|response| response.retain_for_delivery(&self.context));
         self.release_workload(&result);
         let original = self.command_response_sequence;
         if let Some(sequence) = self.routine_response_sequence.take() {
@@ -4959,6 +4958,24 @@ where
         &mut self,
         result: Result<QueryResponse, QueryError>,
     ) -> io::Result<()> {
+        // A zero column-count packet is indistinguishable from an OK header.
+        // Reject legacy all-invisible projections before writing any bytes.
+        let result = result.and_then(|response| {
+            let empty = match &response {
+                QueryResponse::ResultSet(r) => r.columns.is_empty(),
+                QueryResponse::SharedResultSet(r) => r.columns.is_empty(),
+                QueryResponse::StreamingResultSet(r) => r.columns.is_empty(),
+                _ => false,
+            };
+            if empty {
+                Err(error(
+                    crate::error::catalog::ER_TABLE_MUST_HAVE_A_VISIBLE_COLUMN,
+                    "The result set has no visible columns",
+                ))
+            } else {
+                Ok(response)
+            }
+        });
         if let Some(handle) = &self.handle {
             handle.set_base_state(ProcessState::QueryEnd);
         }
@@ -5587,6 +5604,7 @@ where
         let result_metadata =
             PreparedResultMetadata::from_columns(&columns, self.result_fallback_collation_id());
         let perf_texts = crate::engine::perf_events::prepared_statement_texts(&effective_sql);
+        let counters = perf_texts.counters();
         let cap = crate::engine::sysvar::builtin::orm_stubs::max_prepared_stmt_count();
         if !crate::engine::status_counters::try_reserve_prepared_stmt(cap) {
             let err = command_err_packet_for_spec(
@@ -5669,7 +5687,7 @@ where
             .unwrap_or(u64::MAX),
             count_execute: 0,
             sum_errors: 0,
-            counters: Arc::new(Default::default()),
+            counters,
             warnings_from_cursor: false,
             sum_timer_execute: 0,
             min_timer_execute: u64::MAX,
@@ -6705,8 +6723,9 @@ where
     async fn write_stmt_execute_response_for(
         &mut self,
         statement_id: Option<u32>,
-        mut result: Result<QueryResponse, crate::types::QueryError>,
+        result: Result<QueryResponse, crate::types::QueryError>,
     ) -> io::Result<()> {
+        let mut result = result.and_then(|response| response.retain_for_delivery(&self.context));
         if result.is_ok()
             && self.context.auth_sandbox
             && statement_id.is_some_and(|id| {
@@ -6815,6 +6834,7 @@ where
                         .await?;
                 } else {
                     let owned = ResultSet {
+                        memory: result.memory,
                         columns: result.columns.to_vec(),
                         rows: result.rows,
                     };
@@ -6949,6 +6969,11 @@ where
             .await?
         };
 
+        let mut row_memory = crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
+            crate::engine::executor::mem_budget::ControlledMemoryCategory::ProtocolTransient,
+            0,
+        )
+        .expect("empty protocol scratch");
         let mut row_payload = Vec::new();
         let zerofill_spec = match encoding {
             StreamRowEncoding::Text(_) | StreamRowEncoding::VectorText(_) => {
@@ -6961,13 +6986,16 @@ where
             if let Some(err) = self.context.cancelled_error() {
                 return finish_failed_stream(batch, sequence_id, &err, &mut self.text_batch).await;
             }
-            encode_stream_row(
+            if let Err(err) = encode_governed_row(
                 row,
                 columns,
                 zerofill_spec.as_deref(),
                 encoding,
                 &mut row_payload,
-            );
+                &mut row_memory,
+            ) {
+                return finish_failed_stream(batch, sequence_id, &err, &mut self.text_batch).await;
+            }
             sequence_id = batch.write_packet_seq(sequence_id, &row_payload).await?;
         }
         batch.end_result_rows();
@@ -7231,6 +7259,11 @@ where
         let (encoding, client_capabilities, kill_notify, mut batch, mut sequence_id) =
             begin_streaming_result!(self, result, encoding, server_status, first_sequence_id);
 
+        let mut row_memory = crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
+            crate::engine::executor::mem_budget::ControlledMemoryCategory::ProtocolTransient,
+            0,
+        )
+        .expect("empty protocol scratch");
         let mut row_payload = Vec::new();
         let mut sent_rows = 0_u64;
         let zerofill_spec = match encoding {
@@ -7258,13 +7291,16 @@ where
             if let Some(err) = self.context.cancelled_error() {
                 return finish_failed_stream(batch, sequence_id, &err, &mut self.text_batch).await;
             }
-            encode_stream_row(
+            if let Err(err) = encode_governed_row(
                 &row,
                 &result.columns,
                 zerofill_spec.as_deref(),
                 encoding,
                 &mut row_payload,
-            );
+                &mut row_memory,
+            ) {
+                return finish_failed_stream(batch, sequence_id, &err, &mut self.text_batch).await;
+            }
             sequence_id = if let Some(next) = try_stage_stream_packet(
                 &mut batch,
                 sequence_id,
@@ -7719,6 +7755,7 @@ where
         statement_id: u32,
         result: Result<QueryResponse, QueryError>,
     ) -> io::Result<()> {
+        let result = result.and_then(|response| response.retain_for_delivery(&self.context));
         if let Some(handle) = &self.handle {
             handle.set_base_state(ProcessState::QueryEnd);
         }
@@ -7729,15 +7766,17 @@ where
         match result {
             Ok(QueryResponse::ResultSet(result)) => {
                 let columns = result.columns.clone();
-                let cursor: Box<dyn crate::engine::api::ResultCursor> =
-                    Box::new(crate::engine::api::VecResultCursor::new(result.rows));
+                let cursor: Box<dyn crate::engine::api::ResultCursor> = Box::new(
+                    crate::engine::api::VecResultCursor::with_memory(result.rows, result.memory),
+                );
                 self.install_cursor_and_send_metadata(statement_id, columns, cursor)
                     .await?;
             }
             Ok(QueryResponse::SharedResultSet(result)) => {
                 let columns = result.columns.to_vec();
-                let cursor: Box<dyn crate::engine::api::ResultCursor> =
-                    Box::new(crate::engine::api::VecResultCursor::new(result.rows));
+                let cursor: Box<dyn crate::engine::api::ResultCursor> = Box::new(
+                    crate::engine::api::VecResultCursor::with_memory(result.rows, result.memory),
+                );
                 self.install_cursor_and_send_metadata(statement_id, columns, cursor)
                     .await?;
             }
@@ -10831,33 +10870,7 @@ fn ensure_governed_scratch_capacity(
     charge: &mut crate::engine::executor::mem_budget::ControlledMemoryCharge,
     needed: usize,
 ) -> Result<(), QueryError> {
-    let old_capacity = scratch.capacity();
-    if old_capacity >= needed {
-        return Ok(());
-    }
-    let reserved_growth = needed.saturating_sub(old_capacity);
-    charge.try_grow(reserved_growth)?;
-    if scratch
-        .try_reserve_exact(needed.saturating_sub(scratch.len()))
-        .is_err()
-    {
-        charge.shrink(reserved_growth);
-        return Err(error(
-            crate::error::catalog::ER_OUTOFMEMORY,
-            "out of memory while growing MySQL binary-row scratch",
-        ));
-    }
-    let actual_growth = scratch.capacity().saturating_sub(old_capacity);
-    if actual_growth > reserved_growth {
-        if let Err(err) = charge.try_grow(actual_growth - reserved_growth) {
-            *scratch = Vec::new();
-            charge.shrink(old_capacity.saturating_add(reserved_growth));
-            return Err(err);
-        }
-    } else if reserved_growth > actual_growth {
-        charge.shrink(reserved_growth - actual_growth);
-    }
-    Ok(())
+    crate::mysql::packet::reserve_protocol_buffer(scratch, charge, needed, false).map(|_| ())
 }
 
 #[derive(Default)]
@@ -11057,14 +11070,7 @@ impl StreamResultRow<'_> {
             }
             Self::Owned(row) => row,
         };
-        ensure_governed_scratch_capacity(
-            scratch,
-            charge,
-            estimate_stream_row_bytes(row, columns, encoding),
-        )?;
-        let old = scratch.capacity();
-        encode_stream_row(row, columns, zerofill, encoding, scratch);
-        charge.try_grow(scratch.capacity() - old)
+        encode_governed_row(row, columns, zerofill, encoding, scratch, charge)
     }
 }
 
@@ -11117,26 +11123,12 @@ impl EncodedStreamRows {
                 .max(4096);
             // Spare capacity is optional; a tight memory limit must still be
             // able to admit the exact bytes required by an indivisible row.
-            let old = self.data.capacity();
-            if self.charge.try_grow_optional(target - old) {
-                if self
-                    .data
-                    .try_reserve_exact(target - self.data.len())
-                    .is_err()
-                {
-                    self.charge.shrink(target - old);
-                    return Err(error(
-                        crate::error::catalog::ER_OUTOFMEMORY,
-                        "out of memory while encoding result batch",
-                    ));
-                }
-                let actual = self.data.capacity();
-                if actual > target {
-                    self.charge.try_grow(actual - target)?;
-                } else {
-                    self.charge.shrink(target - actual);
-                }
-            } else {
+            if !crate::mysql::packet::reserve_protocol_buffer(
+                &mut self.data,
+                &mut self.charge,
+                target,
+                true,
+            )? {
                 ensure_governed_scratch_capacity(&mut self.data, &mut self.charge, needed)?;
             }
         }
@@ -11180,6 +11172,29 @@ fn estimate_stream_row_bytes(
             crate::mysql::protocol::estimate_binary_row_packet_bytes(row)
         }
     }
+}
+
+fn encode_governed_row(
+    row: &[crate::types::Value],
+    columns: &[Column],
+    zerofill: Option<&[u16]>,
+    encoding: StreamRowEncoding,
+    scratch: &mut Vec<u8>,
+    charge: &mut crate::engine::executor::mem_budget::ControlledMemoryCharge,
+) -> Result<(), QueryError> {
+    let padding = zerofill.map_or(0, |widths| {
+        widths
+            .iter()
+            .fold(0usize, |n, width| n.saturating_add(*width as usize))
+    });
+    ensure_governed_scratch_capacity(
+        scratch,
+        charge,
+        estimate_stream_row_bytes(row, columns, encoding).saturating_add(padding),
+    )?;
+    let old = scratch.capacity();
+    encode_stream_row(row, columns, zerofill, encoding, scratch);
+    charge.try_grow(scratch.capacity().saturating_sub(old))
 }
 
 /// Encode one streaming result row into `out`, applying ZEROFILL padding
@@ -12909,6 +12924,9 @@ fn expr_is_blocking_function(expr: &Expr) -> bool {
             crate::engine::ai::is_function(name)
                 || crate::engine::http::is_function(name)
                 || name.eq_ignore_ascii_case("SLEEP")
+                || name.eq_ignore_ascii_case("WAIT_FOR_EXECUTED_GTID_SET")
+                || name.eq_ignore_ascii_case("SOURCE_POS_WAIT")
+                || name.eq_ignore_ascii_case("MASTER_POS_WAIT")
                 || name.eq_ignore_ascii_case("GET_LOCK")
                 || name.eq_ignore_ascii_case("NEXTVAL")
                 || name.eq_ignore_ascii_case("SETVAL")
@@ -16938,6 +16956,7 @@ mod tests {
                 _statement: Statement,
             ) -> Option<Result<QueryResponse, QueryError>> {
                 Some(Ok(QueryResponse::ResultSet(ResultSet {
+                    memory: Default::default(),
                     columns: vec![Column {
                         name: "v".to_string(),
                         column_type: ColumnType::VarString,
@@ -17071,6 +17090,7 @@ mod tests {
                 _statement: Statement,
             ) -> Option<Result<QueryResponse, QueryError>> {
                 Some(Ok(QueryResponse::ResultSet(ResultSet {
+                    memory: Default::default(),
                     columns: vec![Column {
                         name: "v".to_string(),
                         column_type: ColumnType::Long,

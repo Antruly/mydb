@@ -253,12 +253,16 @@ impl Store {
         self.file.pool.discard_file(&self.file.key)
     }
 
-    pub fn storage_snapshot(&self) -> StorageSnapshot {
+    #[cfg(test)]
+    pub fn residency_for_tests(&self) -> ZoneFileResidency {
+        self.file.pool.zone_file_residency().unwrap()
+    }
+    pub fn storage_snapshot(&self, residency: &ZoneFileResidency) -> StorageSnapshot {
         let root = self.root_snapshot();
-        let (resident, dirty) = self
-            .file
-            .pool
-            .file_residency_stats(&self.file.key)
+        let (resident, dirty) = residency
+            .counts
+            .get(&self.file.key)
+            .copied()
             .unwrap_or_default();
         let resident_bytes = resident.saturating_mul(PAGE_SIZE as u64);
         let dirty_bytes = dirty.saturating_mul(PAGE_SIZE as u64);
@@ -323,6 +327,7 @@ impl Store {
         zones: impl IntoIterator<Item = u64>,
         predicate: &ZonePredicateProgram,
         safe_read_scn: u64,
+        feedback: Option<&std::cell::RefCell<ZoneProbeSample>>,
         consume: impl FnMut(u64, bool, u64) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
         let guard = self.state.read();
@@ -334,6 +339,7 @@ impl Store {
             self.schema,
             self.zone_pages,
             safe_read_scn,
+            feedback,
             zones,
             predicate,
             consume,

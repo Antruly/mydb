@@ -62,6 +62,7 @@ fn sort_keyed_rows(
     chunk: &mut Vec<KeyedRow>,
     fields: &[crate::engine::executor::sort::SortField],
 ) -> Result<(), QueryError> {
+    crate::engine::perf_events::record_physical_sort(chunk.len());
     // A homogeneous integer key needs no coercion/collation dispatch in the
     // O(N log N) loop. Prove the lane once; NULL and every other shape retain
     // the shared SQL comparator. The ordinal tie-break remains identical.

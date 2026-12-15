@@ -73,10 +73,11 @@ impl ChannelRunner {
             matches!(
                 op,
                 RelayOp::RawRows { .. }
+                    | RelayOp::RowsWithForeignKeyChecks { .. }
                     | RelayOp::WriteRows { .. }
                     | RelayOp::UpdateRows { .. }
                     | RelayOp::DeleteRows { .. }
-            )
+            ) || matches!(op,RelayOp::Ddl{sql,..} if strip_ctas_start_txn(sql).is_some())
         });
         if has_rows && recovered_row_boundary_covers(record) {
             if let Some(gtid) = &gtid {
@@ -106,7 +107,8 @@ impl ChannelRunner {
         };
         let key = replication_property_key("ddl", &channel, b"");
         let _guard = DdlReceiptGuard(DDL_RECEIPT.with(|slot| slot.replace(Some((key, receipt)))));
-        self.apply_records(ops, gtid)
+        let _claim = GtidClaim::acquire(&self.data_dir, gtid.as_deref())?;
+        crate::binlog::with_apply_origin(gtid.as_deref(), || self.apply_records(ops, gtid.clone()))
     }
 }
 
@@ -431,5 +433,123 @@ impl ChannelRunner {
         }
         let _guard = self.row_receipt_guard(record)?;
         self.prepare_row_records(ops, gtid)
+    }
+}
+
+// Different sources can forward the same original transaction. A claim spans
+// the duplicate check through the publication of the executed watermark.
+// Never wait for another SQL worker while holding a pending durability batch.
+type ApplyKey = (PathBuf, String);
+static GTID_CLAIMS: std::sync::LazyLock<parking_lot::Mutex<HashSet<ApplyKey>>> =
+    std::sync::LazyLock::new(Default::default);
+struct GtidClaim(ApplyKey);
+impl GtidClaim {
+    fn acquire(dir: &Path, gtid: Option<&str>) -> Result<Option<Self>, QueryError> {
+        let Some(gtid) = gtid else { return Ok(None) };
+        let key = (dir.to_owned(), gtid.to_ascii_lowercase());
+        if !GTID_CLAIMS.lock().insert(key.clone()) {
+            return Err(error(crate::error::catalog::ER_LOCK_WAIT_TIMEOUT,format!("GTID {gtid} is being applied by another channel; retry after that transaction finishes")));
+        }
+        Ok(Some(Self(key)))
+    }
+}
+impl Drop for GtidClaim {
+    fn drop(&mut self) {
+        GTID_CLAIMS.lock().remove(&self.0);
+    }
+}
+
+impl ChannelRunner {
+    fn already_executed(&self, gtid: &str) -> Result<bool, QueryError> {
+        if self
+            .engine
+            .database_for_replication()
+            .imported_gtid_contains(gtid)?
+            || crate::binlog::published_gtid_contains(gtid)
+        {
+            return Ok(true);
+        }
+        if let Some(manager) = global_manager().filter(|m| Arc::ptr_eq(&m.engine, &self.engine)) {
+            let channels = manager.channels.lock().map_err(|_| relay_lock_error())?;
+            for runtime in channels.values() {
+                let status = runtime.status.lock().map_err(|_| relay_lock_error())?;
+                if gtid_set_contains(&status.executed_gtid_set, gtid) {
+                    return Ok(true);
+                }
+            }
+            return Ok(gtid_set_contains(&manager.retired_gtid_set()?, gtid));
+        }
+        let status = self.runtime.status.lock().map_err(|_| relay_lock_error())?;
+        Ok(gtid_set_contains(&status.executed_gtid_set, gtid))
+    }
+}
+
+// The applier executes the parsed CREATE through normal dispatch, including
+// MDL, schema checks and session settings. This single-use input lives only
+// for the synchronous call, and is consumed before any row is decoded.
+pub(crate) struct ReplicaCtas {
+    runner: ChannelRunner,
+    ops: Vec<RelayOp>,
+}
+
+thread_local! {
+    static CTAS_INPUT: std::cell::RefCell<Option<ReplicaCtas>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn take_ctas_input() -> Option<ReplicaCtas> {
+    CTAS_INPUT.with(|slot| slot.take())
+}
+
+impl ReplicaCtas {
+    fn execute<T>(
+        self,
+        statement: impl FnOnce() -> Result<T, QueryError>,
+    ) -> Result<T, QueryError> {
+        struct Restore(Option<ReplicaCtas>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CTAS_INPUT.with(|slot| slot.replace(self.0.take()));
+            }
+        }
+        let _restore = Restore(CTAS_INPUT.with(|slot| slot.replace(Some(self))));
+        let result = statement()?;
+        if take_ctas_input().is_some() {
+            return Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
+                .error("atomic relay CREATE did not consume its rows"));
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn load(
+        self,
+        db: &Arc<Database>,
+        txn: TxnView,
+        target: &str,
+    ) -> Result<u64, QueryError> {
+        let mut affected = 0u64;
+        for op in self.ops {
+            let op = self.runner.decode_relay_rows(op)?;
+            let mut inner = &op;
+            while let RelayOp::RowsWithForeignKeyChecks { op, .. } = inner {
+                inner = op;
+            }
+            match inner {
+                RelayOp::Noop => continue,
+                RelayOp::WriteRows {
+                    database,
+                    table,
+                    rows,
+                } if crate::storage::table_key(database, table) == target => {
+                    affected = affected.saturating_add(rows.len() as u64);
+                }
+                _ => {
+                    return Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
+                        .error("atomic CTAS requires WRITE_ROWS for the created table"))
+                }
+            }
+            apply_ops_to_storage(&self.runner.engine, db, txn, std::slice::from_ref(&op))?;
+        }
+        write_current_row_receipt(db, txn)?;
+        Ok(affected)
     }
 }

@@ -114,7 +114,22 @@ async fn audit_registered_request_cannot_lose_early_cancellation() {
     holder.join().unwrap();
     if early.is_none() {
         wait_query(&h, "SELECT SLEEP(1)").await;
-        h.sql.request(id, &session.key_id).unwrap().cancel();
+        // mark_busy publishes process-list text before register_request.
+        // Synchronize with the cancellable request itself as well.
+        let record = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match h.sql.request(id, &session.key_id) {
+                    Ok(record) => break record,
+                    Err(err) if err.status.as_u16() == 404 => {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    Err(err) => panic!("request lookup failed: {err:?}"),
+                }
+            }
+        })
+        .await
+        .expect("the running query must publish a cancellable request");
+        record.cancel();
     }
     let value = tokio::time::timeout(Duration::from_secs(3), running)
         .await

@@ -2746,3 +2746,665 @@ fn zone_map_paged_xa_checkpoint_reopen_commit_and_rollback() {
         }
     }
 }
+
+fn review_rows(engine: &StorageQueryEngine, sql: &str) -> Vec<Vec<Value>> {
+    super::support::result_rows(engine.execute(sql).unwrap().materialize().unwrap())
+}
+
+#[test]
+fn zone_map_review_comparison_domains() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute(
+            "CREATE TABLE domains (id INT, x BIGINT, y BIGINT UNSIGNED, t TIME(6)) ZONE_SIZE=64K",
+        )
+        .unwrap();
+    engine.execute("INSERT INTO domains VALUES (1,9007199254740993,18446744073709551615,'12:00:00.123456'), (2,NULL,NULL,NULL)").unwrap();
+    engine.execute("ANALYZE TABLE domains").unwrap();
+    let mut mismatches = Vec::new();
+    for condition in [
+        "x BETWEEN '9007199254740992' AND '9007199254740992'",
+        "y BETWEEN 0 AND '18446744073709551614'",
+        "x BETWEEN 9007199254740992 AND '9007199254740992'",
+        "t < 20230101000000.0",
+        "20230101000000.0 > t",
+        "t IN (20230101000000.0,120000.123456)",
+        "t BETWEEN 0.0 AND 20230101000000.0",
+        "x NOT BETWEEN 9007199254740992 AND 9007199254740992",
+        "y NOT IN (1,18446744073709551614)",
+        "x NOT IN (NULL,1)",
+        "x NOT BETWEEN NULL AND 0",
+        "x BETWEEN 9007199254740993 AND 9007199254740993",
+    ] {
+        let query = |hint: &str| {
+            review_rows(&engine, &format!(
+            "SELECT /*+ {hint}(domains) NO_PARALLEL */ id FROM domains WHERE id>0 AND ({condition}) ORDER BY id"
+        ))
+        };
+        let expected = query("NO_ZONE_MAP");
+        let actual = query("ZONE_MAP");
+        if actual != expected {
+            mismatches.push((condition, actual, expected));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+}
+
+#[test]
+fn zone_map_review_volatile_bound_is_not_a_constant() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE vol (id INT, v DOUBLE, pad VARCHAR(700)) ZONE_SIZE=64K")
+        .unwrap();
+    engine
+        .execute(
+            "INSERT INTO vol SELECT n,0.5,REPEAT('x',600) FROM generate_series(1,1000) AS gs(n)",
+        )
+        .unwrap();
+    engine.execute("ANALYZE TABLE vol").unwrap();
+    for condition in [
+        "v < RAND(1)",
+        "v < (RAND(1)+0)",
+        "v BETWEEN 0 AND RAND(1)",
+        "(v < RAND(1) OR id=-1)",
+    ] {
+        let query = |hint: &str| {
+            review_rows(&engine,&format!("SELECT /*+ {hint}(vol) NO_PARALLEL */ id FROM vol WHERE id>100 AND {condition} ORDER BY id"))
+        };
+        let expected = query("NO_ZONE_MAP");
+        assert!(!expected.is_empty() && expected.len() < 900, "{condition}");
+        assert_eq!(query("ZONE_MAP"), expected, "{condition}");
+    }
+}
+
+#[test]
+fn zone_map_review_ordered_index_respects_disable() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE h(id INT PRIMARY KEY,k INT NOT NULL,kind VARCHAR(8) NOT NULL,a INT,b INT,INDEX ik(k)) ZONE_SIZE=64K").unwrap();
+    engine.execute("INSERT INTO h SELECT n,n,IF(n=10000,'keep','drop'),n,n FROM generate_series(1,10000) AS gs(n)").unwrap();
+    engine.execute("ANALYZE TABLE h").unwrap();
+    let generations = || {
+        engine
+            .db_for_tests()
+            .zone_map_status_rows()
+            .into_iter()
+            .find(|(k, _)| *k == "zone_map_candidate_generations")
+            .unwrap()
+            .1
+            .parse::<u64>()
+            .unwrap()
+    };
+    for limit in [1, 300] {
+        for disabled in [true, false] {
+            let hint = if disabled { "NO_ZONE_MAP(h)" } else { "" };
+            let before = generations();
+            let rows = review_rows(&engine,&format!("SELECT /*+ {hint} NO_PARALLEL */ id,a,b FROM h FORCE INDEX(ik) WHERE kind='keep' ORDER BY k LIMIT {limit}"));
+            assert_eq!(rows, vec![vec![Value::Int(10000); 3]]);
+            assert_eq!(generations() > before, !disabled, "LIMIT {limit} {hint}");
+        }
+    }
+}
+
+#[test]
+fn zone_map_review_diagnostics_are_read_only_and_collation_safe() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE café(id INT,ñano INT) ZONE_SIZE=64K")
+        .unwrap();
+    engine.execute("INSERT INTO café VALUES (1,1)").unwrap();
+    engine.execute("ANALYZE TABLE café").unwrap();
+    for view in ["wb_zone_maps", "wb_zone_map_storage"] {
+        let sql =
+            format!("SELECT table_name FROM information_schema.{view} WHERE table_name='cafe'");
+        let expected = review_rows(&engine, &format!("{sql} OR storage_id=987654321"));
+        assert!(!expected.is_empty());
+        assert_eq!(review_rows(&engine, &sql), expected);
+    }
+    assert_eq!(review_rows(&engine,"SELECT column_name FROM information_schema.wb_zone_maps WHERE table_name='café' AND column_name='nano'").len(),1);
+    engine
+        .execute("SET GLOBAL wb_zone_map_enabled=OFF")
+        .unwrap();
+    engine.execute("UPDATE café SET id=2").unwrap();
+    engine.execute("SET GLOBAL wb_zone_map_enabled=ON").unwrap();
+    let rows = review_rows(
+        &engine,
+        "SELECT state FROM information_schema.wb_zone_maps WHERE table_name='café'",
+    );
+    assert!(rows.iter().all(|r| r[0].to_display_string() == "Unknown"));
+    engine.execute("ANALYZE TABLE café").unwrap();
+    assert_eq!(review_rows(&engine,"SELECT state,last_error,trusted_lsn FROM information_schema.wb_zone_map_storage WHERE table_name='café'"),vec![vec![Value::String("READY".into()), Value::Null, Value::Null]]);
+}
+
+#[test]
+fn zone_map_review_selected_partitions_and_empty_candidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE part(id INT,v INT,pad VARCHAR(900)) ZONE_SIZE=64K PARTITION BY RANGE(id) (PARTITION pa VALUES LESS THAN(1001),PARTITION pb VALUES LESS THAN(2001),PARTITION pc VALUES LESS THAN MAXVALUE)").unwrap();
+    engine
+        .execute(
+            "INSERT INTO part SELECT n,n,REPEAT('a',800) FROM generate_series(1,3000) AS gs(n)",
+        )
+        .unwrap();
+    engine.execute("ANALYZE TABLE part").unwrap();
+    for from in [
+        "part WHERE id<501 AND v=111",
+        "part PARTITION(pa) WHERE v=111",
+    ] {
+        let tree = review_rows(
+            &engine,
+            &format!(
+                "EXPLAIN FORMAT=TREE SELECT /*+ ZONE_MAP(part) NO_PARALLEL */ COUNT(*) FROM {from}"
+            ),
+        )[0][0]
+            .to_display_string();
+        assert!(tree.contains("storages=1"), "{tree}");
+    }
+    let tree = review_rows(&engine,"EXPLAIN ANALYZE FORMAT=TREE SELECT /*+ ZONE_MAP(part) NO_PARALLEL */ id FROM part WHERE v=NULL")[0][0].to_display_string();
+    assert!(
+        tree.contains("zone_pages=0") && !tree.contains("zone_fallbacks=1"),
+        "{tree}"
+    );
+}
+
+#[test]
+fn zone_map_review_negative_predicates_exclude_only_proven_singletons() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE neg(id INT, v INT, pad VARCHAR(800)) ZONE_SIZE=64K")
+        .unwrap();
+    engine.execute("INSERT INTO neg SELECT n,IF(n=1,NULL,7),REPEAT('x',600) FROM generate_series(1,1000) AS gs(n)").unwrap();
+    engine.execute("ANALYZE TABLE neg").unwrap();
+    for predicate in ["v NOT IN (1,7,9)", "v NOT BETWEEN 5 AND 8"] {
+        let select =
+            format!("SELECT /*+ ZONE_MAP(neg) NO_PARALLEL */ id FROM neg WHERE {predicate}");
+        let tree = review_rows(&engine, &format!("EXPLAIN FORMAT=TREE {select}"))[0][0]
+            .to_display_string();
+        assert!(tree.contains("pages=0/"), "{tree}");
+        let observed = review_rows(&engine, &format!("EXPLAIN ANALYZE FORMAT=TREE {select}"))[0][0]
+            .to_display_string();
+        assert!(observed.contains("zone_bounds_rejects="), "{observed}");
+        assert!(review_rows(&engine, &select).is_empty());
+    }
+    for fmt in ["TREE", "JSON"] {
+        let sql = format!("EXPLAIN ANALYZE FORMAT={fmt} SELECT /*+ ZONE_MAP(neg) NO_PARALLEL */ id FROM neg WHERE v IS NULL");
+        let plan = review_rows(&engine, &sql)[0][0].to_display_string();
+        assert!(plan.contains("zone_null_rejects"), "{plan}");
+    }
+}
+
+#[test]
+fn zone_map_review_probe_diagnostics_do_not_escape() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE diagnostics(id INT,t TIME(6)) ZONE_SIZE=64K")
+        .unwrap();
+    engine
+        .execute("INSERT INTO diagnostics VALUES (1,'12:00:00.123456')")
+        .unwrap();
+    engine.execute("ANALYZE TABLE diagnostics").unwrap();
+    let db = engine.db_for_tests();
+    let table = db.table("test.diagnostics").unwrap();
+    let Statement::Select(select) =
+        parse_statement("SELECT id FROM diagnostics WHERE t='2023-01-01'").unwrap()
+    else {
+        panic!("SELECT")
+    };
+    let filter = select.selection.as_ref().unwrap();
+    let before = crate::engine::api::statement_warning_count();
+    assert!(db.zone_map_cost_estimate_forced(&table, filter).is_none());
+    assert_eq!(crate::engine::api::statement_warning_count(), before);
+    let tree=review_rows(&engine,"EXPLAIN FORMAT=TREE SELECT /*+ ZONE_MAP(diagnostics) NO_PARALLEL */ id FROM diagnostics WHERE id=1 AND t='2023-01-01'")[0][0].to_display_string();
+    assert!(tree.contains("columns=[id]"), "{tree}");
+}
+
+#[test]
+fn zone_map_review_partition_rebuild_is_targeted() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE zone_leaf(id INT, v INT) ZONE_SIZE=64K PARTITION BY RANGE(id) (PARTITION pa VALUES LESS THAN (100),PARTITION pb VALUES LESS THAN MAXVALUE)").unwrap();
+    engine
+        .execute("INSERT INTO zone_leaf VALUES (1,1),(101,101)")
+        .unwrap();
+    engine.execute("ANALYZE TABLE zone_leaf").unwrap();
+    engine
+        .execute("SET GLOBAL wb_zone_map_enabled=OFF")
+        .unwrap();
+    engine.execute("UPDATE zone_leaf SET v=3").unwrap();
+    engine.execute("SET GLOBAL wb_zone_map_enabled=ON").unwrap();
+    let states = || {
+        review_rows(&engine,"SELECT partition_name,state FROM information_schema.WB_ZONE_MAP_STORAGE WHERE table_name='zone_leaf' ORDER BY partition_name")
+    };
+    let before = states();
+    assert_eq!(before.len(), 2);
+    assert!(
+        before
+            .iter()
+            .all(|row| row[1].to_display_string() == "UNKNOWN"),
+        "{before:?}"
+    );
+    engine
+        .execute("ALTER TABLE zone_leaf ANALYZE PARTITION pa")
+        .unwrap();
+    let after = states();
+    assert_eq!(after[0][1].to_display_string(), "READY", "{after:?}");
+    assert_eq!(after[1], before[1]);
+    assert_eq!(
+        review_rows(
+            &engine,
+            "SELECT /*+ ZONE_MAP(zone_leaf) */ id FROM zone_leaf WHERE v=3 ORDER BY id"
+        ),
+        vec![vec![Value::Int(1)], vec![Value::Int(101)]]
+    );
+}
+
+#[test]
+fn zone_map_review_runtime_domains_are_exact_and_scoped() {
+    use crate::engine::executor::select::plan::runtime_filter_zone_ranges;
+    use std::sync::{atomic::Ordering, Arc};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE domains(u BIGINT UNSIGNED,d DECIMAL(30,3),pad VARCHAR(700)) ZONE_SIZE=64K").unwrap();
+    engine
+        .execute(
+            "INSERT INTO domains SELECT n,n,REPEAT('x',600) FROM generate_series(1,2000) AS gs(n)",
+        )
+        .unwrap();
+    engine.execute("ANALYZE TABLE domains").unwrap();
+    let db = engine.db_for_tests();
+    let schema = db.table("test.domains").unwrap();
+    let table = crate::planner::PlanTable::new(schema.id, schema, None);
+    let txn = crate::storage::TxnView::read_only(
+        db.visible_scn(),
+        crate::storage::IsolationLevel::ReadCommitted,
+    );
+    let pages = db.heap_page_count_for_storage(table.schema.id).unwrap();
+    for (name, values) in [
+        (
+            "u",
+            vec![Value::UInt(2), Value::UInt(1999), Value::UInt(u64::MAX)],
+        ),
+        (
+            "d",
+            vec![
+                Value::Decimal("2.000".into()),
+                Value::DecimalCompact(1999000, 3),
+            ],
+        ),
+    ] {
+        let domain = crate::planner::RuntimeFilter::KeySet {
+            keys: vec![Expr::Identifier(name.into())],
+            null_safe: vec![false],
+            values: Arc::new(values.into_iter().map(|v| vec![v]).collect()),
+            filter: Arc::new(crate::engine::executor::select::bloom::BloomFilter::new(3)),
+        };
+        let first = Arc::new(crate::storage::QueryBufferStats::default());
+        let second = Arc::new(crate::storage::QueryBufferStats::default());
+        crate::storage::with_shared_operator_buffer_stats(first.clone(), || {
+            let ranges = runtime_filter_zone_ranges(db, txn, &table, &domain).unwrap();
+            assert!(
+                ranges.len() >= 2 && ranges.iter().map(|(lo, hi)| hi - lo).sum::<u64>() < pages,
+                "{name} {ranges:?}"
+            );
+            let scanned = first.zone.pages.load(Ordering::Relaxed);
+            assert!(scanned > 0);
+            assert_eq!(scanned + first.zone.skipped.load(Ordering::Relaxed), pages);
+            crate::storage::with_shared_operator_buffer_stats(second.clone(), || {
+                assert_eq!(
+                    runtime_filter_zone_ranges(db, txn, &table, &domain).unwrap(),
+                    ranges
+                );
+            });
+            assert_eq!(first.zone.pages.load(Ordering::Relaxed), scanned);
+            assert_eq!(second.zone.pages.load(Ordering::Relaxed), scanned);
+        });
+    }
+}
+
+#[test]
+fn zone_map_review_system_prefix_only_crosses_transparent_operators() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for n in 0..8 {
+        engine
+            .execute(&format!(
+                "CREATE TABLE scoped{n}(id INT,v INT) ZONE_SIZE=64K"
+            ))
+            .unwrap();
+        engine
+            .execute(&format!("INSERT INTO scoped{n} VALUES (1,2)"))
+            .unwrap();
+    }
+    let sql = "SELECT table_name,column_name FROM information_schema.WB_ZONE_MAPS";
+    let all = review_rows(&engine, sql);
+    assert_eq!(all.len(), 16);
+    for (offset, count) in [(0, 1), (3, 1), (12, 4), (17, 0)] {
+        let window = format!("{sql} LIMIT {count} OFFSET {offset}");
+        let actual = review_rows(&engine, &window);
+        let expected = all
+            .iter()
+            .skip(offset)
+            .take(count)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+        if count != 0 {
+            let tree = review_rows(&engine, &format!("EXPLAIN ANALYZE FORMAT=TREE {window}"))[0][0]
+                .to_display_string();
+            let scan = tree
+                .lines()
+                .find(|line| line.contains("System table scan"))
+                .unwrap();
+            assert!(
+                scan.contains(&format!(" rows={} loops=", offset + count)),
+                "{tree}"
+            );
+        }
+    }
+    let sorted = review_rows(&engine, &format!("{sql} ORDER BY table_name DESC LIMIT 1"));
+    assert_eq!(sorted[0][0].to_display_string(), "scoped7");
+    let filtered = review_rows(&engine, &format!("{sql} WHERE column_name='v' LIMIT 3"));
+    assert_eq!(filtered.len(), 3);
+    assert!(filtered.iter().all(|row| row[1].to_display_string() == "v"));
+    let counts = review_rows(
+        &engine,
+        "SELECT COUNT(*) FROM information_schema.WB_ZONE_MAPS LIMIT 1",
+    );
+    assert_eq!(counts[0][0].to_display_string(), "16");
+}
+
+#[test]
+fn zone_map_review_adaptive_layout_requires_execution_and_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let definitions = (0..34)
+        .map(|i| format!("v{i} INT"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let values = vec!["(n % 2) * 2"; 34].join(",");
+    engine
+        .execute(&format!(
+            "CREATE TABLE zm_wide (id INT PRIMARY KEY,{definitions}) ZONE_SIZE=64K"
+        ))
+        .unwrap();
+    engine
+        .execute(&format!(
+            "INSERT INTO zm_wide SELECT n,{values} FROM generate_series(1,2048) AS gs(n)"
+        ))
+        .unwrap();
+    let analyze = || engine.execute("ANALYZE TABLE zm_wide").unwrap();
+    analyze();
+    let layout = |column: &str| {
+        let rows = review_rows(&engine, &format!("SELECT membership_selected,membership_probe_scans,membership_kind FROM information_schema.WB_ZONE_MAPS WHERE table_name='zm_wide' AND column_name='{column}' AND zone_id=1"));
+        assert_eq!(rows.len(), 1);
+        rows[0]
+            .iter()
+            .map(Value::to_display_string)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(layout("v33"), ["0", "0", "NONE"]);
+    let probe = "SELECT /*+ NO_PARALLEL ZONE_MAP(zm_wide) */ id FROM zm_wide WHERE v33=1";
+    for _ in 0..10 {
+        review_rows(&engine, &format!("EXPLAIN {probe}"));
+    }
+    assert_eq!(layout("v33"), ["0", "0", "NONE"]);
+    for _ in 0..7 {
+        assert!(review_rows(&engine, probe).is_empty());
+    }
+    assert_eq!(layout("v33"), ["0", "7", "NONE"]);
+    analyze();
+    assert_eq!(layout("v33"), ["0", "7", "NONE"]);
+    assert!(review_rows(&engine, probe).is_empty());
+    assert_eq!(layout("v33"), ["0", "8", "NONE"]);
+    analyze();
+    let selected = layout("v33");
+    assert_eq!(selected[0], "1");
+    assert_ne!(selected[2], "NONE");
+    assert_eq!(layout("v31")[0], "0");
+    let count = review_rows(&engine, "SELECT COUNT(*) FROM information_schema.WB_ZONE_MAPS WHERE table_name='zm_wide' AND zone_id=1 AND membership_selected=1");
+    assert_eq!(count[0][0].to_display_string(), "32");
+    engine
+        .execute("UPDATE zm_wide SET v33=1, v31=1 WHERE id=1024")
+        .unwrap();
+    for column in ["v33", "v31"] {
+        let query = format!("SELECT /*+ ZONE_MAP(zm_wide) */ id FROM zm_wide WHERE {column}=1");
+        assert_eq!(review_rows(&engine, &query), vec![vec![Value::Int(1024)]]);
+    }
+}
+
+#[test]
+fn zone_map_review_independent_range_repair_and_control() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE zm_fix (id INT PRIMARY KEY, v INT, pad VARCHAR(720)) ZONE_SIZE=64K")
+        .unwrap();
+    engine
+        .execute(
+            "INSERT INTO zm_fix SELECT n,n%4,REPEAT('p',700) FROM generate_series(1,1200) AS gs(n)",
+        )
+        .unwrap();
+    engine.execute("ANALYZE TABLE zm_fix").unwrap();
+    let stamp = || {
+        engine
+            .database()
+            .snapshot_table_schema("test.zm_fix")
+            .unwrap()
+            .stats
+            .analyzed_at_unix_ms
+    };
+    let before = stamp();
+    engine.execute("UPDATE zm_fix SET v=5").unwrap();
+    let zones = || {
+        review_rows(&engine, "SELECT zone_id,rebuild_scn,stale_mutations FROM information_schema.WB_ZONE_MAPS WHERE table_name='zm_fix' AND column_name='v' ORDER BY zone_id")
+    };
+    let original = zones();
+    assert!(original.len() > 5);
+    let command = |action: &str| {
+        let rows = review_rows(
+            &engine,
+            &format!("REPAIR ZONE MAP `test`.`zm_fix` {action}"),
+        );
+        assert_eq!(rows.len(), 1);
+        rows[0][1..]
+            .iter()
+            .map(Value::to_display_string)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        command("ZONES 1 TO 3 LIMIT 1"),
+        ["PAUSED", "1", "4", "2", "1", "0"]
+    );
+    assert_eq!(command("STATUS"), ["PAUSED", "1", "4", "2", "1", "0"]);
+    let partial = zones();
+    for (index, row) in partial.iter().enumerate() {
+        if index == 1 {
+            assert_ne!(row, &original[index]);
+        } else {
+            assert_eq!(row, &original[index]);
+        }
+    }
+    assert!(engine
+        .execute("REPAIR ZONE MAP zm_fix ZONES 2 TO 3")
+        .is_err());
+    assert_eq!(
+        command("RESUME LIMIT 1"),
+        ["PAUSED", "1", "4", "3", "2", "0"]
+    );
+    assert_eq!(command("RESUME"), ["COMPLETE", "1", "4", "4", "3", "0"]);
+    assert_eq!(before, stamp());
+    let after = zones();
+    for (index, row) in after.iter().enumerate() {
+        if (1..=3).contains(&index) {
+            assert_ne!(row, &original[index]);
+        } else {
+            assert_eq!(row, &original[index]);
+        }
+    }
+    assert_eq!(command("LIMIT 1")[0], "PAUSED");
+    assert_eq!(command("CANCEL")[0], "CANCELLED");
+    for invalid in [
+        "RESUME",
+        "PAUSE",
+        "LIMIT 0",
+        "ZONES 4 TO 1",
+        "ZONES 1 TO 999999",
+        "ZONES 1 TO 2 LIMIT 1 EXTRA",
+        "STORAGE 0",
+        "PARTITION p",
+        "RESUME ZONES 0 TO 1",
+    ] {
+        assert!(
+            engine
+                .execute(&format!("REPAIR ZONE MAP zm_fix {invalid}"))
+                .is_err(),
+            "{invalid}"
+        );
+    }
+    assert_eq!(command("LIMIT 1")[0], "PAUSED");
+    engine.execute("ANALYZE TABLE zm_fix").unwrap();
+    assert!(engine.execute("REPAIR ZONE MAP zm_fix RESUME").is_err());
+    assert_eq!(command("STATUS")[0], "STALE");
+    assert_eq!(command("")[0], "COMPLETE");
+    assert_eq!(
+        review_rows(
+            &engine,
+            "SELECT /*+ ZONE_MAP(zm_fix) */ COUNT(*) FROM zm_fix WHERE v=5"
+        )[0][0]
+            .to_display_string(),
+        "1200"
+    );
+}
+
+#[test]
+fn zone_map_review_repair_leaf_unknown_and_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        let mut config = memory_test_storage_config();
+        config.durability = crate::storage::DurabilityMode::Strict;
+        StorageQueryEngine::open_with_storage_config_without_background_workers(dir.path(), config)
+            .unwrap()
+    };
+    let engine = open();
+    engine.execute("CREATE TABLE zm_leaf_fix(id INT, v INT, pad VARCHAR(720)) ZONE_SIZE=64K PARTITION BY RANGE(id) (PARTITION pa VALUES LESS THAN (500),PARTITION pb VALUES LESS THAN MAXVALUE)").unwrap();
+    engine.execute("INSERT INTO zm_leaf_fix SELECT n,n%2,REPEAT('p',700) FROM generate_series(1,1000) AS gs(n)").unwrap();
+    engine.execute("ANALYZE TABLE zm_leaf_fix").unwrap();
+    engine
+        .execute("SET GLOBAL wb_zone_map_enabled=OFF")
+        .unwrap();
+    engine.execute("UPDATE zm_leaf_fix SET v=9").unwrap();
+    assert!(engine
+        .execute("REPAIR ZONE MAP zm_leaf_fix PARTITION pa")
+        .is_err());
+    engine.execute("SET GLOBAL wb_zone_map_enabled=ON").unwrap();
+    assert!(engine.execute("REPAIR ZONE MAP zm_leaf_fix").is_err());
+    assert!(engine
+        .execute("REPAIR ZONE MAP zm_leaf_fix PARTITION missing")
+        .is_err());
+    let row = review_rows(
+        &engine,
+        "REPAIR ZONE MAP zm_leaf_fix PARTITION pa ZONES 1 TO 1",
+    );
+    assert_eq!(row[0][1].to_display_string(), "COMPLETE");
+    let sid = row[0][0].to_display_string();
+    assert_eq!(
+        review_rows(
+            &engine,
+            &format!("REPAIR ZONE MAP zm_leaf_fix STORAGE {sid} STATUS")
+        ),
+        row
+    );
+    let states = review_rows(&engine,"SELECT partition_name,state FROM information_schema.WB_ZONE_MAP_STORAGE WHERE table_name='zm_leaf_fix' ORDER BY partition_name");
+    // Only one zone was repaired after revocation. The root still has
+    // Unknown holes outside the requested range.
+    assert_eq!(states[0][1].to_display_string(), "PENDING");
+    assert_eq!(states[1][1].to_display_string(), "UNKNOWN");
+    let query = "SELECT /*+ ZONE_MAP(zm_leaf_fix) */ id FROM zm_leaf_fix WHERE v=9 ORDER BY id";
+    let expected = review_rows(&engine, &query.replace("ZONE_MAP(", "NO_ZONE_MAP("));
+    assert_eq!(expected.len(), 1000);
+    assert_eq!(review_rows(&engine, query), expected);
+    assert_eq!(
+        review_rows(&engine, "REPAIR ZONE MAP zm_leaf_fix PARTITION pb LIMIT 1")[0][1]
+            .to_display_string(),
+        "PAUSED"
+    );
+    // No shutdown checkpoint. Recovery must retain the published summaries
+    // without reviving the process-local pause cursor.
+    drop(engine);
+    let engine = open();
+    assert!(engine
+        .execute("REPAIR ZONE MAP zm_leaf_fix PARTITION pb RESUME")
+        .is_err());
+    assert_eq!(review_rows(&engine, query), expected);
+    assert_eq!(
+        review_rows(&engine, "REPAIR ZONE MAP zm_leaf_fix PARTITION pb")[0][1].to_display_string(),
+        "COMPLETE"
+    );
+}
+
+#[test]
+fn zone_map_review_runtime_domains_do_not_cross_partition_boundaries() {
+    use crate::engine::executor::select::plan::{
+        runtime_filter_zone_probe, runtime_filter_zone_ranges,
+    };
+    use crate::engine::executor::select::vec_bridge::RUNTIME_RANGE_ZONE_PRUNE_HITS;
+    use std::sync::{atomic::Ordering, Arc};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE zm_fact(id INT,k INT,pad VARCHAR(300)) ZONE_SIZE=64K PARTITION BY RANGE(id) (PARTITION leftp VALUES LESS THAN (2001),PARTITION rightp VALUES LESS THAN MAXVALUE)").unwrap();
+    engine
+        .execute("CREATE TABLE zm_keys(k INT PRIMARY KEY)")
+        .unwrap();
+    engine.execute("INSERT INTO zm_fact SELECT n,IF(n%101=0,NULL,n),REPEAT('z',280) FROM generate_series(1,4000) AS gs(n)").unwrap();
+    engine
+        .execute("INSERT INTO zm_keys VALUES (7),(3999)")
+        .unwrap();
+    engine.execute("ANALYZE TABLE zm_fact").unwrap();
+    engine.execute("ANALYZE TABLE zm_keys").unwrap();
+    let db = engine.db_for_tests();
+    let schema = db.table("test.zm_fact").unwrap();
+    let ids = schema.storage_ids();
+    let table = crate::planner::PlanTable::new(schema.id, schema, None);
+    let txn = crate::storage::TxnView::read_only(
+        db.visible_scn(),
+        crate::storage::IsolationLevel::ReadCommitted,
+    );
+    let domain = crate::planner::RuntimeFilter::KeySet {
+        keys: vec![Expr::Identifier("k".into())],
+        null_safe: vec![false],
+        values: Arc::new(vec![vec![Value::Int(7)], vec![Value::Int(3999)]]),
+        filter: Arc::new(crate::engine::executor::select::bloom::BloomFilter::new(2)),
+    };
+    assert!(runtime_filter_zone_ranges(db, txn, &table, &domain).is_none());
+    let probe = runtime_filter_zone_probe(db, txn, &table, &domain).unwrap();
+    let left = db.zone_map_ranges_for_probe(txn, &probe, ids[0]).unwrap();
+    let right = db.zone_map_ranges_for_probe(txn, &probe, ids[1]).unwrap();
+    assert!(!left.is_empty() && !right.is_empty() && left.last().unwrap().1 <= right[0].0);
+    let sql =
+        "SELECT /*+ NO_PARALLEL */ COUNT(*), SUM(f.id) FROM zm_fact f JOIN zm_keys d ON f.k=d.k";
+    let full = review_rows(
+        &engine,
+        &sql.replace("NO_PARALLEL", "NO_PARALLEL NO_ZONE_MAP(f)"),
+    );
+    assert_eq!(full[0][0].to_display_string(), "2");
+    assert_eq!(full[0][1].to_display_string(), "4006");
+    let before = RUNTIME_RANGE_ZONE_PRUNE_HITS.load(Ordering::Relaxed);
+    assert_eq!(review_rows(&engine, sql), full);
+    assert!(RUNTIME_RANGE_ZONE_PRUNE_HITS.load(Ordering::Relaxed) > before);
+    let outer = review_rows(&engine, &sql.replace(" JOIN ", " LEFT JOIN "));
+    assert_eq!(outer[0][0].to_display_string(), "4000");
+    engine
+        .execute("SET GLOBAL wb_zone_map_enabled=OFF")
+        .unwrap();
+    engine
+        .execute("UPDATE zm_fact SET k=7 WHERE id=2100")
+        .unwrap();
+    engine.execute("SET GLOBAL wb_zone_map_enabled=ON").unwrap();
+    assert!(db.zone_map_ranges_for_probe(txn, &probe, ids[1]).is_none());
+    assert_eq!(review_rows(&engine, sql)[0][0].to_display_string(), "3");
+}

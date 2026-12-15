@@ -941,11 +941,20 @@ impl Database {
         table_id: u64,
         mode: TableLockMode,
     ) -> Result<(), QueryError> {
+        let _io=self.observe_native_table_lock(table_id,match mode {
+            TableLockMode::IntentShared=>0,TableLockMode::IntentExclusive=>1,
+            TableLockMode::Shared=>2,TableLockMode::ShareIntentExclusive|TableLockMode::Exclusive=>3,
+        });
         self.handle_table_lock_outcome(
             txn_id,
             table_id,
             self.table_locks_sharded.try_acquire(txn_id, table_id, mode),
         )
+    }
+
+    fn observe_native_table_lock(&self,table_id:u64,op:usize)->crate::engine::perf_io::Observation {
+        let entry=self.catalog.try_object_name(table_id).and_then(|(schema,name)|crate::engine::perf_io::entry(crate::engine::perf_io::Key {identity:table_id,kind:3,schema,name,index:String::new()}));
+        crate::engine::perf_io::Observation::new(entry,op,1,0)
     }
 
     fn handle_table_lock_outcome(
@@ -968,9 +977,10 @@ impl Database {
                 }
                 Ok(())
             }
-            TableAcquireOutcome::Conflict { owner, mode } => self
-                .lock_manager()
-                .record_table_lock_wait(txn_id, owner, table_id)
+            TableAcquireOutcome::Conflict { owners, mode } => {
+                let owner = owners[0];
+                self.lock_manager()
+                .record_table_lock_wait(txn_id, owners, table_id, mode)
                 .map_err(|error| {
                     if error.is_internal(crate::error::InternalErrorKind::LockWaitPending) {
                         error.with_data_lock_retry(crate::storage::DataLockRetry::Table {
@@ -981,7 +991,8 @@ impl Database {
                     } else {
                         error
                     }
-                }),
+                })
+            }
         }
     }
 
@@ -990,6 +1001,7 @@ impl Database {
         txn_id: u64,
         table: &TableSchema,
     ) -> Result<(), QueryError> {
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, true), 1, 1, 0);
         if table.database == crate::recyclebin::DATABASE { return Err(crate::recyclebin::failure("recycle-bin objects are read only")); }
         self.handle_table_lock_outcome(
             txn_id,
@@ -1001,6 +1013,17 @@ impl Database {
                 Some(table.schema_version),
             ),
         )
+    }
+
+    pub(crate) fn acquire_table_shared_nowait(&self, txn_id: u64, table_id: u64) -> Result<(), QueryError> {
+        let _io=self.observe_native_table_lock(table_id,2);
+        let outcome = self.table_locks_sharded.try_acquire(txn_id, table_id, TableLockMode::Shared);
+        if matches!(outcome, TableAcquireOutcome::Conflict { .. }) {
+            return Err(crate::error::catalog::ER_LOCK_NOWAIT.error(
+                "Statement aborted because table lock could not be acquired immediately and NOWAIT is set",
+            ));
+        }
+        self.handle_table_lock_outcome(txn_id, table_id, outcome)
     }
 
     /// Acquire a table-level shared data lock. SERIALIZABLE plain SELECTs

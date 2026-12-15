@@ -13,7 +13,15 @@ use crate::util::thread_spawn::{self as thread, JoinHandle};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{BufReader, Seek, SeekFrom, Write};
+#[cfg(test)]
+mod codec_tests;
+mod parallel;
+mod relay_frame;
+mod relay_status;
+mod segments;
+pub(crate) use parallel::configured_workers;
+pub(crate) mod wait;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -91,6 +99,10 @@ impl Default for ReplicationChannelConfig {
             source_log_pos: 4,
             auto_position: false,
             connect_retry_ms: DEFAULT_CONNECT_RETRY_MS,
+            retry_count: 86400,
+            heartbeat_ns: None,
+            compression_algorithms: "uncompressed".into(),
+            zstd_compression_level: 3,
             do_databases: Vec::new(),
             ignore_databases: Vec::new(),
             do_tables: Vec::new(),
@@ -120,6 +132,19 @@ fn default_channel_server_id(channel: &str) -> u32 {
 }
 
 impl ReplicationChannelConfig {
+    fn heartbeat(&self, policy: &ReplicationFlushPolicy) -> u64 {
+        // Idle heartbeats also drive bounded-latency group fsync. Never
+        // negotiate an interval beyond that barrier or the read timeout.
+        let cap = policy
+            .relay_sync_interval
+            .min(SOURCE_RECEIVE_TIMEOUT / 2)
+            .as_nanos() as u64;
+        self.heartbeat_ns.unwrap_or(cap).min(cap).max(1)
+    }
+
+    pub(crate) fn heartbeat_secs(&self) -> f64 {
+        self.heartbeat(&ReplicationFlushPolicy::from_env()) as f64 / 1e9
+    }
     pub fn from_env() -> Option<Self> {
         let source_host = crate::util::env::var("WB_REPL_SOURCE_HOST").ok()?;
         let mut cfg = Self {
@@ -189,6 +214,11 @@ impl ReplicationStatus {
         Self {
             channel: cfg.channel.clone(),
             configured: cfg.is_configured(),
+            workers: Default::default(),
+            negotiated_compression: None,
+            parallel_waves: 0,
+            parallel_transactions: 0,
+            parallel_width: 0,
             running: false,
             io_state: "stopped".to_string(),
             sql_state: "stopped".to_string(),
@@ -199,8 +229,11 @@ impl ReplicationStatus {
             source_log_pos: cfg.source_log_pos,
             relay_log_file: relay.to_string_lossy().into_owned(),
             relay_log_pos: 0,
+            relay_starts: Arc::new(vec![0]),
+            relay_reset: None,
             retrieved_gtid_set: String::new(),
             executed_gtid_set: String::new(),
+            needs_gtid_baseline: false,
             received_events: 0,
             applied_events: 0,
             applied_transactions: 0,
@@ -219,6 +252,26 @@ impl ReplicationStatus {
             count_received_heartbeats: 0,
             last_heartbeat_at_unix_secs: 0,
             last_source_activity: None,
+        }
+    }
+
+    fn baseline_error() -> QueryError {
+        crate::error::catalog::ER_SOURCE_FATAL_ERROR_READING_BINLOG.error(
+            "GTID baseline was reset. Rebuild from a consistent snapshot and reconfigure the channel with RESET REPLICA ALL or explicit file coordinates before starting replication",
+        )
+    }
+
+    fn require_gtid_baseline(&mut self) {
+        self.needs_gtid_baseline = true;
+        self.last_io_error = Some(ChannelRunner::thread_error(&Self::baseline_error()));
+    }
+
+    fn reset_execution_history(&mut self, auto_position: bool) {
+        // The operator removed the GTIDs, not the data. Reconnecting with
+        // an empty GTID set could replay even unkeyed inserts from the start.
+        self.executed_gtid_set.clear();
+        if auto_position && self.configured {
+            self.require_gtid_baseline();
         }
     }
 
@@ -291,7 +344,7 @@ impl ReplicationStatus {
         // shown at all.
         let csv = |v: &[String]| Value::String(v.join(","));
         // `Relay_Log_Space` = on-disk size of the channel's relay log. wodenbase's
-        // relay log is a single JSON-Lines file per channel, so its byte length
+        // relay log is a framed binary file per channel, so its byte length
         // is the total space consumed by retrieved-but-unpurged events.
         let relay_log_space = std::fs::metadata(&self.relay_log_file)
             .map(|m| m.len())
@@ -375,7 +428,7 @@ impl ReplicationStatus {
                 .map(|until| Value::UInt(until.saturating_sub(unix_secs())))
                 .unwrap_or(Value::Null), // 44 SQL_Remaining_Delay
             Value::String(self.sql_state.clone()),     // 45 Replica_SQL_Running_State
-            Value::UInt(86400),                        // 46 Source_Retry_Count
+            Value::UInt(cfg.retry_count as u64),       // 46 Source_Retry_Count
             Value::String(String::new()),              // 47 Source_Bind
             Value::String(io_error_ts),                // 48 Last_IO_Error_Timestamp
             Value::String(sql_error_ts),               // 49 Last_SQL_Error_Timestamp
@@ -532,6 +585,7 @@ struct TxnBuffer {
 }
 
 struct PendingRelayCommit {
+    _claim: Option<GtidClaim>,
     commit: Option<DeferredCommit>,
     relay_offset: u64,
     source_file: String,
@@ -566,7 +620,8 @@ struct ChannelRuntime {
     /// avoid the open/close syscall pair per record (TPC-C TM = ~32k
     /// events/s would otherwise pay 64k syscalls/s). Reset on STOP / RESET
     /// REPLICA so the next start observes the latest tail.
-    relay_writer: Mutex<Option<std::io::BufWriter<std::fs::File>>>,
+    relay_writer: Mutex<Option<relay_frame::Writer>>,
+    relay_readers: parking_lot::RwLock<()>,
     /// Relay durability is group-committed. Row records and commit markers
     /// may reach the page cache immediately, but SQL apply is released only
     /// after this state is fsynced and published through `relay_gate`.
@@ -618,6 +673,8 @@ struct RelayGate {
 #[derive(Debug, Clone, Copy)]
 struct ReplicationFlushPolicy {
     relay_sync_txns: u64,
+    segment_bytes: u64,
+    workers: usize,
     relay_sync_interval: Duration,
     progress_sync_txns: u64,
     progress_sync_interval: Duration,
@@ -629,6 +686,8 @@ impl Default for ReplicationFlushPolicy {
     fn default() -> Self {
         Self {
             relay_sync_txns: DEFAULT_RELAY_SYNC_TXNS,
+            segment_bytes: segments::DEFAULT_BYTES,
+            workers: 1,
             relay_sync_interval: Duration::from_millis(DEFAULT_RELAY_SYNC_INTERVAL_MS),
             progress_sync_txns: DEFAULT_PROGRESS_SYNC_TXNS,
             progress_sync_interval: Duration::from_millis(DEFAULT_PROGRESS_SYNC_INTERVAL_MS),
@@ -641,6 +700,9 @@ impl Default for ReplicationFlushPolicy {
 impl ReplicationFlushPolicy {
     fn from_env() -> Self {
         Self {
+            workers: configured_workers(),
+            segment_bytes: env_parse("WB_REPL_RELAY_SEGMENT_BYTES", segments::DEFAULT_BYTES)
+                .max(4096),
             relay_sync_txns: env_parse("WB_REPL_RELAY_SYNC_TXNS", DEFAULT_RELAY_SYNC_TXNS).max(1),
             relay_sync_interval: Duration::from_millis(
                 env_parse(
@@ -861,10 +923,18 @@ impl ReplicationManager {
         if !std::ptr::eq(self.engine.database_for_replication().as_ref(), db) {
             return reset();
         }
+        // Serialize the check and the durable reset with worker admission.
+        let _start = REPLICA_START_GATE.lock().map_err(|_| relay_lock_error())?;
         let channels = self.channels.lock().map_err(|_| relay_lock_error())?;
         for runtime in channels.values() {
-            let io = runtime.io_join.lock().map_err(|_| relay_lock_error())?;
-            let sql = runtime.sql_join.lock().map_err(|_| relay_lock_error())?;
+            let io = runtime.io_join.try_lock().map_err(|_| {
+                crate::error::catalog::ER_REPLICA_CHANNEL_MUST_STOP
+                    .error("replica state is changing during GTID reset")
+            })?;
+            let sql = runtime.sql_join.try_lock().map_err(|_| {
+                crate::error::catalog::ER_REPLICA_CHANNEL_MUST_STOP
+                    .error("replica state is changing during GTID reset")
+            })?;
             if io.as_ref().is_some_and(|thread| !thread.is_finished())
                 || sql.as_ref().is_some_and(|thread| !thread.is_finished())
             {
@@ -877,12 +947,16 @@ impl ReplicationManager {
             db.set_replication_property("mysql-replication-executed-gtids", None)?;
             *self.retired_gtids.lock().map_err(|_| relay_lock_error())? = Some(String::new());
             for runtime in channels.values() {
+                let auto_position = runtime
+                    .config
+                    .lock()
+                    .map_err(|_| relay_lock_error())?
+                    .auto_position;
                 runtime
                     .status
                     .lock()
                     .map_err(|_| relay_lock_error())?
-                    .executed_gtid_set
-                    .clear();
+                    .reset_execution_history(auto_position);
                 self.persist_runtime(runtime)?;
             }
             Ok::<_, QueryError>(())
@@ -999,7 +1073,12 @@ impl ReplicationManager {
                 .lock()
                 .map(|c| c.is_configured())
                 .unwrap_or(false);
-            if configured && !skip_start {
+            let needs_baseline = runtime
+                .status
+                .lock()
+                .map(|s| s.needs_gtid_baseline)
+                .unwrap_or(true);
+            if configured && !skip_start && !needs_baseline {
                 if env_bool_default("WB_REPLICA_READ_ONLY", true) {
                     set_replica_read_only(true);
                 }
@@ -1052,6 +1131,7 @@ impl ReplicationManager {
 
     pub fn change_source(&self, cfg: ReplicationChannelConfig) -> Result<(), QueryError> {
         validate_channel_name(&cfg.channel)?;
+        let _start = REPLICA_START_GATE.lock().map_err(|_| relay_lock_error())?;
         let global_executed = self.executed_gtid_set()?;
         validate_existing_channel_metadata(&self.data_dir, &cfg.channel)?;
         ChannelDirectory::open(&self.data_dir, true)
@@ -1083,6 +1163,7 @@ impl ReplicationManager {
                         until_completed: AtomicBool::new(false),
                         flush_policy: ReplicationFlushPolicy::from_env(),
                         relay_writer: Mutex::new(None),
+                        relay_readers: Default::default(),
                         relay_sync: Mutex::new(RelaySyncState::default()),
                         relay_gate: Mutex::new(RelayGate::default()),
                         relay_cond: Condvar::new(),
@@ -1145,7 +1226,12 @@ impl ReplicationManager {
                 .lock()
                 .map_err(|_| poisoned_lock("replication status lock poisoned"))?;
             let executed = status.executed_gtid_set.clone();
+            let blocked =
+                status.needs_gtid_baseline && (cfg.auto_position || cfg.source_log_file.is_empty());
             *status = ReplicationStatus::from_config(&cfg, &self.data_dir);
+            if blocked {
+                status.require_gtid_baseline();
+            }
             status.executed_gtid_set = format_gtid_interval_map(&parse_gtid_interval_map(
                 &format!("{executed},{global_executed}"),
             ));
@@ -1203,6 +1289,14 @@ impl ReplicationManager {
     ) -> Result<(), QueryError> {
         let _start = REPLICA_START_GATE.lock().map_err(|_| relay_lock_error())?;
         let runtime = self.ensure_channel(channel)?;
+        if runtime
+            .status
+            .lock()
+            .map_err(|_| relay_lock_error())?
+            .needs_gtid_baseline
+        {
+            return Err(ReplicationStatus::baseline_error());
+        }
         // A timed-out STOP retains its handle. Do not claim START succeeded
         // or reset shared state while that previous generation is stopping.
         for (selected, stopped, slot) in [
@@ -1296,7 +1390,14 @@ impl ReplicationManager {
             ));
         }
         if !io_running && !sql_running {
-            if relay_reclaim_path(&self.data_dir, channel).exists() {
+            if relay_reclaim_path(&self.data_dir, channel).exists()
+                || runtime
+                    .status
+                    .lock()
+                    .map_err(|_| relay_lock_error())?
+                    .relay_reset
+                    .is_some()
+            {
                 // Recover under the same cold-thread condition as tail repair.
                 // The durable intent owns both the replacement and its offsets.
                 let mut persisted = self.load_channel(channel)?;
@@ -1324,7 +1425,18 @@ impl ReplicationManager {
                 gate.io_generation = gate.io_generation.wrapping_add(1);
             }
             let relay_path = relay_log_path(&self.data_dir, channel);
-            match recover_relay_boundary(&relay_path) {
+            let applied = runtime
+                .status
+                .lock()
+                .map_err(|_| relay_lock_error())?
+                .relay_log_pos;
+            let starts = runtime
+                .status
+                .lock()
+                .map_err(|_| relay_lock_error())?
+                .relay_starts
+                .clone();
+            match segments::recover(&relay_path, &starts, applied) {
                 Ok((committed, boundary)) => {
                     if let Some(boundary) = boundary {
                         *runtime
@@ -1478,7 +1590,7 @@ impl ReplicationManager {
             // the current tail; the IO thread owns it, so only do this once IO
             // has joined.
             if let Ok(mut writer) = runtime.relay_writer.lock() {
-                if let Some(mut w) = writer.take() {
+                if let Some((mut w, _)) = writer.take() {
                     let _ = w.flush();
                     let _ = w.get_mut().sync_data();
                 }
@@ -1517,6 +1629,16 @@ impl ReplicationManager {
             ));
         }
         let runtime = self.ensure_channel(channel)?;
+        let _no_readers = runtime.relay_readers.try_write().ok_or_else(|| {
+            crate::error::catalog::ER_LOCK_WAIT_TIMEOUT
+                .error("relay reader active; retry RESET REPLICA")
+        })?;
+        let old_starts = runtime
+            .status
+            .lock()
+            .map_err(|_| relay_lock_error())?
+            .relay_starts
+            .clone();
         let branch_scope = replication_property_key("xa-channel", channel, b"").into_bytes();
         if self
             .engine
@@ -1553,8 +1675,13 @@ impl ReplicationManager {
             // GTID 1 and flooding the applier with 1062 duplicate-key errors
             // for rows we had already applied.
             let executed_gtid = status.executed_gtid_set.clone();
+            let blocked = status.needs_gtid_baseline;
             *status = ReplicationStatus::from_config(&cfg, &self.data_dir);
             status.executed_gtid_set = executed_gtid;
+            status.relay_reset = Some(old_starts.clone());
+            if blocked {
+                status.require_gtid_baseline();
+            }
         }
         if let (Ok(status), Ok(mut durable)) =
             (runtime.status.lock(), runtime.durable_io_progress.lock())
@@ -1585,7 +1712,15 @@ impl ReplicationManager {
             gate.io_generation = gate.io_generation.wrapping_add(1);
         }
         runtime.relay_cond.notify_all();
-        let _ = fs::remove_file(relay_log_path(&self.data_dir, channel));
+        // Atomically bind the reset cursor to the previous layout before
+        // unlink. Recovery can complete an interrupted RESET idempotently.
+        self.persist_runtime(&runtime)?;
+        segments::remove_reset(&self.data_dir, channel, &old_starts)?;
+        runtime
+            .status
+            .lock()
+            .map_err(|_| relay_lock_error())?
+            .relay_reset = None;
         *runtime.until.lock().map_err(|_| relay_lock_error())? = None;
         runtime.until_completed.store(false, Ordering::Release);
         self.persist_runtime(&runtime)
@@ -1601,6 +1736,9 @@ impl ReplicationManager {
             return Ok(());
         }
         self.reset_channel(channel)?;
+        if channel == DEFAULT_CHANNEL {
+            crate::binlog::baseline::detach(self.engine.database_for_replication())?;
+        }
         // Persist history before removing its last channel owner. Serialize
         // concurrent resets with the channel map so no retired GTIDs are lost.
         {
@@ -1695,6 +1833,7 @@ impl ReplicationManager {
             rows.push(row);
         }
         Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns: ReplicationStatus::columns(legacy),
             rows,
         }))
@@ -1775,6 +1914,7 @@ impl ReplicationManager {
             until_completed: AtomicBool::new(false),
             flush_policy: ReplicationFlushPolicy::from_env(),
             relay_writer: Mutex::new(None),
+            relay_readers: Default::default(),
             relay_sync: Mutex::new(RelaySyncState::default()),
             relay_gate: Mutex::new(RelayGate::default()),
             relay_cond: Condvar::new(),
@@ -1787,33 +1927,7 @@ impl ReplicationManager {
     }
 
     fn load_channel(&self, channel: &str) -> Result<PersistedChannel, QueryError> {
-        recover_relay_reclaim(&self.data_dir, channel)?;
-        let path = channel_path(&self.data_dir, channel);
-        let bytes =
-            read_private_channel(&self.data_dir, path.file_name().unwrap()).map_err(|err| {
-                error(
-                    crate::error::catalog::ER_NOT_SUPPORTED_YET,
-                    if err.kind() == std::io::ErrorKind::NotFound {
-                        format!("replication channel '{channel}' is not configured")
-                    } else {
-                        format!("cannot read replication channel '{channel}': {err}")
-                    },
-                )
-            })?;
-        crate::storage::metadata::decode(
-            crate::storage::metadata::CHANNEL,
-            crate::storage::format_versions::MYSQL_CHANNEL_VERSION,
-            &bytes,
-        )
-        .map_err(|err| {
-            error(
-                crate::error::catalog::ER_GET_ERRNO,
-                format!(
-                    "corrupt replication channel metadata '{}': {err}",
-                    path.display()
-                ),
-            )
-        })
+        load_persisted_channel(&self.data_dir, channel)
     }
 
     fn persist_runtime(&self, runtime: &ChannelRuntime) -> Result<(), QueryError> {
@@ -1890,11 +2004,25 @@ fn claim_replication_source(
     Ok(())
 }
 
+#[derive(Clone)]
 struct ChannelRunner {
     data_dir: PathBuf,
     engine: Arc<StorageQueryEngine>,
     runtime: Arc<ChannelRuntime>,
     process_handle: Option<Arc<crate::engine::session_registry::SessionHandle>>,
+}
+
+fn compression_list(value: &str) -> Result<String, QueryError> {
+    let mut names = Vec::new();
+    for name in value.split(',').map(|s| s.trim().to_ascii_lowercase()) {
+        if !matches!(name.as_str(), "uncompressed" | "zlib" | "zstd") || names.contains(&name) {
+            return Err(crate::error::catalog::ER_WRONG_VALUE.error(
+                "Expected distinct SOURCE_COMPRESSION_ALGORITHMS from zlib,zstd,uncompressed",
+            ));
+        }
+        names.push(name);
+    }
+    Ok(names.join(","))
 }
 
 fn source_connection_options(cfg: &ReplicationChannelConfig) -> mysql::OptsBuilder {
@@ -1964,6 +2092,7 @@ impl ChannelRunner {
             cfg.channel,
             cfg.source_label()
         ));
+        let mut failures = 0u32;
         loop {
             if self.io_should_stop() {
                 let _ = self.sync_pending_relay(true);
@@ -1971,7 +2100,11 @@ impl ChannelRunner {
                 return;
             }
             let _ = take_io_error_fatal(); // clear any stale flag before the attempt
+            let before = self.status_snapshot().received_events;
             let result = self.run_once(&cfg);
+            if self.status_snapshot().received_events != before {
+                failures = 0
+            }
             if let Err(err) = self.finish_io_attempt() {
                 self.set_io_error(&err);
                 self.runtime.io_stop.store(true, Ordering::Release);
@@ -1998,6 +2131,12 @@ impl ChannelRunner {
                         self.mark_io_stopped("stopped on fatal error");
                         return;
                     }
+                    if cfg.retry_count != 0 && failures >= cfg.retry_count {
+                        self.runtime.io_stop.store(true, Ordering::Release);
+                        self.mark_io_stopped("source retry count exhausted");
+                        return;
+                    }
+                    failures = failures.saturating_add(1);
                     self.set_process_state(
                         crate::engine::session_registry::ProcessState::ReconnectingAfterSourceFailure,
                     );
@@ -2024,7 +2163,8 @@ impl ChannelRunner {
             .relay_writer
             .lock()
             .map_err(|_| relay_lock_error())?;
-        if let Some(writer) = slot.as_mut() {
+        if let Some((writer, context)) = slot.as_mut() {
+            *context = relay_frame::Context::default();
             writer
                 .flush()
                 .map_err(|e| io_error("flush interrupted relay", e))?;
@@ -2034,6 +2174,12 @@ impl ChannelRunner {
                 .lock()
                 .map_err(|_| relay_lock_error())?
                 .durable_offset;
+            let durable = durable
+                .checked_sub(segments::active(&self.status_snapshot().relay_starts))
+                .ok_or_else(|| {
+                    crate::error::catalog::ER_GET_ERRNO
+                        .error("relay sync position precedes active segment")
+                })?;
             let file = writer.get_mut();
             if file
                 .metadata()
@@ -2095,6 +2241,10 @@ impl ChannelRunner {
         );
         self.process_handle = process.as_ref().map(|process| Arc::clone(process.handle()));
         self.update_status(|status| {
+            status.workers.update(|workers| {
+                workers[0].thread_id = process.as_ref().map(|process| process.id());
+                workers[0].running = true;
+            });
             status.sql_running = true;
             status.sql_state = "recovering relay log".to_string();
         });
@@ -2105,7 +2255,10 @@ impl ChannelRunner {
         }
         // Crash recovery: drain relay records left on disk from a prior run
         // before tailing live IO writes. An error here stops the SQL thread.
-        if let Err(err) = self.replay_relay_tail() {
+        if let Err(err) = self
+            .replay_relay_tail()
+            .and_then(|_| self.reclaim_applied_relay(self.runtime.flush_policy.segment_bytes))
+        {
             self.set_sql_error(&err);
             self.runtime.sql_stop.store(true, Ordering::Release);
             self.mark_sql_stopped("stopped on error");
@@ -2139,7 +2292,9 @@ impl ChannelRunner {
                     self.mark_sql_stopped("stopped on error");
                     return;
                 }
-                if let Err(err) = self.reclaim_applied_relay(16 * 1024 * 1024) {
+                if let Err(err) =
+                    self.reclaim_applied_relay(self.runtime.flush_policy.segment_bytes)
+                {
                     self.runtime.stop.store(true, Ordering::Release);
                     self.set_sql_error(&err);
                     self.mark_sql_stopped("relay reclaim failed; restart required");
@@ -2155,134 +2310,6 @@ impl ChannelRunner {
                 self.sql_wait_for_relay(generation);
             }
         }
-    }
-
-    // Reclaim an applied prefix at a durable transaction boundary. Copy only
-    // when at least half is consumed, amortizing copy cost under sustained lag.
-    // A durable intent makes replacement + metadata reset restartable. IO is
-    // excluded through the entire operation; no post-intent bytes may append.
-    fn reclaim_applied_relay(&self, minimum_bytes: u64) -> Result<(), QueryError> {
-        if self.status_snapshot().relay_log_pos < minimum_bytes {
-            return Ok(());
-        }
-        let mut writer = self
-            .runtime
-            .relay_writer
-            .lock()
-            .map_err(|_| relay_lock_error())?;
-        let _progress = self
-            .runtime
-            .progress_persist
-            .lock()
-            .map_err(|_| relay_lock_error())?;
-        let cfg = self
-            .runtime
-            .config
-            .lock()
-            .map_err(|_| relay_lock_error())?
-            .clone();
-        let Some(w) = writer.as_mut() else {
-            return Ok(());
-        };
-        w.flush()
-            .map_err(|e| io_error("flush relay for reclaim", e))?;
-        let len = w
-            .get_ref()
-            .metadata()
-            .map_err(|e| io_error("stat relay", e))?
-            .len();
-        let mut status = self.status_snapshot();
-        let consumed = status.relay_log_pos;
-        if consumed == 0
-            || consumed > len
-            || consumed < len / 2
-            || consumed
-                > self
-                    .runtime
-                    .relay_gate
-                    .lock()
-                    .map_err(|_| relay_lock_error())?
-                    .durable_offset
-        {
-            return Ok(());
-        }
-        let durable = self
-            .runtime
-            .durable_io_progress
-            .lock()
-            .map_err(|_| relay_lock_error())?
-            .clone();
-        status.source_log_file = durable.source_file;
-        status.source_log_pos = durable.source_pos;
-        status.retrieved_gtid_set = durable.retrieved_gtid_set;
-        status.relay_log_pos = 0;
-        let persisted = PersistedChannel {
-            config: cfg.clone(),
-            status: status.clone(),
-        };
-        let marker = relay_reclaim_path(&self.data_dir, &cfg.channel);
-        let retained = marker.with_extension("retained");
-        let mut source = File::open(relay_log_path(&self.data_dir, &cfg.channel))
-            .map_err(|e| io_error("open relay prefix", e))?;
-        source
-            .seek(SeekFrom::Start(consumed))
-            .map_err(|e| io_error("seek relay prefix", e))?;
-        let mut tail = File::create(&retained).map_err(|e| io_error("create retained relay", e))?;
-        std::io::copy(&mut source, &mut tail)
-            .and_then(|_| tail.sync_all())
-            .map_err(|e| io_error("sync retained relay", e))?;
-        sync_replication_directory(&self.data_dir)?;
-        let tmp = marker.with_extension("tmp");
-        let bytes = crate::storage::metadata::encode(
-            crate::storage::metadata::CHANNEL,
-            crate::storage::format_versions::MYSQL_CHANNEL_VERSION,
-            &persisted,
-        )
-        .map_err(|e| {
-            error(
-                crate::error::catalog::ER_GET_ERRNO,
-                format!("serialize relay reclaim: {e}"),
-            )
-        })?;
-        let mut intent = File::create(&tmp).map_err(|e| io_error("create relay reclaim", e))?;
-        intent
-            .write_all(&bytes)
-            .and_then(|_| intent.sync_all())
-            .map_err(|e| io_error("sync relay reclaim", e))?;
-        fs::rename(&tmp, &marker).map_err(|e| io_error("install relay reclaim", e))?;
-        sync_replication_directory(&self.data_dir)?;
-        // From here an error requires restart; the durable intent prevents IO
-        // from accepting more bytes until recovery completes.
-        if let Err(err) = recover_relay_reclaim(&self.data_dir, &cfg.channel) {
-            self.runtime.stop.store(true, Ordering::Release);
-            return Err(err);
-        }
-        // Keep a writer for retained pending transactions: heartbeat fsync and
-        // reconnect cleanup must still see them even if no new event arrives.
-        let retained_file = OpenOptions::new()
-            .append(true)
-            .open(relay_log_path(&self.data_dir, &cfg.channel))
-            .map_err(|e| io_error("reopen retained relay", e))?;
-        *writer = Some(std::io::BufWriter::with_capacity(64 * 1024, retained_file));
-        self.runtime
-            .status
-            .lock()
-            .map_err(|_| relay_lock_error())?
-            .relay_log_pos = 0;
-        let mut gate = self
-            .runtime
-            .relay_gate
-            .lock()
-            .map_err(|_| relay_lock_error())?;
-        gate.durable_offset -= consumed;
-        let mut sync = self
-            .runtime
-            .relay_sync
-            .lock()
-            .map_err(|_| relay_lock_error())?;
-        sync.latest_boundary_offset = sync.latest_boundary_offset.saturating_sub(consumed);
-        gate.io_generation = gate.io_generation.wrapping_add(1);
-        Ok(())
     }
 
     /// Park the SQL thread until the IO thread advances the durable relay
@@ -2326,18 +2353,19 @@ impl ChannelRunner {
             self.stop_on_until();
             return Ok(());
         }
-        let path = relay_log_path(&self.data_dir, &self.status_snapshot().channel);
-        if !path.exists() {
-            return Ok(());
-        }
-        let applied = self.status_snapshot().relay_log_pos;
+        let status = self.status_snapshot();
+        let path = relay_log_path(&self.data_dir, &status.channel);
+        let applied = status.relay_log_pos;
         if applied >= durable {
             return Ok(());
         }
-        let mut file = File::open(&path).map_err(|err| io_error("open relay log", err))?;
-        file.seek(SeekFrom::Start(applied))
-            .map_err(|err| io_error("seek relay log", err))?;
-        let mut reader = BufReader::new(file);
+        let mut reader = BufReader::new(segments::Reader::new(
+            &path,
+            status.relay_starts,
+            applied,
+            durable,
+        )?);
+        let mut context = relay_frame::Context::default();
         let mut offset = applied;
         let mut txn_records: Vec<RelayRecord> = Vec::new();
         let mut txn_memory = crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
@@ -2347,103 +2375,85 @@ impl ChannelRunner {
         let mut pending_commits: Vec<PendingRelayCommit> = Vec::new();
         let mut pending_bytes = 0u64;
         let mut txn_bytes = 0u64;
-        let mut buf = Vec::new();
-        while offset < durable && !self.sql_should_stop() {
-            buf.clear();
-            let read = match reader.read_until(b'\n', &mut buf) {
-                Ok(read) => read,
-                Err(err) => {
-                    // Commits prepared from earlier records are already
-                    // visible. Finish their durability/progress before
-                    // surfacing an error from a later relay record.
+        let allow_parallel = self.runtime.flush_policy.workers > 1
+            && !self.source_delay_enabled()
+            && self
+                .runtime
+                .until
+                .lock()
+                .map_err(|_| relay_lock_error())?
+                .is_none();
+        let mut batch = parallel::Batch::default();
+        let result = (|| -> Result<(), QueryError> {
+            while offset < durable && !self.sql_should_stop() {
+                let (record, read) = context
+                    .read(&mut reader, durable - offset, &mut txn_memory)?
+                    .ok_or_else(|| {
+                        crate::error::catalog::ER_GET_ERRNO
+                            .error(format!("incomplete durable relay frame at byte {offset}"))
+                    })?;
+                let next_offset = offset + read;
+                txn_bytes = txn_bytes.saturating_add(read);
+                let boundary = record.boundary();
+                if allow_parallel
+                    && matches!(record.op, RelayOp::TxnCommit { .. })
+                    && !txn_records
+                        .iter()
+                        .any(|r| matches!(r.op, RelayOp::Ddl { .. }))
+                {
                     self.flush_pending_relay_commits(
                         &path,
                         &mut pending_commits,
                         &mut pending_bytes,
                     )?;
-                    return Err(io_error("read relay log", err));
-                }
-            };
-            if read == 0 {
-                break;
-            }
-            let next_offset = offset.saturating_add(read as u64);
-            // Never process a record beyond the durable boundary (a TxnCommit's
-            // bytes may be on disk before the IO thread bumps `durable`).
-            if next_offset > durable {
-                break;
-            }
-            // A record with no trailing newline is a partial/torn write (crash
-            // mid-append). Stop here; the source re-sends from the last durable
-            // commit on reconnect.
-            if !matches!(buf.last(), Some(b'\n')) {
-                break;
-            }
-            while matches!(buf.last(), Some(b'\n' | b'\r')) {
-                buf.pop();
-            }
-            if buf.is_empty() {
-                offset = next_offset;
-                continue;
-            }
-            txn_bytes = txn_bytes.saturating_add(read as u64);
-            let record: RelayRecord = match crate::storage::metadata::decode(
-                crate::storage::metadata::RELAY,
-                crate::storage::format_versions::MYSQL_RELAY_VERSION,
-                &buf,
-            ) {
-                Ok(record) => record,
-                Err(err) => {
-                    self.flush_pending_relay_commits(
+                    batch.push(
+                        self,
                         &path,
-                        &mut pending_commits,
-                        &mut pending_bytes,
+                        record,
+                        &mut txn_records,
+                        next_offset,
+                        txn_bytes,
+                        &mut txn_memory,
                     )?;
-                    return Err(error(
-                        crate::error::catalog::ER_GET_ERRNO,
-                        format!(
-                            "corrupt relay log '{}' at byte {offset}: {err}",
-                            path.display()
-                        ),
-                    ));
-                }
-            };
-            txn_memory.try_grow(
-                buf.len()
-                    .saturating_mul(2)
-                    .saturating_add(2 * std::mem::size_of::<RelayRecord>()),
-            )?;
-            let boundary = matches!(
-                &record.op,
-                RelayOp::Rotate
-                    | RelayOp::TxnCommit { .. }
-                    | RelayOp::XaPrepare { .. }
-                    | RelayOp::XaFinish { .. }
-                    | RelayOp::Ddl {
-                        transactional: false,
-                        ..
+                } else {
+                    if boundary {
+                        batch.flush(self, &path)?;
                     }
-            );
-            self.dispatch_relay_record(
-                record,
-                &path,
-                next_offset,
-                &mut txn_records,
-                &mut pending_commits,
-                &mut pending_bytes,
-                txn_bytes,
-            )?;
-            if boundary {
-                txn_bytes = 0;
-                txn_memory.shrink(txn_memory.bytes());
+                    self.dispatch_relay_record(
+                        record,
+                        &path,
+                        next_offset,
+                        &mut txn_records,
+                        &mut pending_commits,
+                        &mut pending_bytes,
+                        txn_bytes,
+                    )?;
+                }
+                if boundary {
+                    txn_bytes = 0;
+                    txn_memory.shrink(txn_memory.bytes());
+                }
+                offset = next_offset;
             }
-            offset = next_offset;
+            Ok(())
+        })();
+        // On a read/decode/budget failure, finish earlier visible commits.
+        // A failed durability barrier itself must never be retried here.
+        if result.is_err()
+            && self
+                .engine
+                .database_for_replication()
+                .ensure_operational()
+                .is_err()
+        {
+            return result;
         }
+        batch.flush(self, &path)?;
         // The durable relay window may contain fewer transactions than the
         // configured batch cap. Never leave prepared commits pending while
         // parking for the next IO handoff or honoring STOP REPLICA.
         self.flush_pending_relay_commits(&path, &mut pending_commits, &mut pending_bytes)?;
-        Ok(())
+        result
     }
 
     /// Handle one relay record read by the SQL thread: buffer row records into
@@ -2507,20 +2517,20 @@ impl ChannelRunner {
                     self.engine.database_for_replication(),
                 )?;
                 let _apply = gate.read_arc();
+                let _claim = GtidClaim::acquire(&self.data_dir, gtid.as_deref())?;
                 let duplicate = if let Some(g) = gtid.as_ref() {
-                    gtid_set_contains(&self.status_snapshot().executed_gtid_set, g)
-                        || self
-                            .engine
-                            .database_for_replication()
-                            .imported_gtid_contains(g)?
+                    self.already_executed(g)?
                 } else {
                     false
                 };
                 let event_count = txn_records.len() as u64 + 1;
                 if !duplicate {
+                    self.observe_worker_start(0, gtid.as_deref(), *source_ts);
                     match &record.op {
                         RelayOp::XaPrepare { .. } => {
-                            self.apply_xa_prepare(xid, txn_records, &record)?
+                            crate::binlog::with_apply_origin(gtid.as_deref(), || {
+                                self.apply_xa_prepare(xid, txn_records, &record)
+                            })?
                         }
                         RelayOp::XaFinish { commit, .. } => {
                             if !txn_records.is_empty() {
@@ -2528,7 +2538,9 @@ impl ChannelRunner {
                                     "XA completion contains unexpected row records",
                                 ));
                             }
-                            self.apply_xa_finish(xid, *commit)?;
+                            crate::binlog::with_apply_origin(gtid.as_deref(), || {
+                                self.apply_xa_finish(xid, *commit)
+                            })?;
                         }
                         _ => unreachable!(),
                     }
@@ -2548,6 +2560,7 @@ impl ChannelRunner {
                     *source_ts,
                     true,
                 )?;
+                self.observe_worker_commit(gtid.as_deref());
                 // Only retire recovery evidence after the cursor is durable.
                 if matches!(&record.op, RelayOp::XaFinish { .. }) {
                     self.cleanup_xa_receipts(xid)?;
@@ -2589,6 +2602,7 @@ impl ChannelRunner {
                 let count = *event_count;
                 if contains_ddl {
                     self.flush_pending_relay_commits(path, pending_commits, pending_bytes)?;
+                    self.observe_worker_start(0, gtid.as_deref(), *commit_ts);
                     self.apply_records_at_boundary(ops, gtid.clone(), &record)?;
                     self.record_applied_boundary(
                         path,
@@ -2599,19 +2613,28 @@ impl ChannelRunner {
                         *commit_ts,
                         true,
                     )?;
+                    self.observe_worker_commit(gtid.as_deref());
                 } else {
                     let duplicate_in_batch = gtid.as_ref().is_some_and(|candidate| {
                         pending_commits
                             .iter()
                             .any(|item| item.gtid.as_ref() == Some(candidate))
                     });
+                    let claim = if duplicate_in_batch {
+                        None
+                    } else {
+                        GtidClaim::acquire(&self.data_dir, gtid.as_deref())?
+                    };
                     let commit_result = if duplicate_in_batch {
                         self.update_status(|status| {
                             status.sql_state = "skipped duplicate GTID".to_string()
                         });
                         Ok(None)
                     } else {
-                        self.prepare_row_records_at_boundary(ops, gtid.as_deref(), &record)
+                        self.observe_worker_start(0, gtid.as_deref(), *commit_ts);
+                        crate::binlog::with_apply_origin(gtid.as_deref(), || {
+                            self.prepare_row_records_at_boundary(ops, gtid.as_deref(), &record)
+                        })
                     };
                     let commit = match commit_result {
                         Ok(commit) => commit,
@@ -2623,7 +2646,11 @@ impl ChannelRunner {
                             return Err(err);
                         }
                     };
+                    let publish_now = commit
+                        .as_ref()
+                        .is_some_and(DeferredCommit::needs_binlog_publication);
                     pending_commits.push(PendingRelayCommit {
+                        _claim: claim,
                         commit,
                         relay_offset: next_offset,
                         source_file: record.source_file.clone(),
@@ -2633,7 +2660,9 @@ impl ChannelRunner {
                         commit_ts: *commit_ts,
                     });
                     *pending_bytes = pending_bytes.saturating_add(txn_bytes);
-                    if pending_commits.len() as u64 >= self.runtime.flush_policy.apply_batch_txns
+                    if publish_now
+                        || pending_commits.len() as u64
+                            >= self.runtime.flush_policy.apply_batch_txns
                         || *pending_bytes >= self.runtime.flush_policy.apply_batch_bytes
                         || self.runtime.until.lock().ok().is_some_and(|until| {
                             matches!(*until, Some(UntilCondition::SqlAfterGtids(_)))
@@ -2673,6 +2702,7 @@ impl ChannelRunner {
                 if !self.enforce_source_delay(*source_ts) {
                     return Ok(());
                 }
+                self.observe_worker_start(0, gtid.as_deref(), *source_ts);
                 self.apply_records_at_boundary(vec![record.op.clone()], gtid.clone(), &record)?;
                 self.record_applied_boundary(
                     path,
@@ -2683,6 +2713,7 @@ impl ChannelRunner {
                     *source_ts,
                     true,
                 )?;
+                self.observe_worker_commit(gtid.as_deref());
                 if self.until_should_stop_after(&record.source_file, record.source_pos, true) {
                     self.stop_on_until();
                 }
@@ -2718,9 +2749,7 @@ impl ChannelRunner {
         let logical_gate = crate::storage::capture::logical_apply_gate(db)?;
         let logical_apply_lease = logical_gate.read_arc();
         if let Some(value) = gtid {
-            if gtid_set_contains(&self.status_snapshot().executed_gtid_set, value)
-                || db.imported_gtid_contains(value)?
-            {
+            if self.already_executed(value)? {
                 self.update_status(|status| {
                     status.sql_state = "skipped duplicate GTID".to_string()
                 });
@@ -2734,7 +2763,7 @@ impl ChannelRunner {
             // atomicity without retaining a second fully decoded transaction.
             for op in ops {
                 let op = self.decode_relay_rows(op)?;
-                apply_ops_to_storage(&self.engine, db, txn, std::slice::from_ref(&op))?;
+                apply_owned_row(&self.engine, db, txn, op)?;
             }
             write_current_row_receipt(db, txn)
         });
@@ -2782,6 +2811,7 @@ impl ChannelRunner {
                 item.commit_ts,
                 false,
             )?;
+            self.observe_worker_commit(item.gtid.as_deref());
         }
         *pending_bytes = 0;
         Ok(())
@@ -2802,16 +2832,9 @@ impl ChannelRunner {
             relay_offset,
             source_file,
             source_pos,
-            None,
+            Some((event_count, commit_ts)),
             force_persist,
         )?;
-        self.update_status(|status| {
-            status.applied_transactions = status.applied_transactions.saturating_add(1);
-            status.applied_events = status.applied_events.saturating_add(event_count);
-            if commit_ts != 0 {
-                status.seconds_behind_source = seconds_behind(commit_ts);
-            }
-        });
         if commit_ts != 0 {
             if let Some(handle) = &self.process_handle {
                 handle.set_time_reference_unix_secs(Some(commit_ts));
@@ -2829,7 +2852,7 @@ impl ChannelRunner {
         relay_offset: u64,
         source_file: &str,
         source_pos: u64,
-        _gtid: Option<String>,
+        counters: Option<(u64, u64)>,
         force_persist: bool,
     ) -> Result<(), QueryError> {
         let previous = self.status_snapshot();
@@ -2838,6 +2861,13 @@ impl ChannelRunner {
             status.relay_log_pos = relay_offset;
             status.exec_source_log_file = source_file.to_string();
             status.exec_source_log_pos = source_pos;
+            if let Some((count, ts)) = counters {
+                status.applied_transactions = status.applied_transactions.saturating_add(1);
+                status.applied_events = status.applied_events.saturating_add(count);
+                if ts != 0 {
+                    status.seconds_behind_source = seconds_behind(ts);
+                }
+            }
             status.sql_state = "idle".to_string();
         });
         // executed_gtid_set was advanced inside apply_records. Ordinary row
@@ -2850,12 +2880,16 @@ impl ChannelRunner {
                     status.relay_log_pos = previous.relay_log_pos;
                     status.exec_source_log_file = previous.exec_source_log_file;
                     status.exec_source_log_pos = previous.exec_source_log_pos;
+                    status.applied_transactions = previous.applied_transactions;
+                    status.applied_events = previous.applied_events;
+                    status.seconds_behind_source = previous.seconds_behind_source;
                 });
                 return Err(err);
             }
         } else {
             self.persist_runtime_maybe(true);
         }
+        wait::notify();
         Ok(())
     }
 
@@ -2958,6 +2992,7 @@ impl ChannelRunner {
         self.update_status(|status| {
             status.running = true;
             status.io_state = format!("connecting to {}", cfg.source_label());
+            status.negotiated_compression = None;
             status.last_source_activity = None;
         });
         // Read/keepalive timeouts protect the IO thread from silent TCP
@@ -2966,7 +3001,24 @@ impl ChannelRunner {
         // seconds of silence bounds failure detection. Without this, `stream.next()` would block
         // until the OS TCP keepalive (Linux default ~2h) and `SHOW REPLICA
         // STATUS` would keep reporting IO=Yes indefinitely.
+        let allowed = |algorithm: &str| {
+            cfg.compression_algorithms
+                .split(',')
+                .any(|v| v == algorithm)
+        };
+        let receiver_enabled = crate::binlog::semi_sync_replica_enabled();
         let mut opts = source_connection_options(cfg);
+        if receiver_enabled {
+            if !allowed("uncompressed") {
+                mark_io_error_fatal();
+                return Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
+                    .error("semi-sync requires uncompressed in SOURCE_COMPRESSION_ALGORITHMS"));
+            }
+        } else {
+            opts = opts
+                .compress(allowed("zlib").then(mysql::Compression::default))
+                .zstd_compression(allowed("zstd").then_some(cfg.zstd_compression_level));
+        }
         if !cfg.ssl_mode.requires_tls() && require_secure_transport_for_replication() {
             mark_io_error_fatal();
             return Err(error(
@@ -2987,6 +3039,13 @@ impl ChannelRunner {
             )
         })?;
 
+        let algorithm = conn.negotiated_compression();
+        if !allowed(algorithm) {
+            mark_io_error_fatal();
+            return Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
+                .error("source does not support the requested SOURCE_COMPRESSION_ALGORITHMS"));
+        }
+        self.update_status(|s| s.negotiated_compression = Some(algorithm.into()));
         // get_binlog_stream sends COM_REGISTER_SLAVE automatically. Set both
         // identity aliases before that registration (MySQL 8 and legacy sources).
         let uuid = crate::binlog::config_snapshot().server_uuid;
@@ -3005,16 +3064,9 @@ impl ChannelRunner {
             .query_first::<String, _>("SELECT @@global.binlog_checksum")
             .map_err(|err| source_io_error("read source binlog_checksum", err))?;
         let checksum = source_binlog_checksum(checksum.as_deref())?;
-        let heartbeat_ns = self
-            .runtime
-            .flush_policy
-            .relay_sync_interval
-            .as_nanos()
-            .min(u64::MAX as u128) as u64;
-        let _ = conn.query_drop(format!(
-            "SET @master_heartbeat_period= {}",
-            heartbeat_ns.max(1)
-        ));
+        let heartbeat_ns = cfg.heartbeat(&self.runtime.flush_policy);
+        conn.query_drop(format!("SET @master_heartbeat_period= {heartbeat_ns}"))
+            .map_err(|err| source_io_error("negotiate source heartbeat", err))?;
 
         // Fail fast on a non-ROW source. wodenbase only replays row-based events;
         // a STATEMENT/MIXED source emits INTVAR/RAND/USER_VAR and bare
@@ -3069,6 +3121,25 @@ impl ChannelRunner {
                 .ok()
                 .flatten(),
         )?;
+        let db = self.engine.database_for_replication();
+        if cfg.channel == DEFAULT_CHANNEL
+            && crate::binlog::baseline::verify_source(db, &source_uuid, cfg.auto_position)
+                .inspect_err(|_| mark_io_error_fatal())?
+        {
+            let executed = conn
+                .query_first::<String, _>("SELECT @@global.gtid_executed")
+                .map_err(|e| source_io_error("read snapshot source GTIDs", e))?
+                .unwrap_or_default();
+            let executed = crate::gtid::validate_set(&executed)?;
+            if !crate::gtid::subtract(&db.imported_gtid_set()?, &executed).is_empty() {
+                mark_io_error_fatal();
+                return Err(
+                    crate::error::catalog::ER_SOURCE_FATAL_ERROR_READING_BINLOG.error(
+                        "source no longer covers the restored snapshot GTIDs; rebuild the snapshot",
+                    ),
+                );
+            }
+        }
         self.update_status(|status| {
             if let Some(id) = probed_server_id {
                 status.source_server_id = id;
@@ -3102,7 +3173,6 @@ impl ChannelRunner {
         let semi_sync_settings: Vec<(String, String)> = conn
             .query("SHOW GLOBAL VARIABLES WHERE Variable_name IN ('rpl_semi_sync_source_enabled','rpl_semi_sync_master_enabled')")
             .map_err(|err| source_io_error("probe source semi-sync support", err))?;
-        let receiver_enabled = crate::binlog::semi_sync_replica_enabled();
         let semi_sync = receiver_enabled && !semi_sync_settings.is_empty();
         if (!receiver_enabled
             && semi_sync_settings
@@ -3141,7 +3211,9 @@ impl ChannelRunner {
         // `STOP REPLICA IO_THREAD` breaks the read loop on the next event.
         while !self.io_should_stop() {
             let Some(event_result) = stream.next() else {
-                return Ok(());
+                return Err(
+                    crate::error::catalog::ER_GET_ERRNO.error("source closed binlog stream")
+                );
             };
             let event = event_result.map_err(|err| source_io_error("read binlog event", err))?;
             let header = event.header();
@@ -3229,6 +3301,7 @@ impl ChannelRunner {
         txn: &mut TxnBuffer,
     ) -> Result<(), QueryError> {
         let Some(data) = event.read_data().map_err(|err| {
+            mark_io_error_fatal();
             error(
                 crate::error::catalog::ER_NOT_SUPPORTED_YET,
                 format!("parse binlog event failed at {current_file}:{progress_pos}: {err}"),
@@ -3371,6 +3444,11 @@ impl ChannelRunner {
                     mark_io_error_fatal();
                     return Err(err);
                 }
+                // Some MySQL sources mark CTAS on the CREATE itself without
+                // emitting a separate BEGIN. Its XID is the only boundary.
+                if strip_ctas_start_txn(&sql).is_some() {
+                    txn.active = true;
+                }
                 let db = ev.schema().into_owned();
                 let op = RelayOp::Ddl {
                     source_ts: txn.last_ts,
@@ -3462,6 +3540,7 @@ impl ChannelRunner {
             EventData::StopEvent | EventData::IgnorableEvent(_) | EventData::RowsQueryEvent(_) => {}
             EventData::TransactionPayloadEvent(ev) => {
                 let mut payload = ev.decompressed().map_err(|err| {
+                    mark_io_error_fatal();
                     error(
                         crate::error::catalog::ER_NOT_SUPPORTED_YET,
                         format!("decompress transaction payload failed: {err}"),
@@ -3473,6 +3552,7 @@ impl ChannelRunner {
                     let Some(inner_event) = payload_reader
                         .read_decompressed(&mut payload)
                         .map_err(|err| {
+                            mark_io_error_fatal();
                             error(
                                 crate::error::catalog::ER_NOT_SUPPORTED_YET,
                                 format!("read compressed transaction payload failed: {err}"),
@@ -3591,8 +3671,11 @@ impl ChannelRunner {
                 .lock()
                 .map_err(|_| relay_lock_error())?;
             let received = format!(
-                "{},{},{}",
-                status.executed_gtid_set, durable.retrieved_gtid_set, global_executed
+                "{},{},{},{}",
+                status.executed_gtid_set,
+                durable.retrieved_gtid_set,
+                global_executed,
+                crate::binlog::published_gtids()
             );
             let sids = parse_gtid_set(&format_gtid_interval_map(&parse_gtid_interval_map(
                 &received,
@@ -3619,6 +3702,15 @@ impl ChannelRunner {
         else {
             return Ok(op);
         };
+        self.decode_raw_rows(event_type, &fde, &table_map, &rows)
+    }
+    fn decode_raw_rows(
+        &self,
+        event_type: u8,
+        fde: &[u8],
+        table_map: &[u8],
+        rows: &[u8],
+    ) -> Result<RelayOp, QueryError> {
         use mysql_common::{
             binlog::{events::*, BinlogCtx, BinlogEvent},
             io::ParseBuf,
@@ -3632,14 +3724,14 @@ impl ChannelRunner {
                     &default_fde,
                     FormatDescriptionEvent::EVENT_TYPE as u8,
                 ),
-                &mut ParseBuf(&fde),
+                &mut ParseBuf(fde),
             )?;
             let map = TableMapEvent::deserialize(
                 BinlogCtx::new(table_map.len(), &fde, TableMapEvent::EVENT_TYPE as u8),
-                &mut ParseBuf(&table_map),
+                &mut ParseBuf(table_map),
             )?;
             let ctx = BinlogCtx::new(rows.len(), &fde, event_type);
-            let mut buf = ParseBuf(&rows);
+            let mut buf = ParseBuf(rows);
             let rows = match event_type {
                 23 => {
                     RowsEventData::WriteRowsEventV1(WriteRowsEventV1::deserialize(ctx, &mut buf)?)
@@ -3663,16 +3755,17 @@ impl ChannelRunner {
                     ))
                 }
             };
-            Ok((rows.into_owned(), map.into_owned()))
+            let enabled = !rows
+                .flags()
+                .contains(mysql_common::binlog::consts::RowsEventFlags::NO_FOREIGN_KEY_CHECKS);
+            Ok(self
+                .convert_rows_event(rows, &map)
+                .map(|op| RelayOp::RowsWithForeignKeyChecks {
+                    enabled,
+                    op: Box::new(op),
+                }))
         };
-        let (rows, map) = decode().map_err(|err| io_error("decode relay rows", err))?;
-        let enabled = !rows
-            .flags()
-            .contains(mysql_common::binlog::consts::RowsEventFlags::NO_FOREIGN_KEY_CHECKS);
-        Ok(RelayOp::RowsWithForeignKeyChecks {
-            enabled,
-            op: Box::new(self.convert_rows_event(rows, &map)?),
-        })
+        decode().map_err(|err| io_error("decode relay rows", err))?
     }
 
     fn convert_rows_event(
@@ -4102,15 +4195,23 @@ impl ChannelRunner {
                 "interrupted relay reclaim; restart replication before appending",
             ));
         }
+        let layout = self
+            .runtime
+            .status
+            .lock()
+            .map_err(|_| relay_lock_error())?
+            .relay_starts
+            .clone();
+        let prefix = segments::active(&layout);
         if slot.is_none() {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|err| io_error("create relay directory", err))?;
             }
             let file = OpenOptions::new()
-                .create(true)
+                .create(layout.as_slice() == [0])
                 .append(true)
-                .open(&path)
+                .open(segments::path(&path, *layout.last().unwrap()))
                 .map_err(|err| io_error("open relay log", err))?;
             // Recovery must be able to find this file after acknowledging
             // the first fsynced transaction it contains.
@@ -4118,24 +4219,13 @@ impl ChannelRunner {
                 crate::platform::fs::sync_path(parent)
                     .map_err(|err| io_error("sync relay directory", err))?;
             }
-            *slot = Some(std::io::BufWriter::with_capacity(64 * 1024, file));
+            *slot = Some((
+                std::io::BufWriter::with_capacity(64 * 1024, file),
+                relay_frame::Context::default(),
+            ));
         }
-        let writer = slot.as_mut().unwrap();
-        crate::storage::metadata::write(
-            &mut *writer,
-            crate::storage::metadata::RELAY,
-            crate::storage::format_versions::MYSQL_RELAY_VERSION,
-            &record,
-        )
-        .map_err(|err| {
-            error(
-                crate::error::catalog::ER_GET_ERRNO,
-                format!("write relay log JSON failed: {err}"),
-            )
-        })?;
-        writer
-            .write_all(b"\n")
-            .map_err(|err| io_error("write relay log", err))?;
+        let (writer, context) = slot.as_mut().unwrap();
+        context.write(&mut *writer, &record)?;
         let mut durable_batch = None;
         if durable_boundary {
             let mut sync = self
@@ -4146,16 +4236,19 @@ impl ChannelRunner {
             sync.pending_boundaries = sync.pending_boundaries.saturating_add(1);
             sync.latest_source_file = record.source_file.to_owned();
             sync.latest_source_pos = record.source_pos;
-            sync.latest_boundary_offset = writer
-                .get_ref()
-                .metadata()
-                .map_err(|e| io_error("stat relay boundary", e))?
-                .len()
+            sync.latest_boundary_offset = prefix
+                + writer
+                    .get_ref()
+                    .metadata()
+                    .map_err(|e| io_error("stat relay boundary", e))?
+                    .len()
                 + writer.buffer().len() as u64;
             if let Some(gtid) = record.gtid {
                 sync.pending_gtids.push(gtid.to_owned());
             }
-            let sync_now = ddl_barrier
+            let sync_now = sync.latest_boundary_offset - prefix
+                >= self.runtime.flush_policy.segment_bytes
+                || ddl_barrier
                 || sync.pending_boundaries >= self.runtime.flush_policy.relay_sync_txns
                 || sync.last_sync.elapsed() >= self.runtime.flush_policy.relay_sync_interval;
             if sync_now {
@@ -4181,6 +4274,9 @@ impl ChannelRunner {
         });
         if let Some((relay_pos, source_file, source_pos, gtids)) = durable_batch {
             self.publish_relay_durable(relay_pos, source_file, source_pos, gtids);
+            if relay_pos - prefix >= self.runtime.flush_policy.segment_bytes {
+                self.seal_relay(&mut slot, relay_pos)?;
+            }
         }
         drop(slot);
         Ok(())
@@ -4195,7 +4291,7 @@ impl ChannelRunner {
             .relay_writer
             .lock()
             .map_err(|_| poisoned_lock("relay writer lock poisoned"))?;
-        let Some(writer) = slot.as_mut() else {
+        let Some((writer, _)) = slot.as_mut() else {
             return Ok(false);
         };
         let mut sync = self
@@ -4248,7 +4344,7 @@ impl ChannelRunner {
         self.runtime.relay_cond.notify_all();
     }
 
-    fn apply_records(&self, ops: Vec<RelayOp>, gtid: Option<String>) -> Result<(), QueryError> {
+    fn apply_records(&self, mut ops: Vec<RelayOp>, gtid: Option<String>) -> Result<(), QueryError> {
         let logical_gate =
             crate::storage::capture::logical_apply_gate(self.engine.database_for_replication())?;
         let _logical_apply = logical_gate.read_arc();
@@ -4256,12 +4352,7 @@ impl ChannelRunner {
         // `set_sql_error` and stops the SQL thread while IO keeps buffering.
         self.update_status(|status| status.sql_state = "applying relay transaction".to_string());
         if let Some(gtid) = &gtid {
-            if gtid_set_contains(&self.status_snapshot().executed_gtid_set, gtid)
-                || self
-                    .engine
-                    .database_for_replication()
-                    .imported_gtid_contains(gtid)?
-            {
+            if self.already_executed(gtid)? {
                 self.update_status(|status| {
                     status.sql_state = "skipped duplicate GTID".to_string()
                 });
@@ -4273,6 +4364,7 @@ impl ChannelRunner {
                 matches!(
                     op,
                     RelayOp::RawRows { .. }
+                        | RelayOp::RowsWithForeignKeyChecks { .. }
                         | RelayOp::WriteRows { .. }
                         | RelayOp::UpdateRows { .. }
                         | RelayOp::DeleteRows { .. }
@@ -4289,21 +4381,33 @@ impl ChannelRunner {
                 .iter()
                 .filter(|op| matches!(op, RelayOp::Ddl { .. }))
                 .count();
-            let first_meaningful_is_ddl_create = ops
-                .iter()
-                .find(|op| !matches!(op, RelayOp::Noop | RelayOp::TxnCommit { .. }))
-                .map(|op| match op {
-                    RelayOp::Ddl { sql, .. } => sql
-                        .trim_start()
-                        .trim_start_matches(|c: char| c == '/' || c == '*' || c == '!')
-                        .split_ascii_whitespace()
-                        .next()
-                        .map(|w| w.eq_ignore_ascii_case("CREATE"))
-                        .unwrap_or(false),
-                    _ => false,
-                })
-                .unwrap_or(false);
-            let atomic_ctas = has_rows && ddl_count == 1 && first_meaningful_is_ddl_create;
+            let mut ctas_input = None;
+            if ddl_count == 1 {
+                if let Some((index, RelayOp::Ddl { sql, session, .. })) = ops
+                    .iter()
+                    .enumerate()
+                    .find(|(_, op)| !matches!(op, RelayOp::Noop))
+                {
+                    let text = strip_ctas_start_txn(sql);
+                    if has_rows || text.is_some() {
+                        let modes = crate::binlog::sql_mode_bits_to_str(session.sql_mode);
+                        let _mode = crate::parser::ParserSqlModeGuard::activate(
+                            crate::engine::api::parse_temporal_sql_mode_bits(&modes),
+                        );
+                        if matches!(crate::parser::parse_statement(text.as_deref().unwrap_or(sql)),Ok(Statement::CreateTable(stmt)) if !stmt.temporary)
+                        {
+                            ctas_input = Some(ReplicaCtas {
+                                runner: self.clone(),
+                                ops: ops.split_off(index + 1),
+                            });
+                        } else {
+                            return Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
+                                .error("atomic relay DDL must create one persistent table"));
+                        }
+                    }
+                }
+            }
+            let atomic_ctas = ctas_input.is_some();
             if !atomic_ctas
                 && ops.iter().any(|op| {
                     !matches!(
@@ -4462,8 +4566,8 @@ impl ChannelRunner {
                 // events are how the source-side atomicity is expressed on
                 // the wire). wodenbase's parser doesn't recognise the marker;
                 // strip it here before executing the CREATE so the DDL is
-                // accepted verbatim, then fall through to the row-events
-                // (see atomic_ctas path above).
+                // accepted verbatim. Dispatch consumes the accompanying rows
+                // inside the statement's CTAS transaction.
                 let sql_owned;
                 let sql_to_run: &str = if let Some(stripped) = strip_ctas_start_txn(sql) {
                     sql_owned = stripped;
@@ -4504,24 +4608,26 @@ impl ChannelRunner {
                 }
                 self.set_process_info(Some(sql.to_string()));
                 let result = with_replication_applier(|| {
-                    QueryEngine::execute(self.engine.as_ref(), &mut session, sql_to_run)
+                    let mut execute =
+                        || QueryEngine::execute(self.engine.as_ref(), &mut session, sql_to_run);
+                    if let Some(input) = ctas_input.take() {
+                        input.execute(execute)
+                    } else {
+                        (execute)()
+                    }
                 });
                 let cleanup = QueryEngine::close_session(self.engine.as_ref(), &mut session);
                 self.set_process_info(None);
                 result?;
                 cleanup?;
             }
-            if !atomic_ctas {
-                if let Some(gtid) = &gtid {
-                    self.update_status(|status| {
-                        status.executed_gtid_set = append_gtid(&status.executed_gtid_set, gtid);
-                    });
-                }
-                self.update_status(|status| status.sql_state = "idle".to_string());
-                return Ok(());
+            if let Some(gtid) = &gtid {
+                self.update_status(|status| {
+                    status.executed_gtid_set = append_gtid(&status.executed_gtid_set, gtid);
+                });
             }
-            // Atomic CTAS: DDL is done, fall through to apply the row events
-            // in a real storage transaction below.
+            self.update_status(|status| status.sql_state = "idle".to_string());
+            return Ok(());
         }
         let ops = ops
             .into_iter()
@@ -4557,10 +4663,6 @@ impl ChannelRunner {
     /// dispatch path as live apply; seeds the durable gate so the live loop
     /// also sees these bytes.
     fn replay_relay_tail(&self) -> Result<(), QueryError> {
-        let path = relay_log_path(&self.data_dir, &self.status_snapshot().channel);
-        if !path.exists() {
-            return Ok(());
-        }
         let len = self
             .runtime
             .relay_gate
@@ -4620,6 +4722,42 @@ impl ChannelRunner {
     /// SQL-thread error (applying a transaction). Records `Last_SQL_Error*`;
     /// the caller sets `sql_stop` so the SQL thread halts while the IO thread
     /// keeps buffering.
+    fn observe_worker_start(&self, slot: usize, gtid: Option<&str>, source_commit_secs: u64) {
+        self.update_status(|status| {
+            status.workers.update(|workers| {
+                let worker = &mut workers[slot];
+                worker.applying =
+                    crate::util::text::char_prefix(gtid.unwrap_or("ANONYMOUS"), 128).to_owned();
+                worker.source_commit_secs = source_commit_secs;
+                worker.started_us = chrono::Utc::now().timestamp_micros().max(0) as u64;
+            })
+        });
+    }
+    fn observe_worker_commit(&self, gtid: Option<&str>) {
+        let gtid = gtid.unwrap_or("ANONYMOUS");
+        self.update_status(|status| {
+            status.workers.update(|workers| {
+                for worker in workers {
+                    if worker.applying == gtid {
+                        worker.last_applied = std::mem::take(&mut worker.applying);
+                        worker.last_source_commit_secs = worker.source_commit_secs;
+                        worker.last_started_us = worker.started_us;
+                        worker.ended_us = chrono::Utc::now().timestamp_micros().max(0) as u64;
+                        worker.source_commit_secs = 0;
+                        worker.started_us = 0;
+                    }
+                }
+            })
+        });
+    }
+    fn worker_error_sample(error: &ReplThreadError) -> ReplThreadError {
+        ReplThreadError {
+            code: error.code,
+            message: crate::util::text::char_prefix(&error.message, 1024).to_owned(),
+            at_unix_secs: error.at_unix_secs,
+        }
+    }
+
     fn set_sql_error(&self, err: &QueryError) {
         log_message(format_args!(
             "[replication:{}] SQL error {} {}",
@@ -4631,6 +4769,16 @@ impl ChannelRunner {
         self.update_status(|status| {
             status.last_error = Some(err.message().to_string());
             status.sql_state = "stopped on error".to_string();
+            status.workers.update(|workers| {
+                if !workers[1..].iter().any(|worker| {
+                    worker.error.as_ref().is_some_and(|error| {
+                        error.code == thread_error.code
+                            && error.at_unix_secs == thread_error.at_unix_secs
+                    })
+                }) {
+                    workers[0].error = Some(Self::worker_error_sample(&thread_error));
+                }
+            });
             status.last_sql_error = Some(thread_error);
         });
     }
@@ -4645,6 +4793,15 @@ impl ChannelRunner {
     fn mark_sql_stopped(&self, state: &str) {
         self.update_status(|status| {
             status.sql_running = false;
+            status.workers.update(|workers| {
+                for worker in workers {
+                    worker.running = false;
+                    worker.thread_id = None;
+                    worker.applying.clear();
+                    worker.source_commit_secs = 0;
+                    worker.started_us = 0;
+                }
+            });
             status.sql_state = state.to_string();
         });
     }
@@ -4726,6 +4883,33 @@ fn relay_lock_error() -> QueryError {
         crate::error::catalog::ER_GET_ERRNO,
         "replication relay lock poisoned",
     )
+}
+
+// STRICT has no retry requiring a second copy of large row images.
+fn apply_owned_row(
+    engine: &Arc<StorageQueryEngine>,
+    db: &Arc<Database>,
+    txn: TxnView,
+    op: RelayOp,
+) -> Result<(), QueryError> {
+    let _row_security = crate::engine::rls::TrustedInternalScope::enter();
+    match op {
+        RelayOp::RowsWithForeignKeyChecks { enabled, op } => {
+            let _guard = crate::storage::FkChecksGuard::new(enabled);
+            apply_owned_row(engine, db, txn, *op)
+        }
+        RelayOp::WriteRows {
+            database,
+            table,
+            rows,
+        } if !apply_is_idempotent() => db
+            .insert_rows_detailed(txn, &crate::storage::table_key(&database, &table), rows)
+            .map(|_| ())
+            .map_err(|e| {
+                e.map_message(|message| format!("{message} (replicating to {database}.{table})"))
+            }),
+        other => apply_ops_to_storage(engine, db, txn, std::slice::from_ref(&other)),
+    }
 }
 
 fn apply_write_rows(
@@ -6042,11 +6226,13 @@ pub fn handle_admin_sql(sql: &str) -> Result<QueryResponse, QueryError> {
             return match global_manager() {
                 Some(manager) => manager.show_status_with_header(channel.as_deref(), legacy),
                 None => Ok(QueryResponse::ResultSet(ResultSet {
+                    memory: Default::default(),
                     columns: kind.columns(),
                     rows: Vec::new(),
                 })),
             };
         }
+        Some(ReplicationShow::RelaylogStatus) => return relay_status::show(trimmed),
         Some(ReplicationShow::RelaylogEvents) => return show_relaylog_events(trimmed),
         None => {}
     }
@@ -6582,22 +6768,29 @@ fn parse_change_source_onto(
                 })?;
                 cfg.connect_retry_ms = secs.saturating_mul(1000).max(100);
             }
-            // Clauses wodenbase accepts for wire compatibility but that are advisory
-            // under its single-threaded, always-retry, always-ROW applier.
-            // Accept + warn (never a silent no-op, never a hard error) so a
-            // vanilla MySQL `CHANGE REPLICATION SOURCE TO` from an
-            // orchestrator drives wodenbase without breaking.
             "SOURCE_RETRY_COUNT" | "MASTER_RETRY_COUNT" => {
-                advisory_change_source_clause(
-                    &key,
-                    "wodenbase retries the source connection until STOP REPLICA; the retry count is not bounded",
-                );
+                cfg.retry_count = value.parse::<u32>().map_err(|_| {
+                    crate::error::catalog::ER_WRONG_VALUE.error("invalid source retry count")
+                })?;
             }
             "SOURCE_HEARTBEAT_PERIOD" | "MASTER_HEARTBEAT_PERIOD" => {
-                advisory_change_source_clause(
-                    &key,
-                    "wodenbase requests a fixed long heartbeat period from the source; a custom period has no effect",
-                );
+                let seconds = value
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|s| (0.0..=4294967.0).contains(s))
+                    .ok_or_else(|| {
+                        crate::error::catalog::ER_WRONG_VALUE
+                            .error("invalid source heartbeat period")
+                    })?;
+                cfg.heartbeat_ns = if seconds == 0. {
+                    None
+                } else {
+                    Some((seconds * 1e9).round().max(1.) as u64)
+                };
+                let effective = cfg.heartbeat(&ReplicationFlushPolicy::from_env());
+                if cfg.heartbeat_ns != Some(effective) {
+                    advisory_change_source_clause(&key,&format!("relay sync and source receive deadlines require a heartbeat of {effective} ns"));
+                }
             }
             "GET_SOURCE_PUBLIC_KEY" | "GET_MASTER_PUBLIC_KEY" => {
                 // The pure-Rust client already fetches the caching_sha2 RSA
@@ -6608,14 +6801,18 @@ fn parse_change_source_onto(
                     "wodenbase's replica client always retrieves the source public key when needed for caching_sha2_password over an unencrypted connection",
                 );
             }
-            "SOURCE_ZSTD_COMPRESSION_LEVEL"
-            | "MASTER_ZSTD_COMPRESSION_LEVEL"
-            | "SOURCE_COMPRESSION_ALGORITHMS"
-            | "MASTER_COMPRESSION_ALGORITHMS" => {
-                advisory_change_source_clause(
-                    &key,
-                    "wodenbase's replica requests an uncompressed binlog stream; connection compression settings have no effect",
-                );
+            "SOURCE_COMPRESSION_ALGORITHMS" | "MASTER_COMPRESSION_ALGORITHMS" => {
+                cfg.compression_algorithms = compression_list(&value)?;
+            }
+            "SOURCE_ZSTD_COMPRESSION_LEVEL" | "MASTER_ZSTD_COMPRESSION_LEVEL" => {
+                cfg.zstd_compression_level = value
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|l| (1..=22).contains(l))
+                    .ok_or_else(|| {
+                        crate::error::catalog::ER_WRONG_VALUE
+                            .error("SOURCE_ZSTD_COMPRESSION_LEVEL must be 1..22")
+                    })?;
             }
             "SOURCE_PUBLIC_KEY_PATH"
             | "MASTER_PUBLIC_KEY_PATH"
@@ -6771,9 +6968,9 @@ fn unquote_sql_value(value: &str) -> String {
 }
 
 fn validate_source_gno(gno: u64) -> Result<(), QueryError> {
-    if gno == 0 || gno > i64::MAX as u64 {
+    if !(1..=crate::gtid::MAX_GNO).contains(&gno) {
         return Err(crate::error::catalog::ER_SOURCE_FATAL_ERROR_READING_BINLOG
-            .error("source GTID sequence number must be in 1..=9223372036854775807"));
+            .error("source GTID sequence number must be in 1..=9223372036854775806"));
     }
     Ok(())
 }
@@ -7883,7 +8080,7 @@ fn channel_path(data_dir: &Path, channel: &str) -> PathBuf {
 
 /// Map a `RelayOp` variant to the closest MySQL binlog event-type label so
 /// existing tooling (orchestrator, mha, mysqlbinlog) recognises the row
-/// shape. wodenbase's relay log is JSON-Lines, not the binary MySQL format —
+/// shape. wodenbase records independent binary frames per channel and
 /// the labels are a best-effort translation.
 fn relay_op_event_type(op: &RelayOp, gtid: &Option<String>) -> &'static str {
     if let RelayOp::RowsWithForeignKeyChecks { op, .. } = op {
@@ -7977,6 +8174,7 @@ fn show_relaylog_events(sql: &str) -> Result<QueryResponse, QueryError> {
     // rather than an error; we mirror that behaviour.
     let Some(manager) = global_manager() else {
         return Ok(QueryResponse::ResultSet(ResultSet {
+            memory: Default::default(),
             columns,
             rows: Vec::new(),
         }));
@@ -7986,15 +8184,32 @@ fn show_relaylog_events(sql: &str) -> Result<QueryResponse, QueryError> {
         .clone()
         .unwrap_or_else(|| DEFAULT_CHANNEL.to_string());
     let path = relay_log_path(&manager.data_dir, &channel);
-    let file = match File::open(&path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(QueryResponse::ResultSet(ResultSet {
-                columns,
-                rows: Vec::new(),
-            }));
-        }
-        Err(err) => return Err(io_error("read relay log", err)),
+    let Some(runtime) = manager
+        .channels
+        .lock()
+        .map_err(|_| relay_lock_error())?
+        .get(&channel)
+        .cloned()
+    else {
+        return Ok(QueryResponse::ResultSet(ResultSet::new(
+            columns,
+            Vec::new(),
+        )));
+    };
+    let _lease = runtime.relay_readers.read();
+    let (starts, size) = {
+        let _slot = runtime
+            .relay_writer
+            .lock()
+            .map_err(|_| relay_lock_error())?;
+        let starts = runtime
+            .status
+            .lock()
+            .map_err(|_| relay_lock_error())?
+            .relay_starts
+            .clone();
+        let size = segments::size(&path, &starts)?;
+        (starts, size)
     };
     let log_name = path
         .file_name()
@@ -8019,39 +8234,19 @@ fn show_relaylog_events(sql: &str) -> Result<QueryResponse, QueryError> {
     let mut skipped = 0usize;
     let skip = req.offset;
     let limit = req.limit.unwrap_or(usize::MAX);
-    let mut reader = BufReader::new(file);
-    let mut line = Vec::new();
+    let mut reader = BufReader::new(segments::Reader::new(&path, starts, 0, size)?);
+    let mut context = relay_frame::Context::default();
     let mut result_bytes = 0usize;
-    while produced < limit {
-        line.clear();
-        let line_len = reader
-            .read_until(b'\n', &mut line)
-            .map_err(|err| io_error("read relay log", err))? as u64;
-        if line_len == 0 {
+    while produced < limit && pos < size {
+        let mut memory = relay_frame::memory()?;
+        let Some((record, length)) = context.read(&mut reader, size - pos, &mut memory)? else {
             break;
-        }
-        while matches!(line.last(), Some(b'\n' | b'\r')) {
-            line.pop();
-        }
-
+        };
         let start_pos = pos;
-        pos = pos.saturating_add(line_len);
-        if line.is_empty() {
-            continue;
-        }
+        pos += length;
         if start_pos < req.from {
             continue;
         }
-        let record: RelayRecord = match crate::storage::metadata::decode(
-            crate::storage::metadata::RELAY,
-            crate::storage::format_versions::MYSQL_RELAY_VERSION,
-            &line,
-        ) {
-            Ok(r) => r,
-            // A corrupt tail just terminates the scan — matches MySQL
-            // mysqlbinlog's "stop at first bad event" behaviour.
-            Err(_) => break,
-        };
         if skipped < skip {
             skipped += 1;
             continue;
@@ -8073,12 +8268,12 @@ fn show_relaylog_events(sql: &str) -> Result<QueryResponse, QueryError> {
             Value::UInt(start_pos),
             Value::String(event_type),
             Value::Int(0), // Server_id (not tracked per-event in wodenbase relay)
-            Value::UInt(start_pos + line_len),
+            Value::UInt(pos),
             Value::String(info),
         ]);
         produced += 1;
     }
-    Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
 fn relay_reclaim_path(data_dir: &Path, channel: &str) -> PathBuf {
@@ -8088,6 +8283,89 @@ fn relay_reclaim_path(data_dir: &Path, channel: &str) -> PathBuf {
 fn sync_replication_directory(data_dir: &Path) -> Result<(), QueryError> {
     crate::platform::fs::sync_path(replication_dir(data_dir))
         .map_err(|e| io_error("sync replication directory", e))
+}
+
+fn load_persisted_channel(data_dir: &Path, channel: &str) -> Result<PersistedChannel, QueryError> {
+    recover_relay_reclaim(data_dir, channel)?;
+    let path = channel_path(data_dir, channel);
+    let bytes = read_private_channel(data_dir, path.file_name().unwrap()).map_err(|err| {
+        error(
+            crate::error::catalog::ER_NOT_SUPPORTED_YET,
+            if err.kind() == std::io::ErrorKind::NotFound {
+                format!("replication channel '{channel}' is not configured")
+            } else {
+                format!("cannot read replication channel '{channel}': {err}")
+            },
+        )
+    })?;
+    let mut persisted: PersistedChannel = crate::storage::metadata::decode(
+        crate::storage::metadata::CHANNEL,
+        crate::storage::format_versions::MYSQL_CHANNEL_VERSION,
+        &bytes,
+    )
+    .map_err(|err| {
+        error(
+            crate::error::catalog::ER_GET_ERRNO,
+            format!(
+                "corrupt replication channel metadata '{}': {err}",
+                path.display()
+            ),
+        )
+    })?;
+    segments::validate(&persisted.status.relay_starts)?;
+    if persisted.config.channel != channel
+        || persisted.status.channel != channel
+        || compression_list(&persisted.config.compression_algorithms)?
+            != persisted.config.compression_algorithms
+        || !(1..=22).contains(&persisted.config.zstd_compression_level)
+    {
+        return Err(crate::error::catalog::ER_GET_ERRNO
+            .error("invalid channel identity or transport configuration"));
+    }
+    if let Some(retired) = persisted.status.relay_reset.take() {
+        if persisted.status.relay_log_pos != 0 || persisted.status.relay_starts.as_slice() != [0] {
+            return Err(crate::error::catalog::ER_GET_ERRNO.error("invalid pending relay reset"));
+        }
+        segments::remove_reset(data_dir, channel, &retired)?;
+        persist_channel(data_dir, &persisted)?;
+    }
+    Ok(persisted)
+}
+
+pub(crate) fn clear_persisted_gtid_history(data_dir: &Path) -> Result<(), QueryError> {
+    let dir = replication_dir(data_dir).join("channels");
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io_error("list channels for GTID reset", e)),
+    };
+    for entry in entries {
+        let path = entry
+            .map_err(|e| io_error("open channel for GTID reset", e))?
+            .path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(channel) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if channel_tombstone(data_dir, channel)
+            .try_exists()
+            .map_err(|e| io_error("check channel tombstone", e))?
+        {
+            continue;
+        }
+        let mut state = load_persisted_channel(data_dir, channel)?;
+        if state.config.channel != channel {
+            return Err(crate::error::catalog::ER_GET_ERRNO
+                .error("replication channel identity mismatch during GTID reset"));
+        }
+        state
+            .status
+            .reset_execution_history(state.config.auto_position);
+        persist_channel(data_dir, &state)?;
+    }
+    Ok(())
 }
 
 fn validate_existing_channel_metadata(data_dir: &Path, channel: &str) -> Result<(), QueryError> {
@@ -8167,7 +8445,7 @@ fn relay_log_path(data_dir: &Path, channel: &str) -> PathBuf {
 /// Truncate a relay log to its last complete transaction boundary and return
 /// that offset. A crash can leave, past the last fsynced TxnCommit/DDL
 /// record, a tail of intra-transaction row records (page-cache flushed but
-/// never committed) and possibly one torn final line. If left in place the IO
+/// never committed) and possibly one torn final frame. If left in place the IO
 /// thread would append re-fetched events *after* that stale tail, and the SQL
 /// thread would then splice the stale partial transaction together with the
 /// re-fetched one — double-applying rows — besides spinning a core because
@@ -8178,73 +8456,68 @@ fn truncate_relay_to_last_commit(path: &Path) -> Result<u64, QueryError> {
     Ok(recover_relay_boundary(path)?.0)
 }
 
+#[cfg(test)]
 fn recover_relay_boundary(path: &Path) -> Result<(u64, Option<RelayRecord>), QueryError> {
-    if !path.exists() {
+    recover_relay_boundary_from(path, 0)
+}
+
+#[cfg(test)]
+fn recover_relay_boundary_from(
+    path: &Path,
+    applied: u64,
+) -> Result<(u64, Option<RelayRecord>), QueryError> {
+    scan_relay_file(path, applied, None)
+}
+
+fn scan_relay_file(
+    path: &Path,
+    applied: u64,
+    sealed: Option<u64>,
+) -> Result<(u64, Option<RelayRecord>), QueryError> {
+    let mut applied_valid = applied == 0;
+    if applied_valid
+        && sealed.is_none()
+        && !path
+            .try_exists()
+            .map_err(|e| io_error("stat relay log", e))?
+    {
         return Ok((0, None));
     }
     let file = File::open(path).map_err(|err| io_error("open relay log", err))?;
     let mut reader = BufReader::new(file);
     let mut offset: u64 = 0;
+    let mut context = relay_frame::Context::default();
     let mut last_commit: u64 = 0;
     let mut boundary = None;
-    let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        let read = reader
-            .read_until(b'\n', &mut buf)
-            .map_err(|err| io_error("read relay log", err))?;
-        if read == 0 {
+    let len = reader
+        .get_ref()
+        .metadata()
+        .map_err(|e| io_error("stat relay log", e))?
+        .len();
+    while offset < len {
+        let mut memory = relay_frame::memory()?;
+        let Some((record, read)) = context.read(&mut reader, len - offset, &mut memory)? else {
             break;
-        }
-        // A line without a trailing newline is a torn final write — stop; the
-        // last good boundary is whatever full commit record preceded it.
-        if !matches!(buf.last(), Some(b'\n')) {
-            break;
-        }
-        let next_offset = offset.saturating_add(read as u64);
-        let trimmed: &[u8] = {
-            let mut end = buf.len();
-            while matches!(buf.get(end.wrapping_sub(1)), Some(b'\n' | b'\r')) {
-                end -= 1;
-            }
-            &buf[..end]
         };
-        match crate::storage::metadata::decode::<RelayRecord>(
-            crate::storage::metadata::RELAY,
-            crate::storage::format_versions::MYSQL_RELAY_VERSION,
-            trimmed,
-        ) {
-            Ok(record) => {
-                if matches!(
-                    record.op,
-                    RelayOp::Rotate
-                        | RelayOp::TxnCommit { .. }
-                        | RelayOp::XaPrepare { .. }
-                        | RelayOp::XaFinish { .. }
-                        | RelayOp::Ddl {
-                            transactional: false,
-                            ..
-                        }
-                ) {
-                    last_commit = next_offset;
-                    boundary = Some(record);
-                }
-                offset = next_offset;
-            }
-            Err(err) => {
-                return Err(error(
-                    crate::error::catalog::ER_GET_ERRNO,
-                    format!(
-                        "corrupt relay log '{}' at byte {offset}: {err}",
-                        path.display()
-                    ),
-                ));
-            }
+        offset += read;
+        if record.boundary() {
+            last_commit = offset;
+            applied_valid |= offset == applied;
+            boundary = Some(record);
         }
     }
-    let len = std::fs::metadata(path)
-        .map(|meta| meta.len())
-        .unwrap_or(last_commit);
+    drop(reader);
+    if sealed.is_some_and(|expected| expected != len || last_commit != len) {
+        return Err(
+            crate::error::catalog::ER_GET_ERRNO.error("missing or incomplete sealed relay segment")
+        );
+    }
+    if !applied_valid {
+        return Err(error(
+            crate::error::catalog::ER_GET_ERRNO,
+            format!("applied relay offset {applied} is not a committed relay boundary"),
+        ));
+    }
     if last_commit < len {
         let f = OpenOptions::new()
             .write(true)
@@ -8477,19 +8750,20 @@ mod tests {
                 gtid: owned.gtid.as_deref(),
                 op: &owned.op,
             };
+            let mut encoded = Vec::new();
+            let mut original = Vec::new();
+            relay_frame::write(&mut encoded, &borrowed).unwrap();
+            relay_frame::write(&mut original, &owned.as_ref()).unwrap();
+            assert_eq!(encoded, original);
+            let mut memory = relay_frame::memory().unwrap();
+            let (decoded, len) =
+                relay_frame::read(encoded.as_slice(), encoded.len() as u64, &mut memory)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(len, encoded.len() as u64);
             assert_eq!(
-                crate::storage::metadata::encode(
-                    crate::storage::metadata::RELAY,
-                    crate::storage::format_versions::MYSQL_RELAY_VERSION,
-                    &borrowed
-                )
-                .unwrap(),
-                crate::storage::metadata::encode(
-                    crate::storage::metadata::RELAY,
-                    crate::storage::format_versions::MYSQL_RELAY_VERSION,
-                    &owned
-                )
-                .unwrap(),
+                serde_json::to_value(owned).unwrap(),
+                serde_json::to_value(decoded).unwrap()
             );
         }
     }
@@ -9077,6 +9351,27 @@ mod tests {
     }
 
     #[test]
+    fn replica_compression_requires_valid_algorithms_and_levels() {
+        for option in [
+            "SOURCE_COMPRESSION_ALGORITHMS=''",
+            "SOURCE_COMPRESSION_ALGORITHMS='zlib,zlib'",
+            "SOURCE_COMPRESSION_ALGORITHMS='auto'",
+            "MASTER_ZSTD_COMPRESSION_LEVEL=0",
+            "SOURCE_ZSTD_COMPRESSION_LEVEL=23",
+        ] {
+            assert!(
+                parse_change_source(&format!(
+                    "CHANGE REPLICATION SOURCE TO SOURCE_HOST='h',{option}"
+                ))
+                .is_err(),
+                "{option}"
+            );
+        }
+        let cfg=parse_change_source("CHANGE MASTER TO MASTER_HOST='h',MASTER_COMPRESSION_ALGORITHMS='ZLIB, zstd,Uncompressed',MASTER_ZSTD_COMPRESSION_LEVEL=19").unwrap();
+        assert_eq!(cfg.compression_algorithms, "zlib,zstd,uncompressed");
+        assert_eq!(cfg.zstd_compression_level, 19);
+    }
+    #[test]
     fn change_source_accepts_advisory_mysql_clauses_without_error() {
         // Clauses a vanilla MySQL orchestrator sends that wodenbase treats as
         // advisory must parse successfully (accept + warning), NOT hard-error.
@@ -9089,6 +9384,14 @@ mod tests {
         )
         .expect("advisory clauses should be accepted");
         assert_eq!(cfg.source_host, "h");
+        assert_eq!(cfg.retry_count, 10);
+        assert_eq!(cfg.compression_algorithms, "zstd");
+        assert_eq!(cfg.zstd_compression_level, 3);
+        assert_eq!(cfg.heartbeat_ns, Some(30_000_000_000));
+        assert_eq!(
+            cfg.heartbeat(&ReplicationFlushPolicy::default()),
+            100_000_000
+        );
     }
 
     #[test]
@@ -10163,11 +10466,16 @@ mod tests {
                 commit_ts: 17,
             },
         };
-        let bytes =
-            metadata::encode(metadata::RELAY, versions::MYSQL_RELAY_VERSION, &record).unwrap();
+        let mut bytes = Vec::new();
+        relay_frame::write(&mut bytes, &record.as_ref()).unwrap();
         golden!("mysql-relay", &bytes);
-        let decoded: RelayRecord =
-            metadata::decode(metadata::RELAY, versions::MYSQL_RELAY_VERSION, &bytes).unwrap();
+        let (decoded, _) = relay_frame::read(
+            bytes.as_slice(),
+            bytes.len() as u64,
+            &mut relay_frame::memory().unwrap(),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(decoded.source_pos, 19);
     }
 
@@ -10470,12 +10778,11 @@ mod tests {
             .unwrap();
         runner.sql_apply_available(durable).unwrap();
         runner.reclaim_applied_relay(1).unwrap();
-        assert_eq!(
-            fs::metadata(relay_log_path(dir.path(), DEFAULT_CHANNEL))
-                .unwrap()
-                .len(),
-            0
-        );
+        let base = relay_log_path(dir.path(), DEFAULT_CHANNEL);
+        assert!(!base.exists());
+        let live = segments::path(&base, durable);
+        assert_eq!(runner.status_snapshot().relay_starts.as_slice(), [durable]);
+        assert_eq!(fs::metadata(&live).unwrap().len(), 0);
         assert_eq!(runtime.status.lock().unwrap().relay_log_pos, 0);
         let persisted: PersistedChannel = crate::storage::metadata::decode(
             crate::storage::metadata::CHANNEL,
@@ -10533,6 +10840,9 @@ mod tests {
         runner.io_commit_txn("bin.000001", 100, &mut txn).unwrap();
         runner.io_commit_txn("bin.000001", 200, &mut txn).unwrap();
         let consumed = runtime.relay_gate.lock().unwrap().durable_offset;
+        runner
+            .seal_relay(&mut runtime.relay_writer.lock().unwrap(), consumed)
+            .unwrap();
         runner.sql_apply_available(consumed).unwrap();
         runner.io_commit_txn("bin.000001", 300, &mut txn).unwrap();
         let original = runtime.relay_gate.lock().unwrap().durable_offset;
@@ -10662,7 +10972,9 @@ mod tests {
         for interval in ["0", "18446744073709551615", "1-18446744073709551615"] {
             assert!(parse_gtid_set(&format!("{uuid}:{interval}")).is_err());
         }
-        assert!(parse_gtid_set(&format!("{uuid}:1-9223372036854775807")).is_ok());
+        assert!(parse_gtid_set(&format!("{uuid}:1-9223372036854775806")).is_ok());
+        assert!(parse_gtid_set(&format!("{uuid}:1-9223372036854775807")).is_err());
+        assert!(crate::gtid::validate_set(&format!("{uuid}:9223372036854775807")).is_err());
     }
 
     #[test]
@@ -10791,12 +11103,9 @@ mod tests {
         append_test_relay(dir.path(), &record);
         let path = relay_log_path(dir.path(), DEFAULT_CHANNEL);
         let mut bytes = fs::read(&path).unwrap();
-        let second_line = bytes.iter().position(|b| *b == b'\n').unwrap() + 1;
-        let offset = bytes[second_line..]
-            .windows(3)
-            .position(|part| part == b"180")
-            .unwrap();
-        bytes[second_line + offset] = b'2';
+        let second_frame = bytes.len() / 2;
+        // Damage the source position of the second frame only.
+        bytes[second_frame + 8] ^= 1;
         fs::write(&path, &bytes).unwrap();
 
         let err = recover_relay_boundary(&path).unwrap_err();
@@ -10855,13 +11164,27 @@ mod tests {
                 },
             },
         );
-        // …plus a torn final line (no trailing newline).
+        // …plus an incomplete frame header.
         {
             let mut f = OpenOptions::new().append(true).open(&path).unwrap();
             f.write_all(b"{\"source_file\":\"bin.000001\",\"partial")
                 .unwrap();
         }
-        assert!(std::fs::metadata(&path).unwrap().len() > commit_offset);
+        let original = fs::read(&path).unwrap();
+        assert!(original.len() as u64 > commit_offset);
+        for applied in [
+            1,
+            commit_offset - 1,
+            commit_offset + 1,
+            original.len() as u64,
+        ] {
+            assert!(recover_relay_boundary_from(&path, applied).is_err());
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+        assert_eq!(
+            recover_relay_boundary_from(&path, commit_offset).unwrap().0,
+            commit_offset
+        );
 
         let truncated = truncate_relay_to_last_commit(&path).unwrap();
         assert_eq!(truncated, commit_offset);
@@ -10893,6 +11216,7 @@ mod tests {
                 ..ReplicationFlushPolicy::default()
             },
             relay_writer: Mutex::new(None),
+            relay_readers: Default::default(),
             relay_sync: Mutex::new(RelaySyncState::default()),
             relay_gate: Mutex::new(RelayGate::default()),
             relay_cond: Condvar::new(),
@@ -11045,7 +11369,7 @@ mod tests {
             },
         );
         // Large applied prefix followed by a complete unsynced transaction and
-        // an interrupted prefix. Reclaim replaces the inode before reconnect.
+        // an interrupted prefix. Reclaim must preserve the active inode.
         for i in 0..10 {
             runner
                 .io_commit_txn("bin.000001", 100 + i, &mut TxnBuffer::default())
@@ -11053,6 +11377,9 @@ mod tests {
         }
         runner.sync_pending_relay(true).unwrap();
         let durable = runtime.relay_gate.lock().unwrap().durable_offset;
+        runner
+            .seal_relay(&mut runtime.relay_writer.lock().unwrap(), durable)
+            .unwrap();
         runner.sql_apply_available(durable).unwrap();
         runner
             .io_commit_txn("bin.000001", 200, &mut TxnBuffer::default())
@@ -11062,7 +11389,12 @@ mod tests {
             .unwrap();
         runner.reclaim_applied_relay(1).unwrap();
         runner.finish_io_attempt().unwrap();
-        let bytes = fs::read(relay_log_path(dir.path(), DEFAULT_CHANNEL)).unwrap();
+        let base = relay_log_path(dir.path(), DEFAULT_CHANNEL);
+        let bytes = fs::read(segments::path(&base, durable)).unwrap();
+        let (size, boundary) =
+            segments::recover(&base, &runner.status_snapshot().relay_starts, 0).unwrap();
+        assert_eq!(size, bytes.len() as u64);
+        assert_eq!(boundary.unwrap().source_pos, 200);
         assert_eq!(bytes.iter().filter(|b| **b == b'\n').count(), 1);
         assert_eq!(runtime.durable_io_progress.lock().unwrap().source_pos, 200);
         assert_eq!(
@@ -11139,9 +11471,20 @@ mod tests {
         runner.sync_pending_relay(true).unwrap();
         let durable = runtime.relay_gate.lock().unwrap().durable_offset;
         let bytes = fs::read(relay_log_path(dir.path(), DEFAULT_CHANNEL)).unwrap();
-        let first_end = bytes.iter().position(|b| *b == b'\n').unwrap() + 1;
+        let (first, first_end) = relay_frame::read(
+            bytes.as_slice(),
+            bytes.len() as u64,
+            &mut relay_frame::memory().unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(first.boundary());
+        assert!(
+            first_end < bytes.len() as u64,
+            "fixture must contain a later uncommitted tail"
+        );
         assert_eq!(
-            durable, first_end as u64,
+            durable, first_end,
             "only complete transactions may be published"
         );
     }
@@ -11571,6 +11914,7 @@ mod tests {
             until_completed: AtomicBool::new(false),
             flush_policy,
             relay_writer: Mutex::new(None),
+            relay_readers: Default::default(),
             relay_sync: Mutex::new(RelaySyncState::default()),
             relay_gate: Mutex::new(RelayGate::default()),
             relay_cond: Condvar::new(),
@@ -11786,6 +12130,239 @@ mod tests {
         engine
     }
 
+    fn enqueue_insert(runner: &ChannelRunner, seq: u64, id: i64, value: &str) -> u64 {
+        let pos = seq * 100 + 40;
+        let gtid = Some(format!("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee:{seq}"));
+        let op = RelayOp::WriteRows {
+            database: "test".into(),
+            table: "t".into(),
+            rows: vec![vec![Value::Int(id), Value::String(value.to_string())]],
+        };
+        runner
+            .append_relay("bin.000001", pos - 20, gtid.clone(), &op)
+            .unwrap();
+        runner
+            .io_commit_txn(
+                "bin.000001",
+                pos,
+                &mut TxnBuffer {
+                    gtid,
+                    event_count: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // These fixtures feed the SQL thread a known durable window. There
+        // is no IO loop to flush a short final group on the interval timer.
+        runner.sync_pending_relay(true).unwrap();
+        let end = runner.runtime.relay_gate.lock().unwrap().durable_offset;
+        assert!(
+            end > 0,
+            "the transaction must have reached the durable relay"
+        );
+        end
+    }
+
+    fn replica_ids(engine: &StorageQueryEngine) -> Vec<Vec<Value>> {
+        let QueryResponse::ResultSet(rows) = engine
+            .execute("SELECT id FROM t ORDER BY id")
+            .unwrap()
+            .materialize()
+            .unwrap()
+        else {
+            panic!("missing rows")
+        };
+        rows.rows
+    }
+
+    #[test]
+    fn relay_segment_reader_pin_rebase_and_invalid_seal() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = isolated_strict_applier_engine(dir.path());
+        engine
+            .execute("CREATE TABLE t (id INT PRIMARY KEY,v VARCHAR(20))")
+            .unwrap();
+        let (runtime, runner) = make_split_runner_with_policy(
+            dir.path(),
+            engine.clone(),
+            ReplicationFlushPolicy {
+                segment_bytes: 1,
+                ..Default::default()
+            },
+        );
+        let first = enqueue_insert(&runner, 1, 1, "one");
+        let end = enqueue_insert(&runner, 2, 2, "two");
+        let starts = runner.status_snapshot().relay_starts;
+        assert_eq!(starts.as_slice(), &[0, first, end]);
+        let base = relay_log_path(dir.path(), DEFAULT_CHANNEL);
+        let tail = segments::path(&base, first);
+        let before = fs::read(&tail).unwrap();
+        let pin = runtime.relay_readers.read();
+        runner.sql_apply_available(first).unwrap();
+        runner.reclaim_applied_relay(1).unwrap();
+        assert!(base.exists());
+        drop(pin);
+        runner.reclaim_applied_relay(1).unwrap();
+        assert!(!base.exists());
+        assert_eq!(fs::read(&tail).unwrap(), before);
+        let status = load_persisted_channel(dir.path(), DEFAULT_CHANNEL)
+            .unwrap()
+            .status;
+        assert_eq!(status.relay_log_pos, 0);
+        assert_eq!(status.relay_starts.as_slice(), &[first, end]);
+        let (remaining, last) = segments::recover(&base, &status.relay_starts, 0).unwrap();
+        assert_eq!(remaining, end - first);
+        assert_eq!(last.unwrap().source_pos, 240);
+        fs::write(&tail, &before[..before.len() - 1]).unwrap();
+        assert!(segments::recover(&base, &status.relay_starts, 0).is_err());
+        assert_eq!(fs::read(&tail).unwrap(), &before[..before.len() - 1]);
+        fs::write(&tail, before).unwrap();
+        runner.sql_apply_available(remaining).unwrap();
+        assert_eq!(
+            replica_ids(&engine),
+            vec![vec![Value::Int(1)], vec![Value::Int(2)]]
+        );
+    }
+
+    #[test]
+    fn interrupted_segment_reset_discards_only_retired_channel_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = isolated_strict_applier_engine(dir.path());
+        let (_, runner) = make_split_runner_with_policy(
+            dir.path(),
+            engine,
+            ReplicationFlushPolicy {
+                segment_bytes: 1,
+                ..Default::default()
+            },
+        );
+        let first = enqueue_insert(&runner, 1, 1, "one");
+        let end = enqueue_insert(&runner, 2, 2, "two");
+        let mut ch = load_persisted_channel(dir.path(), DEFAULT_CHANNEL).unwrap();
+        let base = relay_log_path(dir.path(), DEFAULT_CHANNEL);
+        let other = segments::path(&relay_log_path(dir.path(), "other"), first);
+        fs::write(&other, b"independent").unwrap();
+        ch.status = ReplicationStatus::from_config(&ch.config, dir.path());
+        ch.status.relay_reset = Some(Arc::new(vec![0, first, end]));
+        persist_channel(dir.path(), &ch).unwrap();
+        fs::remove_file(&base).unwrap();
+        for _ in 0..2 {
+            let ch = load_persisted_channel(dir.path(), DEFAULT_CHANNEL).unwrap();
+            assert!(ch.status.relay_reset.is_none());
+            assert!(!segments::path(&base, first).exists());
+            assert!(!segments::path(&base, end).exists());
+            assert_eq!(fs::read(&other).unwrap(), b"independent");
+        }
+    }
+
+    #[test]
+    fn parallel_relay_commits_only_successful_prefix_and_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = isolated_strict_applier_engine(dir.path());
+        engine
+            .execute("CREATE TABLE t (id INT PRIMARY KEY,v VARCHAR(20) UNIQUE)")
+            .unwrap();
+        engine.execute("INSERT INTO t VALUES(99,'two')").unwrap();
+        let (_, runner) = make_split_runner_with_policy(
+            dir.path(),
+            engine.clone(),
+            ReplicationFlushPolicy {
+                workers: 3,
+                ..Default::default()
+            },
+        );
+        let first = enqueue_insert(&runner, 1, 1, "one");
+        enqueue_insert(&runner, 2, 2, "two");
+        let end = enqueue_insert(&runner, 3, 3, "three");
+        assert_eq!(runner.sql_apply_available(end).unwrap_err().code(), 1062);
+        let prefix = runner.status_snapshot();
+        assert_eq!(prefix.relay_log_pos, first);
+        assert_eq!(prefix.exec_source_log_pos, 140);
+        assert_eq!(
+            prefix.executed_gtid_set,
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee:1"
+        );
+        assert_eq!(
+            replica_ids(&engine),
+            vec![vec![Value::Int(1)], vec![Value::Int(99)]]
+        );
+        engine.execute("DELETE FROM t WHERE id=99").unwrap();
+        runner.replay_relay_tail().unwrap();
+        let status = runner.status_snapshot();
+        assert_eq!(status.exec_source_log_pos, 340);
+        assert_eq!(status.relay_log_pos, end);
+        if thread::available_parallelism().is_ok_and(|n| n.get() >= 3) {
+            assert_eq!(status.parallel_width, 3);
+            assert_eq!(status.parallel_transactions, 3);
+        }
+        assert_eq!(
+            replica_ids(&engine),
+            vec![
+                vec![Value::Int(1)],
+                vec![Value::Int(2)],
+                vec![Value::Int(3)]
+            ]
+        );
+    }
+
+    #[test]
+    fn parallel_relay_bounds_workers_and_groups_wal_barriers() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = isolated_strict_applier_engine(dir.path());
+        engine
+            .execute("CREATE TABLE t(id INT PRIMARY KEY, v VARCHAR(20))")
+            .unwrap();
+        let (_, runner) = make_split_runner_with_policy(
+            dir.path(),
+            engine.clone(),
+            ReplicationFlushPolicy {
+                workers: 4,
+                apply_batch_txns: 2,
+                ..Default::default()
+            },
+        );
+        let mut end = 0;
+        for i in 1..=8 {
+            end = enqueue_insert(&runner, i, i as i64, "v");
+        }
+        let db = engine.database_for_replication();
+        let before = db.storage_status();
+        runner.sql_apply_available(end).unwrap();
+        let after = db.storage_status();
+        let status = runner.status_snapshot();
+        assert_eq!(replica_ids(&engine).len(), 8);
+        assert_eq!(status.relay_log_pos, end);
+        if thread::available_parallelism().is_ok_and(|n| n.get() >= 2) {
+            assert_eq!(status.parallel_waves, 4);
+            assert_eq!(status.parallel_width, 2);
+            assert_eq!(status.parallel_transactions, 8);
+            assert_eq!(after.wal_syncs - before.wal_syncs, 4);
+        }
+    }
+
+    #[test]
+    fn parallel_relay_unique_conflict_obeys_source_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = isolated_strict_applier_engine(dir.path());
+        engine
+            .execute("CREATE TABLE t (id INT PRIMARY KEY,v VARCHAR(20) UNIQUE)")
+            .unwrap();
+        let (_, runner) = make_split_runner_with_policy(
+            dir.path(),
+            engine.clone(),
+            ReplicationFlushPolicy {
+                workers: 2,
+                ..Default::default()
+            },
+        );
+        let first = enqueue_insert(&runner, 1, 1, "dup");
+        let end = enqueue_insert(&runner, 2, 2, "dup");
+        assert_eq!(runner.sql_apply_available(end).unwrap_err().code(), 1062);
+        assert_eq!(runner.status_snapshot().parallel_waves, 0);
+        assert_eq!(runner.status_snapshot().relay_log_pos, first);
+        assert_eq!(replica_ids(&engine), vec![vec![Value::Int(1)]]);
+    }
+
     #[test]
     fn sql_applier_batches_independent_source_commits_under_one_durability_barrier() {
         let dir = tempfile::tempdir().unwrap();
@@ -11867,6 +12444,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             pending.push(PendingRelayCommit {
+                _claim: None,
                 commit: Some(commit),
                 relay_offset: id as u64 * 100,
                 source_file: "bin.000001".into(),
@@ -12039,6 +12617,34 @@ mod tests {
         assert_eq!(persisted.status.relay_log_pos, 91);
         assert_eq!(persisted.status.exec_source_log_pos, 180);
         assert_eq!(persisted.status.source_log_pos, 180);
+    }
+
+    #[test]
+    fn binlog_atomic_replica_ctas_rolls_back_rows_and_catalog_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(StorageQueryEngine::open(dir.path()).unwrap());
+        let (_, runner) = make_split_runner(dir.path(), engine.clone());
+        for target in ["t", "unrelated"] {
+            let ops = vec![
+                RelayOp::Ddl {
+                    database: "test".into(),
+                    sql: "CREATE TABLE t(id INT PRIMARY KEY) START TRANSACTION".into(),
+                    session: Default::default(),
+                    transactional: true,
+                    source_ts: 0,
+                },
+                RelayOp::WriteRows {
+                    database: "test".into(),
+                    table: target.into(),
+                    rows: vec![vec![Value::Int(1)], vec![Value::Int(1)]],
+                },
+            ];
+            assert!(runner.apply_records(ops, None).is_err());
+            assert!(engine.execute("SELECT * FROM t").is_err());
+        }
+        engine
+            .execute("CREATE TABLE t(id INT PRIMARY KEY)")
+            .unwrap();
     }
 
     #[test]
@@ -12388,6 +12994,138 @@ mod tests {
     }
 
     #[test]
+    fn binlog_reset_requires_a_new_baseline_before_auto_position_can_restart() {
+        for recovered in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = Arc::new(StorageQueryEngine::open(dir.path()).unwrap());
+            let make_manager = || ReplicationManager {
+                data_dir: dir.path().into(),
+                engine: engine.clone(),
+                channels: Mutex::new(HashMap::new()),
+                retired_gtids: Mutex::new(None),
+            };
+            let manager = make_manager();
+            let mut cfg = ReplicationChannelConfig {
+                source_host: "127.0.0.1".into(),
+                auto_position: true,
+                ..Default::default()
+            };
+            manager.change_source(cfg.clone()).unwrap();
+            let runtime = manager.ensure_channel(DEFAULT_CHANNEL).unwrap();
+            runtime.status.lock().unwrap().executed_gtid_set =
+                "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee:1-17".into();
+            manager.persist_runtime(&runtime).unwrap();
+            if recovered {
+                clear_persisted_gtid_history(dir.path()).unwrap();
+                clear_persisted_gtid_history(dir.path()).unwrap();
+            } else {
+                manager
+                    .with_gtid_reset(engine.database_for_replication(), || {
+                        Ok(QueryResponse::ResultSet(ResultSet::new(
+                            Vec::new(),
+                            Vec::new(),
+                        )))
+                    })
+                    .unwrap();
+                assert!(runtime.status.lock().unwrap().needs_gtid_baseline);
+            }
+            drop(runtime);
+            drop(manager);
+            let manager = make_manager();
+            manager.restore_persisted_channels();
+            let runtime = manager.ensure_channel(DEFAULT_CHANNEL).unwrap();
+            let status = runtime.status.lock().unwrap().clone();
+            assert!(status.executed_gtid_set.is_empty());
+            assert_eq!(status.last_io_error.unwrap().code, 1236);
+            assert!(runtime.io_join.lock().unwrap().is_none());
+            assert!(runtime.sql_join.lock().unwrap().is_none());
+            assert_eq!(
+                manager.start_channel(DEFAULT_CHANNEL).unwrap_err().code(),
+                1236
+            );
+            manager.reset_channel(DEFAULT_CHANNEL).unwrap();
+            assert_eq!(
+                manager.start_channel(DEFAULT_CHANNEL).unwrap_err().code(),
+                1236
+            );
+            cfg.retry_count = 3;
+            manager.change_source(cfg.clone()).unwrap();
+            assert_eq!(
+                manager.start_channel(DEFAULT_CHANNEL).unwrap_err().code(),
+                1236
+            );
+            cfg.auto_position = false;
+            cfg.source_log_file = "bin.000004".into();
+            cfg.source_log_pos = 100;
+            manager.change_source(cfg).unwrap();
+            assert!(!runtime.status.lock().unwrap().needs_gtid_baseline);
+            assert!(
+                !manager
+                    .load_channel(DEFAULT_CHANNEL)
+                    .unwrap()
+                    .status
+                    .needs_gtid_baseline
+            );
+        }
+    }
+
+    #[test]
+    fn sql_apply_batch_finishes_prior_commit_before_relay_admission_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(StorageQueryEngine::open(dir.path()).unwrap());
+        engine
+            .execute("CREATE TABLE t (id INT PRIMARY KEY)")
+            .unwrap();
+        let (runtime, runner) = make_split_runner(dir.path(), Arc::clone(&engine));
+        let mut offsets = Vec::new();
+        for id in 1..=2 {
+            let gtid = format!("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee:{id}");
+            let op = RelayOp::WriteRows {
+                database: "test".into(),
+                table: "t".into(),
+                rows: vec![vec![Value::Int(id)]],
+            };
+            runner
+                .append_relay("bin.000001", 100 * id as u64, Some(gtid.clone()), &op)
+                .unwrap();
+            let mut txn = TxnBuffer {
+                gtid: Some(gtid),
+                event_count: 1,
+                ..TxnBuffer::default()
+            };
+            runner
+                .io_commit_txn("bin.000001", 100 * id as u64 + 50, &mut txn)
+                .unwrap();
+            offsets.push(runtime.relay_gate.lock().unwrap().durable_offset);
+        }
+        let err =
+            crate::util::scoped_cell::with_value(&relay_frame::DENY_FRAME_AT, Some(200), || {
+                runner.sql_apply_available(offsets[1])
+            })
+            .unwrap_err();
+        assert!(
+            err.message().to_ascii_lowercase().contains("memory"),
+            "{err:?}"
+        );
+        assert_eq!(runtime.status.lock().unwrap().relay_log_pos, offsets[0]);
+        let rows = || {
+            let QueryResponse::ResultSet(result) = engine
+                .execute("SELECT id FROM t ORDER BY id")
+                .unwrap()
+                .materialize()
+                .unwrap()
+            else {
+                panic!("expected rows")
+            };
+            result.rows
+        };
+        assert_eq!(rows(), vec![vec![Value::Int(1)]]);
+        runner.sql_apply_available(offsets[1]).unwrap();
+        assert_eq!(runtime.status.lock().unwrap().relay_log_pos, offsets[1]);
+        assert_eq!(rows(), vec![vec![Value::Int(1)], vec![Value::Int(2)]]);
+    }
+
+    #[test]
     fn sql_apply_batch_finishes_prior_commit_before_corrupt_relay_error() {
         let dir = tempfile::tempdir().unwrap();
         let engine = Arc::new(StorageQueryEngine::open(dir.path()).unwrap());
@@ -12457,6 +13195,7 @@ mod tests {
                 ..ReplicationFlushPolicy::default()
             },
             relay_writer: Mutex::new(None),
+            relay_readers: Default::default(),
             relay_sync: Mutex::new(RelaySyncState::default()),
             relay_gate: Mutex::new(RelayGate::default()),
             relay_cond: Condvar::new(),
@@ -12567,14 +13306,7 @@ mod tests {
             .append(true)
             .open(path)
             .unwrap();
-        crate::storage::metadata::write(
-            &mut file,
-            crate::storage::metadata::RELAY,
-            crate::storage::format_versions::MYSQL_RELAY_VERSION,
-            record,
-        )
-        .unwrap();
-        file.write_all(b"\n").unwrap();
+        relay_frame::write(&mut file, &record.as_ref()).unwrap();
     }
 
     fn test_query_event_bytes(sql: &str, log_pos: u32) -> Vec<u8> {
@@ -12652,4 +13384,8 @@ mod report1204_tests {
             assert!(super::validate_row_query_event(sql, 0).is_err(), "{sql}");
         }
     }
+}
+
+pub(crate) fn replication_worker_observations_lost() -> u64 {
+    types::worker_observations_lost()
 }

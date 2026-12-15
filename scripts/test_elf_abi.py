@@ -13,6 +13,16 @@ class ElfAbiTests(unittest.TestCase):
     def test_baseline(self):
         self.assertEqual(self.check()['errors'], [])
 
+    def test_arm64_baseline_and_wrong_loader(self):
+        args = ['Class: ELF64\nType: DYN\nMachine: AArch64',
+                'Name: GLIBC_2.17 Flags: none', '(NEEDED) [libc.so.6]']
+        self.assertEqual(inspect_text(*args,
+            '[Requesting program interpreter: /lib/ld-linux-aarch64.so.1]', arch='aarch64')['errors'], [])
+        self.assertTrue(inspect_text(*args,
+            '[Requesting program interpreter: /lib64/ld-linux-x86-64.so.2]', arch='aarch64')['errors'])
+        self.assertTrue(inspect_text(*args,
+            '[Requesting program interpreter: /lib/ld-linux-aarch64.so.1]')['errors'])
+
     def test_weak_new_version_is_rejected(self):
         self.assertIn('unsupported version requirement: GLIBC_2.39',
                       self.check('Name: GLIBC_2.39 Flags: WEAK')['errors'])

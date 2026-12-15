@@ -208,7 +208,9 @@ LIMIT 2;
 query coverage and is clamped to `1..nlist` at execution. More probes examine
 more lists and usually require more scoring work.
 
-Full probing of an unquantized IVF index scores all lists using native values.
+The row delivery limit `wb_ivf_max_scan_tuples` is independent of the
+number of lists requested, also for queries with filters. Full probing
+of an unquantized IVF index scores all lists using native values.
 For a quantized IVF index, a finite candidate pool can discard neighbors before
 heap re-ranking even if every list is probed. Use an exact scan to establish
 the reference result when measuring recall.
@@ -253,6 +255,8 @@ committed data is available.
 
 Compressed rankings and final SQL recall measure different stages. Final
 results use original visible heap values to re-rank the retained candidates.
+Use a unique secondary key for stable ordering across tied distances.
+The executor may need exact completion to resolve the boundary.
 Increasing the search breadth or re-ranking pool can mask differences in
 compressed rankings while increasing heap reads. There is no guaranteed recall
 ordering among the quantization modes, and `none` is not an exact-search
@@ -497,8 +501,11 @@ damaged index files produce explicit errors rather than an automatic heap
 rebuild or an exact-query fallback for storage failure. Native physical
 replication and backup retain the required index state and recovery dependencies.
 
-Background maintenance reclaims obsolete entries and handles requested
-rebuilds or retraining. `OPTIMIZE TABLE` explicitly reconstructs vector indexes.
+Background maintenance reclaims obsolete entries and handles growth,
+retraining and initial raw-record recoding. Use
+[`ALTER TABLE ... ALTER INDEX ... REBUILD`](vector-indexes.md#rebuilding-a-vector-index)
+for one vector index or one leaf partition. `OPTIMIZE TABLE` reconstructs
+the table's indexes together.
 Datatype or dimension changes require COPY rewriting and index reconstruction;
 invalid conversions fail atomically. Failed private replacements preserve the
 previous valid index. See [storage and recovery](vector-indexes.md#storage-and-recovery)

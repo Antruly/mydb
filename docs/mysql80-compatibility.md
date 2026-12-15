@@ -48,7 +48,7 @@ and differences from InnoDB and the MySQL ecosystem.
 | InnoDB physical/locking semantics | ◑ | Native ACID engine, incompatible with the InnoDB file format; RR is snapshot isolation |
 | Optimizer and executor | ➕/◑ | CBO, parallelism, vectorization, and spilling implemented; coverage depends on operators and expressions, and plans are not guaranteed to match MySQL |
 | System schemas and SHOW | ◑ | Common surfaces with real producers work; some registered tables return empty with documented reasons |
-| MySQL replication | ◑ | ROW/FULL source-replica pipeline works; no SBR/MIXED, MINIMAL, or MTS |
+| MySQL replication | ◑ | ROW/FULL source-replica pipeline works; optional parallel row apply, no SBR/MIXED or MINIMAL |
 | MySQL operations ecosystem | ◑/❌ | Common configuration/logging/privilege surfaces work; no Group Replication, Router, Shell/X, or plugin ABI |
 | wodenbase extensions | ➕ | VECTOR/HNSW/IVF, Zone Map, time travel, sequences, DML RETURNING, physical replication, and more |
 
@@ -67,8 +67,9 @@ results or affected-row counts with MySQL:
   BEFORE triggers observe generated values recomputed from the latest NEW row.
   Column-referencing default expressions are evaluated even when BEFORE
   triggers exist.
-- FULLTEXT stopword comparison respects the index collation, including
-  case-sensitive and binary collations.
+- [FULLTEXT stopword comparisons](fulltext-search.md#search-modes) preserve
+  case under case-sensitive and binary collations. Under `utf8mb4_0900_ai_ci`,
+  `thé` matches the built-in stopword `the`.
 - Computed numeric result types and display lengths follow wodenbase's resolved
   expression domains; they need not match MySQL's internal display-width
   estimates byte for byte.
@@ -122,6 +123,7 @@ results or affected-row counts with MySQL:
 | `mysql_native_password` | ✅ | Classic scramble path |
 | `sha256_password` | ✅ | RSA public key exchange when not using TLS |
 
+- The `default_auth_plugin` startup setting controls the plugin advertised during the handshake and the default for new accounts. The read-only `default_authentication_plugin` variable reports this setting. Existing accounts keep their own plugins.
 - **TLS / mTLS**: advertised by default; `REQUIRE X509 / SUBJECT / ISSUER / CIPHER` supported. cert/key are used when provided, otherwise a temporary self-signed certificate is generated (providing only one of them fails at startup).
 - **Hybrid post-quantum TLS**: TLS 1.3 supports the standardized `X25519MLKEM768` key exchange group when the client TLS provider supports it. Classical X25519/P-256/P-384 and TLS 1.2 remain available. Connector/J uses its JVM's JSSE capabilities; no MySQL protocol extension is required. This does not claim post-quantum certificate signatures. See [TLS configuration](configuration.md#tls).
 - **Authentication transport security**: `caching_sha2_password` and `sha256_password` full authentication require RSA-encrypted passwords on non-TLS connections; plaintext full authentication is accepted only over TLS.
@@ -146,15 +148,12 @@ results or affected-row counts with MySQL:
 
 ### Table DDL
 
-**Common `CREATE` / `ALTER` / `DROP TABLE` actions are supported with the following limitations.**
+#### Table DDL validation
 
-#### Known table DDL limitations
-
-- Use only the documented [DROP TABLE](statement/ddl/drop-table.md) and [DROP INDEX](statement/ddl/drop-index.md) forms. An extra `ON` target or `PURGE` after a table name can still drop the table under the current recycle policy. `TEMPORARY` on DROP INDEX does not protect a persistent index.
-- A compound ALTER that also renames the table can leave the old name readable with stale rows after publication. Adding a column and changing its default in one ALTER can give existing rows incorrect values when either default depends on another column. See [ALTER limitations](statement/ddl/alter-table.md#known-limitations).
-- Keep LIKE separate from AS SELECT, partition clauses and table options. These additions can be silently ignored. If the source is a session temporary table, logical binlog replay of a persistent LIKE target can fail or copy a different persistent definition. Use a self-contained CREATE definition for this migration.
-- In explicit CTAS definitions, keep column names unique and at least one result column visible. Matching SELECT aliases can mask duplicate declarations. A table with only invisible columns can cause a client protocol error on `SELECT *`.
-- Use table-level FOREIGN KEY clauses. A column-level `REFERENCES` clause alone does not enforce a foreign key or emit a warning.
+- The server rejects `DROP TABLE ... ON`, `DROP TABLE ... PURGE` and `DROP TEMPORARY INDEX` before removing objects. Use [DROP TABLE](statement/ddl/drop-table.md), [DROP INDEX](statement/ddl/drop-index.md) and the [recycle bin](recycle-bin.md) controls.
+- Keep LIKE separate from AS SELECT, table options and partition clauses. When a persistent LIKE target uses a session temporary source, the binlog carries the resolved CREATE definition.
+- Explicit CTAS columns must have distinct names. The merged definition requires at least one visible column. Declare foreign keys using table-level FOREIGN KEY clauses. Column-level REFERENCES is rejected.
+- Use [EXPLAIN ALTER TABLE](statement/ddl/alter-table.md#previewing-an-alter) to check the planned algorithm and metadata lock. The preview does not run data validation.
 
 #### Supported table DDL
 
@@ -201,7 +200,7 @@ results or affected-row counts with MySQL:
   `DdlOnlineLog`, and budget failure aborts the DDL instead of allowing ungoverned memory growth.
 - **Parallel B-tree and FULLTEXT `ADD/CREATE INDEX`**: ➕ supports `CREATE /*+ PARALLEL(n) */ INDEX`
   and `ALTER /*+ PARALLEL(n) */ TABLE ... ADD INDEX`; this hint is a wodenbase extension,
-  `NO_PARALLEL` can force serial execution. Persistent offline FULLTEXT builds also support
+  `NO_PARALLEL` can force serial execution. Persistent online and offline FULLTEXT builds support
   parallel scanning, tokenization, sorting, spill consolidation, and leaf writes;
   explicit parallel requests for other index types return 1235.
 - **`RENAME TABLE`**: ✅ cross-database renames supported; an existing source renamed to the same normalized name returns 1050, and a missing source returns 1146. Multiple pairs remain atomic.
@@ -227,7 +226,7 @@ results or affected-row counts with MySQL:
 | B-tree (including unique, composite, covering INCLUDE, prefix, functional/expression, and invisible indexes) | ✅/➕ |
 | Descending B-tree key parts | △ `DESC` is retained with a warning. Physical keys use ascending encoding, so mixed-direction order can require a sort. |
 | JSON multi-valued index | ✅ |
-| FULLTEXT (natural-language and Boolean modes) | ◑ BM25 scoring can differ from MySQL. Query expansion is unsupported. |
+| FULLTEXT (natural-language and Boolean modes) | ◑ BM25 scoring, stopwords and phrase boundaries can differ from MySQL. Query expansion uses bounded BM25 feedback. The mixed parser, BM25F, FT_TOKENS, FT_TOKEN_TRACE, FT_EXPLAIN and FT_HIGHLIGHT are [wodenbase extensions](fulltext-search.md). |
 | SPATIAL (persistent R-tree) | ✅ |
 | HNSW vector index (`USING HNSW`) | ➕ see [§9](#9-vector-search) |
 | IVF vector index (`USING IVF`) | ➕ see [§9](#9-vector-search) |
@@ -240,9 +239,9 @@ when `like_ngram_prefilter=on`; ordinary FULLTEXT is not treated as a LIKE
 substring index. `MATCH` AND/OR/NOT, zero-score comparisons, multiple MATCH
 occurrences, and prepared `AGAINST(?)` all retain full boolean semantics.
 
-Partitioned and historical FULLTEXT reads use visible-text heap oracles rather
-than current inverted postings. They preserve document identity and historical
-membership at the cost of a corpus scan. Token equality follows the indexed
+Restricting MATCH predicates can read current partition-local postings
+with logical corpus statistics. Historical reads and uncovered partial
+indexes use visible documents at the cost of a corpus scan. Token equality follows the indexed
 column's collation, including case and accent sensitivity. BM25 scores do not
 promise numeric equality with MySQL; see
 [Full-Text Search](fulltext-search.md) for operators, configuration, and limits.
@@ -258,8 +257,9 @@ online physical rebuild that reclaims heap, B-tree, and LOB space left behind
 by DELETE/UPDATE, rebuilds FULLTEXT, SPATIAL, and HNSW/IVF indexes, collapses
 the INSTANT row layout, and refreshes statistics and Zone Maps. Ordinary
 tables, partitions, and subpartitions are supported. Whole-table OPTIMIZE
-rejects tables with GLOBAL indexes. Supported rebuilds preserve table IDs,
-definitions, constraints, and auto-increment counters. Each successful table
+rebuilds GLOBAL B-trees and their leaf bindings together with the heap.
+The logical object identity, definitions, constraints, and auto-increment
+counters survive a physical generation switch. Each successful table
 returns `status / OK`; a failure returns the error plus `Operation failed`
 while the remaining targets continue; cancellation aborts the statement. Binlog
 records only successful targets, LOCAL/NO_WRITE_TO_BINLOG skips logging the
@@ -301,10 +301,10 @@ for syntax and operational limits.
 - `REBUILD PARTITION` rewrites only the target physical leaves into a new storage generation, compacting heap/LOB and rebuilding local indexes in bulk; `OPTIMIZE PARTITION` additionally analyzes only the target leaves — unselected leaves are not scanned; `CHECK PARTITION` validates row-routing membership and heap/B-tree equivalence.
 - Supported REBUILD/OPTIMIZE/REPAIR/TRUNCATE and row-moving partition operations with BTREE, FULLTEXT, vector or SPATIAL indexes admit concurrent writes by default and with `LOCK=NONE`; private preparation precedes short exclusive prepare/publication barriers. TRUNCATE removes selected-leaf rows at publication, including concurrent commits; retained-leaf writes survive. Other moving operations replay committed changes. Explicit `LOCK=SHARED/EXCLUSIVE` preserves the requested blocking behavior. CHECK PARTITION with supported BTREE/FULLTEXT/SPATIAL indexes validates outside the write barrier, retrying changed inputs before publishing its check status.
 - EXCHANGE with or without validation admits writes on both participants during snapshot validation by default and with `LOCK=NONE` for supported BTREE/FULLTEXT/SPATIAL shapes. It retries on concurrent changes before a short dual-table exclusive publication. Heap, LOB and Zone Map physical identities remain unchanged; unrelated dirty files are not flushed. FULLTEXT counter families are prepared in unreachable namespaces and commit with the ownership swap. Vector ownership transfer, mismatched physical index identities and different physical generations fail explicitly before publication.
-- `CHECK TABLE` validates B-tree and SPATIAL structure without a full-scan exclusive handle or topology latch. It compares global index entries with rows in the active heaps and checks global uniqueness. Concurrent mutations invalidate the scan and trigger bounded retries. LOB structure is checked in bounded page batches, with snapshot-pinned row and chain validation.
+- `CHECK TABLE` validates B-tree and SPATIAL structure without a full-scan exclusive handle or topology latch. It compares global index entries with rows in the active heaps and checks global uniqueness. [EXTENDED](statement/admin/check-table.md) also compares local index contents with keys and stored values regenerated from the heap snapshot. Concurrent mutations invalidate the scan and trigger bounded retries. LOB structure is checked in bounded page batches, with snapshot-pinned row and chain validation.
 - `ANALYZE PARTITION` persists per-leaf row counts, heap pages, column/index sketches, and check status; the CBO merges costs over the pruned leaf set. Partition-wise hash join is enabled when the topology is identical and the equality join covers the full partition key, and partition-wise aggregate when `GROUP BY` covers the full partition key.
 - `ALTER TABLE ... ANALYZE PARTITION` permits writes during its pinned statistics scan by default and with `LOCK=NONE`. Aligned global deltas refresh the population baseline without combining leaf counts from different snapshots; busy scans preserve their baseline and live deltas.
-- Partition bulk DML, physical DDL, and statistics builds are charged to the unified governor categories `PartitionDmlBatch`, `PartitionDdl`, and `PartitionStats` respectively; current values and rejection counts are exposed via `SHOW STATUS`, `information_schema.WB_MEMORY_ADVISOR`, and the memory summary views.
+- Partition bulk DML, physical DDL, and partition statistics workspaces (including per-partition builders and leaf page lists) are charged to the unified governor categories `PartitionDmlBatch`, `PartitionDdl`, and `PartitionStats` respectively; current values and rejection counts are exposed via `SHOW STATUS`, `information_schema.WB_MEMORY_ADVISOR`, and the memory summary views.
 - Per-partition physical options: `ENGINE` accepts only the `wodenbase`/`InnoDB` current-engine aliases and is not persisted; `DATA/INDEX DIRECTORY`, `TABLESPACE`, `MAX_ROWS`, `MIN_ROWS`, and `NODEGROUP` return explicit not-supported errors and are never silently ignored.
 - FULLTEXT, SPATIAL, HNSW, and IVF can be used on partitioned tables; this is a wodenbase extension enabled by default that no longer requires a runtime switch.
 
@@ -741,7 +741,8 @@ validate the format (1231 on invalid input) and warn with 1287 because
 wodenbase authenticates with a single factor.
 
 Component installation survives restart and is visible in `mysql.component`.
-Dictionary files are unsupported: setting a nonempty
+`STRONG` currently applies the same composition checks as `MEDIUM`.
+Dictionary files are unsupported. Setting a nonempty
 `validate_password.dictionary_file` returns a clear unsupported-feature error.
 Password rotation preserves a failed-login temporary lock; use
 `ALTER USER ... ACCOUNT UNLOCK` to clear it explicitly.
@@ -967,10 +968,10 @@ not a scalar function name. See [DISTANCE](function/vector/distance.md) for metr
 **Aggregates**
 `SUM` `COUNT` `AVG` `MIN` `MAX` `GROUP_CONCAT` `STD` `STDDEV` `STDDEV_POP` `STDDEV_SAMP` `VAR_POP` `VAR_SAMP` `VARIANCE` `BIT_AND` `BIT_OR` `BIT_XOR` `JSON_ARRAYAGG` `JSON_OBJECTAGG` `GROUPING`
 
-`ANY_VALUE(expr)` is scalar identity. It does not create an aggregate row
-or exempt an otherwise ungrouped column from `ONLY_FULL_GROUP_BY`; that grouped
-shape still returns 1055. To relax grouping checks, remove `ONLY_FULL_GROUP_BY`
-from `sql_mode`. See [ANY_VALUE](function/aggregate-window/any_value.md).
+`ANY_VALUE(expr)` alone preserves the input row count. In a query with
+grouping or aggregates, it permits an ungrouped column under
+`ONLY_FULL_GROUP_BY`. The row supplying the value is unspecified.
+See [ANY_VALUE](function/aggregate-window/any_value.md).
 
 For integer and DECIMAL inputs, `AVG` finalizes at its declared input scale plus
 `div_precision_increment`. A wider outer CAST pads that rounded result;
@@ -1002,7 +1003,7 @@ that cannot be used in persistent expressions such as generated columns.
 - IP: `INET_ATON` `INET_NTOA` `INET6_ATON` `INET6_NTOA` `IS_IPV4` `IS_IPV4_COMPAT` `IS_IPV4_MAPPED` `IS_IPV6`
 - UUID: `UUID` `UUID_SHORT` `UUID_TO_BIN` `BIN_TO_UUID` `IS_UUID`
 - Locks: `GET_LOCK` `RELEASE_LOCK` `RELEASE_ALL_LOCKS` `IS_FREE_LOCK` `IS_USED_LOCK`
-- GTID: `GTID_SUBSET` `GTID_SUBTRACT`. Replication wait helpers `MASTER_POS_WAIT`, `SOURCE_POS_WAIT`, and `WAIT_FOR_EXECUTED_GTID_SET` are recognized but unsupported (1235).
+- GTID functions include `GTID_SUBSET`, `GTID_SUBTRACT` and [WAIT_FOR_EXECUTED_GTID_SET](function/information-system/wait_for_executed_gtid_set.md). [SOURCE_POS_WAIT](function/information-system/source_pos_wait.md) and its deprecated alias `MASTER_POS_WAIT` follow the SQL applier.
 - Sequences: `NEXTVAL` `CURRVAL` `LASTVAL` `SETVAL`
 - Session/info: `DATABASE`/`SCHEMA` `USER` `CURRENT_USER` `SESSION_USER` `SYSTEM_USER` `CURRENT_ROLE` `VERSION` `CONNECTION_ID` `LAST_INSERT_ID` `ROW_COUNT` `FOUND_ROWS` `BENCHMARK` `SLEEP` `ICU_VERSION` `NAME_CONST` `SYS_GET_CONFIG` `MYSQL_QUERY_ATTRIBUTE_STRING`
 - perf_schema helpers: `PS_CURRENT_THREAD_ID` `PS_THREAD_ID` `FORMAT_BYTES` `FORMAT_PICO_TIME` `FORMAT_PATH` etc.
@@ -1041,7 +1042,7 @@ Procedure bodies support the full procedural language: `BEGIN…END`, `DECLARE` 
 - SQL SECURITY DEFINER validates routine EXECUTE for both the caller and the DEFINER; the rejection code is 1370, and in-body table privilege denials remain 1142.
 - **sql_mode capture + replay** at CREATE/ALTER time (including the empty mode).
 - The parser consumes optional sqlparser AST fields explicitly: index/SHOW
-  modifiers not yet implemented return a clear Unsupported instead of degrading to the base statement; interior expression fragments must be fully consumed.
+  unsupported modifiers return an explicit error; interior expression fragments must be fully consumed.
 - Parser scratch memory and the bulk VALUES worker stack enter the unified governor's
   `ParserTransient` category; parallel workers use a process-level cap and fall back to serial parsing when the budget is insufficient.
 - The handshake, `@@version`, binlog, and `/*!MMmmrr ... */` share the 8.0.46 version source of truth; parse errors
@@ -1168,7 +1169,7 @@ synchronization state, filtered by SELECT/UPDATE privileges on each sequence.
 
 ### Observability
 
-- **`SHOW ENGINE WB STATUS` / `SHOW ENGINE INNODB STATUS`** return one `Type`/`Name`/`Status` row containing the native wodenbase monitor report. Sections summarize durability, transactions and bounded lock-wait details, WAL/checkpoints, buffer pool/I/O, memory/execution, undo/purge and caches. Full individual metrics remain queryable in `information_schema.WB_ENGINE_STATUS`; both interfaces require global PROCESS (the table returns no rows without it).
+- **`SHOW ENGINE WB STATUS` / `SHOW ENGINE INNODB STATUS`** return one `Type`/`Name`/`Status` row containing the native wodenbase monitor report. Sections summarize durability, transactions and bounded lock-wait details, WAL/checkpoints, buffer pool/I/O, memory/execution, undo/purge and caches. Full individual metrics remain queryable in `information_schema.WB_ENGINE_STATUS`; both interfaces require global PROCESS (the table returns no rows without it). The InnoDB-named report additionally exposes three legacy exporter aliases: native workload-admission active/queued tasks and pinned MVCC snapshots. These aliases do not assert the presence of InnoDB internals.
 - ➕ **`SHOW WB MEMORY` / `SHOW WB MEMORY SESSIONS`**: the former shows current/peak/limit by functional category — data/index/LOB/vector raw pages, storage scratch, undo, SQL cache/executor, hit ratios, and the statistics scope; governed accounting and cache details are distinguished by an attribution field, with only rows marked YES contributing to totals — while the latter shows every connection's active query budget, spills, and retained prepared/CTE caches. Complex ASTs/plans use stable estimates marked `ESTIMATE`, governed categories are marked `CHARGED`, and workspace reservations are marked `RESERVATION`; `NULL` is returned when the OS cannot be sampled or hit ratios have no samples. The session view contains no SQL text.
 - **Log destinations**: `log_output={FILE|TABLE|FILE,TABLE|NONE}` controls the
   general and slow query logs. The error log uses its own file destination. Automatic failed-statement diagnostics are off by default (`WB_FAILED_SQL_LOG=1` enables them). When enabled they are limited process-wide to eight failures per one-second window, with a suppression count on the next window that receives a failure. SQL and error text are capped at 4096 UTF-8 bytes before formatting. This limit also covers automatic DDL/slow diagnostics for failed statements; client errors, statement/error counters, and explicitly enabled audit/general/slow logs retain their own behavior.
@@ -1205,27 +1206,22 @@ wodenbase ships **two fully independent** replication stacks, distinguished in t
 **◑ Row-based replica receiver.** The receiver is a core capability included in every build.
 
 - **IO / SQL threads physically separated**: the IO thread pulls the source binlog into the relay log, and the SQL thread tails the relay and applies per transaction; `START|STOP REPLICA [IO_THREAD|SQL_THREAD]` start/stop them independently.
-- `CHANGE REPLICATION SOURCE TO` / `RESET REPLICA`; file/position, GTID auto-positioning, filtering, `SOURCE_DELAY`, `SOURCE_CONNECT_RETRY`, TLS/mTLS, and `START REPLICA UNTIL` genuinely work. `SOURCE_RETRY_COUNT`, custom heartbeats, connection compression, and TLS version/ciphersuite are △ accepted with warnings.
+- `CHANGE REPLICATION SOURCE TO` / `RESET REPLICA`; file/position, GTID auto-positioning, filtering, `SOURCE_DELAY`, `SOURCE_CONNECT_RETRY`, TLS/mTLS, and `START REPLICA UNTIL` genuinely work. `SOURCE_RETRY_COUNT` bounds reconnects. The negotiated heartbeat respects relay sync and receive deadlines. TLS version/ciphersuite options are advisory and emit warnings.
 - Receiver semi-sync is opt-in via `rpl_semi_sync_replica_enabled` (legacy alias `rpl_semi_sync_slave_enabled`). It takes effect on new IO connections, and the receiver acknowledges only durable relay transaction boundaries.
 - A wodenbase instance accepts one active channel per upstream source.
 - `SHOW REPLICA STATUS` aligned to 60 columns + separated IO/SQL thread states + real error backfill + `SHOW RELAYLOG EVENTS`.
 - The connection requires the source to use `binlog_format=ROW` / `binlog_row_image=FULL`, otherwise 1235.
   **The receiver supports `PARTIAL_JSON`**: JSON_DIFF is applied to the full before-image before writing;
   a missing full image or mismatched target type fails explicitly. This does not mean MINIMAL/NOBLOB is received.
-- ◑ A single SQL applier executes transactions in order. `replica_parallel_workers`
-  is read-only (1238 on assignment). `replica_parallel_type` records a
-  compatibility value without warning or effect on scheduling.
-  Consecutive row-only source transactions may share a bounded durability
-  barrier while committing independently in order.
-- The receiver can decompress MySQL binary-log transaction payloads. The
-  replication connection compression option is advisory.
+- ◑ The default single applier can share durability barriers. With `WB_REPL_APPLY_WORKERS` above 1, independent GTID row transactions can execute concurrently with source-ordered commits and rollback of failed successors. The coordinator uses primary and unique key dependencies. `replica_parallel_workers` is read-only and `replica_parallel_type` has no scheduling effect. See [resource configuration](configuration-resources.md).
+- The receiver supports compressed transaction payloads and negotiates zlib, zstd or uncompressed connections separately. Semi-sync reception requires `uncompressed` to be allowed.
+- Restoring an exact wodenbase full base with a valid GTID baseline can seed the executed history for `SOURCE_AUTO_POSITION=1`. Later PITR targets have no automatic baseline.
 
 STRICT apply errors remain errors after STOP/START or restart. Recovery skips a row transaction only when an apply receipt committed atomically with its data proves that the same source UUID and boundary were already applied; relay replay does not force IDEMPOTENT mode.
 
-Connection failures retry until STOP REPLICA. SOURCE_RETRY_COUNT is advisory
-and produces a warning; the legacy Source_Retry_Count status value of 86400
-is a compatibility display, not a finite retry limit. Deterministic source
-binlog errors stop the IO thread and preserve the source error number.
+Connection failures use the configured retry interval and retry limit. See [source options](statement/replication/change-replication-source.md#source-options). Deterministic source binlog errors stop the IO thread.
+
+A forwarding replica preserves the upstream GTID across row transactions and supported DDL, including atomic CTAS. The applier samples `log_replica_updates` once per transaction. A pending local binlog publication ends the apply batch. An automatic-position request that requires unavailable history fails with error 1236 and lists missing intervals. A receiver with filtered changes still needs a snapshot consistent with its intended downstream data. GTID equality alone cannot validate a filter or a preexisting data set.
 
 ### wodenbase → MySQL (as a Binlog Source)
 
@@ -1318,9 +1314,9 @@ writes InnoDB tablespaces, redo/undo, or data dictionary formats.
   have been removed. See [Storage Format](storage-format.md) for current
   layouts and constraints.
 - **Buffer pool and governor**: `WB_MEMORY_TARGET` derives the raw page and executor
-  budgets; buffers, storage scratch, undo, SQL cache, executor, and others use unified reservations
-  billed by allocation capacity. Optional caches are evicted/skipped, spillable operators go to disk,
-  and non-reclaimable allocation failures return 1037/HY001.
+  budgets. Unified reservations cover buffer frames, storage scratch, undo, selected SQL cache
+  estimates, executor batches, materialized responses and protocol buffers. Optional caches can
+  skip insertion or evict entries. Required allocation failures can return 1037/HY001.
 - **Durability modes**: `WB_DURABILITY` (`strict` by default / `relaxed` for stress testing / `memory` for tests).
 
 ### Disk Layout
@@ -1345,7 +1341,7 @@ Current format versions are listed in
 The current WAL uses generic PageDelta records. Physical backups, checkpoints,
 and native replication cover Zone Map pages.
 
-> Physical formats are version-checked at startup. Incompatible development
+> Physical formats are version-checked at startup. Incompatible physical
 > formats require logical migration into a fresh `WB_DATA_DIR`; see
 > [Changing Versions](changing-versions.md). File roles and recovery boundaries
 > are described in [Data Directory, Persistence, and Recovery](storage-format.md).
@@ -1381,7 +1377,8 @@ defined above. For account, TLS, credential, and network configuration, follow
 the [security deployment guide](security-deployment.md) and validate the
 deployment against the application's security requirements.
 
-- Static + dynamic privileges (`SHOW PRIVILEGES` exposes the full set, ~60+ rows).
+- [SHOW PRIVILEGES](statement/account/show-privileges.md) lists static privileges and registered dynamic names. Registration alone does not establish support for an associated product feature.
+- [SHOW WB AUTH](statement/account/show-wb-auth.md) provides role paths, credential-free assignment export and aggregate status as wodenbase extensions.
 - **Roles**: `CREATE ROLE`, `GRANT`/`REVOKE` (requires `ROLE_ADMIN` or `WITH ADMIN OPTION`, otherwise 3523), `SET ROLE ALL EXCEPT`, `SET DEFAULT ROLE`, `mandatory_roles`, `activate_all_roles_on_login`. The role closure is reflected in `SHOW GRANTS`.
 - **Account-management atomicity**: multi-account `CREATE/DROP/RENAME` fully validates before committing; statement-wide SSL/resource/password options apply to all accounts, and `IF [NOT] EXISTS` produces a 3162/3163 Note; target conflicts never overwrite accounts.
 - **Dynamic and system privileges**: `SYSTEM_USER`, `ROLE_ADMIN`, `CONNECTION_ADMIN`, and friends are unified as registered dynamic privileges; the SQL system account is separated from the internal recovery/apply principal, and modifying the system account requires `SYSTEM_USER`.
@@ -1445,10 +1442,7 @@ degenerate into no-ops.
 - Cross-base-table UPDATE (1393) and DELETE (1395) on join views and other unimplemented shapes;
   single-target UPDATE over INNER/CROSS JOIN directly projected views is supported — see §2 for the specific limitations.
 - UPDATE/DELETE `RETURNING` that genuinely modifies multiple target tables; single-target JOIN DML is available.
-- Both `MATCH ... AGAINST (... WITH QUERY EXPANSION)` and
-  `MATCH ... AGAINST (... IN NATURAL LANGUAGE MODE WITH QUERY EXPANSION)` return
-  1064. Query expansion is an unimplemented two-pass search feature; it is never
-  ignored or substituted with ordinary natural-language mode. See [full-text search](fulltext-search.md).
+- [Query expansion](fulltext-search.md#query-expansion) on tables with row security enabled returns 1235.
 - The non-standard spelling `GROUP BY ... WITH CUBE`; use the wodenbase extension
   `GROUP BY CUBE(...)` instead. `ROLLUP(...)`, CUBE, and row constructors themselves are already supported.
 - MERGE, PostgreSQL `ON CONFLICT`, UPDATE FROM, and data-modifying CTEs.
@@ -1485,8 +1479,7 @@ degenerate into no-ops.
 - MINIMAL/NOBLOB row images and compressed transaction payloads as a binlog
   source. The source also emits full JSON after-images when
   `binlog_row_value_options=PARTIAL_JSON` is set.
-- MTS parallel apply for a MySQL replica; the current single SQL applier executes in order.
-- Replica connection compression and custom heartbeat/retry-count behavior.
+- MySQL's LOGICAL_CLOCK and DATABASE scheduler selection. The optional wodenbase applier uses storage key dependencies.
   The corresponding `CHANGE REPLICATION SOURCE TO` options are accepted
   with warnings. `SOURCE_CONNECT_RETRY` does control reconnect backoff.
 
@@ -1494,7 +1487,7 @@ degenerate into no-ops.
 
 ## 14. Version and Runtime
 
-- **Product version** `1.0.9`. The MySQL handshake and SQL version string use the `8.0.46` compatibility baseline followed by the product version and build date.
+- **Product version** `1.1.0`. The MySQL handshake and SQL version string use the `8.0.46` compatibility baseline followed by the product version and build date.
 - **Default port**: 8738; **pre-created database**: `test` (`DATABASE()` is NULL when the connection specifies no database, and unqualified table names report 1046); **default data directory**: `./data`.
 - **Default account**: `'root'@'localhost'` / `root` (bootstrap only; changeable via `WB_ROOT_PASSWORD`);
   the local TCP loopback matches localhost, and no remote root account is created by default.

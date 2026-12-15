@@ -352,6 +352,7 @@ fn capture_database(
         micros(wal_started.elapsed()),
     );
     let end_lsn = wal_snapshot.last_lsn;
+    let binlog_baseline = crate::binlog::baseline::capture(db, backup_id, end_lsn)?;
     let end_commit_unix_us = wal_snapshot.captured_unix_us;
     if final_barrier_started.elapsed() > freeze_budget {
         return Err(backup_err(
@@ -473,6 +474,7 @@ fn capture_database(
 
     let now = now_ms();
     let manifest = BackupManifest {
+        binlog_baseline,
         backup_format_version: BACKUP_FORMAT_VERSION,
         backup_id: backup_id.to_string(),
         source_id: source_id.clone(),
@@ -567,6 +569,7 @@ struct SourceCollector<'a> {
     live: bool,
     owner: Option<Arc<DirectoryOperation>>,
     threshold: usize,
+    generation_disappeared: bool,
 }
 fn collect_files<'a>(
     data_dir: &Path,
@@ -575,13 +578,36 @@ fn collect_files<'a>(
     skip: Option<&'a BTreeSet<&'a str>>,
 ) -> Result<Vec<SourceFile>, QueryError> {
     let limits = resources::limits()?;
-    let mut files = SourceCollector {
-        files: Vec::new(),
-        skip,
-        live,
-        owner: None,
-        threshold: (limits.open_files / 4 / limits.workers).max(1),
-    };
+    // A live file can disappear before it is opened or its generation is pinned.
+    // Discard the entire partial inventory before retrying, including its pins
+    // and descriptor/memory charges. Immutable images must still fail closed.
+    const INVENTORY_ATTEMPTS: usize = 3;
+    for attempt in 0..INVENTORY_ATTEMPTS {
+        let mut files = SourceCollector {
+            files: Vec::new(),
+            skip,
+            live,
+            owner: None,
+            threshold: (limits.open_files / 4 / limits.workers).max(1),
+            generation_disappeared: false,
+        };
+        match collect_source_inventory(data_dir, include_wal, &mut files) {
+            Err(_) if live && files.generation_disappeared && attempt + 1 < INVENTORY_ATTEMPTS => {
+                continue
+            }
+            result => result?,
+        }
+        files.files.sort_by(|a, b| a.relative.cmp(&b.relative));
+        return Ok(files.files);
+    }
+    unreachable!("the final inventory attempt returns its result")
+}
+
+fn collect_source_inventory(
+    data_dir: &Path,
+    include_wal: bool,
+    files: &mut SourceCollector<'_>,
+) -> Result<(), QueryError> {
     for directory in ["schemas", "objects", "system"] {
         reject_symlink_path(data_dir, Path::new(directory))?;
     }
@@ -594,7 +620,7 @@ fn collect_files<'a>(
         "system/lob-reclaim",
         "system/xa-binlog",
     ] {
-        collect_tree(data_dir, &data_dir.join(root), &mut files)?;
+        collect_tree(data_dir, &data_dir.join(root), files)?;
     }
     for relative in [
         "system/commit-ledger.v1",
@@ -611,18 +637,17 @@ fn collect_files<'a>(
         let path = data_dir.join(relative);
         reject_symlink_path(data_dir, Path::new(relative))?;
         if path.is_file() {
-            push_source_file(data_dir, path, &mut files, None)?;
+            push_source_file(data_dir, path, files, None)?;
         }
     }
     if include_wal {
         collect_tree(
             data_dir,
             &crate::storage::naming::system_wal_dir(data_dir),
-            &mut files,
+            files,
         )?;
     }
-    files.files.sort_by(|a, b| a.relative.cmp(&b.relative));
-    Ok(files.files)
+    Ok(())
 }
 
 fn collect_tree(data_dir: &Path, path: &Path, out: &mut SourceCollector) -> Result<(), QueryError> {
@@ -704,6 +729,8 @@ fn push_source_file(
                 return Err(backup_err("unexpected file generation state"));
             };
             source.file = if let Some(owner) = &out.owner {
+                #[cfg(test)]
+                faults::hit("source_generation_before_pin", &source.path)?;
                 GenerationFile::pin(
                     &source.path,
                     file,
@@ -711,14 +738,22 @@ fn push_source_file(
                     source.len,
                     owner.clone(),
                 )
-                .map_err(|e| io_err("pin source generation", e))?
+                .map_err(|e| {
+                    out.generation_disappeared = e.kind() == std::io::ErrorKind::NotFound;
+                    io_err(&format!("pin source generation {}", source.relative), e)
+                })?
             } else {
                 GenerationFile::immutable(source.path.clone(), file, source.len)
                     .map_err(|e| io_err("bind immutable generation", e))?
             };
         }
     }
-    let file = File::open(&path).map_err(|err| io_err("backup open source file", err))?;
+    #[cfg(test)]
+    faults::hit("source_file_before_open", &path)?;
+    let file = File::open(&path).map_err(|err| {
+        out.generation_disappeared = err.kind() == std::io::ErrorKind::NotFound;
+        io_err(&format!("backup open source file {relative}"), err)
+    })?;
     let len = len_override.unwrap_or(
         file.metadata()
             .map_err(|err| io_err("backup source metadata", err))?
@@ -727,6 +762,8 @@ fn push_source_file(
     let class = classify_file(&relative);
     let file = if out.files.len() >= out.threshold {
         if let Some(owner) = &out.owner {
+            #[cfg(test)]
+            faults::hit("source_generation_before_pin", &path)?;
             GenerationFile::pin(
                 &path,
                 file,
@@ -734,7 +771,10 @@ fn push_source_file(
                 len,
                 owner.clone(),
             )
-            .map_err(|e| io_err("pin source generation", e))?
+            .map_err(|e| {
+                out.generation_disappeared = e.kind() == std::io::ErrorKind::NotFound;
+                io_err(&format!("pin source generation {relative}"), e)
+            })?
         } else {
             GenerationFile::immutable(path.clone(), file, len)
                 .map_err(|e| io_err("bind immutable generation", e))?

@@ -404,7 +404,7 @@ pub(super) fn try_build_window_batch<'a>(
             alias: None,
             column: window.output_alias.clone(),
             column_type: window.output_type,
-            source: Default::default(),
+            source: window.output_source.as_ref().clone(),
         }),
         value: Value::Null,
     }));

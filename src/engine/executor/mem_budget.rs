@@ -85,6 +85,15 @@ const MIN_QUERY_LIMIT_BYTES: usize = 8 * 1024 * 1024; //  8 MiB floor
                                                       // WB_BUFFER_POOL_PCT default lives next to its only consumer in
                                                       // storage/core/config.rs::resolve_buffer_pool_pages.
 
+// Configuration writers serialize invalidation with lazy derivation. Reads of
+// initialized watermarks stay atomic on the allocation path.
+static BUDGET_UPDATE: parking_lot::ReentrantMutex<()> = parking_lot::const_reentrant_mutex(());
+static BUDGET_VERSION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn budget_version() -> u64 {
+    BUDGET_VERSION.load(Ordering::Acquire)
+}
+
 static MEMORY_TARGET_BYTES: AtomicUsize = AtomicUsize::new(0);
 static MEMORY_TARGET_EXPLICIT: AtomicBool = AtomicBool::new(false);
 static EFFECTIVE_MEMORY_LIMIT_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -286,7 +295,7 @@ fn storage_latch_admission_active() -> bool {
 }
 
 /// Run transaction compensation with access to the managed emergency slice.
-/// The slice is still below `WB_MEMORY_TARGET`; this only crosses the
+/// The slice is included in effective memory. It only crosses the
 /// ordinary operational ceiling, never the managed or process ceiling.
 pub(crate) fn with_critical_memory_reservations<R>(f: impl FnOnce() -> R) -> R {
     struct Reset(u32);
@@ -309,7 +318,34 @@ pub(crate) fn critical_memory_reservations_active() -> bool {
     CRITICAL_MEMORY_RESERVATION_DEPTH.with(|depth| depth.get() != 0)
 }
 
+thread_local! {
+    static COMPENSATING_PAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Only storage compensation, not a critical protocol/control operation,
+/// can borrow emergency capacity for a mandatory page fault.
+pub(crate) fn with_compensation_memory<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            COMPENSATING_PAGES.set(self.0);
+        }
+    }
+    let _guard = Reset(COMPENSATING_PAGES.replace(true));
+    with_critical_memory_reservations(f)
+}
+
+pub(crate) fn compensating_pages() -> bool {
+    COMPENSATING_PAGES.get()
+}
+
+#[cfg(test)]
 fn record_category_alloc(category: ControlledMemoryCategory, bytes: usize, current: usize) {
+    record_owner_start(category);
+    record_category_bytes_in(category, bytes, current);
+}
+
+fn record_owner_start(category: ControlledMemoryCategory) {
     let slot = category_slot(category);
     with_category_activity(slot, |activity| {
         activity.alloc_count.fetch_add(1, Ordering::Relaxed);
@@ -320,6 +356,12 @@ fn record_category_alloc(category: ControlledMemoryCategory, bytes: usize, curre
         if count > CONTROLLED_CATEGORY_PEAK_COUNT[slot].load(Ordering::Relaxed) {
             CONTROLLED_CATEGORY_PEAK_COUNT[slot].fetch_max(count, Ordering::Relaxed);
         }
+    });
+}
+
+fn record_category_bytes_in(category: ControlledMemoryCategory, bytes: usize, current: usize) {
+    let slot = category_slot(category);
+    with_category_activity(slot, |activity| {
         activity
             .alloc_bytes
             .fetch_add(bytes as u64, Ordering::Relaxed);
@@ -329,11 +371,22 @@ fn record_category_alloc(category: ControlledMemoryCategory, bytes: usize, curre
     });
 }
 
+#[cfg(test)]
 fn record_category_free(category: ControlledMemoryCategory, bytes: usize) {
+    record_owner_end(category);
+    record_category_bytes_out(category, bytes);
+}
+
+fn record_owner_end(category: ControlledMemoryCategory) {
     let slot = category_slot(category);
     with_category_activity(slot, |activity| {
         activity.free_count.fetch_add(1, Ordering::Relaxed);
         CONTROLLED_CATEGORY_CURRENT_COUNT[slot].fetch_sub(1, Ordering::Relaxed);
+    });
+}
+
+fn record_category_bytes_out(category: ControlledMemoryCategory, bytes: usize) {
+    with_category_activity(category_slot(category), |activity| {
         activity
             .free_bytes
             .fetch_add(bytes as u64, Ordering::Relaxed);
@@ -384,7 +437,41 @@ fn category_slot(category: ControlledMemoryCategory) -> usize {
     }
 }
 
-fn record_controlled_rejection(category: ControlledMemoryCategory) {
+#[derive(Clone, Copy)]
+pub(crate) struct AdmissionFailure {
+    pub category: ControlledMemoryCategory,
+    pub boundary: &'static str,
+    pub requested: usize,
+    pub used: usize,
+    pub limit: usize,
+    pub critical: bool,
+}
+static LAST_FAILURE: parking_lot::Mutex<Option<AdmissionFailure>> = parking_lot::Mutex::new(None);
+
+pub(crate) fn last_admission_failure() -> Option<AdmissionFailure> {
+    *LAST_FAILURE.lock()
+}
+
+pub(crate) fn controlled_bytes() -> usize {
+    CONTROLLED_MEMORY_USED.load(Ordering::Acquire)
+}
+
+fn record_controlled_rejection(
+    category: ControlledMemoryCategory,
+    boundary: &'static str,
+    requested: usize,
+    used: usize,
+    limit: usize,
+    critical: bool,
+) {
+    *LAST_FAILURE.lock() = Some(AdmissionFailure {
+        category,
+        boundary,
+        requested,
+        used,
+        limit,
+        critical,
+    });
     CONTROLLED_REJECTIONS.fetch_add(1, Ordering::Relaxed);
     CONTROLLED_REJECTIONS_BY_CATEGORY[category_slot(category)].fetch_add(1, Ordering::Relaxed);
 }
@@ -399,19 +486,19 @@ fn charge_controlled_once(
         return Ok(());
     }
     let critical = honor_critical_scope && critical_memory_reservations_active();
-    // Preserve the compensation reserve in physical memory as well as in
-    // logical accounting; allocator/runtime bytes can dominate the latter.
-    let pressure_limit = if critical {
-        managed_memory_limit_bytes()
-    } else {
-        operational_memory_limit_bytes()
-    };
     let is_buffer = category == ControlledMemoryCategory::BufferRaw;
     if is_buffer {
         let limit = controlled_buffer_limit_bytes();
         if try_atomic_add_bounded(&CONTROLLED_BUFFER_USED, bytes, limit).is_none() {
             if record_rejection {
-                record_controlled_rejection(category);
+                record_controlled_rejection(
+                    category,
+                    "buffer capacity",
+                    bytes,
+                    controlled_buffer_used_bytes(),
+                    limit,
+                    critical,
+                );
             }
             return Err(crate::storage::error(crate::error::catalog::ER_OUTOFMEMORY,
                 format!(
@@ -434,7 +521,14 @@ fn charge_controlled_once(
             saturating_atomic_sub(&CONTROLLED_BUFFER_USED, bytes);
         }
         if record_rejection {
-            record_controlled_rejection(category);
+            record_controlled_rejection(
+                category,
+                "controlled memory",
+                bytes,
+                controlled_bytes(),
+                limit,
+                critical,
+            );
         }
         return Err(crate::storage::error(crate::error::catalog::ER_OUTOFMEMORY,
             format!(
@@ -456,7 +550,14 @@ fn charge_controlled_once(
                 saturating_atomic_sub(&CONTROLLED_BUFFER_USED, bytes);
             }
             if record_rejection {
-                record_controlled_rejection(category);
+                record_controlled_rejection(
+                    category,
+                    "performance schema",
+                    bytes,
+                    category_counter.load(Ordering::Relaxed),
+                    category_limit,
+                    critical,
+                );
             }
             return Err(crate::storage::error(
                 crate::error::catalog::ER_OUTOFMEMORY,
@@ -474,22 +575,57 @@ fn charge_controlled_once(
             .fetch_add(bytes, Ordering::Relaxed)
             .saturating_add(bytes)
     };
-    if let Err(error) = crate::engine::memory_reclaimer::try_reserve_process_headroom(
+    let admission = crate::engine::memory_reclaimer::try_reserve_process_headroom(
         bytes,
-        pressure_limit,
+        critical,
         record_rejection,
-    ) {
+    )
+    .map_err(|pressure| {
+        (
+            pressure.error,
+            "physical pressure",
+            usize::try_from(pressure.used).unwrap_or(usize::MAX),
+            usize::try_from(pressure.limit).unwrap_or(usize::MAX),
+        )
+    })
+    .and_then(|()| {
+        // The slow sampler may have discovered a tighter cgroup during this
+        // very reservation. Roll back all provisional counters together.
+        let effective = effective_memory_limit_bytes();
+        let fresh = if critical {
+            managed_limit_for_target(effective)
+        } else {
+            operational_limit_for_target(effective)
+        };
+        let pfs_limit = effective.saturating_mul(PERFORMANCE_SCHEMA_MEMORY_PCT) / 100;
+        let (boundary, used, ceiling) = if total > fresh {
+            ("refreshed controlled memory", total.saturating_sub(bytes), fresh)
+        } else if category == ControlledMemoryCategory::PerformanceSchema && category_total > pfs_limit {
+            ("refreshed performance schema", category_total.saturating_sub(bytes), pfs_limit)
+        } else {
+            return Ok(());
+        };
+        Err((
+            crate::error::catalog::ER_OUTOFMEMORY.error(format!(
+                "{boundary} limit changed during admission: tried to allocate {bytes} bytes, used {used} / {ceiling}"
+            )),
+            boundary,
+            used,
+            ceiling,
+        ))
+    });
+    if let Err((error, boundary, used, ceiling)) = admission {
         saturating_atomic_sub(category_counter, bytes);
         saturating_atomic_sub(&CONTROLLED_MEMORY_USED, bytes);
         if is_buffer {
             saturating_atomic_sub(&CONTROLLED_BUFFER_USED, bytes);
         }
         if record_rejection {
-            record_controlled_rejection(category);
+            record_controlled_rejection(category, boundary, bytes, used, ceiling, critical);
         }
         return Err(error);
     }
-    record_category_alloc(category, bytes, category_total);
+    record_category_bytes_in(category, bytes, category_total);
     // The peak only grows; skip the contended read-modify-write once the
     // process is below its established high watermark.
     if total > CONTROLLED_MEMORY_PEAK.load(Ordering::Relaxed) {
@@ -540,6 +676,9 @@ fn charge_controlled_impl(
     honor_critical_scope: bool,
 ) -> Result<(), QueryError> {
     let initial = charge_controlled_once(category, bytes, false, honor_critical_scope);
+    if initial.is_err() {
+        crate::engine::cache::reap_retired_charges();
+    }
     let Err(initial_error) = initial else {
         if bytes != 0 {
             reclaim_pending_clean_cache_headroom();
@@ -627,6 +766,9 @@ fn charge_controlled_impl(
                 // succeed, which is preferable to returning a stale error.
                 return charge_controlled_once(category, bytes, true, honor_critical_scope)
                     .map_err(|retry_error| {
+                        if retry_error.is(crate::error::catalog::ER_OUTOFMEMORY) {
+                            RECLAIM_OOM_AFTER_RETRY.fetch_add(1, Ordering::Relaxed);
+                        }
                         decorate_reclaim_error(
                             retry_error,
                             cache_reclaimed,
@@ -665,7 +807,17 @@ fn reclaim_controlled_admission_once(
     database: Option<&Arc<crate::storage::Database>>,
 ) -> Result<AdmissionReclaimed, QueryError> {
     let before_cache = controlled_memory_snapshot().0;
-    crate::engine::cache::reclaim_global_caches();
+    let ceiling = if critical_memory_reservations_active() {
+        managed_memory_limit_bytes()
+    } else {
+        operational_memory_limit_bytes()
+    };
+    let cache_target = if physical_pressure_failure {
+        before_cache.saturating_sub(bytes.saturating_add(ADMISSION_RECLAIM_HEADROOM_BYTES))
+    } else {
+        logical_admission_reclaim_target(ceiling, before_cache, bytes)
+    };
+    crate::engine::cache::reclaim_global_caches(cache_target);
     let after_cache = controlled_memory_snapshot().0;
     let cache_reclaimed = before_cache.saturating_sub(after_cache) as u64;
     RECLAIM_CACHE_BYTES.fetch_add(cache_reclaimed, Ordering::Relaxed);
@@ -1026,7 +1178,7 @@ fn release_controlled(category: ControlledMemoryCategory, bytes: usize) {
     }
     let released = saturating_atomic_sub(category_counter(category), bytes);
     if released != 0 {
-        record_category_free(category, released);
+        record_category_bytes_out(category, released);
     }
     saturating_atomic_sub(&CONTROLLED_MEMORY_USED, released);
     if category == ControlledMemoryCategory::BufferRaw {
@@ -1038,9 +1190,48 @@ fn release_controlled(category: ControlledMemoryCategory, bytes: usize) {
 pub struct ControlledMemoryCharge {
     category: ControlledMemoryCategory,
     bytes: usize,
+    observation: Option<crate::engine::perf_events::StatementMemoryObserver>,
 }
 
 impl ControlledMemoryCharge {
+    fn admitted(category: ControlledMemoryCategory, bytes: usize) -> Self {
+        if bytes != 0 {
+            record_owner_start(category);
+        }
+        let controlled = matches!(
+            category,
+            ControlledMemoryCategory::Executor
+                | ControlledMemoryCategory::StorageScratch
+                | ControlledMemoryCategory::ParserTransient
+                | ControlledMemoryCategory::PartitionDmlBatch
+                | ControlledMemoryCategory::PartitionDdl
+        );
+        // Process-wide caches and raw pages outlive their allocating query.
+        // Keep their existing global memory instruments; do not pin a query's
+        // diagnostic allocation through a long-lived cache's weak references.
+        let observation = if matches!(
+            category,
+            ControlledMemoryCategory::BufferRaw
+                | ControlledMemoryCategory::DerivedCache
+                | ControlledMemoryCategory::SystemMetadata
+                | ControlledMemoryCategory::PartitionStats
+                | ControlledMemoryCategory::TemporalHistory
+                | ControlledMemoryCategory::PerformanceSchema
+                | ControlledMemoryCategory::DdlOnlineLog
+                | ControlledMemoryCategory::BinlogTransient
+                | ControlledMemoryCategory::NativeReplicationTransient
+        ) {
+            None
+        } else {
+            crate::engine::perf_events::StatementMemoryObserver::capture(bytes, controlled)
+        };
+        Self {
+            category,
+            bytes,
+            observation,
+        }
+    }
+
     pub fn try_new(category: ControlledMemoryCategory, bytes: usize) -> Result<Self, QueryError> {
         Self::try_new_recoverable(category, bytes).map_err(terminal_oom)
     }
@@ -1055,7 +1246,7 @@ impl ControlledMemoryCharge {
         bytes: usize,
     ) -> Result<Self, QueryError> {
         charge_controlled(category, bytes)?;
-        Ok(Self { category, bytes })
+        Ok(Self::admitted(category, bytes))
     }
 
     /// Best-effort policy admission. Capacity pressure is an expected outcome
@@ -1069,7 +1260,22 @@ impl ControlledMemoryCharge {
         // its caller happens to run inside a critical scope.
         charge_controlled_impl(category, bytes, false, false)
             .ok()
-            .map(|()| Self { category, bytes })
+            .map(|()| Self::admitted(category, bytes))
+    }
+
+    /// Optional instrumentation must never reclaim under a storage latch.
+    pub(crate) fn try_observation(bytes: usize) -> Option<Self> {
+        let category = ControlledMemoryCategory::PerformanceSchema;
+        charge_controlled_once(category, bytes, false, false).ok()?;
+        Some(Self::admitted(category, bytes))
+    }
+
+    /// Do not enter global reclamation under buffer or log latches.
+    pub(crate) fn try_buffer_page(bytes: usize, required: bool) -> Option<Self> {
+        let category = ControlledMemoryCategory::BufferRaw;
+        let critical = required && compensating_pages();
+        charge_controlled_once(category, bytes, false, critical).ok()?;
+        Some(Self::admitted(category, bytes))
     }
 
     /// Optional read accelerators may replace raw pages with a denser
@@ -1142,6 +1348,35 @@ impl ControlledMemoryCharge {
             return Ok(());
         }
         charge_controlled(self.category, extra)?;
+        if self.bytes == 0 {
+            record_owner_start(self.category);
+        }
+        if !matches!(
+            self.category,
+            ControlledMemoryCategory::BufferRaw
+                | ControlledMemoryCategory::DerivedCache
+                | ControlledMemoryCategory::SystemMetadata
+                | ControlledMemoryCategory::PartitionStats
+                | ControlledMemoryCategory::TemporalHistory
+                | ControlledMemoryCategory::PerformanceSchema
+                | ControlledMemoryCategory::DdlOnlineLog
+                | ControlledMemoryCategory::BinlogTransient
+                | ControlledMemoryCategory::NativeReplicationTransient
+        ) {
+            let controlled = matches!(
+                self.category,
+                ControlledMemoryCategory::Executor
+                    | ControlledMemoryCategory::StorageScratch
+                    | ControlledMemoryCategory::ParserTransient
+                    | ControlledMemoryCategory::PartitionDmlBatch
+                    | ControlledMemoryCategory::PartitionDdl
+            );
+            crate::engine::perf_events::StatementMemoryObserver::grow(
+                &mut self.observation,
+                extra,
+                controlled,
+            );
+        }
         self.bytes = self.bytes.saturating_add(extra);
         Ok(())
     }
@@ -1154,16 +1389,29 @@ impl ControlledMemoryCharge {
             "memory lease split exceeds reservation"
         );
         self.bytes -= bytes;
+        if bytes != 0 && self.bytes != 0 {
+            record_owner_start(self.category);
+        }
         Self {
             category: self.category,
             bytes,
+            observation: self
+                .observation
+                .as_mut()
+                .map(|observer| observer.split(bytes)),
         }
     }
 
     pub(crate) fn shrink(&mut self, bytes: usize) {
         let bytes = bytes.min(self.bytes);
         release_controlled(self.category, bytes);
+        if let Some(observer) = self.observation.as_mut() {
+            observer.release(bytes);
+        }
         self.bytes -= bytes;
+        if bytes != 0 && self.bytes == 0 {
+            record_owner_end(self.category);
+        }
     }
 
     /// Move already-admitted capacity with its allocations. No temporary
@@ -1173,6 +1421,9 @@ impl ControlledMemoryCharge {
             self.category, other.category,
             "memory lease categories differ"
         );
+        if self.bytes != 0 && other.bytes != 0 {
+            record_owner_end(self.category);
+        }
         self.bytes = self.bytes.saturating_add(other.bytes);
         other.bytes = 0;
     }
@@ -1184,6 +1435,35 @@ impl ControlledMemoryCharge {
         if charge_controlled_impl(self.category, extra, false, false).is_err() {
             return false;
         }
+        if self.bytes == 0 {
+            record_owner_start(self.category);
+        }
+        if !matches!(
+            self.category,
+            ControlledMemoryCategory::BufferRaw
+                | ControlledMemoryCategory::DerivedCache
+                | ControlledMemoryCategory::SystemMetadata
+                | ControlledMemoryCategory::PartitionStats
+                | ControlledMemoryCategory::TemporalHistory
+                | ControlledMemoryCategory::PerformanceSchema
+                | ControlledMemoryCategory::DdlOnlineLog
+                | ControlledMemoryCategory::BinlogTransient
+                | ControlledMemoryCategory::NativeReplicationTransient
+        ) {
+            let controlled = matches!(
+                self.category,
+                ControlledMemoryCategory::Executor
+                    | ControlledMemoryCategory::StorageScratch
+                    | ControlledMemoryCategory::ParserTransient
+                    | ControlledMemoryCategory::PartitionDmlBatch
+                    | ControlledMemoryCategory::PartitionDdl
+            );
+            crate::engine::perf_events::StatementMemoryObserver::grow(
+                &mut self.observation,
+                extra,
+                controlled,
+            );
+        }
         self.bytes = self.bytes.saturating_add(extra);
         true
     }
@@ -1191,11 +1471,12 @@ impl ControlledMemoryCharge {
 
 impl Drop for ControlledMemoryCharge {
     fn drop(&mut self) {
-        release_controlled(self.category, self.bytes);
+        self.shrink(self.bytes);
     }
 }
 
 pub fn controlled_memory_snapshot() -> (usize, usize, [usize; 16], u64) {
+    crate::engine::cache::reap_retired_charges();
     (
         CONTROLLED_MEMORY_USED.load(Ordering::Relaxed),
         CONTROLLED_MEMORY_PEAK.load(Ordering::Relaxed),
@@ -1352,7 +1633,7 @@ pub fn validate_memory_target_mb_with_buffer(
     }
     validate_controlled_memory_values(
         buffer_pool_pages,
-        executor_target_for_memory_target(mb.saturating_mul(1024 * 1024)),
+        executor_target_for_memory_target(checked_mib(mb, "wb_memory_target_mb")?),
         operational_memory_limit_bytes(),
     )
 }
@@ -1366,8 +1647,7 @@ pub fn validate_executor_target_mb_with_buffer(
     }
     validate_controlled_memory_values(
         buffer_pool_pages,
-        mb.saturating_mul(1024 * 1024)
-            .max(MIN_EXECUTOR_TARGET_BYTES),
+        checked_mib(mb, "wb_executor_memory_target_mb")?,
         operational_memory_limit_bytes(),
     )
 }
@@ -1404,10 +1684,11 @@ pub(crate) fn with_test_effective_memory_limit<T>(bytes: usize, f: impl FnOnce()
     struct Restore(usize);
     impl Drop for Restore {
         fn drop(&mut self) {
-            EFFECTIVE_MEMORY_LIMIT_BYTES.store(self.0, Ordering::Release);
+            publish_effective_limit(self.0);
         }
     }
-    let _restore = Restore(EFFECTIVE_MEMORY_LIMIT_BYTES.swap(bytes, Ordering::AcqRel));
+    let _restore = Restore(effective_memory_limit_bytes());
+    publish_effective_limit(bytes);
     f()
 }
 
@@ -1416,11 +1697,40 @@ pub(crate) fn refresh_effective_memory_limit_bytes() -> usize {
         .and_then(|bytes| usize::try_from(bytes).ok())
         .filter(|bytes| *bytes != 0)
         .unwrap_or(1024 * 1024 * 1024);
+    publish_effective_limit(detected)
+}
+
+pub(crate) fn publish_effective_limit(detected: usize) -> usize {
+    if EFFECTIVE_MEMORY_LIMIT_BYTES.load(Ordering::Acquire) == detected {
+        return detected;
+    }
+    let _update = BUDGET_UPDATE.lock();
     let previous = EFFECTIVE_MEMORY_LIMIT_BYTES.swap(detected, Ordering::AcqRel);
     if previous != 0 && previous != detected {
         crate::engine::memory_reclaimer::reset_pressure_allowance();
+        if !MEMORY_TARGET_EXPLICIT.load(Ordering::Acquire) {
+            MEMORY_TARGET_BYTES.store(0, Ordering::Release);
+        }
+        invalidate_derived_limits();
+        refresh_controlled_buffer_total_limit();
     }
     detected
+}
+
+fn invalidate_derived_limits() {
+    EXECUTOR_MEMORY_TARGET_BYTES.store(0, Ordering::Release);
+    QUERY_MEM_LIMIT_BYTES.store(0, Ordering::Release);
+    PROCESS_MEM_LIMIT_BYTES.store(0, Ordering::Release);
+    BUDGET_VERSION.fetch_add(1, Ordering::Release);
+}
+
+fn checked_mib(mb: usize, variable: &str) -> Result<usize, QueryError> {
+    mb.checked_mul(1024 * 1024).ok_or_else(|| {
+        crate::storage::error(
+            crate::error::catalog::ER_WRONG_VALUE_FOR_VAR,
+            format!("variable '{variable}' exceeds the addressable byte range"),
+        )
+    })
 }
 
 /// Advisory working-set target. Explicit WB_MEMORY_TARGET controls cache
@@ -1428,13 +1738,17 @@ pub(crate) fn refresh_effective_memory_limit_bytes() -> usize {
 /// from [`effective_memory_limit_bytes`]. When unset the advisory target is
 /// half the effective host/cgroup limit.
 pub fn memory_target_bytes() -> usize {
-    let cur = MEMORY_TARGET_BYTES.load(Ordering::Relaxed);
+    let cur = MEMORY_TARGET_BYTES.load(Ordering::Acquire);
     if cur != 0 {
         return cur.min(effective_memory_limit_bytes());
     }
+    let _update = BUDGET_UPDATE.lock();
     let explicit = parse_mb_env("WB_MEMORY_TARGET");
     let init = explicit.unwrap_or_else(|| {
-        crate::util::system_memory::default_memory_target_mb().saturating_mul(1024 * 1024) as usize
+        crate::util::system_memory::default_memory_target_mb_for_limit(
+            effective_memory_limit_bytes() as u64,
+        )
+        .saturating_mul(1024 * 1024) as usize
     });
     if explicit.is_some() {
         MEMORY_TARGET_EXPLICIT.store(true, Ordering::Release);
@@ -1455,12 +1769,12 @@ pub fn configured_memory_target_bytes() -> Option<usize> {
 }
 
 #[inline]
-fn managed_limit_for_target(target: usize) -> usize {
+pub(crate) fn managed_limit_for_target(target: usize) -> usize {
     target.saturating_mul(MANAGED_MEMORY_PCT) / 100
 }
 
 #[inline]
-fn operational_limit_for_target(target: usize) -> usize {
+pub(crate) fn operational_limit_for_target(target: usize) -> usize {
     target.saturating_mul(OPERATIONAL_MEMORY_PCT) / 100
 }
 
@@ -1492,15 +1806,16 @@ pub fn executor_memory_target_bytes() -> usize {
     if explicit != 0 {
         return explicit;
     }
-    let cur = EXECUTOR_MEMORY_TARGET_BYTES.load(Ordering::Relaxed);
+    let cur = EXECUTOR_MEMORY_TARGET_BYTES.load(Ordering::Acquire);
     if cur != 0 {
         return cur;
     }
+    let _update = BUDGET_UPDATE.lock();
     let init = executor_target_for_memory_target(memory_target_bytes());
     EXECUTOR_MEMORY_TARGET_BYTES
         .compare_exchange(0, init, Ordering::Relaxed, Ordering::Relaxed)
         .ok();
-    EXECUTOR_MEMORY_TARGET_BYTES.load(Ordering::Relaxed)
+    EXECUTOR_MEMORY_TARGET_BYTES.load(Ordering::Acquire)
 }
 
 /// Update the executor memory target at runtime (MiB).
@@ -1511,22 +1826,16 @@ pub fn set_executor_memory_target_mb(mb: usize) -> Result<(), QueryError> {
             "variable 'wb_executor_memory_target_mb' cannot be set to 0",
         ));
     }
-    let bytes = mb
-        .saturating_mul(1024 * 1024)
-        .max(MIN_EXECUTOR_TARGET_BYTES);
+    let bytes = checked_mib(mb, "wb_executor_memory_target_mb")?;
+    let _update = BUDGET_UPDATE.lock();
     EXECUTOR_TARGET_RUNTIME.store(bytes, Ordering::Release);
     EXECUTOR_MEMORY_TARGET_BYTES.store(bytes, Ordering::Relaxed);
     // Cascade to query / process defaults if those aren't explicitly
     // pinned via env — see `query_mem_limit_bytes`.
     QUERY_MEM_LIMIT_BYTES.store(0, Ordering::Relaxed);
-    PROCESS_MEM_LIMIT_BYTES.store(0, Ordering::Relaxed);
+    PROCESS_MEM_LIMIT_BYTES.store(0, Ordering::Release);
+    BUDGET_VERSION.fetch_add(1, Ordering::Release);
     Ok(())
-}
-
-/// Floor used by [`crate::engine::executor::work_area::WorkAreaManager::set_target_bytes`]
-/// to avoid setting a pathologically small target at runtime.
-pub fn min_executor_target_bytes() -> usize {
-    MIN_EXECUTOR_TARGET_BYTES
 }
 
 /// Update the advisory working-set target at runtime (MiB). Hard SQL/process
@@ -1538,14 +1847,13 @@ pub fn set_memory_target_mb(mb: usize) -> Result<(), QueryError> {
             "variable 'wb_memory_target_mb' cannot be set to 0",
         ));
     }
-    let bytes = mb.saturating_mul(1024 * 1024);
+    let bytes = checked_mib(mb, "wb_memory_target_mb")?;
+    let _update = BUDGET_UPDATE.lock();
     MEMORY_TARGET_BYTES.store(bytes, Ordering::Relaxed);
     MEMORY_TARGET_EXPLICIT.store(true, Ordering::Release);
     crate::engine::memory_reclaimer::reset_pressure_allowance();
     refresh_controlled_buffer_total_limit();
-    EXECUTOR_MEMORY_TARGET_BYTES.store(0, Ordering::Relaxed);
-    QUERY_MEM_LIMIT_BYTES.store(0, Ordering::Relaxed);
-    PROCESS_MEM_LIMIT_BYTES.store(0, Ordering::Relaxed);
+    invalidate_derived_limits();
     Ok(())
 }
 
@@ -1566,10 +1874,11 @@ pub fn query_mem_limit_bytes() -> usize {
     if explicit != 0 {
         return explicit;
     }
-    let cur = QUERY_MEM_LIMIT_BYTES.load(Ordering::Relaxed);
+    let cur = QUERY_MEM_LIMIT_BYTES.load(Ordering::Acquire);
     if cur != 0 {
         return cur;
     }
+    let _update = BUDGET_UPDATE.lock();
     let init = parse_mb_env("WB_QUERY_MEM_LIMIT_MB").unwrap_or_else(|| {
         let pct = parse_pct_env("WB_QUERY_MEM_QUOTA_PCT", DEFAULT_QUERY_MEM_QUOTA_PCT) as usize;
         derived_query_mem_limit_bytes(executor_memory_target_bytes(), pct)
@@ -1577,7 +1886,7 @@ pub fn query_mem_limit_bytes() -> usize {
     QUERY_MEM_LIMIT_BYTES
         .compare_exchange(0, init, Ordering::Relaxed, Ordering::Relaxed)
         .ok();
-    QUERY_MEM_LIMIT_BYTES.load(Ordering::Relaxed)
+    QUERY_MEM_LIMIT_BYTES.load(Ordering::Acquire)
 }
 
 fn derived_query_mem_limit_bytes(executor_target_bytes: usize, quota_pct: usize) -> usize {
@@ -1595,9 +1904,11 @@ pub fn set_query_mem_limit_mb(mb: usize) -> Result<(), QueryError> {
             "variable 'wb_query_mem_limit_mb' cannot be set to 0",
         ));
     }
-    let bytes = mb.saturating_mul(1024 * 1024);
+    let bytes = checked_mib(mb, "wb_query_mem_limit_mb")?;
+    let _update = BUDGET_UPDATE.lock();
     QUERY_LIMIT_RUNTIME.store(bytes, Ordering::Release);
-    QUERY_MEM_LIMIT_BYTES.store(bytes, Ordering::Relaxed);
+    QUERY_MEM_LIMIT_BYTES.store(bytes, Ordering::Release);
+    BUDGET_VERSION.fetch_add(1, Ordering::Release);
     Ok(())
 }
 
@@ -1616,15 +1927,16 @@ pub fn process_mem_limit_bytes() -> usize {
     if explicit != 0 {
         return explicit;
     }
-    let cur = PROCESS_MEM_LIMIT_BYTES.load(Ordering::Relaxed);
+    let cur = PROCESS_MEM_LIMIT_BYTES.load(Ordering::Acquire);
     if cur != 0 {
         return cur;
     }
+    let _update = BUDGET_UPDATE.lock();
     let init = parse_mb_env("WB_PROCESS_MEM_LIMIT_MB").unwrap_or_else(executor_memory_target_bytes);
     PROCESS_MEM_LIMIT_BYTES
         .compare_exchange(0, init, Ordering::Relaxed, Ordering::Relaxed)
         .ok();
-    PROCESS_MEM_LIMIT_BYTES.load(Ordering::Relaxed)
+    PROCESS_MEM_LIMIT_BYTES.load(Ordering::Acquire)
 }
 
 /// Update the process-wide memory budget at runtime (in MiB).
@@ -1635,9 +1947,11 @@ pub fn set_process_mem_limit_mb(mb: usize) -> Result<(), QueryError> {
             "variable 'wb_process_mem_limit_mb' cannot be set to 0",
         ));
     }
-    let bytes = mb.saturating_mul(1024 * 1024);
+    let bytes = checked_mib(mb, "wb_process_mem_limit_mb")?;
+    let _update = BUDGET_UPDATE.lock();
     PROCESS_LIMIT_RUNTIME.store(bytes, Ordering::Release);
-    PROCESS_MEM_LIMIT_BYTES.store(bytes, Ordering::Relaxed);
+    PROCESS_MEM_LIMIT_BYTES.store(bytes, Ordering::Release);
+    BUDGET_VERSION.fetch_add(1, Ordering::Release);
     Ok(())
 }
 
@@ -1671,7 +1985,16 @@ pub fn terminal_oom_cancellations() -> u64 {
     TERMINAL_OOM_CANCELLATIONS.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
 fn record_process_charge_with_reclaim(bytes: usize, reclaim: bool) -> Result<(), QueryError> {
+    record_process_charge(bytes, reclaim, false)
+}
+
+fn record_process_charge(
+    bytes: usize,
+    reclaim: bool,
+    enforce_watermark: bool,
+) -> Result<(), QueryError> {
     // Query/process limits are soft spill watermarks, but executor resident
     // memory is still ordinary database-owned memory. Reserve it from the
     // unified hard governor before publishing the query-local counters.
@@ -1694,6 +2017,13 @@ fn record_process_charge_with_reclaim(bytes: usize, reclaim: bool) -> Result<(),
             release_controlled(ControlledMemoryCategory::Executor, bytes);
             return Err(memory_limit_error(bytes, cur, usize::MAX));
         };
+        if enforce_watermark && next > process_mem_limit_bytes() {
+            release_controlled(ControlledMemoryCategory::Executor, bytes);
+            return Err(crate::error::catalog::ER_OUTOFMEMORY.error(format!(
+                "process query memory limit exceeded: tried to allocate {bytes} bytes, process used {cur} / {}",
+                process_mem_limit_bytes()
+            )));
+        }
         match PROCESS_QUERY_MEM_USED.compare_exchange_weak(
             cur,
             next,
@@ -1731,6 +2061,7 @@ pub struct MemBudget {
     query_id: u64,
     used: AtomicUsize,
     peak_used: AtomicUsize,
+    observation: OnceLock<Arc<crate::engine::perf_events::RowsExaminedCounters>>,
     limit: usize,
     track_process: bool,
     /// Live temp-disk bytes this query currently holds (see
@@ -1752,6 +2083,7 @@ impl MemBudget {
             query_id: NEXT_QUERY_MEMORY_ID.fetch_add(1, Ordering::Relaxed),
             used: AtomicUsize::new(0),
             peak_used: AtomicUsize::new(0),
+            observation: OnceLock::new(),
             limit: limit_bytes,
             track_process: false,
             spill_bytes: AtomicU64::new(0),
@@ -1779,6 +2111,7 @@ impl MemBudget {
             query_id: NEXT_QUERY_MEMORY_ID.fetch_add(1, Ordering::Relaxed),
             used: AtomicUsize::new(0),
             peak_used: AtomicUsize::new(0),
+            observation: OnceLock::new(),
             limit: query_mem_limit_bytes(),
             track_process: true,
             spill_bytes: AtomicU64::new(0),
@@ -1799,6 +2132,7 @@ impl MemBudget {
             query_id: NEXT_QUERY_MEMORY_ID.fetch_add(1, Ordering::Relaxed),
             used: AtomicUsize::new(0),
             peak_used: AtomicUsize::new(0),
+            observation: OnceLock::new(),
             limit: query_mem_limit_bytes(),
             track_process: true,
             spill_bytes: AtomicU64::new(0),
@@ -1818,6 +2152,7 @@ impl MemBudget {
             query_id: NEXT_QUERY_MEMORY_ID.fetch_add(1, Ordering::Relaxed),
             used: AtomicUsize::new(0),
             peak_used: AtomicUsize::new(0),
+            observation: OnceLock::new(),
             limit: query_mem_limit_bytes(),
             track_process: true,
             spill_bytes: AtomicU64::new(0),
@@ -1834,6 +2169,7 @@ impl MemBudget {
             query_id: NEXT_QUERY_MEMORY_ID.fetch_add(1, Ordering::Relaxed),
             used: AtomicUsize::new(0),
             peak_used: AtomicUsize::new(0),
+            observation: OnceLock::new(),
             limit: query_mem_limit_bytes(),
             track_process: true,
             spill_bytes: AtomicU64::new(0),
@@ -1891,6 +2227,25 @@ impl MemBudget {
                 Ok(_) => return true,
                 Err(observed) => cur = observed,
             }
+        }
+    }
+
+    fn observe_allocation(&self, bytes: usize) {
+        if !self.track_process || bytes == 0 {
+            return;
+        }
+        if self.observation.get().is_none() {
+            if let Some(counter) = crate::engine::perf_events::current_memory_counter() {
+                let _ = self.observation.set(counter);
+            }
+        }
+        if let Some(counter) = self.observation.get() {
+            counter.allocate_memory(bytes as u64, true);
+        }
+    }
+    fn observe_release(&self, bytes: usize) {
+        if let Some(counter) = self.observation.get() {
+            counter.release_memory(bytes as u64, true);
         }
     }
 
@@ -1975,8 +2330,11 @@ impl MemBudget {
             return OperatorCharge::SoftLimit(None);
         };
         if self.track_process {
-            if let Err(error) = record_process_charge_with_reclaim(bytes, false) {
-                saturating_atomic_sub(&self.used, bytes);
+            if new_used == bytes {
+                record_owner_start(ControlledMemoryCategory::Executor);
+            }
+            if let Err(error) = record_process_charge(bytes, false, true) {
+                self.remove_owned_bytes(bytes);
                 // The operator has not mutated its resident state yet. A hard
                 // governor miss is therefore still recoverable by spilling
                 // already-held state and retrying with a bounded buffer.
@@ -1985,6 +2343,7 @@ impl MemBudget {
             }
         }
         self.peak_used.fetch_max(new_used, Ordering::Relaxed);
+        self.observe_allocation(bytes);
         OperatorCharge::Granted
     }
 
@@ -2021,7 +2380,7 @@ impl MemBudget {
             return Ok(());
         }
         if self.track_process {
-            record_process_charge_with_reclaim(bytes, reclaim)?;
+            record_process_charge(bytes, reclaim, false)?;
         }
         let mut cur = self.used.load(Ordering::Acquire);
         loop {
@@ -2036,7 +2395,11 @@ impl MemBudget {
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
             {
                 Ok(_) => {
+                    if self.track_process && cur == 0 {
+                        record_owner_start(ControlledMemoryCategory::Executor);
+                    }
                     self.peak_used.fetch_max(next, Ordering::Relaxed);
+                    self.observe_allocation(bytes);
                     return Ok(());
                 }
                 Err(observed) => cur = observed,
@@ -2048,11 +2411,25 @@ impl MemBudget {
         if bytes == 0 {
             return;
         }
-        let to_release = saturating_atomic_sub(&self.used, bytes);
+        let to_release = self.remove_owned_bytes(bytes);
+        self.observe_release(to_release);
         if self.track_process {
             record_process_release(to_release);
             crate::engine::memory_reclaimer::note_worker_memory_release(to_release);
         }
+    }
+
+    fn remove_owned_bytes(&self, bytes: usize) -> usize {
+        let old = self
+            .used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                Some(v.saturating_sub(bytes))
+            })
+            .expect("unconditional budget release");
+        if self.track_process && old > 0 && old <= bytes {
+            record_owner_end(ControlledMemoryCategory::Executor);
+        }
+        old.min(bytes)
     }
 
     /// Returns true if the operator should consider spilling: at or
@@ -2073,7 +2450,9 @@ impl Drop for MemBudget {
     fn drop(&mut self) {
         if self.track_process {
             let used = self.used.swap(0, Ordering::Relaxed);
+            self.observe_release(used);
             if used > 0 {
+                record_owner_end(ControlledMemoryCategory::Executor);
                 record_process_release(used);
             }
         }
@@ -2212,7 +2591,7 @@ mod optional_pipeline_tests {
 // SELECT entry-point pushes a per-query `MemBudget` onto the slot via
 // `with_query_budget`, restores the previous value on return.
 //
-// Defaults: if no budget is set on the thread, `try_charge` is a no-op
+// Defaults: if no budget is set on the thread, spill probing is a no-op
 // — useful for tests and code paths that don't go through SELECT.
 
 thread_local! {
@@ -2390,16 +2769,7 @@ pub(crate) fn check_terminal_oom() -> Result<(), QueryError> {
     })
 }
 
-/// Charge `bytes` against the current thread's query budget, if any.
-/// Returns `Ok(())` immediately when no budget is active.
-pub fn try_charge(bytes: usize) -> Result<(), QueryError> {
-    if let Some(b) = current_budget() {
-        b.charge(bytes).map_err(terminal_oom)?;
-    }
-    Ok(())
-}
-
-/// Spill-probing counterpart of [`try_charge`]. A refusal is returned to the
+/// Probe the current query budget for spillable work. A refusal is returned to the
 /// operator without poisoning the query; the caller must either spill and
 /// release memory or explicitly promote the returned error to terminal.
 pub(crate) fn try_charge_for_spill(bytes: usize) -> Result<(), QueryError> {
@@ -2465,8 +2835,7 @@ impl ScopedCharge {
             bytes: 0,
         }
     }
-    /// Build a guard for `bytes` already charged via `try_charge`. The
-    /// caller is responsible for calling `try_charge` first.
+    /// Build a guard for bytes already charged to the current budget.
     pub fn new(bytes: usize) -> Self {
         Self {
             budget: current_budget(),
@@ -3771,6 +4140,7 @@ mod tests {
             query_id: NEXT_QUERY_MEMORY_ID.fetch_add(1, Ordering::Relaxed),
             used: AtomicUsize::new(0),
             peak_used: AtomicUsize::new(0),
+            observation: OnceLock::new(),
             limit: 64,
             track_process: true,
             spill_bytes: AtomicU64::new(0),
@@ -3903,4 +4273,167 @@ mod spill_capacity_overlap_tests {
             assert_eq!(budget.used(), 0);
         });
     }
+}
+
+#[cfg(test)]
+mod memory_review_1213 {
+    use super::*;
+
+    #[test]
+    fn balanced_bytes_and_counts_after_grow() {
+        let cat = ControlledMemoryCategory::DdlOnlineLog;
+        let get = || pfs_memory_category_snapshots()[category_slot(cat)];
+        let before = get();
+        let mut charge = ControlledMemoryCharge::try_new(cat, 1024).unwrap();
+        charge.try_grow(512).unwrap();
+        charge.try_grow(512).unwrap();
+        drop(charge);
+        let after = get();
+        eprintln!(
+            "after grow/drop: allocated={} freed={} live_bytes={}",
+            after.alloc_count - before.alloc_count,
+            after.free_count - before.free_count,
+            after.current_bytes
+        );
+        assert_eq!(before.current_bytes, after.current_bytes);
+        assert_eq!(
+            after.alloc_count - before.alloc_count,
+            after.free_count - before.free_count
+        );
+    }
+
+    #[test]
+    fn balanced_bytes_and_counts_after_split() {
+        let cat = ControlledMemoryCategory::DdlOnlineLog;
+        let get = || pfs_memory_category_snapshots()[category_slot(cat)];
+        let before = get();
+        let mut charge = ControlledMemoryCharge::try_new(cat, 1024).unwrap();
+        let piece = charge.split(512);
+        drop(piece);
+        drop(charge);
+        let after = get();
+        eprintln!(
+            "after split/drop: allocated={} freed={} live_bytes={}",
+            after.alloc_count - before.alloc_count,
+            after.free_count - before.free_count,
+            after.current_bytes
+        );
+        assert_eq!(before.current_bytes, after.current_bytes);
+        assert_eq!(
+            after.alloc_count - before.alloc_count,
+            after.free_count - before.free_count
+        );
+    }
+
+    #[test]
+    fn logical_rejection_after_retry_is_counted() {
+        let before = admission_reclaim_snapshot();
+        let error = ControlledMemoryCharge::try_new(
+            ControlledMemoryCategory::StorageScratch,
+            operational_memory_limit_bytes() + 1,
+        )
+        .unwrap_err();
+        let after = admission_reclaim_snapshot();
+        eprintln!(
+            "attempts={} after_retry={} error={:?}",
+            after.attempts - before.attempts,
+            after.oom_after_retry - before.oom_after_retry,
+            error
+        );
+        assert!(error.is(crate::error::catalog::ER_OUTOFMEMORY));
+        assert!(after.attempts > before.attempts);
+        assert_eq!(after.oom_after_retry - before.oom_after_retry, 1);
+        let failure = last_admission_failure().expect("missing final refusal");
+        assert_eq!(failure.boundary, "controlled memory");
+        assert_eq!(failure.requested, failure.limit + 1);
+        assert!(!failure.critical);
+    }
+
+    #[test]
+    fn concurrent_spillable_watermark() {
+        let mb = 1024 * 1024;
+        set_process_mem_limit_mb(1).unwrap();
+        let barrier = std::sync::Barrier::new(8);
+        crate::util::thread_spawn::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let budget = MemBudget::process_tracked_for_test(mb);
+                    for _ in 0..500 {
+                        barrier.wait();
+                        let success = budget.charge(800 * 1024).is_ok();
+                        barrier.wait();
+                        if success {
+                            budget.release(800 * 1024);
+                        }
+                    }
+                });
+            }
+        });
+        eprintln!(
+            "process soft limit={} peak={} current={} controlled peak={}",
+            process_mem_limit_bytes(),
+            process_query_mem_high_water(),
+            process_query_mem_used(),
+            controlled_memory_snapshot().1
+        );
+        assert_eq!(process_query_mem_used(), 0);
+        assert!(process_query_mem_high_water() <= process_mem_limit_bytes());
+    }
+
+    #[test]
+    fn default_limits_follow_effective_memory_change() {
+        let mb = 1024 * 1024;
+        with_test_effective_memory_limit(2048 * mb, || {
+            set_memory_target_mb(1024).unwrap();
+            let exec = executor_memory_target_bytes();
+            let query = query_mem_limit_bytes();
+            let process = process_mem_limit_bytes();
+            with_test_effective_memory_limit(256 * mb, || {
+                eprintln!(
+                    "effective={} target={} exec={}->{} query={}->{} process={}->{} hard_limit={}",
+                    effective_memory_limit_bytes(),
+                    memory_target_bytes(),
+                    exec,
+                    executor_memory_target_bytes(),
+                    query,
+                    query_mem_limit_bytes(),
+                    process,
+                    process_mem_limit_bytes(),
+                    operational_memory_limit_bytes()
+                );
+                assert_eq!(
+                    executor_memory_target_bytes(),
+                    executor_target_for_memory_target(memory_target_bytes())
+                );
+            });
+        });
+    }
+}
+
+#[test]
+fn memory_governance_only_required_compensation_pages_can_borrow() {
+    with_test_effective_memory_limit(512 * 1024 * 1024, || {
+        let _fill = ControlledMemoryCharge::try_new(
+            ControlledMemoryCategory::SystemMetadata,
+            operational_memory_limit_bytes() - controlled_bytes(),
+        )
+        .unwrap();
+        let page = crate::storage::PAGE_SIZE;
+        assert!(ControlledMemoryCharge::try_buffer_page(page, true).is_none());
+        with_critical_memory_reservations(|| {
+            assert!(ControlledMemoryCharge::try_buffer_page(page, true).is_none());
+        });
+        with_compensation_memory(|| {
+            assert!(ControlledMemoryCharge::try_buffer_page(page, false).is_none());
+            let frame = ControlledMemoryCharge::try_buffer_page(page, true).unwrap();
+            assert_eq!(controlled_bytes(), operational_memory_limit_bytes() + page);
+            assert!(ControlledMemoryCharge::try_new_optional(
+                ControlledMemoryCategory::DerivedCache,
+                1
+            )
+            .is_none());
+            drop(frame);
+        });
+        assert_eq!(controlled_bytes(), operational_memory_limit_bytes());
+    });
 }

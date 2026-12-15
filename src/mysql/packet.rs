@@ -285,43 +285,57 @@ impl Drop for Packet {
 
 fn reserve_packet_payload(
     payload: &mut Vec<u8>,
-    charge: &mut crate::engine::executor::mem_budget::ControlledMemoryCharge,
+    charge: &mut ProtocolCharge,
     required: usize,
 ) -> io::Result<()> {
-    if required <= payload.capacity() {
-        return Ok(());
-    }
-    let old_capacity = payload.capacity();
-    let requested_growth = required - old_capacity;
-    charge.try_grow(requested_growth).map_err(|err| {
-        io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            format!("{} ({})", err.message(), err.sql_state()),
-        )
-    })?;
-    // Vec reserves relative to len; memory accounting grows relative to capacity.
-    // Reserve the full required length before a pooled buffer is resized.
-    if payload
-        .try_reserve_exact(required.saturating_sub(payload.len()))
-        .is_err()
-    {
-        charge.shrink(requested_growth);
-        return Err(io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            "out of memory while buffering MySQL packet payload",
-        ));
-    }
-    let actual_growth = payload.capacity().saturating_sub(old_capacity);
-    if actual_growth > requested_growth {
-        if let Err(err) = charge.try_grow(actual_growth - requested_growth) {
-            charge.shrink(requested_growth);
-            return Err(io::Error::new(
+    reserve_protocol_buffer(payload, charge, required, false)
+        .map(|_| ())
+        .map_err(|err| {
+            io::Error::new(
                 io::ErrorKind::OutOfMemory,
                 format!("{} ({})", err.message(), err.sql_state()),
-            ));
-        }
+            )
+        })
+}
+
+/// Cover both allocations while the allocator moves a packet, a row or a
+/// batch. A declined speculative growth leaves the previous buffer intact.
+pub(super) fn reserve_protocol_buffer(
+    payload: &mut Vec<u8>,
+    charge: &mut ProtocolCharge,
+    required: usize,
+    optional: bool,
+) -> Result<bool, crate::types::QueryError> {
+    let old = payload.capacity();
+    if required <= old {
+        return Ok(true);
     }
-    Ok(())
+    if optional {
+        if !charge.try_grow_optional(required) {
+            return Ok(false);
+        }
+    } else {
+        charge.try_grow(required)?;
+    }
+    if payload.try_reserve_exact(required - payload.len()).is_err() {
+        charge.shrink(required);
+        if optional {
+            return Ok(false);
+        }
+        return Err(crate::error::catalog::ER_OUTOFMEMORY
+            .error("out of memory while buffering MySQL packet payload"));
+    }
+    let accounted = old.saturating_add(required);
+    if payload.capacity() > accounted {
+        if let Err(err) = charge.try_grow(payload.capacity() - accounted) {
+            *payload = Vec::new();
+            charge.shrink(accounted);
+            return Err(err);
+        }
+    } else {
+        charge.shrink(accounted - payload.capacity());
+    }
+    Ok(true)
 }
 
 #[cfg(any(test, feature = "fuzzing"))]
@@ -1951,6 +1965,28 @@ mod tests {
         batch.finish().await.unwrap();
         assert_eq!(&sink[..7], &[253, 0, 0, 255, 0, 0, 250]);
         assert_eq!(sink[7..], bytes);
+    }
+
+    #[test]
+    fn memory_governance_packet_replacement_needs_overlap_headroom() {
+        use crate::engine::executor::mem_budget::*;
+        with_test_effective_memory_limit(512 * 1024 * 1024, || {
+            let (mut payload, mut charge) = acquire_input_packet_buffer().unwrap();
+            let old = payload.capacity();
+            assert!(old > 0);
+            let required = old * 2;
+            let filler = ControlledMemoryCharge::try_new(
+                ControlledMemoryCategory::SystemMetadata,
+                operational_memory_limit_bytes() - controlled_bytes() - old,
+            )
+            .unwrap();
+            assert!(!reserve_protocol_buffer(&mut payload, &mut charge, required, true).unwrap());
+            assert_eq!(payload.capacity(), old);
+            assert_eq!(charge.bytes(), old);
+            drop(filler);
+            reserve_packet_payload(&mut payload, &mut charge, required).unwrap();
+            assert_eq!(charge.bytes(), payload.capacity());
+        });
     }
 
     #[test]

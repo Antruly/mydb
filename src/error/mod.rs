@@ -245,6 +245,8 @@ pub(crate) enum InternalErrorKind {
     ReplicaHandshakeRejected,
     ShutdownRecoveryRequired,
     PartitionIntegrity,
+    UnsupportedIndexFormat,
+    IndexReadUnavailable,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

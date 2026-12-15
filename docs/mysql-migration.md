@@ -1,9 +1,15 @@
 # Migrating from MySQL 8.0
 
-Use the [compatibility reference](mysql80-compatibility.md) to preflight the actual
-application. wodenbase has native heap storage; it cannot open an InnoDB data directory
-or restore a MySQL physical backup. RC is the default and RR does not provide
-InnoDB gap/next-key locking. Validate transaction behavior as well as SQL syntax.
+Bring MySQL applications to wodenbase through familiar clients, reviewed SQL
+definitions and a consistent logical data transfer. Use the
+[compatibility reference](mysql80-compatibility.md) to plan the migration for
+the application's SQL and transaction requirements.
+
+wodenbase stores data in its native heap format. Export schema and typed data
+from MySQL into a fresh wodenbase directory. InnoDB directories and MySQL
+physical backups require their original engine for reading. READ COMMITTED is
+the default isolation level. REPEATABLE READ uses snapshot isolation, with
+the concurrency rules described in [MVCC and locking](mvcc-and-locking.md).
 
 ## Preflight
 

@@ -641,6 +641,17 @@ impl CteSpillBuilder {
         &mut self,
         cursor: &mut dyn crate::engine::api::ResultCursor,
     ) -> Result<(), QueryError> {
+        // Deferred producers own their diagnostics until this consumer
+        // finishes. Drain them on both EOF and error, as QueryResponse does.
+        let result = self.consume_chunks(cursor);
+        crate::engine::api::append_statement_warnings(cursor.take_warnings());
+        result
+    }
+
+    fn consume_chunks(
+        &mut self,
+        cursor: &mut dyn crate::engine::api::ResultCursor,
+    ) -> Result<(), QueryError> {
         use crate::engine::api::ResultChunk;
         while let Some(chunk) = cursor.next_chunk()? {
             crate::engine::cancel::check_cancelled()?;
@@ -1332,6 +1343,7 @@ where
 fn fork_cte_worker_session(parent: &SessionContext) -> SessionContext {
     let mut session = SessionContext {
         autocommit: parent.autocommit,
+        statement_snapshot_scn: parent.statement_snapshot_scn,
         isolation: parent.isolation,
         next_txn_isolation: parent.next_txn_isolation,
         next_txn_read_only: parent.next_txn_read_only,
@@ -1394,9 +1406,12 @@ fn cte_statement_view(db: &Arc<Database>, session: &SessionContext) -> TxnView {
     let mut txn = db.session_statement_view(
         session.current_txn.unwrap_or(0),
         isolation,
-        session
-            .txn_snapshot_scn
-            .or_else(|| super::tx::session_read_only_snapshot(session)),
+        session.statement_snapshot_scn.or_else(|| {
+            session
+                .txn_snapshot_guard
+                .as_ref()
+                .and(session.txn_snapshot_scn)
+        }),
     );
     txn.connection_id = session.connection_id;
     txn.dirty_read = isolation == IsolationLevel::ReadUncommitted;
@@ -2398,6 +2413,7 @@ fn materialize_non_recursive(
                             return route_response_to_cte_result(
                                 db,
                                 QueryResponse::ResultSet(crate::engine::api::ResultSet {
+                                    memory: Default::default(),
                                     columns,
                                     rows: values,
                                 }),
@@ -8956,6 +8972,9 @@ fn function_is_nondeterministic(name: &str) -> bool {
             | "VERSION"
             | "RANDOM_BYTES"
             | "SLEEP"
+            | "WAIT_FOR_EXECUTED_GTID_SET"
+            | "SOURCE_POS_WAIT"
+            | "MASTER_POS_WAIT"
             | "GET_LOCK"
             | "RELEASE_LOCK"
             | "BENCHMARK"

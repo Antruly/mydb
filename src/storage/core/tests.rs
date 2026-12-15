@@ -420,7 +420,7 @@ fn engine_monitor_bounds_wait_edges_and_preserves_multiple_blockers() {
                 waiter,
                 crate::storage::txn::LockWait {
                     owners: owners.into_iter().collect(),
-                    resource: LockWaitResource::Table(999),
+                    resource: LockWaitResource::Table(999, TableLockMode::Exclusive),
                     started_unix_ms: started,
                     mode: None,
                 },
@@ -3347,7 +3347,7 @@ fn spatial_index_search_over_persistent_pages() {
             index_type: "SPATIAL".to_string(),
             visible: true,
             comment: String::new(),
-            fulltext_parser: String::new(),
+            fulltext_parser: Default::default(),
             vector_options: None,
         }],
     )
@@ -3563,7 +3563,7 @@ fn char_rows_store_compact_and_read_compact() {
             index_type: "BTREE".to_string(),
             visible: true,
             comment: String::new(),
-            fulltext_parser: String::new(),
+            fulltext_parser: Default::default(),
             vector_options: None,
         }],
     )
@@ -5221,7 +5221,7 @@ fn analyze_table_keeps_small_table_stats_exact() {
             index_type: "BTREE".to_string(),
             visible: true,
             comment: String::new(),
-            fulltext_parser: String::new(),
+            fulltext_parser: Default::default(),
             vector_options: None,
         }],
     )
@@ -5320,7 +5320,7 @@ fn drop_index_removes_index_stats_without_refreshing_table_stats() {
             index_type: "BTREE".to_string(),
             visible: true,
             comment: String::new(),
-            fulltext_parser: String::new(),
+            fulltext_parser: Default::default(),
             vector_options: None,
         }],
     )
@@ -5420,7 +5420,7 @@ fn analyze_table_large_high_cardinality_stats_are_bounded_and_stable() {
             index_type: "BTREE".to_string(),
             visible: true,
             comment: String::new(),
-            fulltext_parser: String::new(),
+            fulltext_parser: Default::default(),
             vector_options: None,
         }],
     )
@@ -5598,7 +5598,7 @@ fn analyze_table_sampled_pages_estimate_stats_for_large_tables() {
             index_type: "BTREE".to_string(),
             visible: true,
             comment: String::new(),
-            fulltext_parser: String::new(),
+            fulltext_parser: Default::default(),
             vector_options: None,
         }],
     )
@@ -11342,7 +11342,7 @@ fn rollback_persists_restored_heap_and_indexes_before_end_txn() {
                 index_type: "BTREE".to_string(),
                 visible: true,
                 comment: String::new(),
-                fulltext_parser: String::new(),
+                fulltext_parser: Default::default(),
                 vector_options: None,
             }],
         )
@@ -11440,7 +11440,7 @@ fn create_concurrent_index_update_table(db: &Database, rows: i64) {
             index_type: "BTREE".to_string(),
             visible: true,
             comment: String::new(),
-            fulltext_parser: String::new(),
+            fulltext_parser: Default::default(),
             vector_options: None,
         }],
     )
@@ -12528,7 +12528,7 @@ fn rollback_to_savepoint_rebuilds_indexes_after_secondary_update() {
             index_type: "BTREE".to_string(),
             visible: true,
             comment: String::new(),
-            fulltext_parser: String::new(),
+            fulltext_parser: Default::default(),
             vector_options: None,
         }],
     )
@@ -12640,7 +12640,7 @@ fn rollback_to_savepoint_removes_batch_inserted_rows_and_indexes() {
             index_type: "BTREE".to_string(),
             visible: true,
             comment: String::new(),
-            fulltext_parser: String::new(),
+            fulltext_parser: Default::default(),
             vector_options: None,
         }],
     )
@@ -12921,7 +12921,7 @@ fn concurrent_composite_pk_insert_batches_commit_and_recover_consistently() {
             index_type: "BTREE".to_string(),
             visible: true,
             comment: String::new(),
-            fulltext_parser: String::new(),
+            fulltext_parser: Default::default(),
             vector_options: None,
         };
         db.create_table(
@@ -16710,7 +16710,7 @@ fn read_committed_dml_serializes_delete_insert_pairs() {
             index_type: "BTREE".to_string(),
             visible: true,
             comment: String::new(),
-            fulltext_parser: String::new(),
+            fulltext_parser: Default::default(),
             vector_options: None,
         }],
     )
@@ -17428,7 +17428,7 @@ fn unique_key_wait_participates_in_deadlock_detection() {
             index_type: "BTREE".to_string(),
             visible: true,
             comment: String::new(),
-            fulltext_parser: String::new(),
+            fulltext_parser: Default::default(),
             vector_options: None,
         }],
     )
@@ -18366,7 +18366,7 @@ fn analyze_sparse_heap_sample_preserves_repeated_composite_index_fanout() {
                 index_type: "BTREE".into(),
                 visible: true,
                 comment: String::new(),
-                fulltext_parser: String::new(),
+                fulltext_parser: Default::default(),
                 vector_options: None,
             }],
         )
@@ -27901,8 +27901,8 @@ mod insert_optimization;
 
 #[test]
 fn fulltext_unicode_prefix_generic_matches_fast_path() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = open_memory_test_db(dir.path());
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let db = std::sync::Arc::new(open_memory_test_db(dir.path()));
     db.create_table(
         "docs",
         vec![
@@ -27998,7 +27998,13 @@ fn fulltext_unicode_prefix_generic_matches_fast_path() {
             db.index_repair_version.fetch_and(!1, Ordering::Release);
         }
         let batches = db
-            .fulltext_scan_prefix(&table, index, &prefix, txn)
+            .fulltext_scan_prefix(
+                &table,
+                index,
+                &prefix,
+                txn,
+                &mut crate::engine::executor::mem_budget::ScopedCharge::new(0),
+            )
             .unwrap();
         assert_eq!(batches.len(), 1, "pending={pending}");
         assert_eq!(batches[0].0, token);
@@ -30473,6 +30479,41 @@ fn fulltext_corrupt_posting_fails_scans_and_persists_corruption_fence() {
 }
 
 #[test]
+fn fulltext_skipped_position_segment_fences_index_on_phrase_read() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = crate::engine::StorageQueryEngine::open(dir.path()).unwrap();
+    engine
+        .execute("CREATE TABLE docs(id INT PRIMARY KEY,body LONGTEXT,FULLTEXT ft(body))")
+        .unwrap();
+    engine
+        .execute("INSERT INTO docs VALUES(1,CONCAT(REPEAT('alpha ',7500),'omega'))")
+        .unwrap();
+    let db = engine.database();
+    let table = db.table("test.docs").unwrap();
+    db.with_index_mut(table.id, "ft", |index| {
+        let (key, row) = index
+            .entries()?
+            .into_iter()
+            .find(
+                |(key, _)| matches!(key.0.first(), Some(KeyPart::String(s)) if s.starts_with('\0')),
+            )
+            .unwrap();
+        index.delete_deferred(0, key, row, None)?;
+        index.flush()
+    })
+    .unwrap();
+    let result = engine
+        .execute(
+            r#"SELECT id FROM docs WHERE MATCH(body) AGAINST('"alpha omega"' IN BOOLEAN MODE)"#,
+        )
+        .and_then(|response| response.materialize());
+    let err = result.unwrap_err();
+    assert!(err.is(crate::error::catalog::ER_INDEX_CORRUPT), "{err:?}");
+    let path = db.index_path_for_table_schema(&table, table.id, "ft");
+    assert!(path.with_extension("idx.corrupt").exists());
+}
+
+#[test]
 fn blackbox_fulltext_structural_recovery_rebuilds_from_heap() {
     use crate::engine::{QueryResponse, StorageQueryEngine};
     let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
@@ -31344,7 +31385,7 @@ fn buffered_partial_index_insert_recovers_and_rolls_back_across_leaf_boundaries(
                 index_type: "BTREE".into(),
                 visible: true,
                 comment: String::new(),
-                fulltext_parser: String::new(),
+                fulltext_parser: Default::default(),
                 vector_options: None,
             }],
         )
@@ -33122,4 +33163,37 @@ fn report1204_abandoned_published_commit_quarantines_database() {
         crate::error::catalog::ER_SERVER_SHUTDOWN.code()
     );
     assert!(error.message().contains("dropped before"));
+}
+
+#[test]
+fn txn_concurrency_table_wait_includes_every_owner_and_effective_mode() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let db = open_memory_test_db(dir.path());
+    let a = db.begin_txn().unwrap().txn_id;
+    let b = db.begin_txn().unwrap().txn_id;
+    let writer = db.begin_txn().unwrap().txn_id;
+    for reader in [a, b] {
+        db.acquire_table_shared(reader, 87).unwrap();
+    }
+    db.acquire_table_exclusive(writer, 88).unwrap();
+    assert_eq!(
+        db.acquire_table_lock_sharded(writer, 87, TableLockMode::IntentExclusive)
+            .unwrap_err()
+            .code(),
+        1205
+    );
+    let blockers = db
+        .data_lock_wait_snapshot()
+        .into_iter()
+        .map(|v| v.blocking_transaction_id)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(blockers, BTreeSet::from([a, b]));
+    assert!(db
+        .data_lock_snapshot()
+        .iter()
+        .any(|r| r.transaction_id == writer && r.lock_status == "WAITING" && r.lock_mode == "IX"));
+    assert_eq!(db.acquire_table_shared(b, 88).unwrap_err().code(), 1213);
+    for txn in [b, a, writer] {
+        db.rollback_txn(txn).unwrap();
+    }
 }

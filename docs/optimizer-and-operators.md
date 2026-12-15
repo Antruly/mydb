@@ -28,10 +28,12 @@ with `SHOW VARIABLES LIKE 'cbo_%'`; global changes can invalidate cached plans
 and should be evaluated against representative application queries.
 
 The [RRF fusion operator](hybrid-search.md) plans each ordered branch
-independently under one statement snapshot and memory budget. EXPLAIN keeps
-branch access paths visible; ANALYZE reports candidate counts, overlap, timing,
-and reserved memory. An outer retrieval window does not shorten branch windows
-or bypass relational filters, joins, aggregation, or windows.
+independently under one statement snapshot and memory budget. EXPLAIN shows
+the planned branch access paths. ANALYZE reports branch status, candidate
+counts, overlap, timing, and reserved memory. A proven outer window caps the
+estimated fusion output at `LIMIT + OFFSET`. The map still accounts for all
+active input lists. Branch limits and relational filters, joins, aggregation,
+and windows retain their original semantics.
 
 ## Scan and Access Path Optimization
 

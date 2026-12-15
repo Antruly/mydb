@@ -3,52 +3,29 @@
 use super::fulltext_source::{collect_heap_documents, heap_document_id, FtSearchSource};
 use super::*;
 
-/// A runtime integer domain is a conservative page predicate. Keep membership
+/// A runtime exact numeric domain is a conservative page predicate. Keep membership
 /// and join checks in place: gaps within the domain are deliberately admitted.
-pub(crate) fn runtime_filter_zone_ranges(
+pub(crate) fn runtime_filter_zone_probe<'a>(
     db: &Arc<Database>,
     txn: TxnView,
-    table: &PlanTable,
+    table: &'a PlanTable,
     runtime_filter: &RuntimeFilter,
-) -> Option<crate::storage::ZoneMapRanges> {
+) -> Option<crate::storage::ZoneMapProbe<'a>> {
     if txn.dirty_read
         || table.system_time.is_some()
-        || table.schema.is_partitioned()
         || table.zone_map_hint == Some(false)
         || (table.zone_map_hint != Some(true)
             && !crate::storage::schema::zone_map_optimizer_enabled())
     {
         return None;
     }
-    let (keys, null_safe, bounds) = match runtime_filter {
+    let (keys, null_safe) = match runtime_filter {
         RuntimeFilter::ExactIntKey {
-            keys,
-            null_safe,
-            filter,
-            ..
-        } => (keys, null_safe, filter.bounds()),
-        RuntimeFilter::KeySet {
-            keys,
-            null_safe,
-            values,
-            ..
-        } => {
-            let mut bounds: Option<(i128, i128)> = None;
-            for row in values.iter() {
-                let [value] = row.as_slice() else {
-                    return None;
-                };
-                let value = match value {
-                    Value::Null => continue,
-                    Value::Int(value) => i128::from(*value),
-                    Value::UInt(value) => i128::from(*value),
-                    _ => return None,
-                };
-                bounds =
-                    Some(bounds.map_or((value, value), |(lo, hi)| (lo.min(value), hi.max(value))));
-            }
-            (keys, null_safe, bounds)
+            keys, null_safe, ..
         }
+        | RuntimeFilter::KeySet {
+            keys, null_safe, ..
+        } => (keys, null_safe),
         RuntimeFilter::BloomKey { .. } => return None,
     };
     if keys.len() != 1 || null_safe.iter().any(|safe| *safe) {
@@ -59,26 +36,111 @@ pub(crate) fn runtime_filter_zone_ranges(
         return None;
     };
     let column = &table.schema.columns[*column];
-    if column.unsigned
-        || !matches!(
-            column.data_type,
-            crate::storage::DataTypeKind::TinyInt
-                | crate::storage::DataTypeKind::SmallInt
-                | crate::storage::DataTypeKind::MediumInt
-                | crate::storage::DataTypeKind::Int
-                | crate::storage::DataTypeKind::BigInt
-        )
-    {
+    let decimal = matches!(
+        column.data_type,
+        crate::storage::DataTypeKind::Decimal { .. }
+    );
+    if !decimal && !column.data_type.is_integer() {
         return None;
     }
-    let (lo, hi) = bounds?;
-    let predicate = Expr::Between {
-        expr: Box::new(Expr::Identifier(column.name.clone())),
-        low: Box::new(Expr::BoundValue(Value::Int(i64::try_from(lo).ok()?))),
-        high: Box::new(Expr::BoundValue(Value::Int(i64::try_from(hi).ok()?))),
-        negated: false,
+    let expr = Box::new(Expr::Identifier(column.name.clone()));
+    let integer = |n: i128| {
+        if column.unsigned {
+            u64::try_from(n).ok().map(Value::UInt)
+        } else {
+            i64::try_from(n).ok().map(Value::Int)
+        }
     };
-    let ranges = db.zone_map_candidate_ranges_for_plan(txn, &table.schema, &predicate)?;
+    // Discrete keys preserve gaps which a single min/max would erase.
+    // Bound both the temporary predicate and the number of membership probes.
+    const MAX_DISCRETE: usize = 32;
+    let mut exact = Vec::new();
+    let mut bounds: Option<(i128, i128)> = None;
+    match runtime_filter {
+        RuntimeFilter::ExactIntKey { filter, .. } if !decimal => {
+            let (lo, hi) = filter.bounds()?;
+            if hi - lo + 1 > filter.len() as i128 && filter.len() <= MAX_DISCRETE {
+                let mut keys = Vec::with_capacity(filter.len());
+                filter.for_each_key(|n| keys.push(n));
+                for n in keys {
+                    exact.push(Expr::BoundValue(integer(n)?));
+                }
+            } else {
+                bounds = Some((lo, hi));
+            }
+        }
+        RuntimeFilter::KeySet { values, .. } => {
+            if decimal && values.len() > MAX_DISCRETE {
+                return None;
+            }
+            for row in values.iter() {
+                let [value] = row.as_slice() else {
+                    return None;
+                };
+                if matches!(value, Value::Null) {
+                    continue;
+                }
+                if decimal {
+                    if !matches!(
+                        value,
+                        Value::Int(_)
+                            | Value::UInt(_)
+                            | Value::Decimal(_)
+                            | Value::DecimalCompact(..)
+                            | Value::Decimal128(..)
+                            | Value::DecimalWide(_)
+                    ) {
+                        return None;
+                    }
+                    exact.push(Expr::BoundValue(Value::Decimal(value.to_display_string())));
+                    continue;
+                }
+                let n = match value {
+                    Value::Int(v) => i128::from(*v),
+                    Value::UInt(v) => i128::from(*v),
+                    _ => return None,
+                };
+                if values.len() <= MAX_DISCRETE {
+                    exact.push(Expr::BoundValue(integer(n)?));
+                } else {
+                    bounds = Some(bounds.map_or((n, n), |(lo, hi)| (lo.min(n), hi.max(n))));
+                }
+            }
+        }
+        _ => return None,
+    }
+    let predicate = if let Some((lo, hi)) = bounds {
+        Expr::Between {
+            expr,
+            low: Box::new(Expr::BoundValue(integer(lo)?)),
+            high: Box::new(Expr::BoundValue(integer(hi)?)),
+            negated: false,
+        }
+    } else if !exact.is_empty() {
+        Expr::InList {
+            expr,
+            list: exact,
+            negated: false,
+        }
+    } else {
+        return None;
+    };
+    db.zone_map_probe(&table.schema, &predicate, None, true)
+}
+
+// A bare RowId has no storage identity. Only a scan task can safely
+// intersect a partitioned table's page numbers with a physical leaf.
+pub(crate) fn runtime_filter_zone_ranges(
+    db: &Arc<Database>,
+    txn: TxnView,
+    table: &PlanTable,
+    runtime_filter: &RuntimeFilter,
+) -> Option<crate::storage::ZoneMapRanges> {
+    if table.schema.is_partitioned() {
+        return None;
+    }
+    let probe = runtime_filter_zone_probe(db, txn, table, runtime_filter)?;
+    let ranges = db.zone_map_ranges_for_probe(txn, &probe, table.schema.id)?;
     let pages = db.heap_page_count_for_storage(table.schema.id).ok()?;
     ranges
         .iter()
@@ -278,23 +340,42 @@ pub(in crate::engine::executor::select) fn scan_plan_table(
 /// Visit selected partition heaps in storage order. An empty candidate set
 /// skips that heap; only unavailable candidates fall back to its full range.
 /// The owning candidate iterator keeps its scratch reservation through errors.
-fn scan_partition_ranges(
+pub(in crate::engine::executor::select) fn scan_partition_ranges(
     db: &Database,
     txn: TxnView,
     schema: &TableSchema,
     zone_map_filter: Option<&Expr>,
     mut visit: impl FnMut(u64, u64, u64) -> Result<(), QueryError>,
 ) -> Result<(), QueryError> {
-    for storage_id in db.scan_storage_ids(schema) {
-        let ranges = zone_map_filter.and_then(|expr| {
-            db.zone_map_candidate_ranges_for_storage_for_plan(txn, schema, storage_id, expr)
-        });
+    let storage_ids = db.scan_storage_ids(schema);
+    let probe = zone_map_filter
+        .filter(|_| !txn.dirty_read)
+        .and_then(|expr| db.zone_map_probe(schema, expr, Some(&storage_ids), true));
+    for storage_id in storage_ids {
+        let ranges = probe
+            .as_ref()
+            .and_then(|probe| db.zone_map_ranges_for_probe(txn, probe, storage_id));
+        crate::engine::cancel::check_cancelled()?;
         if let Some(ranges) = ranges {
             for (lo, hi) in ranges {
                 visit(storage_id, lo, hi)?;
             }
         } else {
             let pages = db.heap_page_count_for_storage(storage_id)?;
+            if zone_map_filter.is_some() {
+                if let Some(io) = crate::storage::current_shared_operator_buffer_stats() {
+                    if probe.is_none() {
+                        io.zone.fallbacks.fetch_add(1, Ordering::Relaxed);
+                        io.zone
+                            .unsupported_fallbacks
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    io.zone.pages.fetch_add(pages, Ordering::Relaxed);
+                    io.zone
+                        .tasks
+                        .fetch_add(u64::from(pages > 0), Ordering::Relaxed);
+                }
+            }
             visit(storage_id, 0, pages)?;
         }
     }
@@ -5017,7 +5098,7 @@ pub(crate) fn execute_index_merge_row_ids(
     table: &TableSchema,
     node: &crate::planner::IndexMergeNode,
 ) -> Result<Vec<RowId>, QueryError> {
-    let (ids, candidate_rowids, duplicates_removed) =
+    let (ids, candidate_rowids, duplicates_removed, _charge) =
         execute_index_merge_row_ids_inner(db, txn, table, node)?;
     crate::engine::executor::select::analyze_stats::add_index_merge_work(
         node.leaf_count() as u64,
@@ -5027,87 +5108,102 @@ pub(crate) fn execute_index_merge_row_ids(
     Ok(ids)
 }
 
-pub(super) fn execute_index_merge_row_ids_inner(
+/// Keep child reservations alive until the parent has consumed their buffers.
+/// The result owner installs its own materialization or spill charge.
+fn execute_index_merge_row_ids_inner(
     db: &Arc<Database>,
     txn: TxnView,
     table: &TableSchema,
     node: &crate::planner::IndexMergeNode,
-) -> Result<(Vec<RowId>, u64, u64), QueryError> {
+) -> Result<(Vec<RowId>, u64, u64, mem_budget::ScopedCharge), QueryError> {
     use crate::planner::{IndexAccessKind, IndexMergeNode};
-
-    let (mut ids, candidate_rowids, mut duplicates_removed) = match node {
+    let mut charge = mem_budget::ScopedCharge::new(0);
+    let mut ids = Vec::new();
+    let mut candidates = 0u64;
+    let mut duplicates = 0u64;
+    match node {
         IndexMergeNode::Leaf(leaf) => {
-            let ids = match &leaf.access {
-                IndexAccessKind::Lookup { key, exact } => {
-                    if *exact {
-                        db.lookup_index_visible(table, &leaf.index, key.clone(), txn)?
-                    } else {
-                        db.prefix_index_visible(table, &leaf.index, key.clone(), txn)?
+            db.check_index_read_view(table, &leaf.index, txn)?;
+            const CHUNK: usize = 256;
+            let mut scratch = mem_budget::ScopedCharge::new(0);
+            scratch.add_force(CHUNK * std::mem::size_of::<RowId>())?;
+            let mut scan = |low, high| -> Result<(), QueryError> {
+                let mut cursor =
+                    db.range_index_snapshot_cursor(table, &leaf.index, low, high, txn)?;
+                while !cursor.is_finished() {
+                    crate::engine::cancel::check_cancelled()?;
+                    let batch = cursor.next_chunk_row_ids(CHUNK)?;
+                    append_merge_ids(&mut ids, &batch, &mut charge)?;
+                }
+                Ok(())
+            };
+            let mut point = |key: &IndexKey| {
+                let bound = IndexBound {
+                    key: key.clone(),
+                    inclusive: true,
+                };
+                scan(Some(bound.clone()), Some(bound))
+            };
+            match &leaf.access {
+                IndexAccessKind::Lookup { key, .. } => point(key)?,
+                IndexAccessKind::MultiLookup { keys, .. } => {
+                    for key in runtime_ordered_multi_lookup_keys(keys)?.as_ref() {
+                        point(key)?;
                     }
                 }
-                IndexAccessKind::MultiLookup { keys, exact } => {
-                    execute_index_multi_lookup_ids(db, txn, table, &leaf.index, keys, *exact)?
-                }
-                IndexAccessKind::Range { low, high } => db.range_index_bounds_visible(
-                    table,
-                    &leaf.index,
-                    low.clone(),
-                    high.clone(),
-                    txn,
-                )?,
-            };
-            crate::engine::executor::select::analyze_stats::add_range_scan_work(
-                ids.len() as u64,
-                0,
-                0,
-            );
-            let candidates = ids.len() as u64;
-            (ids, candidates, 0u64)
-        }
-        IndexMergeNode::Union { children, .. } => {
-            let mut merged = Vec::new();
-            let mut candidates = 0u64;
-            let mut duplicates = 0u64;
-            for child in children {
-                crate::engine::cancel::check_cancelled()?;
-                let (child_ids, child_candidates, child_duplicates) =
-                    execute_index_merge_row_ids_inner(db, txn, table, child)?;
-                candidates = candidates.saturating_add(child_candidates);
-                duplicates = duplicates.saturating_add(child_duplicates);
-                merged.extend(child_ids);
+                IndexAccessKind::Range { low, high } => scan(low.clone(), high.clone())?,
             }
-            let before = merged.len();
-            merged.sort_unstable();
-            merged.dedup();
-            duplicates = duplicates.saturating_add((before - merged.len()) as u64);
-            return Ok((merged, candidates, duplicates));
+            candidates = ids.len() as u64;
+            super::super::analyze_stats::add_range_scan_work(candidates, 0, 0);
         }
-        IndexMergeNode::Intersection { children } => {
-            let mut children = children.iter();
-            let Some(first) = children.next() else {
-                return Ok((Vec::new(), 0, 0));
-            };
-            let (mut intersection, mut candidates, mut duplicates) =
-                execute_index_merge_row_ids_inner(db, txn, table, first)?;
-            for child in children {
+        IndexMergeNode::Union { children, .. } | IndexMergeNode::Intersection { children } => {
+            let union = matches!(node, IndexMergeNode::Union { .. });
+            for (position, child) in children.iter().enumerate() {
                 crate::engine::cancel::check_cancelled()?;
-                let (other, child_candidates, child_duplicates) =
+                let (other, count, removed, other_charge) =
                     execute_index_merge_row_ids_inner(db, txn, table, child)?;
-                candidates = candidates.saturating_add(child_candidates);
-                duplicates = duplicates.saturating_add(child_duplicates);
-                intersection.retain(|row_id| other.binary_search(row_id).is_ok());
-                if intersection.is_empty() {
+                candidates = candidates.saturating_add(count);
+                duplicates = duplicates.saturating_add(removed);
+                if position == 0 {
+                    ids = other;
+                    charge = other_charge;
+                } else if union {
+                    append_merge_ids(&mut ids, &other, &mut charge)?;
+                } else {
+                    ids.retain(|id| other.binary_search(id).is_ok());
+                }
+                if !union && ids.is_empty() {
                     break;
                 }
             }
-            return Ok((intersection, candidates, duplicates));
+            if !union {
+                return Ok((ids, candidates, duplicates, charge));
+            }
         }
-    };
+    }
     let before = ids.len();
     ids.sort_unstable();
     ids.dedup();
-    duplicates_removed = duplicates_removed.saturating_add((before - ids.len()) as u64);
-    Ok((ids, candidate_rowids, duplicates_removed))
+    duplicates = duplicates.saturating_add((before - ids.len()) as u64);
+    Ok((ids, candidates, duplicates, charge))
+}
+
+fn append_merge_ids(
+    ids: &mut Vec<RowId>,
+    batch: &[RowId],
+    charge: &mut mem_budget::ScopedCharge,
+) -> Result<(), QueryError> {
+    let needed = ids
+        .len()
+        .checked_add(batch.len())
+        .ok_or_else(|| mem_budget::allocation_error("index merge row identifier overflow"))?;
+    if needed > ids.capacity() {
+        let capacity = needed.max(ids.capacity().saturating_mul(2));
+        let additional = capacity - ids.len();
+        mem_budget::try_reserve_vec_hard(ids, additional, charge, "index merge candidates")?;
+    }
+    ids.extend_from_slice(batch);
+    Ok(())
 }
 
 pub(in crate::engine::executor::select) fn execute_index_multi_lookup_entries(
@@ -5261,7 +5357,7 @@ pub(in crate::engine::executor::select) fn cached_column_metas(table: &PlanTable
 pub(super) struct FtScoringTerm {
     pub(super) token: String,
     pub(super) df: usize,
-    pub(super) by_row: AhHashMap<RowId, (u64, u64)>,
+    postings: Vec<crate::storage::fulltext::FtPosting>,
 }
 
 /// Fetch (and memoise) a token's postings via the fast payload-decoding
@@ -5275,7 +5371,7 @@ pub(super) struct FtScoringTerm {
 pub(super) fn fulltext_cached_postings<'c>(
     cache: &'c mut AhHashMap<String, crate::storage::fulltext::FtPostingBatch>,
     want_positions_cache: &mut AhHashSet<String>,
-    source: &FtSearchSource<'_>,
+    source: &mut FtSearchSource<'_>,
     token: &str,
     want_positions: bool,
 ) -> Result<&'c crate::storage::fulltext::FtPostingBatch, QueryError> {
@@ -5436,11 +5532,12 @@ pub(super) fn fulltext_row_contains_phrase(
 ///
 /// `need_scoring=false` fast-fastest path: when the caller only needs the
 /// candidate set (no BM25 score reference anywhere in the plan) we skip
-/// per-term `by_row` maps entirely and use one shared `AhHashSet<RowId>`.
+/// scoring state entirely and deduplicate a sorted RowId vector.
 pub(super) fn fulltext_natural_language_candidates(
-    source: &FtSearchSource<'_>,
+    source: &mut FtSearchSource<'_>,
     tokenizer: &dyn crate::storage::fulltext::Tokenizer,
     query: &str,
+    extra: &[String],
     need_scoring: bool,
 ) -> Result<(Vec<RowId>, Vec<FtScoringTerm>), QueryError> {
     // Distinct query tokens preserve first-encounter order for
@@ -5451,7 +5548,11 @@ pub(super) fn fulltext_natural_language_candidates(
     let mut seen_terms = ah_hash_set();
     let mut row_ids: Vec<RowId> = Vec::new();
     let mut terms: Vec<FtScoringTerm> = Vec::new();
-    for token in tokenizer.tokenize(query) {
+    for token in tokenizer
+        .tokenize(query)
+        .into_iter()
+        .chain(extra.iter().cloned())
+    {
         if !seen_terms.insert(token.clone()) {
             continue;
         }
@@ -5460,16 +5561,11 @@ pub(super) fn fulltext_natural_language_candidates(
             if batch.postings.is_empty() {
                 continue;
             }
-            let mut by_row = ah_hash_map_with_capacity(batch.postings.len());
-            row_ids.reserve(batch.postings.len());
-            for p in &batch.postings {
-                row_ids.push(p.row_id);
-                by_row.insert(p.row_id, (p.tf, p.doc_len));
-            }
+            row_ids.extend(batch.postings.iter().map(|p| p.row_id));
             terms.push(FtScoringTerm {
-                token: token.clone(),
+                token,
                 df: batch.postings.len(),
-                by_row,
+                postings: batch.postings,
             });
         } else {
             // Row-id-only fast path: NL union with `need_score=false`
@@ -5501,7 +5597,7 @@ pub(super) fn fulltext_natural_language_candidates(
 /// instead of cloning `Vec<u32>` for every posting.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn fulltext_boolean_candidates(
-    source: &FtSearchSource<'_>,
+    source: &mut FtSearchSource<'_>,
     tokenizer: &dyn crate::storage::fulltext::Tokenizer,
     columns: &[String],
     query: &str,
@@ -5510,9 +5606,8 @@ pub(super) fn fulltext_boolean_candidates(
     use crate::storage::fulltext::boolean::{parse_boolean_query, Matcher, Occur};
     use crate::util::fast_hash::{AhHashMap as HashMap, AhHashSet as HashSet};
 
-    // Unsupported boolean operators (`( )`, `> < ~`, `@`) now surface as
-    // error 1235 instead of being silently dropped.
     let clauses = parse_boolean_query(query, tokenizer)?;
+    let has_required = clauses.iter().any(|clause| clause.occur == Occur::Must);
     if clauses.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -5541,6 +5636,10 @@ pub(super) fn fulltext_boolean_candidates(
     }
 
     for clause in &clauses {
+        crate::engine::cancel::check_cancelled()?;
+        if !need_scoring && has_required && clause.occur == Occur::Should {
+            continue;
+        }
         let positive = need_scoring && clause.occur != Occur::MustNot;
         let rowset = match &clause.matcher {
             Matcher::Term(tokens) => {
@@ -5660,6 +5759,7 @@ pub(super) fn fulltext_boolean_candidates(
     // Membership: all Musts intersected; without any Must, the union of
     // Shoulds. MustNots are then subtracted.
     let mut base: HashSet<RowId> = if !must_sets.is_empty() {
+        must_sets.sort_unstable_by_key(|set| set.len());
         let mut iter = must_sets.into_iter();
         let mut acc = iter.next().unwrap_or_default();
         for s in iter {
@@ -5684,17 +5784,14 @@ pub(super) fn fulltext_boolean_candidates(
     // hashmaps for the "score not referenced" query shape.
     let mut scoring: Vec<FtScoringTerm> = Vec::with_capacity(positive_tokens.len());
     if need_scoring {
-        for tok in &positive_tokens {
-            let batch =
-                fulltext_cached_postings(&mut cache, &mut positions_ready, source, tok, false)?;
-            let mut by_row = ah_hash_map_with_capacity(batch.postings.len());
-            for p in &batch.postings {
-                by_row.insert(p.row_id, (p.tf, p.doc_len));
-            }
+        for token in positive_tokens {
+            let Some(batch) = cache.remove(&token) else {
+                continue;
+            };
             scoring.push(FtScoringTerm {
-                token: tok.clone(),
+                token,
                 df: batch.postings.len(),
-                by_row,
+                postings: batch.postings,
             });
         }
     }
@@ -5712,12 +5809,10 @@ pub(in crate::engine::executor) struct FtMatchRuntime {
     pub(super) restrict: bool,
     pub(super) need_score: bool,
     pub(super) candidates: Vec<RowId>,
-    pub(super) scoring_terms: Vec<FtScoringTerm>,
-    pub(super) idfs: Vec<f64>,
-    pub(super) doc_len_of: AhHashMap<RowId, u64>,
-    pub(super) avgdl: f64,
-    check_membership: bool,
-    _source_charge: crate::engine::executor::mem_budget::ScopedCharge,
+    pub(super) scores: AhHashMap<RowId, f64>,
+    pub(super) source_charge: crate::engine::executor::mem_budget::ScopedCharge,
+    pub(super) scoring_terms: u64,
+    pub(super) scored_postings: u64,
 }
 
 pub(super) fn resolve_fulltext_query(
@@ -5736,7 +5831,10 @@ pub(super) fn resolve_fulltext_query(
     Ok(match value {
         Value::Null => String::new(),
         Value::String(s) | Value::Decimal(s) => s,
-        Value::Bytes(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Value::Bytes(bytes) => String::from_utf8(bytes).map_err(|_| {
+            crate::error::catalog::ER_INVALID_CHARACTER_STRING
+                .error("Invalid UTF-8 in AGAINST parameter")
+        })?,
         other => other.to_display_string(),
     })
 }
@@ -5746,6 +5844,7 @@ pub(in crate::engine::executor) fn build_fulltext_match_runtime(
     db: &Arc<Database>,
     txn: TxnView,
     table: &PlanTable,
+    corpus_table: &PlanTable,
     index: &IndexSchema,
     mode: crate::parser::FtMode,
     query: &str,
@@ -5760,7 +5859,64 @@ pub(in crate::engine::executor) fn build_fulltext_match_runtime(
     let default_meta = crate::storage::schema::FulltextMeta::default();
     let meta = index.fulltext.as_ref().unwrap_or(&default_meta);
     let tokenizer = crate::storage::fulltext::build_tokenizer_from_meta(meta);
-    let source = FtSearchSource::new(
+    if mode == crate::parser::FtMode::Boolean
+        && crate::storage::fulltext::expression::extended(&query)
+    {
+        let clauses = crate::storage::fulltext::expression::parse(&query)?;
+        return super::fulltext_expression::Eval {
+            db,
+            txn,
+            table,
+            corpus_table,
+            index,
+            tokenizer: tokenizer.as_ref(),
+            columns,
+            heap_rows,
+        }
+        .group(&clauses, fingerprint, restrict, need_score);
+    }
+    let mut expansion_charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+    let mut first_work = (0, 0);
+    let extra = if mode == crate::parser::FtMode::QueryExpansion {
+        // A policy-filtered corpus requires a policy-aware first pass. Never
+        // take feedback from documents outside the caller's row policy.
+        if table.schema.row_security.enabled {
+            return Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
+                .error("FULLTEXT query expansion on tables with row security is not supported"));
+        }
+        let mut first = build_fulltext_match_runtime(
+            db,
+            txn,
+            table,
+            corpus_table,
+            index,
+            crate::parser::FtMode::NaturalLanguage,
+            &query,
+            None,
+            columns,
+            fingerprint,
+            false,
+            true,
+            heap_rows,
+        )?;
+        first_work = (first.scoring_terms, first.scored_postings);
+        let extra = super::fulltext_source::feedback_terms(
+            db,
+            txn,
+            table,
+            index,
+            heap_rows,
+            tokenizer.as_ref(),
+            &query,
+            &mut first.candidates,
+            &first.scores,
+            &mut expansion_charge,
+        )?;
+        extra
+    } else {
+        Vec::new()
+    };
+    let mut source = FtSearchSource::new(
         db,
         txn,
         table,
@@ -5769,18 +5925,29 @@ pub(in crate::engine::executor) fn build_fulltext_match_runtime(
         tokenizer.as_ref(),
         &query,
         mode,
+        &extra,
     )?;
     let (candidates, mut scoring_terms) = match mode {
-        crate::parser::FtMode::NaturalLanguage => {
-            fulltext_natural_language_candidates(&source, tokenizer.as_ref(), &query, need_score)?
+        crate::parser::FtMode::NaturalLanguage | crate::parser::FtMode::QueryExpansion => {
+            fulltext_natural_language_candidates(
+                &mut source,
+                tokenizer.as_ref(),
+                &query,
+                &extra,
+                need_score,
+            )?
         }
-        crate::parser::FtMode::Boolean => {
-            fulltext_boolean_candidates(&source, tokenizer.as_ref(), columns, &query, need_score)?
-        }
+        crate::parser::FtMode::Boolean => fulltext_boolean_candidates(
+            &mut source,
+            tokenizer.as_ref(),
+            columns,
+            &query,
+            need_score,
+        )?,
     };
-    let mut idfs = Vec::new();
-    let mut doc_len_of = ah_hash_map();
-    let mut avgdl = 1.0;
+    let mut scores = ah_hash_map();
+    let mut term_count = 0;
+    let mut scored_postings = 0;
     if need_score && !candidates.is_empty() {
         let (documents, average_length) = if let Some((documents, average)) = source.corpus {
             // The heap oracle already counted the complete visible corpus;
@@ -5791,8 +5958,13 @@ pub(in crate::engine::executor) fn build_fulltext_match_runtime(
                 .iter()
                 .map(|term| term.token.clone())
                 .collect::<Vec<_>>();
-            let corpus =
-                super::super::fulltext_context::corpus_statistics(db, txn, table, index, &terms)?;
+            let corpus = super::super::fulltext_context::corpus_statistics(
+                db,
+                txn,
+                corpus_table,
+                index,
+                &terms,
+            )?;
             for term in &mut scoring_terms {
                 term.df = corpus.frequencies.get(&term.token).copied().unwrap_or(0) as usize;
             }
@@ -5801,18 +5973,43 @@ pub(in crate::engine::executor) fn build_fulltext_match_runtime(
                 corpus.total_tokens as f64 / corpus.documents.max(1) as f64,
             )
         };
-        let max_df = scoring_terms.iter().map(|term| term.df).max().unwrap_or(0) as f64;
-        let n_docs = documents.max(candidates.len() as f64).max(max_df).max(1.0);
-        idfs = scoring_terms
-            .iter()
-            .map(|term| crate::storage::fulltext::bm25::idf(n_docs, term.df as f64))
-            .collect();
-        for term in &scoring_terms {
-            for (row_id, (_, doc_len)) in &term.by_row {
-                doc_len_of.entry(*row_id).or_insert(*doc_len);
+        if !txn.dirty_read
+            && (candidates.len() as f64 > documents
+                || scoring_terms.iter().any(|term| term.df as f64 > documents))
+        {
+            return Err(crate::error::catalog::ER_GET_ERRNO
+                .error("FULLTEXT statistics: frequency exceeds visible corpus"));
+        }
+        let avgdl = if average_length > 0.0 {
+            average_length
+        } else {
+            1.0
+        };
+        let params = crate::storage::fulltext::bm25::global_params();
+        // Add only actual term/document pairs, preserving deterministic
+        // per-term order. A broad prefix must not probe C x V empty pairs.
+        term_count = scoring_terms.len() as u64;
+        for term in scoring_terms {
+            scored_postings += term.postings.len() as u64;
+            crate::engine::cancel::check_cancelled()?;
+            let idf = crate::storage::fulltext::bm25::idf(documents, term.df as f64);
+            for (i, posting) in term.postings.into_iter().enumerate() {
+                if i & 4095 == 4095 {
+                    crate::engine::cancel::check_cancelled()?;
+                }
+                *scores.entry(posting.row_id).or_insert(0.0) +=
+                    crate::storage::fulltext::bm25::term_score(
+                        idf,
+                        posting.tf as f64,
+                        posting.doc_len as f64,
+                        avgdl,
+                        params,
+                    );
             }
         }
-        avgdl = average_length.max(1.0);
+        if mode == crate::parser::FtMode::Boolean && scores.len() != candidates.len() {
+            scores.retain(|row, _| candidates.binary_search(row).is_ok());
+        }
     }
 
     Ok(FtMatchRuntime {
@@ -5820,12 +6017,10 @@ pub(in crate::engine::executor) fn build_fulltext_match_runtime(
         restrict,
         need_score,
         candidates,
-        scoring_terms,
-        idfs,
-        doc_len_of,
-        avgdl,
-        check_membership: mode == crate::parser::FtMode::Boolean,
-        _source_charge: source.charge,
+        scores,
+        source_charge: source.charge,
+        scoring_terms: term_count + first_work.0,
+        scored_postings: scored_postings + first_work.1,
     })
 }
 
@@ -5834,31 +6029,11 @@ pub(in crate::engine::executor) fn fulltext_runtime_score(
     row_id: RowId,
 ) -> f64 {
     if !runtime.need_score {
-        return 0.0;
+        // Bare predicates in the row-based locking executor need SQL
+        // truth, even though no downstream operator consumes a score.
+        return u8::from(runtime.candidates.binary_search(&row_id).is_ok()) as f64;
     }
-    // Positive term frequencies alone do not prove Must/MustNot or phrase
-    // membership. Scalar MATCH must agree with the restricting WHERE path.
-    if runtime.check_membership && runtime.candidates.binary_search(&row_id).is_err() {
-        return 0.0;
-    }
-    let params = crate::storage::fulltext::bm25::global_params();
-    let dl = runtime.doc_len_of.get(&row_id).copied().unwrap_or(0) as f64;
-    runtime
-        .scoring_terms
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, term)| {
-            term.by_row.get(&row_id).map(|(tf, _)| {
-                crate::storage::fulltext::bm25::term_score(
-                    runtime.idfs[idx],
-                    *tf as f64,
-                    dl,
-                    runtime.avgdl,
-                    params,
-                )
-            })
-        })
-        .fold(0.0, |score, term| score + term)
+    runtime.scores.get(&row_id).copied().unwrap_or_default()
 }
 
 pub(super) fn execute_fulltext_like_prefilter(
@@ -5939,27 +6114,49 @@ pub(super) fn execute_fulltext_like_prefilter(
             projected_columns.map(|columns| columns.as_slice()),
         );
     }
-    let mut postings = Vec::with_capacity(runtime_tokens.len());
-    for token in &runtime_tokens {
-        let mut ids = db.fulltext_scan_token_ids(&table.schema, index, token, txn)?;
+    let mut tokens = runtime_tokens;
+    if let Some(stats) = table
+        .schema
+        .stats
+        .indexes
+        .get(&crate::storage::normalize_name(&index.name))
+        .and_then(|stats| stats.fulltext.as_ref())
+    {
+        // A substring must contain every selected safe gram. Statistics
+        // affect only the order and work bound, never final membership.
+        tokens.sort_by_cached_key(|term| {
+            stats
+                .token_df_top
+                .iter()
+                .find(|sample| sample.token == *term)
+                .map_or(0, |sample| sample.document_count)
+        });
+    }
+    let mut charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+    let mut posting_rows = 0u64;
+    let mut candidates = Vec::new();
+    for (position, token) in tokens.iter().take(8).enumerate() {
+        crate::engine::cancel::check_cancelled()?;
+        let mut ids = db.fulltext_scan_token_ids(&table.schema, index, token, txn, &mut charge)?;
         ids.sort_unstable();
         ids.dedup();
-        if ids.is_empty() {
-            return Ok(Vec::new());
+        posting_rows += ids.len() as u64;
+        if position == 0 {
+            candidates = ids;
+        } else {
+            let mut next = 0;
+            candidates.retain(|row| {
+                while ids.get(next).is_some_and(|id| id < row) {
+                    next += 1;
+                }
+                ids.get(next) == Some(row)
+            });
         }
-        postings.push((ids.len(), ids));
-    }
-    let posting_rows = postings.iter().map(|(df, _)| *df as u64).sum::<u64>();
-    postings.sort_unstable_by_key(|(df, _)| *df);
-    let mut selected = postings.into_iter().take(8);
-    let Some((_, mut candidates)) = selected.next() else {
-        return Ok(Vec::new());
-    };
-    for (_, ids) in selected {
-        let keep: AhHashSet<RowId> = ids.into_iter().collect();
-        candidates.retain(|row_id| keep.contains(row_id));
         if candidates.is_empty() {
             return Ok(Vec::new());
+        }
+        if candidates.len() <= 8 {
+            break;
         }
     }
     crate::engine::status_counters::record_like_ngram_rows(posting_rows, candidates.len() as u64);
@@ -5995,7 +6192,7 @@ pub(super) fn execute_fulltext_like_prefilter(
 /// Score push-down (2026-07): when the enclosing plan never reads back
 /// `__ft_score_<fingerprint>` (SELECT/ORDER BY don't reference the same
 /// MATCH, and `filter` doesn't either), scoring is skipped entirely —
-/// no per-term `by_row` map, no `doc_len_of` hashmap, no BM25 arithmetic.
+/// no score accumulator or BM25 arithmetic.
 /// The FT scan still produces the score pseudo-column set to 0.0 so any
 /// residual expression that stumbles onto it via `resolve_ft_score`
 /// remains well-defined (returns 0 rather than error 1235).
@@ -6004,6 +6201,7 @@ pub(super) fn open_fulltext_scan(
     db: &Arc<Database>,
     txn: TxnView,
     table: &PlanTable,
+    corpus_table: &PlanTable,
     index: &IndexSchema,
     mode: crate::parser::FtMode,
     query: &str,
@@ -6017,6 +6215,8 @@ pub(super) fn open_fulltext_scan(
     additional_matches: &[crate::planner::FulltextMatchPlan],
     like_prefilter: Option<&crate::planner::FulltextLikePrefilterPlan>,
     base_access: Option<&crate::planner::FulltextBaseAccess>,
+    plan_key: Option<PlanNodeId>,
+    rank: Option<super::fulltext_stream::Rank>,
 ) -> Result<Box<dyn PlanStream>, QueryError> {
     if let Some(like_prefilter) = like_prefilter {
         if txn.historical || table.schema.is_partitioned() {
@@ -6051,14 +6251,14 @@ pub(super) fn open_fulltext_scan(
         filter.as_ref(),
         table.alias.as_deref(),
     );
-    let needs_complete_postings = std::iter::once(index)
-        .chain(additional_matches.iter().map(|m| &m.index))
-        .any(|i| {
+    let needs_complete_postings = std::iter::once((index, mode))
+        .chain(additional_matches.iter().map(|m| (&m.index, m.mode)))
+        .any(|(i, mode)| {
             i.predicate.is_some()
-                && !table
-                    .schema
-                    .iter_queryable_indexes()
-                    .any(|candidate| candidate.index_id == i.index_id && candidate.name == i.name)
+                && (mode == crate::parser::FtMode::QueryExpansion
+                    || !table.schema.iter_queryable_indexes().any(|candidate| {
+                        candidate.index_id == i.index_id && candidate.name == i.name
+                    }))
         });
     let mut snapshot_covered = true;
     for candidate in std::iter::once(index).chain(additional_matches.iter().map(|spec| &spec.index))
@@ -6082,6 +6282,7 @@ pub(super) fn open_fulltext_scan(
         db,
         txn,
         table,
+        corpus_table,
         index,
         mode,
         query,
@@ -6099,6 +6300,7 @@ pub(super) fn open_fulltext_scan(
             db,
             txn,
             table,
+            corpus_table,
             &spec.index,
             spec.mode,
             &spec.query,
@@ -6158,12 +6360,18 @@ pub(super) fn open_fulltext_scan(
         }
         None => None,
     };
-    let mut restricting = runtimes.iter().filter(|runtime| runtime.restrict);
+    let mut restricting = runtimes.iter_mut().filter(|runtime| runtime.restrict);
     let mut candidates = if let Some(first) = restricting.next() {
-        let mut base = first.candidates.clone();
+        let mut base = std::mem::take(&mut first.candidates);
         for runtime in restricting {
-            let keep: AhHashSet<RowId> = runtime.candidates.iter().copied().collect();
-            base.retain(|row_id| keep.contains(row_id));
+            // Both inputs are already ordered and distinct.
+            let mut next = 0;
+            base.retain(|row| {
+                while runtime.candidates.get(next).is_some_and(|id| id < row) {
+                    next += 1;
+                }
+                runtime.candidates.get(next) == Some(row)
+            });
         }
         if let Some(index_candidates) = base_candidates {
             let keep: AhHashSet<RowId> = index_candidates.into_iter().collect();
@@ -6184,11 +6392,56 @@ pub(super) fn open_fulltext_scan(
     };
     candidates.sort_unstable();
     candidates.dedup();
+    if let Some(key) = plan_key {
+        use super::super::analyze_stats::{add_fulltext_stats, FulltextStats};
+        let path = if txn.historical {
+            "historical_text"
+        } else if !snapshot_covered {
+            "prepublication_text"
+        } else if needs_complete_postings {
+            "partial_text"
+        } else if heap_rows.is_some() {
+            "partition_text"
+        } else if corpus_table.schema.is_partitioned() {
+            "partition_postings"
+        } else {
+            "postings"
+        };
+        let statistics = if !runtimes.iter().any(|r| r.scoring_terms > 0) {
+            "none"
+        } else if heap_rows.is_some() {
+            "visible_text"
+        } else {
+            "counters"
+        };
+        add_fulltext_stats(
+            key,
+            FulltextStats {
+                path,
+                statistics,
+                candidates: candidates.len() as u64,
+                rank_goal: 0,
+                rank_rows: 0,
+                spill_bytes: 0,
+                text_rows: heap_rows.map_or(0, |rows| rows.len()) as u64,
+                scoring_terms: runtimes.iter().map(|r| r.scoring_terms).sum(),
+                scored_postings: runtimes.iter().map(|r| r.scored_postings).sum(),
+                reserved_bytes: (runtimes
+                    .iter()
+                    .map(|r| r.source_charge.charged())
+                    .sum::<usize>()
+                    + heap_documents
+                        .as_ref()
+                        .map_or(0, |(_, charge)| charge.charged()))
+                    as u64,
+            },
+        );
+    }
     if candidates.is_empty() {
         return Ok(Box::new(MaterializedStream::new(Vec::new())));
     }
 
-    Ok(Box::new(super::fulltext_stream::FulltextScanStream::new(
+    let mut stream = super::fulltext_stream::FulltextScanStream::new(
         db,
         txn,
         table,
@@ -6197,7 +6450,11 @@ pub(super) fn open_fulltext_scan(
         runtimes,
         candidates,
         heap_documents,
-    )?))
+    )?;
+    if let Some(rank) = rank {
+        stream.apply_rank(rank, plan_key);
+    }
+    Ok(Box::new(stream))
 }
 
 /// Execute a `SpatialScan`: query persistent R-tree pages for every row
@@ -6595,6 +6852,7 @@ pub(in crate::engine::executor::select) fn validate_knn_query_vector(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_vector_index_scan(
+    plan: &PhysicalPlan,
     db: &Arc<Database>,
     txn: TxnView,
     table: &PlanTable,
@@ -6612,6 +6870,7 @@ pub(super) fn execute_vector_index_scan(
     if k == 0 {
         return Ok(Vec::new());
     }
+    let mut work = super::super::analyze_stats::FilteredVectorStats::default();
     let query = query_vector;
     let col_idx = table.schema.column_index(&index.columns[0])?;
     let output_columns = projection
@@ -6649,6 +6908,11 @@ pub(super) fn execute_vector_index_scan(
     if db.vector_table_has_prepared_writes(&table.schema)
         || db.vector_snapshot_requires_exact(&table.schema, txn)
     {
+        work.fallbacks = 1;
+        super::super::analyze_stats::add_filtered_vector_stats(plan, work);
+        if let Some(sid) = table.schema.storage_ids().first() {
+            db.record_vector_query_work(&table.schema, index, *sid, 0, true);
+        }
         if order_by.len() > 1 {
             return execute_ordered_vector_fallback(
                 db, txn, table, filter, order_by, k, projection,
@@ -6687,17 +6951,12 @@ pub(super) fn execute_vector_index_scan(
             .max(k)
     };
 
-    // Whether the backend's candidate ordering is *exact*. HNSW re-ranks on
-    // full-f32 node vectors, and IVF's Dot lists store f32 — for those, the
-    // first `k` visible candidates (already in exact-distance order) ARE the
-    // answer, so the no-filter early-exit below is sound. IVF L2/Cosine orders
-    // by *approximate* SQ8 distance, so a candidate ranked beyond `k` by SQ8
-    // can be closer in exact f32; we must exact-score the whole rerank pool
-    // before truncating, or recall silently drops to "SQ8 top-k".
-    // The concrete candidate generator reports whether its returned distances
-    // are authoritative. Ordinary IVF L2/Cosine is approximate SQ8, while the
-    // governed IVF graph navigator and both HNSW backends finish on f32 and are
-    // exact within their ANN candidate pool.
+    // The backend certifies order within its retained pool only. A real
+    // secondary SQL key also needs a strict bound on the unseen suffix.
+    let secondary = order_by
+        .iter()
+        .skip(1)
+        .any(|order| !matches!(order.expr, Expr::Literal(_)));
     let mut exact_order = order_by.len() == 1;
     let base_effort = if is_ivf {
         ef_search.max(1)
@@ -6739,7 +6998,7 @@ pub(super) fn execute_vector_index_scan(
     // For partitioned tables we issue one search per partition storage_id
     // and union the candidates before MVCC + filter re-rank. The graph map
     // is keyed by (table_id, storage_id, index_name) — see
-    // `Database::vector_index_search_for_partition`.
+    // `Database::vector_index_query_for_partition`.
     let storage_ids: Vec<u64> = if table.schema.is_partitioned() {
         // Honour any active partition prune set (e.g. a partition predicate
         // on the WHERE clause already routed by the pruning hook).
@@ -6844,6 +7103,7 @@ pub(super) fn execute_vector_index_scan(
         let mut all_backends_exhausted = true;
         let mut pool_saturated = false;
         let mut unseen_bound = f64::INFINITY;
+        let mut secondary_bound = f64::INFINITY;
         for sid in &storage_ids {
             let request = vector::VectorSearchRequest {
                 candidate_limit: candidate_want,
@@ -6860,19 +7120,47 @@ pub(super) fn execute_vector_index_scan(
                     }
                 },
             };
-            let part_result = match db.vector_index_search_for_partition(
+            let part_result = match db.vector_index_query_for_partition(
                 &table.schema,
                 index,
                 *sid,
                 &query,
                 request,
+                secondary,
             ) {
-                Ok(result) => result,
+                Ok(Some(result)) => result,
+                Ok(None) => {
+                    work.secondary_preflights += 1;
+                    break 'candidate_search true;
+                }
                 Err(index_error) if vector::persistence::is_maintenance_pending(&index_error) => {
                     break 'candidate_search true;
                 }
                 Err(index_error) => return Err(index_error),
             };
+            if part_result.training_pending {
+                work.training_fallbacks += 1;
+                break 'candidate_search true;
+            }
+            work.batches += 1;
+            work.ann_candidates += part_result.candidates.len() as u64;
+            if is_ivf {
+                work.lists_probed += part_result.effective_effort as u64;
+            } else {
+                work.max_ef = work.max_ef.max(part_result.effective_effort as u64);
+            }
+            if secondary && !part_result.complete_pool {
+                // Only an exhaustive exact list scan proves a lower bound
+                // for rows omitted by the distance-only candidate heap.
+                if !(is_ivf && part_result.exhausted && part_result.exact_order) {
+                    work.secondary_incomplete += 1;
+                    break 'candidate_search true;
+                }
+                let Some((_, last)) = part_result.candidates.last() else {
+                    break 'candidate_search true;
+                };
+                secondary_bound = secondary_bound.min(*last);
+            }
             exact_order &= part_result.exact_order;
             let saturated = part_result.candidates.len() >= candidate_want;
             pool_saturated |= saturated;
@@ -6954,7 +7242,7 @@ pub(super) fn execute_vector_index_scan(
                     continue;
                 }
                 let heap = db.cached_heap_handle(sid)?;
-                for (row, distance, values) in db.score_vector_rows_many_with_handle(
+                let rows = db.score_vector_rows_many_with_handle(
                     &heap,
                     &table.schema,
                     &ids,
@@ -6963,7 +7251,18 @@ pub(super) fn execute_vector_index_scan(
                     query_vector,
                     metric,
                     cache_projection.then_some(output_columns.as_slice()),
-                )? {
+                )?;
+                work.reranks += rows.len() as u64;
+                if quantized {
+                    db.record_vector_query_work(
+                        &table.schema,
+                        index,
+                        sid,
+                        rows.len() as u64,
+                        false,
+                    );
+                }
+                for (row, distance, values) in rows {
                     if let Some(&rank) = pending.get(&(sid, row)) {
                         late_scores.push((distance, sid, row, rank));
                         if cache_projection {
@@ -7080,6 +7379,7 @@ pub(super) fn execute_vector_index_scan(
             )?;
             let scored_start = scored.len();
             let mut enough_exact = false;
+            let mut rescored = 0u64;
             for (row_id, graph_dist) in window {
                 // (storage_id, row_id) is the partition-disambiguated identity.
                 // A row judged by an earlier, narrower pass keeps its verdict.
@@ -7105,6 +7405,7 @@ pub(super) fn execute_vector_index_scan(
                     }
                     _ => continue,
                 };
+                rescored += 1;
                 // A superseded version kept for older snapshots sits at its old
                 // graph position; the candidate order no longer matches the heap,
                 // so this statement must rank the whole pool exactly.
@@ -7123,23 +7424,16 @@ pub(super) fn execute_vector_index_scan(
                 };
                 if keep {
                     scored.push((dist, row));
-                    // When the candidate ordering is *exact* (`exact_order`:
-                    // HNSW's f32 node vectors, or IVF's f32 Dot lists), candidates
-                    // arrive in exact ascending-distance order, so with no residual
-                    // filter to drop/reorder survivors the first `k` visible rows
-                    // ARE the answer — stop before reading (and MVCC-fetching) the
-                    // rest of the candidate pool. `read_row` dominated the fixed
-                    // cost of a low-ef KNN query; this cuts it from ~`rerank_want`
-                    // heap reads to ~`k`. For IVF L2/Cosine the pool order is only
-                    // SQ8-approximate, so we must exact-score the whole pool (no
-                    // early break) and let the final sort recover the true top-k.
-                    // With a filter we must keep scanning regardless (dropped rows
-                    // need replacements — the iterative widening below handles it).
+                    // Only a single-key, authoritative ordering permits early exit.
                     if filter.is_none() && exact_order && scored.len() >= k {
                         enough_exact = true;
                         break;
                     }
                 }
+            }
+            work.reranks += rescored;
+            if quantized {
+                db.record_vector_query_work(&table.schema, index, sid, rescored, false);
             }
             let retained_bytes = scored[scored_start..]
                 .iter()
@@ -7156,6 +7450,28 @@ pub(super) fn execute_vector_index_scan(
         }
         if budget_exhausted {
             break true;
+        }
+        if secondary_bound.is_finite() {
+            // Compare in the SQL domain. Squared L2 scores can map to the
+            // same displayed distance after square root rounding.
+            let key = |x: f64| {
+                if metric == vector::Metric::L2 {
+                    x.sqrt()
+                } else {
+                    x
+                }
+            };
+            let bound = key(secondary_bound);
+            if scored
+                .iter()
+                .filter(|(d, _)| key(*d) < bound)
+                .take(k)
+                .count()
+                < k
+            {
+                work.secondary_incomplete += 1;
+                break true;
+            }
         }
         // A locally updated nearest row can move behind the first unseen
         // posting. Merely retaining k visible rows would leave that displaced
@@ -7231,18 +7547,24 @@ pub(super) fn execute_vector_index_scan(
             candidate_want = next.max(k);
         }
     };
-    if quantized {
-        if let Some(&sid) = storage_ids.first() {
-            db.record_vector_query_work(
-                &table.schema,
-                index,
-                sid,
-                examined as u64,
-                exact_fallback || db.vector_snapshot_requires_exact(&table.schema, txn),
-            );
+    let exact_fallback = exact_fallback || db.vector_snapshot_requires_exact(&table.schema, txn);
+    work.fallbacks = u64::from(exact_fallback);
+    work.materialized = if exact_fallback {
+        0
+    } else {
+        k.min(if late_materialize {
+            late_scores.len()
+        } else {
+            scored.len()
+        }) as u64
+    };
+    super::super::analyze_stats::add_filtered_vector_stats(plan, work);
+    if exact_fallback {
+        if quantized {
+            if let Some(&sid) = storage_ids.first() {
+                db.record_vector_query_work(&table.schema, index, sid, 0, true);
+            }
         }
-    }
-    if exact_fallback || db.vector_snapshot_requires_exact(&table.schema, txn) {
         drop(scored);
         drop(late_scores);
         drop(late_values);
@@ -7401,6 +7723,23 @@ pub(super) fn project_vector_scan_output(
 
 /// Exact completion for a distance order with SQL tie-break columns.
 #[allow(clippy::too_many_arguments)]
+/// A bound NULL makes the ranking expression constant. The pruner may
+/// already have removed the vector from the scan output. Keep any real
+/// tie-breakers without asking the fallback to re-evaluate the probe.
+pub(super) fn execute_null_vector_fallback(
+    db: &Arc<Database>,
+    txn: TxnView,
+    table: &PlanTable,
+    filter: &Option<Expr>,
+    order_by: &[OrderBy],
+    k: usize,
+    projection: Option<&[usize]>,
+) -> Result<Vec<PlanRow>, QueryError> {
+    let mut order = order_by.to_vec();
+    order[0].expr = Expr::Literal(crate::parser::Literal::Null);
+    execute_ordered_vector_fallback(db, txn, table, filter, &order, k, projection)
+}
+
 pub(super) fn execute_ordered_vector_fallback(
     db: &Arc<Database>,
     txn: TxnView,

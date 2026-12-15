@@ -8,6 +8,7 @@ pub(crate) use eval::aggregate_function_result_type;
 mod explain;
 pub(super) mod external_sort;
 pub(crate) mod fulltext_context;
+pub(crate) mod fulltext_functions;
 pub(crate) mod fulltext_row;
 pub(crate) mod generate_series;
 pub(crate) mod grace;
@@ -284,6 +285,21 @@ fn expression_column_source_for_expr(
                 });
             }
         }
+    }
+    // Computed integer fields use a 64-bit result packet even when CTAS
+    // can prove that the expression fits in a stored INT.
+    if matches!(
+        descriptor.kind,
+        crate::engine::expr_type::ExprTypeKind::Integer {
+            width: crate::engine::expr_type::IntegerWidth::Int,
+            ..
+        }
+    ) && matches!(expr,Expr::Function { name,.. } if matches!(crate::engine::sys_schema::NormalizedFuncName::new(name).as_str(),
+        "YEAR" | "DATEDIFF" | "DAYOFWEEK" | "DAYOFMONTH" | "DAYOFYEAR" | "QUARTER"
+        | "MONTH" | "WEEKDAY" | "WEEK" | "WEEKOFYEAR" | "ASCII" | "STRCMP"
+        | "CHAR_LENGTH" | "CHARACTER_LENGTH" | "CRC32"))
+    {
+        source.wire_type = Some(8);
     }
     source.dynamic_parameter |= crate::engine::expr::xml::parameter_dependent_result(expr);
     source
@@ -896,6 +912,7 @@ fn execute_select_with_cte_joins_inner(
     }
     let _ = _snapshot_guard_marker(); // silence unused-import lints if any
     Ok(QueryResponse::ResultSet(ResultSet {
+        memory: Default::default(),
         columns: out_columns,
         rows: out_rows,
     }))
@@ -2877,6 +2894,7 @@ pub(super) fn execute_analyze_table(
         None => {
             db.analyze_table(&table_name)?;
             Ok(QueryResponse::ResultSet(ResultSet {
+                memory: Default::default(),
                 columns,
                 rows: vec![analyze_row("analyze", "status", "OK".to_string())],
             }))
@@ -2897,7 +2915,7 @@ pub(super) fn execute_analyze_table(
                     Err(err) => analyze_row("histogram", "Error", err.message().to_string()),
                 })
                 .collect();
-            Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+            Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
         }
         Some(HistogramAction::Drop { columns: cols }) => {
             let dropped = db.drop_table_histograms(&table_name, cols)?;
@@ -2912,7 +2930,7 @@ pub(super) fn execute_analyze_table(
                     Err(err) => analyze_row("histogram", "Error", err.message().to_string()),
                 })
                 .collect();
-            Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+            Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
         }
     }
 }
@@ -3267,6 +3285,20 @@ pub(super) fn prepare_select_for_planning(
         && (stmt.table.is_some() || stmt.derived.is_some())
     {
         planner::validate_select_column_references(db, stmt)?;
+    } else if stmt.table.is_none()
+        && stmt.from.is_empty()
+        && stmt.derived.is_none()
+        && stmt.values.is_none()
+        && stmt.json_table.is_none()
+        && stmt.joins.is_empty()
+    {
+        // A constant predicate may disappear during normalization. Bind its names first.
+        if let Some(column) = stmt.selection.as_ref().and_then(first_column_ref) {
+            return Err(error(
+                crate::error::catalog::ER_BAD_FIELD_ERROR,
+                format!("Unknown column '{column}' in 'where clause'"),
+            ));
+        }
     }
     warn_group_by_resolution_diagnostics(db, stmt);
     // Resolve typed comparisons before normalization can prune an empty
@@ -3701,6 +3733,7 @@ pub(super) fn execute_select(
         (!txn.dirty_read).then_some(txn.snapshot_scn),
     );
     check_primary_definition_for_select(db, txn, &stmt)?;
+    let _ft_functions = fulltext_functions::bind(db, txn, &stmt)?;
     let _distinct = stmt.distinct.then(|| {
         crate::engine::cancel::enter_process_stage(
             crate::engine::session_registry::ProcessState::RemovingDuplicates,
@@ -3804,6 +3837,7 @@ fn execute_select_inner(
                 let (_, mut cursor) = super::dispatch::response_into_cursor(response)?;
                 if cursor.next_row()?.is_none() {
                     return Ok(QueryResponse::ResultSet(ResultSet {
+                        memory: Default::default(),
                         columns: describe_select_columns(db, &stmt)?,
                         rows: Vec::new(),
                     }));
@@ -4654,6 +4688,9 @@ fn expr_has_observable_side_effect(expr: &Expr) -> bool {
                         | "NEXTVAL"
                         | "SETVAL"
                         | "SLEEP"
+                        | "WAIT_FOR_EXECUTED_GTID_SET"
+                        | "SOURCE_POS_WAIT"
+                        | "MASTER_POS_WAIT"
                         | "GET_LOCK"
                         | "RELEASE_LOCK"
                         | "RELEASE_ALL_LOCKS"
@@ -5148,6 +5185,9 @@ pub(super) fn describe_statement_columns<'q>(
             format,
             analyze,
         }) => {
+            if matches!(target.as_ref(), Statement::AlterTable(_)) {
+                return Ok(super::dispatch::alter_explain_columns());
+            }
             let supported = matches!(
                 crate::parser::QueryRef::from(target.as_ref()),
                 crate::parser::QueryRef::Select(_)
@@ -5315,6 +5355,9 @@ pub(super) fn describe_statement_columns<'q>(
         }
         crate::parser::QueryRef::Other(Statement::ShowProcesslist { .. }) => {
             Ok(processlist_columns())
+        }
+        crate::parser::QueryRef::Other(Statement::ShowWbAuth(kind)) => {
+            Ok(crate::engine::show::auth_admin::columns(kind))
         }
         crate::parser::QueryRef::Other(Statement::ShowGrants) => {
             Ok(crate::engine::show::show_grants_result(db, session, None, &[])?.columns())
@@ -7538,6 +7581,42 @@ pub(crate) fn execute_const_select(
             "wildcard requires a table",
         ));
     }
+    // LIMIT can suppress evaluation, but never column binding or result metadata.
+    // The source-free input contributes at most one row (also for an implicit group).
+    if !stmt.sql_calc_found_rows
+        && (select_limit(stmt)? == Some(0) || select_offset(stmt)? > 0)
+        && stmt.grouping_sets.is_empty()
+        && stmt.group_by.is_empty()
+    {
+        for item in &stmt.projection {
+            if let SelectItem::Expr { expr, .. } = item {
+                if let Some(column) = first_column_ref(expr) {
+                    return Err(error(
+                        crate::error::catalog::ER_BAD_FIELD_ERROR,
+                        format!("Unknown column '{column}' in 'field list'"),
+                    ));
+                }
+            }
+        }
+        for (expr, clause) in stmt
+            .selection
+            .iter()
+            .map(|e| (e, "where"))
+            .chain(stmt.order_by.iter().map(|order| (&order.expr, "order")))
+            .chain(stmt.having.iter().map(|e| (e, "having")))
+        {
+            if let Some(column) = first_column_ref(expr) {
+                return Err(error(
+                    crate::error::catalog::ER_BAD_FIELD_ERROR,
+                    format!("Unknown column '{column}' in '{clause} clause'"),
+                ));
+            }
+        }
+        return Ok(QueryResponse::ResultSet(ResultSet::new(
+            describe_const_select_columns_with_db(Some(db), stmt)?,
+            Vec::new(),
+        )));
+    }
     // Issue #56: a FROM-less / `FROM DUAL` / single-row-constant-derived-table
     // query whose projection or HAVING contains an aggregate is an implicit
     // single-group aggregate over one synthetic input row (MySQL semantics) —
@@ -7680,7 +7759,7 @@ pub(crate) fn execute_const_select(
     } else {
         vec![row]
     };
-    Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
 /// Like `expr_has_aggregate`, but does NOT descend into nested query blocks
@@ -7896,7 +7975,7 @@ fn execute_const_aggregate_select(
             }
             vec![out]
         };
-    Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
 fn first_column_ref(expr: &Expr) -> Option<String> {
@@ -7998,21 +8077,7 @@ pub(super) fn execute_system_select(
             }
         })
         .collect();
-    let pushed = stmt.selection.as_ref().and_then(zone_map_diagnostic_filter);
-    let scan_request = crate::engine::information_schema::SystemScanRequest {
-        table_schema: pushed
-            .as_ref()
-            .and_then(|filter| filter.table_schema.clone()),
-        table_name: pushed.as_ref().and_then(|filter| filter.table_name.clone()),
-        column_name: pushed
-            .as_ref()
-            .and_then(|filter| filter.column_name.clone()),
-        storage_id: pushed.as_ref().and_then(|filter| filter.storage_id),
-        equalities: pushed
-            .as_ref()
-            .map(|filter| filter.equalities.clone())
-            .unwrap_or_default(),
-    };
+    let scan_request = diagnostic_scan_request(stmt.selection.as_ref());
     if system_count_star_fast_path(&stmt)
         && stmt
             .selection
@@ -8027,6 +8092,7 @@ pub(super) fn execute_system_select(
                 .map(Value::Int)
                 .unwrap_or(Value::UInt(count));
             return Ok(QueryResponse::ResultSet(ResultSet {
+                memory: Default::default(),
                 columns,
                 rows: vec![vec![value]],
             }));
@@ -8097,7 +8163,7 @@ pub(super) fn execute_system_select(
             }
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
 fn system_count_star_fast_path(stmt: &Select) -> bool {
@@ -8228,6 +8294,21 @@ fn system_rows_capacity_bytes(rows: &Vec<Vec<Value>>) -> usize {
         }
     }
     bytes
+}
+
+fn diagnostic_scan_request(
+    filter: Option<&Expr>,
+) -> crate::engine::information_schema::SystemScanRequest {
+    let filter = filter
+        .and_then(zone_map_diagnostic_filter)
+        .unwrap_or_default();
+    crate::engine::information_schema::SystemScanRequest {
+        table_schema: filter.table_schema,
+        table_name: filter.table_name,
+        column_name: filter.column_name,
+        storage_id: filter.storage_id,
+        equalities: filter.equalities,
+    }
 }
 
 #[derive(Debug, Default)]
@@ -8386,13 +8467,29 @@ pub(super) fn system_table_rows(
     registry: &SessionRegistry,
     request: &crate::engine::information_schema::SystemScanRequest,
 ) -> Result<GovernedSystemRows, QueryError> {
+    system_table_rows_limited(db, table_name, registry, request, None)
+}
+
+fn system_table_rows_limited(
+    db: &Database,
+    table_name: &str,
+    registry: &SessionRegistry,
+    request: &crate::engine::information_schema::SystemScanRequest,
+    limit: Option<usize>,
+) -> Result<GovernedSystemRows, QueryError> {
     use crate::engine::executor::mem_budget::{ControlledMemoryCategory, ControlledMemoryCharge};
     let estimate = estimate_system_rows_capacity_bytes(db, table_name, registry, request);
     let mut charge =
         ControlledMemoryCharge::try_new(ControlledMemoryCategory::SystemMetadata, estimate)?;
     let rows = crate::engine::information_schema::rows_for_table_name_with_request(
-        db, table_name, registry, request,
+        db,
+        table_name,
+        registry,
+        request,
+        &mut charge,
+        limit,
     )?;
+    let estimate = charge.bytes();
     let actual = system_rows_capacity_bytes(&rows);
     if actual > estimate {
         charge.try_grow(actual - estimate)?;

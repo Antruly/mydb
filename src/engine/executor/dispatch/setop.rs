@@ -16,12 +16,16 @@ pub(in crate::engine::executor) fn response_into_cursor(
     match resp {
         QueryResponse::ResultSet(rs) => Ok((
             rs.columns,
-            Box::new(crate::engine::api::VecResultCursor::new(rs.rows)),
+            Box::new(crate::engine::api::VecResultCursor::with_memory(
+                rs.rows, rs.memory,
+            )),
         )),
         QueryResponse::StreamingResultSet(s) => Ok((s.columns, s.cursor)),
         QueryResponse::SharedResultSet(rs) => Ok((
             rs.columns.to_vec(),
-            Box::new(crate::engine::api::VecResultCursor::new(rs.rows)),
+            Box::new(crate::engine::api::VecResultCursor::with_memory(
+                rs.rows, rs.memory,
+            )),
         )),
         _ => Err(error(
             crate::error::catalog::ER_NOT_SUPPORTED_YET,
@@ -2460,6 +2464,7 @@ mod set_count_spill_tests {
     #[test]
     fn exec_audit_legacy_union_numeric_keys() {
         let make = |column_type, value| ResultSet {
+            memory: Default::default(),
             columns: vec![Column {
                 name: "v".into(),
                 column_type,
@@ -3316,7 +3321,7 @@ pub(in crate::engine::executor) fn combine_set_operation_results(
     if let Some(limit_n) = limit_n {
         rows.truncate(limit_n);
     }
-    Ok(QueryResponse::ResultSet(ResultSet { columns, rows }))
+    Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
 /// Execute a set operation (`UNION` / `INTERSECT` / `EXCEPT`) that appears in
@@ -3343,7 +3348,9 @@ pub(in crate::engine::executor) fn execute_set_operation_rows(
                     db, txn, &plan,
                 )?
             {
-                return Ok(Some(QueryResponse::ResultSet(ResultSet { columns, rows })));
+                return Ok(Some(QueryResponse::ResultSet(ResultSet::new(
+                    columns, rows,
+                ))));
             }
         }
         Ok(None)
