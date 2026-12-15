@@ -1,5 +1,5 @@
-// A committed source transaction keeps its real MVCC decision while vector
-// searches wait for the source's explicit maintenance completion boundary.
+// The heap retains the source MVCC decision. A replica may use its vector
+// graph only after the source's explicit maintenance completion boundary.
 #[derive(Debug, Default)]
 struct ReplicaVectorState {
     transactions: BTreeMap<u64, ReplicaVectorTxn>,
@@ -58,25 +58,18 @@ impl Database {
 
     fn acquire_vector_read(&self, table: u64) -> Result<Option<VectorReadLease<'_>>, QueryError> {
         let mut state = self.replica_vector_state.lock();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while state.physical_writes.contains(&table)
+        if state.physical_writes.contains(&table)
             || state
                 .transactions
                 .values()
                 .any(|txn| txn.completing && txn.tables.contains(&table))
         {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            // SQL already holds shared metadata locks. Waiting for the next
+            // WAL record can block the applier that needs exclusive access
+            // to publish a new catalog generation. Both SQL scan paths can
+            // finish exactly from the visible heap without opening the graph.
             crate::engine::cancel::check_cancelled()?;
-            if remaining.is_zero() {
-                return Err(error(
-                    crate::error::catalog::ER_LOCK_WAIT_TIMEOUT,
-                    "vector index is waiting for its durable source maintenance completion",
-                ));
-            }
-            self.replica_vector_signal.wait_for(
-                &mut state,
-                remaining.min(std::time::Duration::from_millis(100)),
-            );
+            return Err(vector::persistence::unfinished_maintenance());
         }
         *state.readers.entry(table).or_default() += 1;
         Ok(Some(VectorReadLease { db: self, table }))

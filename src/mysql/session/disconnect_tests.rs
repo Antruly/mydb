@@ -99,25 +99,10 @@ fn check_disconnect(sql: Option<&str>) {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+    // Active commands need a TCP reset. An idle connection closes normally.
+    let client = tokio::net::TcpSocket::from_std_stream(client);
     if sql.is_some() {
-        use std::os::fd::AsRawFd;
-        let linger = libc::linger {
-            l_onoff: 1,
-            l_linger: 0,
-        };
-        // SAFETY: client is open and linger is initialized for this syscall.
-        assert_eq!(
-            unsafe {
-                libc::setsockopt(
-                    client.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_LINGER,
-                    &linger as *const _ as *const libc::c_void,
-                    std::mem::size_of_val(&linger) as libc::socklen_t,
-                )
-            },
-            0
-        );
+        client.set_zero_linger().unwrap();
     }
     drop(client);
     let completed = finished_rx.recv_timeout(Duration::from_secs(2));

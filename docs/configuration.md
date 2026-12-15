@@ -500,6 +500,12 @@ original file first, then restart; modifying only the in-memory GLOBAL value
 remains possible. Persistence names uniformly use the canonical name, and RESET
 supports case and aliases.
 
+On Windows, an open reader can block replacement of a configuration file.
+If a sharing conflict prevents publication, close the reader and retry the
+statement. A rejected replacement preserves the old configuration across
+restart. If the server reports a recovery requirement, release the file and
+restart before checking the effective settings.
+
 `auto_increment_increment` and `auto_increment_offset` support GLOBAL/SESSION and
 persistence, with a range of 1..65535, and affect real auto-increment value
 allocation; when the offset is greater than the increment, allocation uses offset

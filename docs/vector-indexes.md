@@ -276,8 +276,10 @@ or reclaiming dependent WAL. A committed WAL decision followed by failed index
 maintenance is reported as a committed decision with a fail-stopped database,
 not as an ordinary successful commit or a successful rollback.
 
-Physical replicas retain committed MVCC decisions while affected vector
-searches wait for the source maintenance completion record. Initial structures
+Physical replicas retain committed MVCC decisions. While a vector graph is
+being updated or awaits the source maintenance completion record, affected
+queries use an exact scan of visible rows. This allows catalog replay to
+proceed without waiting for a query that needs the same replay. Initial structures
 are published through bounded WAL image chunks. Backup and restore retain the
 index files and their journal dependencies. Explicit DDL reconstruction and
 background retraining publish a replacement generation only after its required
