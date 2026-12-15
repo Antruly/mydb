@@ -5,6 +5,18 @@ static REPLICA_READ_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 // STRICT by default; crash recovery retains its separate idempotent override.
 static SLAVE_EXEC_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+pub(crate) const DEFAULT_TRANSACTION_RETRIES: u64 = 10;
+static TRANSACTION_RETRIES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(DEFAULT_TRANSACTION_RETRIES);
+
+pub(crate) fn transaction_retries() -> u64 {
+    TRANSACTION_RETRIES.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_transaction_retries(limit: u64) {
+    TRANSACTION_RETRIES.store(limit, Ordering::Relaxed);
+}
+
 thread_local! {
     static REPLICATION_APPLIER: std::cell::Cell<bool> = std::cell::Cell::new(false);
 }

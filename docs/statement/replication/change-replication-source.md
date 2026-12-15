@@ -15,6 +15,7 @@ Configures a MySQL→wodenbase row replica channel; CHANGE MASTER TO is a deprec
                          | 'SOURCE_LOG_POS' | 'SOURCE_AUTO_POSITION'
                          | 'SOURCE_SSL_MODE' | 'SOURCE_SSL_CA'
                          | 'SOURCE_SSL_CERT' | 'SOURCE_SSL_KEY'
+                         | 'SOURCE_CONNECT_RETRY' | 'SOURCE_RETRY_COUNT'
                          | 'SOURCE_DELAY' | <replication-filter-option> )
                          '=' <literal>
 ```
@@ -28,6 +29,8 @@ Configures a MySQL→wodenbase row replica channel; CHANGE MASTER TO is a deprec
 - TCP connection attempts use the configured retry interval, bounded to 100 ms through 5 seconds; transport reads and writes time out after 5 seconds. Reconnect backoff still follows SOURCE_CONNECT_RETRY[_MS]. Use distinct SOURCE_SERVER_ID values for separate replica instances registered with the same source.
 - A few MySQL transport/retry advisory options are accepted for compatibility and produce warning 1287; they are never silently invalidated.
 
+IO reconnects and [SQL transaction retries](start-replica.md#transaction-retries) have separate limits. For channels initialized from the environment, `WB_REPL_CONNECT_RETRY_MS` overrides the 60000 ms default.
+
 ## Source Options
 
 | Options | Type/default and effect |
@@ -37,10 +40,10 @@ Configures a MySQL→wodenbase row replica channel; CHANGE MASTER TO is a deprec
 | SOURCE_LOG_FILE, SOURCE_LOG_POS | File string and unsigned byte position (default 4); omitted file on a new file/position channel selects first available source log |
 | SOURCE_AUTO_POSITION | Boolean, default false; use executed GTIDs to resume |
 | SOURCE_SERVER_ID / SERVER_ID | u32 replica registration identity. The default channel uses the instance server_id. New named channels derive a stable ID from the instance UUID and channel name. |
-| SOURCE_CONNECT_RETRY | Seconds, actually applied to reconnect backoff; zero is clamped to at least 100 ms after conversion |
+| SOURCE_CONNECT_RETRY | Seconds between IO reconnect attempts, default 60. Zero is clamped to 100 ms after conversion. |
 | SOURCE_RETRY_COUNT | Number of reconnects after consecutive failures, default 86400. Zero allows unlimited retries. A received event restarts the count. |
 | SOURCE_HEARTBEAT_PERIOD | Seconds, including fractions. Zero selects the default. The maximum effective period is the smaller of the configured relay sync interval and 2.5 seconds. Adjustments emit a warning. |
-| SOURCE_CONNECT_RETRY_MS / CONNECT_RETRY_MS | Native millisecond spelling; new default 1000 ms |
+| SOURCE_CONNECT_RETRY_MS / CONNECT_RETRY_MS | Native millisecond spelling, default 60000 ms. Existing channels retain their saved interval. |
 | SOURCE_DELAY | Nonnegative intentional SQL delay, seconds; default 0 |
 | SOURCE_COMPRESSION_ALGORITHMS | Quoted list of distinct `zlib`, `zstd` and `uncompressed` values. Default `uncompressed`. |
 | SOURCE_ZSTD_COMPRESSION_LEVEL | Integer 1 to 22, default 3. Sent when zstd is negotiated. |

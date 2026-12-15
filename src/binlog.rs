@@ -5530,10 +5530,10 @@ thread_local! {
     static APPLY_ORIGIN: Cell<Option<ApplyOrigin>> = const {Cell::new(None)};
 }
 
-pub(crate) fn with_apply_origin<T>(
+pub(crate) fn with_apply_origin<T, E: From<QueryError>>(
     gtid: Option<&str>,
-    apply: impl FnOnce() -> Result<T, QueryError>,
-) -> Result<T, QueryError> {
+    apply: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
     if !enabled() {
         return apply();
     }
