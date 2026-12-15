@@ -20,6 +20,7 @@ use std::time::Instant;
 
 use crate::engine::executor::mem_budget::{ControlledMemoryCategory, ControlledMemoryCharge};
 use crate::types::QueryError;
+use crate::util::striped_counter::StripedCounter;
 
 static SERVER_START: OnceLock<Instant> = OnceLock::new();
 static LAST_FLUSH_UPTIME_SECS: AtomicU64 = AtomicU64::new(0);
@@ -132,6 +133,11 @@ impl SessionStatus {
     #[inline]
     pub(crate) fn add_com(&self, kind: ComKind, count: u64) {
         self.counters[SESSION_COM_OFFSET + kind as usize].fetch_add(count, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn value(&self, counter: SessionCounter) -> u64 {
+        self.counters[counter as usize].load(Ordering::Relaxed)
     }
 
     pub(crate) fn snapshot(&self) -> SessionStatusValues {
@@ -320,26 +326,28 @@ const OPERATOR_STATUS: &[(&str, SessionCounter, super::perf_events::WorkField)] 
         super::perf_events::WorkField::HandlerReadRnd,
     ),
 ];
-static OPERATOR_TOTALS: [AtomicU64; super::perf_events::WORK_FIELDS] =
-    [const { AtomicU64::new(0) }; super::perf_events::WORK_FIELDS];
+// Only status readers need the combined totals. Keep unrelated workers off
+// the same cache line even for a frequently used operator.
+static OPERATOR_TOTALS: [StripedCounter; OPERATOR_STATUS.len()] =
+    [const { StripedCounter::new() }; OPERATOR_STATUS.len()];
 
 pub(crate) fn record_operator_work(
     session: &crate::engine::api::SessionContext,
     work: &super::perf_events::StatementWork,
 ) {
-    for &(_, counter, field) in OPERATOR_STATUS {
+    for (total, &(_, counter, field)) in OPERATOR_TOTALS.iter().zip(OPERATOR_STATUS) {
         let value = work.get(field);
-        OPERATOR_TOTALS[field as usize].fetch_add(value, Ordering::Relaxed);
-        add_session_counter(session, counter, value);
+        if value != 0 {
+            total.add(value);
+            add_session_counter(session, counter, value);
+        }
     }
 }
 pub(crate) fn operator_status_pairs() -> impl Iterator<Item = (&'static str, u64)> {
-    OPERATOR_STATUS.iter().map(|&(name, _, field)| {
-        (
-            name,
-            OPERATOR_TOTALS[field as usize].load(Ordering::Relaxed),
-        )
-    })
+    OPERATOR_TOTALS
+        .iter()
+        .zip(OPERATOR_STATUS)
+        .map(|(total, &(name, _, _))| (name, total.sum()))
 }
 
 static CREATED_TMP_DISK_TABLES: AtomicU64 = AtomicU64::new(0);
@@ -1456,6 +1464,36 @@ pub(crate) fn try_reserve_prepared_stmt(limit: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operator_counts_include_all_workers_and_keep_sessions_separate() {
+        use crate::engine::perf_events::{StatementWork, WorkField};
+        let totals = || operator_status_pairs().collect::<std::collections::BTreeMap<_, _>>();
+        let before = totals();
+        std::thread::scope(|scope| {
+            for n in 1..=4 {
+                scope.spawn(move || {
+                    let status = SessionStatus::new_untracked();
+                    let session = crate::engine::api::SessionContext {
+                        status: Some(status.clone()),
+                        ..Default::default()
+                    };
+                    let mut work = StatementWork::default();
+                    work.values[WorkField::HandlerReadKey as usize] = n;
+                    work.values[WorkField::SortRows as usize] = 2 * n;
+                    record_operator_work(&session, &work);
+                    record_operator_work(&session, &StatementWork::default());
+                    assert_eq!(status.snapshot().value(SessionCounter::HandlerReadKey), n);
+                    assert_eq!(status.value(SessionCounter::SortRows), 2 * n);
+                    assert_eq!(status.value(SessionCounter::SelectScan), 0);
+                });
+            }
+        });
+        let after = totals();
+        assert_eq!(after["Handler_read_key"] - before["Handler_read_key"], 10);
+        assert_eq!(after["Sort_rows"] - before["Sort_rows"], 20);
+        assert_eq!(after["Select_scan"], before["Select_scan"]);
+    }
 
     #[test]
     fn session_status_isolated_and_retired_merge_is_exact() {

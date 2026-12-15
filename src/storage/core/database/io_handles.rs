@@ -1719,9 +1719,10 @@ impl Database {
         index_name: &str,
         f: impl FnOnce(&IndexFile) -> Result<T, QueryError>,
     ) -> Result<T, QueryError> {
-        let observation = self.catalog.try_object_name(table_id).and_then(|(schema, name)| {
-            crate::engine::perf_io::entry(crate::engine::perf_io::Key {identity:table_id,kind:1, schema, name, index:index_name.to_owned()})
-        });
+        let observation = crate::engine::perf_io::native(
+            self.visibility_cache_id, self.catalog_publication_epoch(), table_id, Some(index_name),
+            || self.catalog.try_object_name(table_id),
+        );
         let _io = crate::engine::perf_io::Observation::new(observation, 0, 1, 0);
         let index = self.index_handle(table_id, index_name)?;
         #[cfg(test)]

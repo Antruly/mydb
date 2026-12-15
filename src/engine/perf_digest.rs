@@ -96,25 +96,25 @@ impl DigestStat {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn accumulate(
-        &mut self,
-        timer_ps: u64,
-        lock_ps: u64,
-        is_error: bool,
-        warnings: u64,
-        rows_affected: u64,
-        rows_sent: u64,
-        rows_examined: u64,
-        sample: &str,
-        now: i64,
-    ) {
+    fn accumulate(&mut self, observation: &DigestObservation<'_>) {
+        let DigestObservation {
+            timer_ps,
+            lock_ps,
+            is_error,
+            warnings,
+            rows_affected,
+            rows_sent,
+            rows_examined,
+            sql: sample,
+            now,
+            work,
+        } = *observation;
         if self.metrics.count_star == 0 {
             self.first_seen = now;
             self.last_seen = now;
         }
         self.metrics.record(StatementSample {
-            work: Default::default(),
+            work,
             timer_wait: timer_ps,
             lock_time: lock_ps,
             errors: u64::from(is_error),
@@ -278,18 +278,7 @@ impl DigestEntry {
             stripe.stat.histogram.fill(0);
             stripe.histogram_epoch = epoch;
         }
-        stripe.stat.accumulate(
-            sample.timer_ps,
-            sample.lock_ps,
-            sample.is_error,
-            sample.warnings,
-            sample.rows_affected,
-            sample.rows_sent,
-            sample.rows_examined,
-            sample.sql,
-            sample.now,
-        );
-        stripe.stat.metrics.work.accumulate(&sample.work);
+        stripe.stat.accumulate(sample);
         true
     }
 
@@ -1009,7 +998,7 @@ mod tests {
                 let stat = serial
                     .entry((schema.into(), hash))
                     .or_insert_with(|| DigestStat::new(Some("SELECT ?".into()), 0));
-                stat.accumulate(timer, 3, true, 2, 4, 5, 6, "SELECT 'sample'", now);
+                stat.accumulate(&observation(timer, now));
             }
         }
         crate::util::thread_spawn::scope(|scope| {
@@ -1336,11 +1325,39 @@ mod tests {
     }
 
     #[test]
+    fn digest_records_each_work_sample_once_and_preserves_peaks() {
+        use super::super::perf_statement_stats::WorkField;
+        let collector = DigestCollector::new(10);
+        let mut cache = DigestWriterCache::new(0);
+        for rows in [5, 2] {
+            let mut sample = observation(10, 100);
+            sample.work.values[WorkField::SortRows as usize] = rows;
+            sample.work.values[WorkField::MaxTotalMemory as usize] = rows * 16;
+            record_sample(&collector, &mut cache, &sample);
+        }
+        let work = collector.snapshot()[0].2.metrics.work;
+        assert_eq!(work.get(WorkField::SortRows), 7);
+        assert_eq!(work.get(WorkField::MaxTotalMemory), 80);
+    }
+
+    #[test]
     fn merged_digest_preserves_statement_columns_and_sample_metadata() {
         let mut left = DigestStat::new(None, 100);
-        left.accumulate(10, 3, false, 2, 4, 5, 6, "first", 100);
+        left.accumulate(&DigestObservation {
+            sql: "first",
+            is_error: false,
+            ..observation(10, 100)
+        });
         let mut right = DigestStat::new(None, 200);
-        right.accumulate(30, 7, true, 8, 9, 10, 11, "slowest", 200);
+        right.accumulate(&DigestObservation {
+            sql: "slowest",
+            lock_ps: 7,
+            warnings: 8,
+            rows_affected: 9,
+            rows_sent: 10,
+            rows_examined: 11,
+            ..observation(30, 200)
+        });
         left.merge(&right);
         assert_eq!(
             &digest_row(None, None, &left)[3..14],

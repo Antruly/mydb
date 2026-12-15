@@ -565,6 +565,7 @@ fn resume_statement_cpu(active: bool) {
 
 /// Event hooks update fixed-size statement-local cells; worker/cursor scopes
 /// merge them into the existing shared examined-row owner without global locks.
+#[inline]
 pub(crate) fn record_work(field: WorkField, value: u64) {
     if value == 0
         || !ROWS_EXAMINED_STATE
@@ -636,13 +637,7 @@ pub(crate) struct StatementMemoryObserver {
 }
 impl StatementMemoryObserver {
     pub(crate) fn capture(bytes: usize, controlled: bool) -> Option<Self> {
-        if bytes == 0
-            || !ROWS_EXAMINED_STATE
-                .with(|state| !matches!(*state.borrow(), RowsExaminedState::Inactive))
-        {
-            return None;
-        }
-        if !crate::engine::perf_setup::enabled() {
+        if bytes == 0 {
             return None;
         }
         let owner = current_memory_counter()?;
@@ -686,7 +681,7 @@ pub(crate) fn take_statement_work() -> StatementWork {
     let mut work = take_local_work();
     ROWS_EXAMINED_STATE.with(|state| {
         if let Some(counter) = state.borrow().shared() {
-            work.merge(&counter.take_work());
+            counter.drain_work_into(&mut work);
             counter.record_prepared_work(&work);
         }
     });
@@ -729,28 +724,57 @@ static STATEMENT_WORK_LOST: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn statement_work_lost() -> u64 {
     STATEMENT_WORK_LOST.load(Ordering::Relaxed)
 }
+thread_local! {
+    // One empty, still governor-charged allocation per worker. Never recycle
+    // the Arc itself: late releases through Weak must see a dead owner.
+    static SPARE_DIAGNOSTICS: Cell<Option<Box<StatementDiagnostics>>> = const { Cell::new(None) };
+}
+
+impl StatementDiagnostics {
+    fn acquire() -> Option<Box<Self>> {
+        if !crate::engine::perf_setup::enabled() {
+            return None;
+        }
+        if let Ok(Some(spare)) = SPARE_DIAGNOSTICS.try_with(Cell::take) {
+            return Some(spare);
+        }
+        let Some(charge) =
+            crate::engine::executor::mem_budget::ControlledMemoryCharge::try_observation(
+                std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>(),
+            )
+        else {
+            STATEMENT_WORK_LOST.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        Some(Box::new(Self {
+            work: std::array::from_fn(|_| AtomicU64::new(0)),
+            controlled_current: AtomicU64::new(0),
+            total_current: AtomicU64::new(0),
+            prepared: OnceLock::new(),
+            _charge: charge,
+        }))
+    }
+}
+
+impl Drop for RowsExaminedCounters {
+    fn drop(&mut self) {
+        // Only the last strong owner can get here, including when a cursor
+        // or worker outlives statement completion. Discard undrained samples.
+        if let Some(mut diagnostics) = self.diagnostics.take() {
+            diagnostics.prepared.take();
+            *diagnostics.controlled_current.get_mut() = 0;
+            *diagnostics.total_current.get_mut() = 0;
+            for field in &mut diagnostics.work {
+                *field.get_mut() = 0;
+            }
+            let _ = SPARE_DIAGNOSTICS.try_with(|slot| slot.set(Some(diagnostics)));
+        }
+    }
+}
+
 impl Default for RowsExaminedCounters {
     fn default() -> Self {
-        let diagnostics = if crate::engine::perf_setup::enabled() {
-            let reservation =
-                crate::engine::executor::mem_budget::ControlledMemoryCharge::try_observation(
-                    std::mem::size_of::<StatementDiagnostics>() + 2 * std::mem::size_of::<usize>(),
-                );
-            if let Some(charge) = reservation {
-                Some(Box::new(StatementDiagnostics {
-                    work: std::array::from_fn(|_| AtomicU64::new(0)),
-                    controlled_current: AtomicU64::new(0),
-                    total_current: AtomicU64::new(0),
-                    prepared: OnceLock::new(),
-                    _charge: charge,
-                }))
-            } else {
-                STATEMENT_WORK_LOST.fetch_add(1, Ordering::Relaxed);
-                None
-            }
-        } else {
-            None
-        };
+        let diagnostics = StatementDiagnostics::acquire();
         Self {
             total: AtomicU64::new(0),
             sequential: AtomicU64::new(0),
@@ -879,6 +903,9 @@ impl RowsExaminedCounters {
         }
     }
     fn record_prepared_waits(&self, ps: u64) {
+        if ps == 0 {
+            return;
+        }
         if let Some(prepared) = self
             .diagnostics
             .as_ref()
@@ -900,13 +927,23 @@ impl RowsExaminedCounters {
             prepared.record_work(work);
         }
     }
-    pub(crate) fn take_work(&self) -> StatementWork {
+    fn drain_work_into(&self, work: &mut StatementWork) {
         let Some(diagnostics) = &self.diagnostics else {
-            return StatementWork::default();
+            return;
         };
-        StatementWork {
-            values: std::array::from_fn(|i| diagnostics.work[i].swap(0, Ordering::Relaxed)),
+        // Most fields are untouched. A zero load is already a valid drain
+        // point; an update after it belongs to the next drain.
+        for (index, field) in diagnostics.work.iter().enumerate() {
+            if field.load(Ordering::Relaxed) != 0 {
+                work.merge_field(index, field.swap(0, Ordering::Relaxed));
+            }
         }
+    }
+
+    pub(crate) fn take_work(&self) -> StatementWork {
+        let mut work = StatementWork::default();
+        self.drain_work_into(&mut work);
+        work
     }
 
     pub(crate) fn take(&self) -> (u64, u64) {
@@ -1345,9 +1382,11 @@ struct StatementTexts {
 /// handle lets COM_STMT_EXECUTE bypass the per-worker SQL-text hash lookup;
 /// blocking-pool migration otherwise makes even a tiny per-thread cache pay
 /// the full SQL hash on every execution.
-#[derive(Clone, Debug)]
-pub(crate) struct PreparedStatementTexts(
-    Arc<StatementTexts>,
+pub(crate) type PreparedStatementTexts = Arc<PreparedStatementData>;
+
+#[derive(Debug)]
+pub(crate) struct PreparedStatementData(
+    StatementTexts,
     StatementEventClass,
     PreparedSqlSource,
     Arc<super::prepared_counters::PreparedCounters>,
@@ -1383,12 +1422,12 @@ struct PreparedSqlSource {
     traits: SqlTextTraits,
 }
 
-impl PreparedStatementTexts {
+impl PreparedStatementData {
     pub(crate) fn counters(&self) -> Arc<super::prepared_counters::PreparedCounters> {
         Arc::clone(&self.3)
     }
     pub(crate) fn estimated_memory_bytes(&self) -> usize {
-        let texts = self.0.as_ref();
+        let texts = &self.0;
         std::mem::size_of::<Self>()
             .saturating_add(texts.sql_text.len())
             .saturating_add(
@@ -1591,21 +1630,21 @@ pub(crate) fn prepared_statement_texts(sql: &str) -> PreparedStatementTexts {
     let safe = crate::engine::logging::redact_sql_for_log(sql);
     let cached = statement_texts(safe.trim());
     let event_class = statement_event_class(cached.sql_text.as_ref());
-    PreparedStatementTexts(
-        Arc::new(StatementTexts {
+    Arc::new(PreparedStatementData(
+        StatementTexts {
             sql_text: Arc::from(cached.sql_text.as_ref()),
             digest: cached
                 .digest
                 .as_ref()
                 .map(|(text, digest)| (Arc::from(text.as_ref()), Arc::from(digest.as_ref()))),
-        }),
+        },
         event_class,
         PreparedSqlSource {
             sql: Arc::from(sql),
             traits: SqlTextTraits::of(sql),
         },
         Arc::new(Default::default()),
-    )
+    ))
 }
 
 pub(crate) fn with_prepared_statement_texts<R>(
@@ -1769,11 +1808,11 @@ pub(crate) fn record_statement(
     sql: &str,
     elapsed: Duration,
     metadata: QueryLogMetadata,
+    mut work: StatementWork,
     result: &Result<QueryResponse, QueryError>,
 ) {
-    let mut metadata = metadata;
     if ROWS_EXAMINED_STATE.with(|state| !matches!(*state.borrow(), RowsExaminedState::Inactive)) {
-        metadata.work.merge(&take_statement_work());
+        work.merge(&take_statement_work());
         clear_statement_rows_examined();
     }
     if !crate::engine::perf_setup::enabled() {
@@ -1850,7 +1889,16 @@ pub(crate) fn record_statement(
     if !want_digest && !statement_instrumented && !wait_instrumented {
         return;
     }
-    let texts = statement_texts(trimmed);
+    // The handle already owns the redacted text and digest. Borrow them until
+    // the event needs its own references for history.
+    let derived;
+    let texts = match &prepared_texts {
+        Some(prepared) => &prepared.0,
+        None => {
+            derived = statement_texts(trimmed);
+            &derived
+        }
+    };
     if want_digest {
         if let Some((digest_text, digest_hash)) = texts.digest.as_ref() {
             crate::engine::perf_digest::record(
@@ -1865,7 +1913,7 @@ pub(crate) fn record_statement(
                 rows_affected,
                 rows_sent,
                 metadata.rows_examined,
-                metadata.work,
+                work,
             );
         }
     }
@@ -1918,7 +1966,7 @@ pub(crate) fn record_statement(
             None => (None, None),
         };
         let event = StatementEvent {
-            work: metadata.work,
+            work,
             thread_id,
             event_id,
             end_event_id: Some(event_id),
@@ -3054,6 +3102,7 @@ mod tests {
                 lock_wait_ms: 1.0,
                 ..Default::default()
             },
+            Default::default(),
             &Ok(QueryResponse::Ok),
         );
         for (table, rows) in [
@@ -3113,6 +3162,7 @@ mod tests {
                     lock_wait_ms: 1.0,
                     ..Default::default()
                 },
+                Default::default(),
                 &Ok(QueryResponse::Ok),
             );
             let before: Vec<_> = dimensions.iter().map(|(_, rows)| rows()).collect();
@@ -3236,6 +3286,7 @@ mod tests {
                             "SELECT 1",
                             Duration::from_micros(10),
                             QueryLogMetadata::default(),
+                            Default::default(),
                             &Ok(QueryResponse::Ok),
                         );
                     }
@@ -3382,6 +3433,7 @@ mod tests {
             &sql,
             Duration::ZERO,
             QueryLogMetadata::default(),
+            Default::default(),
             &Ok(QueryResponse::Ok),
         );
         assert!(session.statement_text_identity.borrow().is_none());
@@ -3509,6 +3561,65 @@ pub(crate) fn query_io_instrumentation_enabled() -> bool {
 mod completion_context_tests {
     use super::*;
     #[test]
+    fn retired_statement_releases_its_handle_and_isolates_late_memory_releases() {
+        let prepared = prepared_statement_texts("SELECT ?");
+        let old_handle = Arc::downgrade(&prepared.counters());
+        start_statement_rows_examined();
+        attach_prepared_work(prepared.counters());
+        drop(prepared);
+        let mut late = StatementMemoryObserver::capture(100, true).unwrap();
+        record_work(WorkField::SortRows, 5);
+        clear_statement_rows_examined();
+        assert!(old_handle.upgrade().is_none());
+
+        let next = prepared_statement_texts("SELECT ?, ?");
+        start_statement_rows_examined();
+        attach_prepared_work(next.counters());
+        let mut current = StatementMemoryObserver::capture(11, true);
+        late.release(100);
+        StatementMemoryObserver::grow(&mut current, 13, true);
+        let work = take_statement_work();
+        assert_eq!(work.get(WorkField::SortRows), 0);
+        for field in [
+            WorkField::MaxControlledMemory,
+            WorkField::MaxTotalMemory,
+            WorkField::MemoryAllocated,
+        ] {
+            assert_eq!(work.get(field), 24);
+            assert_eq!(
+                next.counters().work[field as usize].load(Ordering::Relaxed),
+                24
+            );
+        }
+        current.unwrap().release(24);
+        clear_statement_rows_examined();
+    }
+
+    #[test]
+    fn draining_sparse_work_keeps_concurrent_worker_updates_exact() {
+        let counter = RowsExaminedCounters::default();
+        let mut collected = StatementWork::default();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut sample = StatementWork::default();
+                sample.values[WorkField::HandlerReadKey as usize] = 3;
+                sample.values[WorkField::MaxTotalMemory as usize] = 99;
+                for _ in 0..1000 {
+                    counter.add_work(&sample);
+                }
+            });
+            while !worker.is_finished() {
+                collected.merge(&counter.take_work());
+                std::thread::yield_now();
+            }
+        });
+        collected.merge(&counter.take_work());
+        assert_eq!(collected.get(WorkField::HandlerReadKey), 3000);
+        assert_eq!(collected.get(WorkField::MaxTotalMemory), 99);
+        assert_eq!(counter.take_work(), StatementWork::default());
+    }
+
+    #[test]
     fn late_completion_preserves_another_queries_rows_work_and_waits() {
         start_statement_rows_examined();
         record_lock_wait_sample(Duration::from_millis(2));
@@ -3601,6 +3712,7 @@ mod detached_event_tests {
                     statement_detached: true,
                     ..QueryLogMetadata::default()
                 },
+                Default::default(),
                 &Ok(QueryResponse::Ok),
             );
         }
@@ -3618,6 +3730,7 @@ mod detached_event_tests {
             "SELECT ?",
             Duration::from_millis(1),
             QueryLogMetadata::default(),
+            Default::default(),
             &Ok(QueryResponse::Ok),
         );
         clear_statement_rows_examined();
