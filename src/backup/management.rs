@@ -548,7 +548,7 @@ pub(crate) fn export(
         }
         Ok(())
     })?;
-    if !matches!(target, Target::Time(_)) && actual != end {
+    if actual != end && !matches!(target, Target::Time(t) if frame_time > t) {
         return Err(backup_err("export target is not covered"));
     }
     if let Some(stream) = &base.stream_id {
@@ -617,7 +617,7 @@ pub(crate) fn export(
             expected.get(relative.as_str()).copied(),
         )
     })?;
-    file.finish()?;
+    file.finish(&scratch.data)?;
     fs::hard_link(&file_path, output).map_err(|e| io_err("publish bundle without overwrite", e))?;
     sync_dir(parent)?;
     println!("exported base {} through source LSN {actual}", base.id);

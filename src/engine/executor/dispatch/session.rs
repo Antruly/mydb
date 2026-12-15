@@ -182,6 +182,7 @@ fn enforce_disk_space_access(
         Statement::XaEnd { .. } | Statement::XaCommit { .. } | Statement::XaRollback { .. } => {
             Ok(())
         }
+        Statement::BackupAdmin { command } if command.is_read_only() => Ok(()),
         Statement::BinlogAdmin { sql } if crate::binlog::is_read_only_admin_sql(sql) => Ok(()),
         Statement::Set(assignments)
             if assignments.iter().any(|assignment| {

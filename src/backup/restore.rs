@@ -269,7 +269,7 @@ impl Spool {
     pub(super) fn digest(&self) -> String {
         encode_hex(&self.digest.clone().finalize())
     }
-    fn storage_bytes(&self) -> Result<u64, QueryError> {
+    pub(super) fn storage_bytes(&self) -> Result<u64, QueryError> {
         self.data
             .metadata()
             .and_then(|data| {
@@ -312,7 +312,7 @@ impl Spool {
         super::resources::check_spool(
             offset
                 .saturating_add(bytes.len() as u64)
-                .saturating_add(4)
+                .saturating_add(8)
                 .saturating_add((self.count + 1).saturating_mul(8)),
         )?;
         self.index
@@ -362,6 +362,16 @@ impl Spool {
         Ok(())
     }
 }
+pub(super) fn admit_work(fixed: u64, wal: u64, frames: u64) -> Result<u64, QueryError> {
+    let required = wal
+        .checked_mul(2)
+        .and_then(|bytes| bytes.checked_add(frames.checked_mul(8)?))
+        .and_then(|bytes| bytes.checked_add(fixed))
+        .ok_or_else(|| backup_err("restore spool size overflow"))?;
+    super::resources::check_spool(required)?;
+    Ok(required)
+}
+
 #[cfg(test)]
 pub(crate) fn restore(
     repository: &Path,
@@ -422,11 +432,32 @@ pub(super) fn restore_at(
         ));
     }
     let mut pinned = super::plan::PinnedCatalog::open_at(repository, key_file)?;
-    let position = pinned.position.clone();
+    let selection =
+        super::plan::Selection::new(&pinned.repo, &pinned.position, base_id, stream, target)?;
+    restore_selected(
+        &mut pinned,
+        &selection,
+        target,
+        destination,
+        key_file,
+        writable,
+        resume,
+    )
+}
+
+pub(super) fn restore_selected(
+    pinned: &mut super::plan::PinnedCatalog,
+    selection: &super::plan::Selection,
+    target: Target,
+    destination: &Path,
+    key_file: Option<&Path>,
+    writable: bool,
+    resume: bool,
+) -> Result<Report, QueryError> {
+    let position = &pinned.position;
     let repo = &mut pinned.repo;
     let destination = resolved_destination(destination)?;
-    validate_destination(repository, &destination)?;
-    let selection = super::plan::Selection::new(&repo, &position, base_id, stream, target)?;
+    validate_destination(&repo.address(), &destination)?;
     let base = &selection.base;
     let fixed_lsn = selection.fixed_lsn;
     let parent = destination
@@ -467,29 +498,10 @@ pub(super) fn restore_at(
     if fixed_lsn > base.source_end_lsn {
         repo.require_key(key_file)?;
     }
-    let mut plan = selection.ranges(&repo, &position, &work.data)?;
-    let base_bytes = selection
-        .image
-        .manifest
-        .files
-        .iter()
-        .try_fold(0u64, |bytes, file| {
-            bytes
-                .checked_add(file.len)
-                .ok_or_else(|| backup_err("restore size overflow"))
-        })?;
-    let plan_bytes = plan.storage_bytes()?;
-    let fixed_bytes = base_bytes
-        .checked_mul(if resume || repo.remote.is_some() {
-            2
-        } else {
-            1
-        })
-        .and_then(|bytes| bytes.checked_add(plan_bytes))
-        .ok_or_else(|| backup_err("restore size overflow"))?;
-    super::resources::check_spool(fixed_bytes)?;
+    let mut plan = selection.ranges(repo, position, &work.data)?;
+    let (_, fixed_bytes) = selection.work_bytes(&plan, resume || repo.remote.is_some())?;
     let mut frames = VerifiedFrames::new(&work.data, fixed_bytes)?;
-    let resolved = selection.resolve(&repo, &mut plan, target, |raw| frames.push(raw))?;
+    let resolved = selection.resolve(repo, &mut plan, target, |_, raw| frames.push(raw))?;
     let end = resolved.end;
     let time = resolved.record_time;
     let source = repo.root.join("bases").join(&base.id).join("data");
@@ -646,22 +658,23 @@ impl VerifiedFrames {
     fn push(&mut self, raw: &[u8]) -> Result<(), QueryError> {
         // The raw prefix exists both in this spool and in the recovery WAL.
         // Include the planned image/cache and metadata before writing the spool.
-        let required = self
+        let bytes = self
             .bytes
             .checked_add(raw.len() as u64)
-            .and_then(|bytes| bytes.checked_mul(2))
-            .and_then(|bytes| bytes.checked_add((self.count + 1).checked_mul(8)?))
-            .and_then(|bytes| bytes.checked_add(self.fixed_bytes))
             .ok_or_else(|| backup_err("restore spool size overflow"))?;
-        super::resources::check_spool(required)?;
+        let count = self
+            .count
+            .checked_add(1)
+            .ok_or_else(|| backup_err("restore frame count overflow"))?;
+        admit_work(self.fixed_bytes, bytes, count)?;
         super::resources::throttle(raw.len() as u64)?;
         let length = (raw.len() as u64).to_le_bytes();
         self.write_buffered(&length)?;
         self.write_buffered(raw)?;
         self.digest.update(length);
         self.digest.update(raw);
-        self.count += 1;
-        self.bytes += raw.len() as u64;
+        self.count = count;
+        self.bytes = bytes;
         Ok(())
     }
     fn consume(

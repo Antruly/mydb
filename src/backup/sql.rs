@@ -482,7 +482,10 @@ pub(crate) fn execute(
                         put("QUERY_READY", (state.latest_base.is_some()).to_string());
                         put(
                             "CONTINUATION_READY",
-                            (state.latest_base.is_some()).to_string(),
+                            (state.latest_base.is_some()
+                                && state.stream_id.is_some()
+                                && matches!(state.lifecycle.as_str(), "ACTIVE" | "DRAINING"))
+                            .to_string(),
                         );
                         put("Recoverable_From_LSN", state.latest_base_lsn.to_string());
                         put(

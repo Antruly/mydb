@@ -645,8 +645,11 @@ impl Repository {
 
 impl Repository {
     pub(crate) fn verify_history(&self) -> Result<(), QueryError> {
+        self.verify_history_at(&self.position()?)
+    }
+    pub(crate) fn verify_history_at(&self, position: &Position) -> Result<(), QueryError> {
         if self.remote.is_some() {
-            return self.visit(&self.position()?, |_, _| Ok(()));
+            return self.visit(position, |_, _| Ok(()));
         }
         let Some(index) = self.history_index()? else {
             return Ok(());

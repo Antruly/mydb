@@ -111,14 +111,15 @@ impl Writer {
         self.bytes += bytes.len() as u64;
         Ok(())
     }
-    pub fn finish(&mut self) -> Result<(), QueryError> {
+    pub fn finish(&mut self, root: &Path) -> Result<(), QueryError> {
         self.write_all(&0u32.to_le_bytes())
             .and_then(|_| self.write_all(&self.objects.to_le_bytes()))
             .map_err(|e| io_err("write bundle terminator", e))?;
         let digest = self.hash.clone().finalize();
+        // Charge the digest without including it in its own transcript.
+        self.write_payload(&digest, root)?;
         self.file
-            .write_all(&digest)
-            .and_then(|_| self.file.sync_all())
+            .sync_all()
             .map_err(|e| io_err("sync complete bundle", e))
     }
 }

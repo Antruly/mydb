@@ -268,6 +268,7 @@ pub(crate) fn run(args: Vec<String>) -> Result<(), QueryError> {
                     target,
                     &path("--data-dir")?,
                     key_file.as_deref(),
+                    options.contains_key("--resume"),
                 )?;
                 println!(
                     "{}",
@@ -325,10 +326,19 @@ pub(crate) fn run(args: Vec<String>) -> Result<(), QueryError> {
                 return Err(backup_err("verify --stream requires --recover-check"));
             }
             let repository = address()?;
-            let mut repo = Repository::open_at(&repository, key_file.as_deref())?;
-            let _lease = repo.lease(false)?;
-            let position = repo.position()?;
+            let mut pin = super::plan::PinnedCatalog::open_at(&repository, key_file.as_deref())?;
+            let position = pin.position.clone();
+            let drill = options.contains_key("--recover-check");
+            let mut scope = serde_json::json!({"base_id":base,"stream_id":stream,"validation":"BASE_SHA256_AND_WAL_AUTH_CRC"});
             let outcome = (|| -> Result<(), QueryError> {
+                let repo = &mut pin.repo;
+                // Select once before verification. Even an idle time fence can
+                // advance without changing the local catalog generation.
+                let selected = drill
+                    .then(|| {
+                        super::plan::Selection::new(repo, &position, base, stream, Target::Latest)
+                    })
+                    .transpose()?;
                 let mut count = 0;
                 let mut dead_bases = BTreeSet::new();
                 let mut dead_ranges = BTreeSet::new();
@@ -356,25 +366,30 @@ pub(crate) fn run(args: Vec<String>) -> Result<(), QueryError> {
                     Ok(())
                 })?;
                 repo.verify_coverage(&position)?;
-                repo.verify_history()?;
+                repo.verify_history_at(&position)?;
                 if base.is_some() && count == 0 {
                     return Err(backup_err("selected base is not published"));
                 }
-                if options.contains_key("--recover-check") {
+                if let Some(selection) = selected {
                     let work = path("--work-dir")?;
                     repository.check_destination_overlap(&work)?;
                     create_directory_durable(&work)?;
                     let scratch = ScratchDirectory::new(&work, "recover-check")?;
-                    let report = super::restore::restore_at(
-                        &repository,
-                        base,
-                        stream,
+                    let report = super::restore::restore_selected(
+                        &mut pin,
+                        &selection,
                         Target::Latest,
                         &scratch.0.join("image"),
                         key_file.as_deref(),
                         false,
                         false,
                     )?;
+                    scope = serde_json::json!({
+                        "base_id":report.base_id, "stream_id":report.stream_id,
+                        "restored_source_lsn":report.restored_source_lsn,
+                        "source_time":report.source_time, "actual_source_record_time":report.actual_source_record_time,
+                        "dependency_digest":report.dependency_digest, "validation":report.validation
+                    });
                     let db = Database::open(scratch.0.join("image"))?;
                     if !db.is_snapshot_read_only() {
                         return Err(backup_err(
@@ -393,7 +408,12 @@ pub(crate) fn run(args: Vec<String>) -> Result<(), QueryError> {
                 Ok(())
             })();
             if options.contains_key("--record") {
-                repo.record_diagnostic(&position,if options.contains_key("--recover-check"){"RECOVERY_DRILL"}else{"VERIFY"},outcome.as_ref().err().map(error_detail),serde_json::json!({"base_id":base,"stream_id":stream,"validation":"BASE_SHA256_AND_WAL_AUTH_CRC"}))?;
+                pin.repo.record_diagnostic(
+                    &position,
+                    if drill { "RECOVERY_DRILL" } else { "VERIFY" },
+                    outcome.as_ref().err().map(error_detail),
+                    scope,
+                )?;
             }
             outcome?;
         }
