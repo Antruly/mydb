@@ -5,8 +5,8 @@ documentation from the matching Git tag when operating a downloaded release.
 [Release notes](README.md#getting-started-and-deployment) and dated benchmark
 reports keep their identified versions, settings and evaluation boundaries.
 
-The current package version is `1.1.0`. See the
-[1.1.0 release notes](release-notes-1.1.0.md) for changes and upgrade steps. Read
+The current package version is `1.1.1`. See the
+[1.1.1 release notes](release-notes-1.1.1.md) for changes and upgrade steps. Read
 [current source changes](current-source.md) and
 [changing versions](changing-versions.md) before reusing a data directory,
 restoring a physical backup, or connecting native replicas. A product version

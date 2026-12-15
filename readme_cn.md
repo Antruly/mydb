@@ -26,7 +26,7 @@ wodenbase 是使用 Rust 构建的通用数据库，面向 **HTAP（混合事务
 它兼容 **MySQL 语法与协议**，并扩展了 PostgreSQL 风格的序列、`RETURNING`、部分索引等高级功能，
 旨在成为 **MySQL 数据库替换升级的最佳选择**。
 
-当前源码构建 wodenbase **1.1.0**，新增能力与升级步骤见 [1.1.0 发布说明](docs/release-notes-1.1.0.md)。
+当前源码构建 wodenbase **1.1.1**，新增能力与升级步骤见 [1.1.1 发布说明](docs/release-notes-1.1.1.md)。
 
 | 核心优势 | 带来的能力 |
 | --- | --- |
@@ -78,7 +78,7 @@ wodenbase 与 MySQL 的查询结果如下：
 | 基于 TPC-DS 的分析 · SF=10，85/99 个查询文件通过结果核验 | 107.243 s | 4,594.374 s | **42.84 倍子集加速** |
 | 批量导入 · TPC-H SF=10，`LOAD DATA LOCAL INFILE` | 25.346 s | 370.317 s | **14.61 倍加速** |
 
-完整结果、测试方法和条件见[详细对比](docs/performance-comparison.md)。
+表中 wodenbase 数据来自 2026 年 12 月 13 日对 1.1.0 版本的测试。完整结果、测试方法和条件见[详细对比](docs/performance-comparison.md)。
 
 ### 向量检索
 
@@ -113,18 +113,18 @@ wodenbase 与 MySQL 的查询结果如下：
 
 ## 快速开始
 
-下载 [wodenbase 1.1.0](https://github.com/yzsind/wodenbase/releases/tag/v1.1.0)。发布包包含 `wodenbase`、`wodenbase-cli`、`wodenbase-backup` 和许可材料；Linux 发布包还包含 systemd 安装脚本。请使用 `SHA256SUMS` 校验下载文件。
+下载 [wodenbase 1.1.1](https://github.com/yzsind/wodenbase/releases/tag/v1.1.1)。发布包包含 `wodenbase`、`wodenbase-cli`、`wodenbase-backup` 和许可材料；Linux 发布包还包含 systemd 安装脚本。请使用 `SHA256SUMS` 校验下载文件。
 
 如需自行构建，请按照[从源码构建](#从源码构建)操作。
 
 | 平台或文件 | GitHub | 中国加速下载 |
 | --- | --- | --- |
-| macOS Apple Silicon | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.1.0/wodenbase-1.1.0-macos-arm64.tar.gz) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.0/wodenbase-1.1.0-macos-arm64.tar.gz) |
-| Linux x86_64 (glibc 2.17+) | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.1.0/wodenbase-1.1.0-linux-x86_64.tar.gz) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.0/wodenbase-1.1.0-linux-x86_64.tar.gz) |
-| Linux ARM64 (glibc 2.17+) | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.1.0/wodenbase-1.1.0-linux-arm64.tar.gz) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.0/wodenbase-1.1.0-linux-arm64.tar.gz) |
-| Windows x64 | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.1.0/wodenbase-1.1.0-windows-x86_64.zip) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.0/wodenbase-1.1.0-windows-x86_64.zip) |
-| 构建信息 | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.1.0/wodenbase-1.1.0-build-info.json) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.0/wodenbase-1.1.0-build-info.json) |
-| SHA-256 校验和 | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.1.0/SHA256SUMS) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.0/SHA256SUMS) |
+| macOS Apple Silicon | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.1.1/wodenbase-1.1.1-macos-arm64.tar.gz) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.1/wodenbase-1.1.1-macos-arm64.tar.gz) |
+| Linux x86_64 (glibc 2.17+) | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.1.1/wodenbase-1.1.1-linux-x86_64.tar.gz) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.1/wodenbase-1.1.1-linux-x86_64.tar.gz) |
+| Linux ARM64 (glibc 2.17+) | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.1.1/wodenbase-1.1.1-linux-arm64.tar.gz) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.1/wodenbase-1.1.1-linux-arm64.tar.gz) |
+| Windows x64 | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.1.1/wodenbase-1.1.1-windows-x86_64.zip) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.1/wodenbase-1.1.1-windows-x86_64.zip) |
+| 构建信息 | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.1.1/wodenbase-1.1.1-build-info.json) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.1/wodenbase-1.1.1-build-info.json) |
+| SHA-256 校验和 | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.1.1/SHA256SUMS) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.1/SHA256SUMS) |
 
 ### 运行下载的二进制程序
 

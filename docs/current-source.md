@@ -1,8 +1,8 @@
 # Current Source Changes
 
-This checkout builds wodenbase **1.1.0**. See the
-[1.1.0 release notes](release-notes-1.1.0.md) for changes since `v1.0.9`,
-including features and migration requirements.
+This checkout builds wodenbase **1.1.1**. See the
+[1.1.1 release notes](release-notes-1.1.1.md) for changes since `v1.1.0`,
+including replication defaults, monitoring and upgrade checks.
 Physical compatibility is determined by the format versions below. For a
 downloaded package, use the documentation at its matching Git tag.
 
