@@ -3538,12 +3538,18 @@ fn zone_map_composite_and_null_safe_build_projection() {
     let e = open_test_engine(dir.path());
     for sql in [
         "CREATE TABLE zpair(a INT,b INT,pad VARCHAR(700)) ZONE_SIZE=64K",
-        "INSERT INTO zpair SELECT IF(n=1,NULL,n),n,REPEAT('X',600) FROM generate_series(1,2000) AS g(n)",
+        // Parallel INSERT ... SELECT can write chunks out of order. Place the
+        // two probe keys in separate statements on opposite sides of the bulk load.
+        "INSERT INTO zpair VALUES(NULL,1,REPEAT('X',600))",
+        "INSERT INTO zpair SELECT n,n,REPEAT('X',600) FROM generate_series(2,1998) AS g(n)",
+        "INSERT INTO zpair VALUES(1999,1999,REPEAT('X',600)),(2000,2000,REPEAT('X',600))",
         "ANALYZE TABLE zpair",
         "CREATE TABLE zbuild(a INT,b INT)",
         "INSERT INTO zbuild VALUES(NULL,1),(1000,1000),(1999,1999),(1998,1997)",
         "ANALYZE TABLE zbuild",
-    ] {e.execute(sql).unwrap();}
+    ] {
+        e.execute(sql).unwrap();
+    }
     let db = e.db_for_tests();
     let schema = db.table("test.zpair").unwrap();
     let pages = db.heap_page_count_for_storage(schema.id).unwrap();
@@ -3570,7 +3576,14 @@ fn zone_map_composite_and_null_safe_build_projection() {
     assert!(ranges.iter().map(|(l, h)| h - l).sum::<u64>() < pages);
     let sql="SELECT /*+ NO_PARALLEL */ f.b FROM zpair f JOIN zbuild d ON f.a <=> d.a AND f.b=d.b ORDER BY f.b";
     let actual = review_rows(&e, sql);
-    assert_eq!(actual.len(), 3, "{actual:?}");
+    assert_eq!(
+        actual,
+        vec![
+            vec![Value::Int(1)],
+            vec![Value::Int(1000)],
+            vec![Value::Int(1999)]
+        ]
+    );
     assert_eq!(
         actual,
         review_rows(

@@ -1140,3 +1140,100 @@ fn saved_view_presentation_is_refreshed_from_semantic_query() {
     };
     assert_eq!(rs.rows, vec![vec![Value::Int(1)], vec![Value::Int(2)]]);
 }
+
+#[test]
+fn mysql_dump_join_prefix_keeps_duplicate_column_owners() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for sql in [
+        "CREATE TABLE t(id INT PRIMARY KEY, v INT)",
+        "CREATE TABLE u(id INT PRIMARY KEY, v INT)",
+        "INSERT INTO t VALUES(1,10),(2,20)",
+        "INSERT INTO u VALUES(1,100)",
+        "CREATE VIEW j AS SELECT a.id,b.v,c.v AS z FROM t a LEFT JOIN u b ON a.id=b.id JOIN t c ON a.id=c.id",
+    ] {exec(&engine,&mut session,sql).unwrap();}
+    let body="select `a`.`id` AS `id`,`b`.`v` AS `v`,`c`.`v` AS `z` from ((`test`.`t` `a` left join `test`.`u` `b` on((`a`.`id` = `b`.`id`))) join `test`.`t` `c` on((`a`.`id` = `c`.`id`)))";
+    exec(
+        &engine,
+        &mut session,
+        &format!("CREATE VIEW restored AS {body}"),
+    )
+    .unwrap();
+    for name in ["j", "restored"] {
+        assert_eq!(view_definition_is(&engine, &mut session, name), body);
+        let QueryResponse::ResultSet(rs) = exec(
+            &engine,
+            &mut session,
+            &format!("SELECT * FROM {name} ORDER BY id"),
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            rs.rows,
+            vec![
+                vec![Value::Int(1), Value::Int(100), Value::Int(10)],
+                vec![Value::Int(2), Value::Null, Value::Int(20)]
+            ]
+        );
+    }
+}
+
+#[test]
+fn mysql_dump_complex_views_preserve_results_and_canonical_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for sql in [
+        "CREATE TABLE t(id INT, g INT, v INT)",
+        "INSERT INTO t VALUES(1,1,2),(2,1,NULL),(3,1,4)",
+    ] {
+        exec(&engine, &mut session, sql).unwrap();
+    }
+    for (sql, expected) in [
+        (
+            "SELECT id AS v, ROW_NUMBER() OVER (ORDER BY v) AS rn FROM t",
+            "select `test`.`t`.`id` AS `v`,row_number() OVER (ORDER BY `test`.`t`.`v` )  AS `rn` from `test`.`t`",
+        ),
+        (
+            "SELECT g, COUNT(*) AS n, SUM(v) AS s FROM t GROUP BY g HAVING n>0 ORDER BY s DESC",
+            "select `test`.`t`.`g` AS `g`,count(0) AS `n`,sum(`test`.`t`.`v`) AS `s` from `test`.`t` group by `test`.`t`.`g` having (`n` > 0) order by `s` desc",
+        ),
+        (
+            "SELECT g, GROUP_CONCAT(v ORDER BY id DESC SEPARATOR '|') AS vals FROM t GROUP BY g",
+            "select `test`.`t`.`g` AS `g`,group_concat(`test`.`t`.`v` order by `test`.`t`.`id` DESC separator '|') AS `vals` from `test`.`t` group by `test`.`t`.`g`",
+        ),
+        (
+            "SELECT id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v DESC) AS rn FROM t",
+            "select `test`.`t`.`id` AS `id`,row_number() OVER (PARTITION BY `test`.`t`.`g` ORDER BY `test`.`t`.`v` desc )  AS `rn` from `test`.`t`",
+        ),
+        (
+            "WITH c AS (SELECT id FROM t) SELECT id FROM c",
+            "with `c` as (select `test`.`t`.`id` AS `id` from `test`.`t`) select `c`.`id` AS `id` from `c`",
+        ),
+        (
+            "SELECT id, SUM(v) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) AS s FROM t",
+            "select `test`.`t`.`id` AS `id`,sum(`test`.`t`.`v`) OVER (ORDER BY `test`.`t`.`id` ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)  AS `s` from `test`.`t`",
+        ),
+        (
+            "SELECT id FROM t WHERE id NOT IN (SELECT v FROM t)",
+            "select `test`.`t`.`id` AS `id` from `test`.`t` where `test`.`t`.`id` in (select `test`.`t`.`v` from `test`.`t`) is false",
+        ),
+        (
+            "SELECT id FROM t UNION ALL SELECT g FROM t",
+            "select `test`.`t`.`id` AS `id` from `test`.`t` union all select `test`.`t`.`g` AS `g` from `test`.`t`",
+        ),
+    ] {
+        exec(&engine,&mut session,&format!("CREATE OR REPLACE VIEW v AS {sql}")).unwrap();
+        let body=view_definition_is(&engine,&mut session,"v");
+        assert_eq!(body,expected);
+        assert!(show_create_view(&engine,&mut session,"v").ends_with(expected));
+        exec(&engine,&mut session,&format!("CREATE OR REPLACE VIEW r AS {body}")).unwrap();
+        let mut rows=|name:&str|{
+            let QueryResponse::ResultSet(rs)=exec(&engine,&mut session,&format!("SELECT * FROM {name} ORDER BY 1")).unwrap() else {panic!()};
+            rs.rows
+        };
+        assert_eq!(rows("v"),rows("r"));
+    }
+}

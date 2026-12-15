@@ -326,7 +326,7 @@ for syntax and operational limits.
 - **Non-recursive CTE views**: multiple references share the materialized result; recursive CTE views still fail explicitly with 1235.
 - **Locking reads**: simple updatable views, mergeable INNER/LEFT/RIGHT JOIN views, and their supported joins with base tables support real row locks and NOWAIT/SKIP LOCKED; supported NATURAL and USING joins preserve separate lock targets. Window queries lock contributing inputs before ranking. Lateral sources and unsupported grouped or derived shapes are rejected. Lock clauses inside a view definition fail explicitly with 1235 at CREATE/ALTER instead of being silently ignored.
 - **Dependency revalidation**: ALTER/REPLACE VIEW propagates invalidation and rebinds dependent views; DROP DATABASE invalidates cross-database dependencies; missing dependencies report 1356.
-- **Normalized definition echo**: `SHOW CREATE VIEW` / `IS.views.VIEW_DEFINITION` echo the normalized definition (identifier backquoting, `db.tbl` qualification, `*` expansion, adding `AS alias`); constructs that cannot round-trip (subqueries/windows/CTE/MATCH/GROUP_CONCAT) conservatively fall back to the original text.
+- **Normalized definition echo**: `SHOW CREATE VIEW` / `IS.views.VIEW_DEFINITION` echo the normalized definition (identifier backquoting, `db.tbl` qualification, `*` expansion, adding `AS alias`); supported forms include left-associated joins, aggregate aliases, ordered GROUP_CONCAT, common ranking and aggregate windows with ROWS or RANGE frames, simple derived tables, scalar and IN/EXISTS subqueries, a single inlined CTE and two-arm set operations. Unsupported shapes such as multiple named windows and MATCH retain their original SQL. See [dump interoperability](#view-dependencies-in-mydumper-dumps) for checksum limits.
 - **Column types frozen at CREATE**: expression column types and nullability are determined when the view is created.
 - **Join-view DML**: single-base-table UPDATE over INNER/CROSS JOIN views with direct column projections is supported, including NATURAL/USING joins, preserving the join and WHERE conditions; duplicate matches modify each target row only once; cross-base-table assignments report 1393 and DELETE/REPLACE report 1395. Single-base-table INSERT with an explicit column list remains supported. Outer joins, computed columns, extra outer joins, CHECK OPTION/RETURNING on join views, and nested views over join views remain explicitly restricted. NATURAL/USING join-view INSERT remains restricted.
 - **View definition and dependency behavior**: TRIM special syntax round-trips through normalization; wildcard metadata follows logical column order and excludes dropped/INVISIBLE columns; recreated column names resolve to their current types and character metadata; multi-object DROP VIEW deletes in a single catalog transaction after unified validation; dependent views are revalidated after function rebuilds; source views of INSERT…SELECT go through expansion and privilege validation; CHECK OPTION on non-updatable views reports 1368.
@@ -740,6 +740,26 @@ Query hints (`/*+ ... */` and table-level `USE/FORCE/IGNORE INDEX`) are covered 
 - ❌ `lower_case_table_names` is fixed read-only at `1`; `0` / `2` are not supported.
   For portable Prisma migrations to Linux MySQL mode 0, use explicit lowercase
   physical names (for example, `@@map("item")`) from the initial migration.
+  For mixed-case models without `@@map`, generate **all** migrations with
+  `prisma migrate dev` on an isolated case-sensitive MySQL development database
+  and use a matching shadow database. Run `prisma migrate deploy` with those
+  same files on both systems. Keep names unique after case folding and check
+  that each ALTER and foreign key uses the original spelling. Introspection
+  on wodenbase reports lowercase physical names. Do not mix generators with
+  different naming policies in one history.
+
+  With Prisma 6.19, another option is to generate reviewed SQL from schema
+  files. Use the current schema for the initial migration and retain its exact
+  version for the next diff. Save each SQL output as a separate migration,
+  then use `prisma migrate deploy` on both databases.
+
+  ```bash
+  npx prisma migrate diff --from-empty --to-schema-datamodel initial.prisma --script
+  npx prisma migrate diff --from-schema-datamodel initial.prisma --to-schema-datamodel schema.prisma --script
+  ```
+
+  Schema diffs do not inspect live databases for drift or include objects
+  absent from the Prisma schema. Review the generated SQL and test replay.
   A migration naming `item` cannot target a distinct case-sensitive `Item` table.
   Existing histories can add a separate name-normalization migration, ordered
   before the unapplied additive migration: `RENAME TABLE Item TO tmp_item,
@@ -1289,12 +1309,43 @@ catalog mutations until unlock. Full-database export does not imply support for
 restoring raw system privilege-table DDL/DML: use account/role DDL and GRANT/REVOKE
 for those catalogs; unsupported direct catalog writes remain explicit errors.
 
-For mydumper releases that create `MEMORY` placeholders for view dependencies,
-select `--table-engine-for-view-dependency=InnoDB`; `MEMORY` is unsupported.
+#### View dependencies in mydumper dumps
+
+For new exports, pass `--table-engine-for-view-dependency=InnoDB` to
+**mydumper**. The engine is written into the dump before myloader runs.
+wodenbase rejects `ENGINE=MEMORY` with error 1286 because its persistent
+tables cannot provide MEMORY's volatile-row semantics.
+
+For a completed flat SQL dump with uncompressed view files from mydumper
+1.0.19, prepare a separate copy before loading it into an empty target:
+
+```bash
+python3 scripts/prepare_mydumper_views.py /path/to/dump /path/to/new-copy
+myloader --directory=/path/to/new-copy --checksum=fail
+```
+
+Supply the target connection settings separately. Use a trusted, immutable
+source and allow space for a full copy. The script requires backtick metadata,
+matching view DDL files and the generated integer-only placeholder format.
+It changes only the engine in those placeholders. It preserves the source,
+data, real table engines, view SQL and all recorded checksums. If the layout
+is unsupported, take a new export with the option above. A failed import can
+leave objects behind. Retry in a fresh empty database.
+
 Common view definitions qualify bound source columns with their schema/table
 or alias, matching MySQL presentation. Complex view shapes that use the original
 SQL fallback can still have different definition text/checksums even when
-the restored view executes correctly. SHOW CREATE VIEW and information_schema
+the restored view executes correctly. In particular, the stored query uses
+the same cross-product representation for a comma list and a conditionless
+`CROSS JOIN`. The printer uses the flat comma-list presentation. For strict
+view checksums, use an explicit `JOIN` with the same operands and predicates.
+When a projection alias shadows a column in a window's ORDER BY, qualify the
+source column with its table name. Simple nonrecursive chains of CTEs may
+also be expressed as nested derived tables. Check equivalence before changing
+a view, especially when it has multiple references or volatile expressions.
+Keep strict checksum verification enabled.
+
+SHOW CREATE VIEW and information_schema
 re-render common definitions from the stored semantic query, including views
 created by earlier binaries, without rewriting the catalog or reparsing SQL.
 Invalid views with missing dependencies retain their saved canonical fallback
