@@ -2416,6 +2416,11 @@ pub(crate) fn hidden_system_table_error(table_name: &str) -> Option<QueryError> 
             format!("information_schema.{table} is not supported"),
         ));
     }
+    if schema.eq_ignore_ascii_case("information_schema")
+        && find_information_schema_registration(&table).is_none()
+    {
+        return Some(table_not_found(table_name));
+    }
     if crate::engine::mysql_schema::is_hidden_dd_table(&schema, &table) {
         Some(crate::engine::mysql_schema::inaccessible_table_error(
             &table,
@@ -2806,6 +2811,13 @@ fn information_schema_requires_process(table: &str) -> bool {
 }
 
 fn table_not_found(table_name: &str) -> QueryError {
+    let (schema, table) = split_table_name(DEFAULT_DATABASE, table_name);
+    if schema.eq_ignore_ascii_case("information_schema") {
+        return error(
+            crate::error::catalog::ER_UNKNOWN_TABLE,
+            format!("Unknown table '{table}' in information_schema"),
+        );
+    }
     error(
         crate::error::catalog::ER_NO_SUCH_TABLE,
         format!("Table '{table_name}' doesn't exist"),

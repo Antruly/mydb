@@ -2,7 +2,86 @@
 //! Timers use performance_schema picoseconds; sample selection and histogram
 //! ownership remain with the collectors.
 
+/// Measured work follows the same scoped/shared lifetime as examined rows.
 #[derive(Clone, Copy, Debug)]
+#[repr(usize)]
+pub(crate) enum WorkField {
+    TmpDiskTables,
+    TmpTables,
+    SelectFullJoin,
+    SelectFullRangeJoin,
+    SelectRange,
+    SelectRangeCheck,
+    SelectScan,
+    SortMergePasses,
+    SortRange,
+    SortRows,
+    SortScan,
+    NoIndexUsed,
+    NoGoodIndexUsed,
+    CpuTime,
+    MaxControlledMemory,
+    MaxTotalMemory,
+    MemoryAllocated,
+    FileIos,
+    FileIoTime,
+    HandlerReadFirst,
+    HandlerReadKey,
+    HandlerReadNext,
+    HandlerReadPrev,
+    HandlerReadLast,
+    HandlerReadRnd,
+    TmpFiles,
+}
+
+pub(crate) const WORK_FIELDS: usize = WorkField::TmpFiles as usize + 1;
+
+impl WorkField {
+    pub(crate) fn is_max(self) -> bool {
+        matches!(
+            self,
+            Self::NoIndexUsed
+                | Self::NoGoodIndexUsed
+                | Self::MaxControlledMemory
+                | Self::MaxTotalMemory
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StatementWork {
+    pub(crate) values: [u64; WORK_FIELDS],
+}
+
+impl StatementWork {
+    pub(crate) fn get(&self, field: WorkField) -> u64 {
+        self.values[field as usize]
+    }
+    pub(crate) fn accumulate(&mut self, other: &Self) {
+        for (i, (value, extra)) in self.values.iter_mut().zip(other.values).enumerate() {
+            if i == WorkField::MaxControlledMemory as usize
+                || i == WorkField::MaxTotalMemory as usize
+            {
+                *value = (*value).max(extra);
+            } else {
+                *value = value.saturating_add(extra);
+            }
+        }
+    }
+
+    pub(crate) fn merge(&mut self, other: &Self) {
+        for (i, (value, extra)) in self.values.iter_mut().zip(other.values).enumerate() {
+            if matches!(i, x if x == WorkField::NoIndexUsed as usize || x == WorkField::NoGoodIndexUsed as usize || x == WorkField::MaxControlledMemory as usize || x == WorkField::MaxTotalMemory as usize)
+            {
+                *value = (*value).max(extra);
+            } else {
+                *value = value.saturating_add(extra);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct StatementSample {
     pub(super) timer_wait: u64,
     pub(super) lock_time: u64,
@@ -11,6 +90,7 @@ pub(super) struct StatementSample {
     pub(super) rows_affected: u64,
     pub(super) rows_sent: u64,
     pub(super) rows_examined: u64,
+    pub(super) work: StatementWork,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +105,7 @@ pub(super) struct StatementMetrics {
     pub(super) sum_rows_affected: u64,
     pub(super) sum_rows_sent: u64,
     pub(super) sum_rows_examined: u64,
+    pub(super) work: StatementWork,
 }
 
 impl Default for StatementMetrics {
@@ -40,6 +121,7 @@ impl Default for StatementMetrics {
             sum_rows_affected: 0,
             sum_rows_sent: 0,
             sum_rows_examined: 0,
+            work: StatementWork::default(),
         }
     }
 }
@@ -47,6 +129,7 @@ impl Default for StatementMetrics {
 impl StatementMetrics {
     #[inline]
     pub(super) fn record(&mut self, sample: StatementSample) {
+        self.work.accumulate(&sample.work);
         self.count_star = self.count_star.saturating_add(1);
         self.sum_timer_wait = self.sum_timer_wait.saturating_add(sample.timer_wait);
         self.min_timer_wait = self.min_timer_wait.min(sample.timer_wait);
@@ -61,6 +144,7 @@ impl StatementMetrics {
 
     #[inline]
     pub(super) fn merge(&mut self, other: &Self) {
+        self.work.accumulate(&other.work);
         self.count_star = self.count_star.saturating_add(other.count_star);
         self.sum_timer_wait = self.sum_timer_wait.saturating_add(other.sum_timer_wait);
         self.min_timer_wait = self.min_timer_wait.min(other.min_timer_wait);
@@ -86,6 +170,7 @@ mod tests {
     fn merged_partitions_match_recording_and_empty_is_identity() {
         let samples = [
             StatementSample {
+                work: StatementWork::default(),
                 timer_wait: 30,
                 lock_time: 3,
                 errors: 1,
@@ -95,6 +180,7 @@ mod tests {
                 rows_examined: 6,
             },
             StatementSample {
+                work: StatementWork::default(),
                 timer_wait: 10,
                 lock_time: 11,
                 errors: 0,
@@ -117,6 +203,7 @@ mod tests {
         assert_eq!(
             serial,
             StatementMetrics {
+                work: StatementWork::default(),
                 count_star: 2,
                 sum_timer_wait: 40,
                 min_timer_wait: 10,
@@ -131,6 +218,7 @@ mod tests {
         );
         let mut zero = StatementMetrics::default();
         zero.record(StatementSample {
+            work: StatementWork::default(),
             timer_wait: 0,
             ..samples[0]
         });
@@ -142,6 +230,7 @@ mod tests {
     #[test]
     fn record_and_merge_saturate_every_additive_counter() {
         let mut totals = StatementMetrics {
+            work: StatementWork::default(),
             count_star: u64::MAX - 1,
             sum_timer_wait: u64::MAX - 1,
             min_timer_wait: 1,
@@ -154,6 +243,7 @@ mod tests {
             sum_rows_examined: u64::MAX - 1,
         };
         let sample = StatementSample {
+            work: StatementWork::default(),
             timer_wait: u64::MAX,
             lock_time: u64::MAX,
             errors: u64::MAX,
@@ -182,5 +272,32 @@ mod tests {
         totals.record(sample);
         totals.merge(&saturated);
         assert_eq!(totals, saturated);
+    }
+}
+
+#[cfg(test)]
+mod work_tests {
+    use super::*;
+    #[test]
+    fn work_merge_flags_peaks_and_totals_have_distinct_semantics() {
+        let mut a = StatementWork::default();
+        a.values[WorkField::NoIndexUsed as usize] = 1;
+        a.values[WorkField::MaxTotalMemory as usize] = 4096;
+        a.values[WorkField::SortRows as usize] = 7;
+        let mut b = a;
+        b.values[WorkField::MaxTotalMemory as usize] = 2048;
+        a.merge(&b);
+        assert_eq!(a.get(WorkField::NoIndexUsed), 1);
+        assert_eq!(a.get(WorkField::MaxTotalMemory), 4096);
+        assert_eq!(a.get(WorkField::SortRows), 14);
+        let mut summary = StatementWork::default();
+        summary.accumulate(&a);
+        summary.accumulate(&b);
+        assert_eq!(summary.get(WorkField::NoIndexUsed), 2);
+        assert_eq!(summary.get(WorkField::MaxTotalMemory), 4096);
+        assert_eq!(summary.get(WorkField::SortRows), 21);
+        b.values[WorkField::SortRows as usize] = u64::MAX;
+        summary.accumulate(&b);
+        assert_eq!(summary.get(WorkField::SortRows), u64::MAX);
     }
 }

@@ -75,6 +75,9 @@ pub enum ReplicationSslMode {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReplicationStatus {
+    /// Runtime observations are deliberately absent from the channel file.
+    #[serde(skip)]
+    pub(crate) workers: WorkerObservations,
     #[serde(skip)]
     pub(crate) negotiated_compression: Option<String>,
     #[serde(skip)]
@@ -278,3 +281,92 @@ impl ReplicationStatus {
             .collect()
     }
 }
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct WorkerObservation {
+    pub thread_id: Option<u32>,
+    pub running: bool,
+    pub error: Option<ReplThreadError>,
+    pub applying: String,
+    pub last_applied: String,
+    pub source_commit_secs: u64,
+    pub last_source_commit_secs: u64,
+    pub started_us: u64,
+    pub last_started_us: u64,
+    pub ended_us: u64,
+}
+
+/// Status snapshots share runtime workers rather than cloning GTID strings on
+/// every relay read/status check. This object is never serialized.
+#[derive(Debug, Clone)]
+pub(crate) struct WorkerObservations(
+    std::sync::Arc<parking_lot::Mutex<Option<Box<WorkerObservationState>>>>,
+);
+#[derive(Debug)]
+struct WorkerObservationState {
+    workers: [WorkerObservation; 17],
+    _charge: crate::engine::executor::mem_budget::ControlledMemoryCharge,
+}
+static WORKER_OBSERVATIONS_LOST: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn worker_observations_lost() -> u64 {
+    WORKER_OBSERVATIONS_LOST.load(std::sync::atomic::Ordering::Relaxed)
+}
+impl Default for WorkerObservations {
+    fn default() -> Self {
+        // Reserve the fixed frame and bounded GTID/error strings up front;
+        // optional instrumentation may not reclaim under channel locks.
+        let frame = if crate::engine::perf_setup::enabled() {
+            let bytes = std::mem::size_of::<WorkerObservationState>()
+                + 17 * (2 * 128 + 4096)
+                + 2 * std::mem::size_of::<usize>();
+            if let Some(charge) =
+                crate::engine::executor::mem_budget::ControlledMemoryCharge::try_observation(bytes)
+            {
+                Some(Box::new(WorkerObservationState {
+                    workers: std::array::from_fn(|_| WorkerObservation::default()),
+                    _charge: charge,
+                }))
+            } else {
+                WORKER_OBSERVATIONS_LOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                None
+            }
+        } else {
+            None
+        };
+        Self(std::sync::Arc::new(parking_lot::Mutex::new(frame)))
+    }
+}
+impl WorkerObservations {
+    pub(crate) fn update(&self, f: impl FnOnce(&mut [WorkerObservation; 17])) {
+        if let Some(state) = self.0.lock().as_mut() {
+            f(&mut state.workers);
+        }
+    }
+    pub(crate) fn read(&self, f: impl FnOnce(&[WorkerObservation; 17])) {
+        if let Some(state) = self.0.lock().as_ref() {
+            f(&state.workers);
+        }
+    }
+}
+impl PartialEq for WorkerObservations {
+    fn eq(&self, other: &Self) -> bool {
+        if std::sync::Arc::ptr_eq(&self.0, &other.0) {
+            return true;
+        }
+        let equal = |a: &Option<Box<WorkerObservationState>>,
+                     b: &Option<Box<WorkerObservationState>>| {
+            a.as_ref().map(|state| &state.workers) == b.as_ref().map(|state| &state.workers)
+        };
+        if std::sync::Arc::as_ptr(&self.0) < std::sync::Arc::as_ptr(&other.0) {
+            let a = self.0.lock();
+            let b = other.0.lock();
+            equal(&a, &b)
+        } else {
+            let b = other.0.lock();
+            let a = self.0.lock();
+            equal(&a, &b)
+        }
+    }
+}
+impl Eq for WorkerObservations {}

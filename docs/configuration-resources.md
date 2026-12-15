@@ -146,6 +146,12 @@ destination of both the general log and the slow log, and the general log remain
 disabled by default. When `long_query_time` is not set, the threshold falls back
 to `slow_sql_ms` (default 1000 milliseconds).
 
+Slow-log FILE records use RFC3339 timestamps with microseconds and an explicit
+time-zone offset. `Query_time` and `Lock_time` are numeric seconds, suitable
+for MySQL log parsers such as PMM. The TABLE destination keeps its existing
+datetime/TIME column representation. Statement lock waits and examined-row
+counts come from the execution path, including UPDATE and DELETE candidates.
+
 Finer-grained storage, memory, execution, vector, and replication configuration
 uses the option file, `WB_*` environment variables, or writable sysvars. The
 MySQL→wodenbase replica receiver is a core capability included in every build. Build
@@ -251,6 +257,21 @@ environment, startup fails; it is not silently ignored. `buffer_pool_pages` only
 bounds the number of raw pages; short-lived storage scratch needed for page
 rearrangement is charged separately to the unified process hard budget at its
 actual allocation capacity.
+
+`@@GLOBAL.innodb_buffer_pool_size` reports the live native pool capacity in
+bytes. Setting it resizes the same pool as `wb_buffer_pool_pages`, subject to
+the existing memory budget and bounded shrink rules. Byte values must be a
+positive multiple of the native page size (16 KiB); a rejected resize leaves
+the previous capacity intact. `innodb_buffer_pool_instances` reports native
+cache shards. `innodb_read_io_threads` and `innodb_write_io_threads` both report
+the shared native I/O worker count, not two independently sized worker pools.
+
+InnoDB-only capacity names `innodb_log_buffer_size`, `innodb_log_file_size`,
+`innodb_log_files_in_group`, and `innodb_redo_log_capacity` are not supported:
+native WAL retention and buffering do not have equivalent fixed InnoDB limits.
+Other retained InnoDB-only probe values are read-only compatibility metadata;
+use documented native controls for tuning. Writes no longer acknowledge
+changes that have no effect on the engine.
 
 When not configured explicitly, the raw buffer pool is derived smoothly between
 20% and 60% of the total target: small targets use at least 20%, the growth
@@ -1373,3 +1394,9 @@ optional collection is skipped. `WB_MEMORY_TARGET` is an advisory sizing
 target. See [`performance-schema.md`](performance-schema.md) for the full
 surface and data sources.
 
+
+Previously persisted compatibility settings that had no native backend are not
+silently applied as tuning controls. Startup logs the rejected variable name and
+error code, without its value. Remove an obsolete override with `RESET PERSIST
+IF EXISTS variable_name`, then use the documented native control. The persisted
+configuration file version/layout is unchanged.

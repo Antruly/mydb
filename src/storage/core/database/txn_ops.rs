@@ -2546,6 +2546,14 @@ impl Database {
         )
     }
 
+    pub fn buffer_pool_shard_count(&self) -> u64 {
+        self.buffer_pool.shards.len() as u64
+    }
+
+    pub fn buffer_pool_io_thread_count(&self) -> u64 {
+        self.config.buffer_pool_io_threads as u64
+    }
+
     pub fn buffer_pool_pages(&self) -> u64 {
         self.runtime_config_read().buffer_pool_pages
     }
@@ -8070,4 +8078,9 @@ mod audit1031_checkpoint_interval_tests {
             .store(0, Ordering::Release);
         assert_eq!(db.should_checkpoint(), Some(CHECKPOINT_TRIGGER_WAL));
     }
+}
+
+impl Database {
+    /// Native cached heap handles, including opened partition heaps.
+    pub(crate) fn open_table_handle_count(&self)->u64 {self.heap_cache.read().len() as u64}
 }

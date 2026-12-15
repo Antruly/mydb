@@ -8423,6 +8423,7 @@ fn execute_sql_prepared(
     }
     super::validate_preparable_statement(&prepared.statement)?;
     let execute_started = std::time::Instant::now();
+    crate::engine::perf_events::attach_prepared_work(Arc::clone(&prepared.pfs.counters));
     let examined_before = crate::engine::prepared_counters::examined(session.status.as_ref());
     if using.len() != prepared.parameter_count {
         session.record_sql_prepared_execute(name, execute_started.elapsed(), true);

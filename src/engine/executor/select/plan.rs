@@ -6404,6 +6404,10 @@ fn record_adaptive_join_count() {
 
 #[inline]
 fn record_nlj_execution() {
+    crate::engine::perf_events::record_work(
+        crate::engine::perf_events::WorkField::SelectFullJoin,
+        1,
+    );
     NLJ_EXECUTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 #[inline]
@@ -6476,6 +6480,14 @@ fn record_inlj_mrr_chunk_shared_hit() {
 }
 
 fn record_adaptive_choice(chosen: AdaptiveJoinChoice, preferred: AdaptiveJoinChoice) {
+    if preferred == AdaptiveJoinChoice::IndexNestedLoop
+        && chosen != AdaptiveJoinChoice::IndexNestedLoop
+    {
+        crate::engine::perf_events::record_work(
+            crate::engine::perf_events::WorkField::NoGoodIndexUsed,
+            1,
+        );
+    }
     if chosen != preferred {
         ADAPTIVE_JOIN_SWITCHED_FROM_PLANNER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }

@@ -3611,7 +3611,7 @@ fn information_schema_registry_and_real_producers_are_queryable() {
             let err = engine
                 .execute(&format!("SELECT * FROM information_schema.{name}"))
                 .unwrap_err();
-            assert_eq!(err.code(), 1146, "{name}: {err:?}");
+            assert_eq!(err.code(), 1109, "{name}: {err:?}");
         }
         for metadata in ["tables", "columns"] {
             let QueryResponse::ResultSet(result) = engine

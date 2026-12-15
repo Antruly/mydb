@@ -214,6 +214,7 @@ impl ReplicationStatus {
         Self {
             channel: cfg.channel.clone(),
             configured: cfg.is_configured(),
+            workers: Default::default(),
             negotiated_compression: None,
             parallel_waves: 0,
             parallel_transactions: 0,
@@ -2240,6 +2241,10 @@ impl ChannelRunner {
         );
         self.process_handle = process.as_ref().map(|process| Arc::clone(process.handle()));
         self.update_status(|status| {
+            status.workers.update(|workers| {
+                workers[0].thread_id = process.as_ref().map(|process| process.id());
+                workers[0].running = true;
+            });
             status.sql_running = true;
             status.sql_state = "recovering relay log".to_string();
         });
@@ -2520,6 +2525,7 @@ impl ChannelRunner {
                 };
                 let event_count = txn_records.len() as u64 + 1;
                 if !duplicate {
+                    self.observe_worker_start(0, gtid.as_deref(), *source_ts);
                     match &record.op {
                         RelayOp::XaPrepare { .. } => {
                             crate::binlog::with_apply_origin(gtid.as_deref(), || {
@@ -2554,6 +2560,7 @@ impl ChannelRunner {
                     *source_ts,
                     true,
                 )?;
+                self.observe_worker_commit(gtid.as_deref());
                 // Only retire recovery evidence after the cursor is durable.
                 if matches!(&record.op, RelayOp::XaFinish { .. }) {
                     self.cleanup_xa_receipts(xid)?;
@@ -2595,6 +2602,7 @@ impl ChannelRunner {
                 let count = *event_count;
                 if contains_ddl {
                     self.flush_pending_relay_commits(path, pending_commits, pending_bytes)?;
+                    self.observe_worker_start(0, gtid.as_deref(), *commit_ts);
                     self.apply_records_at_boundary(ops, gtid.clone(), &record)?;
                     self.record_applied_boundary(
                         path,
@@ -2605,6 +2613,7 @@ impl ChannelRunner {
                         *commit_ts,
                         true,
                     )?;
+                    self.observe_worker_commit(gtid.as_deref());
                 } else {
                     let duplicate_in_batch = gtid.as_ref().is_some_and(|candidate| {
                         pending_commits
@@ -2622,6 +2631,7 @@ impl ChannelRunner {
                         });
                         Ok(None)
                     } else {
+                        self.observe_worker_start(0, gtid.as_deref(), *commit_ts);
                         crate::binlog::with_apply_origin(gtid.as_deref(), || {
                             self.prepare_row_records_at_boundary(ops, gtid.as_deref(), &record)
                         })
@@ -2692,6 +2702,7 @@ impl ChannelRunner {
                 if !self.enforce_source_delay(*source_ts) {
                     return Ok(());
                 }
+                self.observe_worker_start(0, gtid.as_deref(), *source_ts);
                 self.apply_records_at_boundary(vec![record.op.clone()], gtid.clone(), &record)?;
                 self.record_applied_boundary(
                     path,
@@ -2702,6 +2713,7 @@ impl ChannelRunner {
                     *source_ts,
                     true,
                 )?;
+                self.observe_worker_commit(gtid.as_deref());
                 if self.until_should_stop_after(&record.source_file, record.source_pos, true) {
                     self.stop_on_until();
                 }
@@ -2799,6 +2811,7 @@ impl ChannelRunner {
                 item.commit_ts,
                 false,
             )?;
+            self.observe_worker_commit(item.gtid.as_deref());
         }
         *pending_bytes = 0;
         Ok(())
@@ -4709,6 +4722,42 @@ impl ChannelRunner {
     /// SQL-thread error (applying a transaction). Records `Last_SQL_Error*`;
     /// the caller sets `sql_stop` so the SQL thread halts while the IO thread
     /// keeps buffering.
+    fn observe_worker_start(&self, slot: usize, gtid: Option<&str>, source_commit_secs: u64) {
+        self.update_status(|status| {
+            status.workers.update(|workers| {
+                let worker = &mut workers[slot];
+                worker.applying =
+                    crate::util::text::char_prefix(gtid.unwrap_or("ANONYMOUS"), 128).to_owned();
+                worker.source_commit_secs = source_commit_secs;
+                worker.started_us = chrono::Utc::now().timestamp_micros().max(0) as u64;
+            })
+        });
+    }
+    fn observe_worker_commit(&self, gtid: Option<&str>) {
+        let gtid = gtid.unwrap_or("ANONYMOUS");
+        self.update_status(|status| {
+            status.workers.update(|workers| {
+                for worker in workers {
+                    if worker.applying == gtid {
+                        worker.last_applied = std::mem::take(&mut worker.applying);
+                        worker.last_source_commit_secs = worker.source_commit_secs;
+                        worker.last_started_us = worker.started_us;
+                        worker.ended_us = chrono::Utc::now().timestamp_micros().max(0) as u64;
+                        worker.source_commit_secs = 0;
+                        worker.started_us = 0;
+                    }
+                }
+            })
+        });
+    }
+    fn worker_error_sample(error: &ReplThreadError) -> ReplThreadError {
+        ReplThreadError {
+            code: error.code,
+            message: crate::util::text::char_prefix(&error.message, 1024).to_owned(),
+            at_unix_secs: error.at_unix_secs,
+        }
+    }
+
     fn set_sql_error(&self, err: &QueryError) {
         log_message(format_args!(
             "[replication:{}] SQL error {} {}",
@@ -4720,6 +4769,16 @@ impl ChannelRunner {
         self.update_status(|status| {
             status.last_error = Some(err.message().to_string());
             status.sql_state = "stopped on error".to_string();
+            status.workers.update(|workers| {
+                if !workers[1..].iter().any(|worker| {
+                    worker.error.as_ref().is_some_and(|error| {
+                        error.code == thread_error.code
+                            && error.at_unix_secs == thread_error.at_unix_secs
+                    })
+                }) {
+                    workers[0].error = Some(Self::worker_error_sample(&thread_error));
+                }
+            });
             status.last_sql_error = Some(thread_error);
         });
     }
@@ -4734,6 +4793,15 @@ impl ChannelRunner {
     fn mark_sql_stopped(&self, state: &str) {
         self.update_status(|status| {
             status.sql_running = false;
+            status.workers.update(|workers| {
+                for worker in workers {
+                    worker.running = false;
+                    worker.thread_id = None;
+                    worker.applying.clear();
+                    worker.source_commit_secs = 0;
+                    worker.started_us = 0;
+                }
+            });
             status.sql_state = state.to_string();
         });
     }
@@ -13316,4 +13384,8 @@ mod report1204_tests {
             assert!(super::validate_row_query_event(sql, 0).is_err(), "{sql}");
         }
     }
+}
+
+pub(crate) fn replication_worker_observations_lost() -> u64 {
+    types::worker_observations_lost()
 }

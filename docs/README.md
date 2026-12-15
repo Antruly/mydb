@@ -87,6 +87,7 @@ the matching Git tag's documentation. For upgrades, follow
 | [Automatic Zone Maps](zone-maps.md) | Automatic pruning, transaction visibility, maintenance, and verification |
 | [ANALYZE TABLE](statement/admin/analyze-table.md) | Statistics collection and concurrency boundaries |
 | [Performance Schema](performance-schema.md) | Runtime tables, collection, memory, and diagnostics |
+| [Prometheus and PMM monitoring](monitoring-pmm.md) | Reusable PMM deployment, native panels, QAN and live acceptance |
 | [Metadata Naming](metadata-naming.md) | Canonical result names, native metadata views, and column units |
 | [SHOW STATUS](show-status.md) | Counters, scope, reset behavior, and compatibility |
 | [Error Codes](error-codes.md) | Error catalog and diagnostic details |

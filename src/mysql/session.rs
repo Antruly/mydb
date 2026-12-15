@@ -5609,6 +5609,7 @@ where
         let result_metadata =
             PreparedResultMetadata::from_columns(&columns, self.result_fallback_collation_id());
         let perf_texts = crate::engine::perf_events::prepared_statement_texts(&effective_sql);
+        let counters = perf_texts.counters();
         let cap = crate::engine::sysvar::builtin::orm_stubs::max_prepared_stmt_count();
         if !crate::engine::status_counters::try_reserve_prepared_stmt(cap) {
             let err = command_err_packet_for_spec(
@@ -5691,7 +5692,7 @@ where
             .unwrap_or(u64::MAX),
             count_execute: 0,
             sum_errors: 0,
-            counters: Arc::new(Default::default()),
+            counters,
             warnings_from_cursor: false,
             sum_timer_execute: 0,
             min_timer_execute: u64::MAX,

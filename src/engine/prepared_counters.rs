@@ -13,6 +13,8 @@ pub(crate) struct PreparedCounters {
     pub rows_affected: AtomicU64,
     pub rows_examined: AtomicU64,
     pub warnings: AtomicU64,
+    pub lock_time_ps: AtomicU64,
+    pub work: [AtomicU64; super::perf_statement_stats::WORK_FIELDS],
 }
 pub(crate) fn examined(status: Option<&Arc<SessionStatus>>) -> u64 {
     status.map_or(0, |status| {
@@ -20,6 +22,22 @@ pub(crate) fn examined(status: Option<&Arc<SessionStatus>>) -> u64 {
     })
 }
 impl PreparedCounters {
+    pub(crate) fn record_work(&self, work: &super::perf_statement_stats::StatementWork) {
+        use super::perf_statement_stats::WorkField;
+        for (index, value) in work.values.iter().copied().enumerate() {
+            if index == WorkField::MaxControlledMemory as usize
+                || index == WorkField::MaxTotalMemory as usize
+            {
+                self.work[index].fetch_max(value, Ordering::Relaxed);
+            } else if value != 0 {
+                self.work[index]
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                        Some(old.saturating_add(value))
+                    })
+                    .expect("unconditional prepared work update");
+            }
+        }
+    }
     pub(crate) fn observe(
         self: &Arc<Self>,
         response: &mut QueryResponse,
