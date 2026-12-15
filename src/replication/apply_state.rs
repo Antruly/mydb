@@ -62,6 +62,41 @@ fn replication_property_key(domain: &str, channel: &str, identity: &[u8]) -> Str
     crate::util::hex::encode_lower(&digest.finalize())
 }
 
+// Only callers that have not started a transaction or have successfully
+// rolled it back can opt in. Commit, durability and cursor errors always stop.
+#[derive(Debug)]
+struct ApplyFailure {
+    error: QueryError,
+    before_commit: bool,
+    worker: Option<usize>,
+}
+
+impl From<QueryError> for ApplyFailure {
+    fn from(error: QueryError) -> Self {
+        Self {
+            error,
+            before_commit: false,
+            worker: None,
+        }
+    }
+}
+
+impl ApplyFailure {
+    fn before_commit(error: QueryError) -> Self {
+        Self {
+            error,
+            before_commit: true,
+            worker: None,
+        }
+    }
+
+    fn retryable(&self) -> bool {
+        self.before_commit
+            && (self.error.is(crate::error::catalog::ER_LOCK_DEADLOCK)
+                || self.error.is(crate::error::catalog::ER_LOCK_WAIT_TIMEOUT))
+    }
+}
+
 impl ChannelRunner {
     fn apply_records_at_boundary(
         &self,
@@ -235,7 +270,7 @@ impl ChannelRunner {
         xid: &crate::xa::Xid,
         records: &[RelayRecord],
         boundary: &RelayRecord,
-    ) -> Result<(), QueryError> {
+    ) -> Result<(), ApplyFailure> {
         let channel = self.status_snapshot().channel;
         let (pending_key, commit_key) = self.xa_property_keys(xid)?;
         let token =
@@ -261,28 +296,36 @@ impl ChannelRunner {
             let previous: ReplicaXaReceipt = serde_json::from_str(&previous)
                 .map_err(|err| xa_relay_error(format!("invalid prepared receipt: {err}")))?;
             if previous.token != receipt.token {
-                return Err(xa_relay_error("source reused an unresolved XA identifier"));
+                return Err(xa_relay_error("source reused an unresolved XA identifier").into());
             }
         }
         if !db.prepared_xa_contains(&receipt.internal_xid) {
             if db.replication_property(&commit_key)?.as_deref() == Some(&receipt.token) {
                 return Err(xa_relay_error(
                     "XA PREPARE replay crossed an already committed boundary",
-                ));
+                )
+                .into());
             }
             let ops = records
                 .iter()
                 .map(|record| self.decode_relay_rows(record.op.clone()))
                 .collect::<Result<Vec<_>, _>>()?;
             if ops.iter().any(|op| !xa_row_operation(op)) {
-                return Err(xa_relay_error("XA PREPARE contains non-row operations"));
+                return Err(xa_relay_error("XA PREPARE contains non-row operations").into());
             }
             let txn = db.begin_txn()?;
             let result = with_replication_applier(|| {
                 apply_ops_to_storage(&self.engine, db, txn, &ops)?;
                 // This receipt becomes visible only if the prepared transaction
                 // commits, including after recovery before cursor persistence.
-                db.write_replication_property(txn, &commit_key, Some(&receipt.token))?;
+                db.write_replication_property(txn, &commit_key, Some(&receipt.token))
+            });
+            if let Err(err) = result {
+                db.rollback_txn(txn.txn_id)?;
+                return Err(ApplyFailure::before_commit(err));
+            }
+            // Never replay a potentially durable XA prepare.
+            let result = with_replication_applier(|| {
                 db.prepare_xa(txn.txn_id, 0, receipt.internal_xid.clone())
                     .map(|_| ())
             });
@@ -291,12 +334,13 @@ impl ChannelRunner {
                     let _ = db.rollback_txn(txn.txn_id);
                     db.release_xa(&receipt.internal_xid, txn.txn_id);
                 }
-                return Err(err);
+                return Err(err.into());
             }
         }
         // PREPARE is WAL-durable before its source identifier mapping. A crash
         // in between replays PREPARE and finds the deterministic native XID.
-        db.set_replication_property(&pending_key, Some(&encoded))
+        db.set_replication_property(&pending_key, Some(&encoded))?;
+        Ok(())
     }
 
     fn apply_xa_finish(&self, xid: &crate::xa::Xid, commit: bool) -> Result<(), QueryError> {
@@ -427,7 +471,7 @@ impl ChannelRunner {
         ops: Vec<RelayOp>,
         gtid: Option<&str>,
         record: &RelayRecord,
-    ) -> Result<Option<DeferredCommit>, QueryError> {
+    ) -> Result<Option<DeferredCommit>, ApplyFailure> {
         if recovered_row_boundary_covers(record) {
             return Ok(None);
         }
