@@ -53,7 +53,7 @@
       "src/mysql/protocol.rs": "7556ce050c9efec09b07151220a4fdbc47eedfdd6d859ea4b5f022c71172afef",
       "src/mysql/server.rs": "1fbf6ea809eaa2a6b50cc904194230da5f601d019ff96618f0ba58e8db3f724f",
       "src/mysql/session.rs": "a8519e5327e4eda50cb7a1a3089cabcfe060c2493ea17174b7813cc7fc0897a4",
-      "src/binlog.rs": "1e51c1bf86e3bbca451c276bb10183acb947964fed1a5bacd01ae473db08492e",
+      "src/binlog.rs": "94cc46a3164c4d447c489e7b3ebabf7c3530ec1a32f094400798c8b4457e1cd5",
       "src/mysql/peer_monitor.rs": "e6d9d4449d477db893e121eaf982b69d5a2c3f9be71994c161cfd3b97cdb15d1",
       "src/replication.rs": "f64947c4886627b2ee82a69a2d98cbbed4c84bf7b8d405a904e293092bd6468a",
       "vendor/mysql/src/conn/binlog_stream.rs": "f14873576774249f304b8150a7b153800c61b3f88a5ca260370bcc1ae0e931bf",
