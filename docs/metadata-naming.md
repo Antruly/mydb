@@ -118,6 +118,17 @@ Public algorithm terms such as `M`, `EF_CONSTRUCTION`, `NLIST`, `NPROBE` and
 replay. It is `NULL` when no replay watermark exists. `PROGRESS_ROWS` reports
 copied or processed rows separately.
 
+For tracked online COPY and index builds, `CAPTURE_SPILL_BYTES` counts bytes
+written to spill files in log batches detached for replay. For an index build,
+`CAPTURED_ENTRIES` counts detached entries before coalescing, `CAPTURE_PEAK_BYTES`
+reports the largest detached logical log segment for one physical index and
+`REPLAYED_ROWS` counts index entries applied after coalescing. `REPLAY_US` includes
+the final replay. `CATCH_UP_PASSES` counts replay passes outside the final
+barrier, including passes that found no work. `BARRIER_WAIT_US` measures time
+spent acquiring the publication metadata lock across attempts. These counters
+are local to the job and reset on restart. Zero means no recorded activity.
+Other job types may report NULL.
+
 `WB_CACHES.CAPACITY_ENTRIES` is measured in cache entries; zero means
 unbounded or not applicable. `HIT_PCT` is currently an integer percentage rounded
 to the nearest whole percentage point. `WB_STATS_HEALTH.STALE_RATIO` is the

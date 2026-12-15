@@ -1605,12 +1605,17 @@ const WB_DDL_JOBS_COLUMNS: &[SystemColumn] = &[
     i64c!("CAPTURED_ENTRIES")
         .comment("Captured change-log entries, including deferred transaction retries."),
     i64c!("REPLAYED_ROWS")
-        .comment("Source elements replayed by an online graph or table copy job."),
+        .comment("Source elements replayed, or index entries applied after coalescing."),
     i64c!("CAPTURE_PEAK_BYTES").comment("Peak logical bytes retained in the change log."),
     i64c!("CUTOVER_RETRIES")
         .comment("Publication attempts that reopened writes for graph, index or table copy jobs."),
     i64c!("PREPARE_US").comment("Graph or index preparation barrier duration in microseconds."),
     i64c!("PUBLISH_US").comment("Graph or index publication barrier duration in microseconds."),
+    i64c!("CAPTURE_SPILL_BYTES").comment("Spilled change-log bytes in detached replay batches."),
+    i64c!("REPLAY_US").comment("Time in online COPY or index log replay, in microseconds."),
+    i64c!("BARRIER_WAIT_US")
+        .comment("Online COPY or index publication admission time in microseconds."),
+    i64c!("CATCH_UP_PASSES").comment("Replay passes outside the publication barrier."),
 ];
 
 const WB_INDEXES_COLUMNS: &[SystemColumn] = &[
@@ -8339,6 +8344,10 @@ fn wb_ddl_jobs_rows(db: &Database) -> Vec<Vec<Value>> {
             Value::Int(job.cutover_retries.min(i64::MAX as u64) as i64),
             Value::Int(job.prepare_us.min(i64::MAX as u64) as i64),
             Value::Int(job.publish_us.min(i64::MAX as u64) as i64),
+            Value::Int(job.capture_spill_bytes.min(i64::MAX as u64) as i64),
+            Value::Int(job.replay_us.min(i64::MAX as u64) as i64),
+            Value::Int(job.barrier_wait_us.min(i64::MAX as u64) as i64),
+            Value::Int(job.catch_up_passes.min(i64::MAX as u64) as i64),
         ]);
     }
     for mut job in partition_jobs
@@ -8384,6 +8393,10 @@ fn wb_ddl_jobs_rows(db: &Database) -> Vec<Vec<Value>> {
                     live.cutover_retries,
                     live.prepare_us,
                     live.publish_us,
+                    live.capture_spill_bytes,
+                    live.replay_us,
+                    live.barrier_wait_us,
+                    live.catch_up_passes,
                 ]
                 .map(|v| Value::Int(v.min(i64::MAX as u64) as i64)),
             );

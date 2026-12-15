@@ -1885,11 +1885,24 @@ fn create_table_like_accepts_parenthesized_and_if_not_exists_forms() {
         .execute_with_session(&mut session, "CREATE TABLE dst (LIKE src)")
         .unwrap();
     engine
-        .execute_with_session(
-            &mut session,
-            "CREATE TABLE IF NOT EXISTS dst (LIKE missing_src)",
-        )
+        .execute_with_session(&mut session, "CREATE TABLE IF NOT EXISTS dst (LIKE src)")
         .unwrap();
+    let QueryResponse::ResultSet(warnings) = engine
+        .execute_with_session(&mut session, "SHOW WARNINGS")
+        .unwrap()
+    else {
+        panic!("expected table-exists note")
+    };
+    assert_eq!(warnings.rows[0][0], Value::String("Note".into()));
+    for clause in ["(LIKE missing_src)", "LIKE missing_src"] {
+        let err = engine
+            .execute_with_session(
+                &mut session,
+                &format!("CREATE TABLE IF NOT EXISTS dst {clause}"),
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), 1146);
+    }
 
     let QueryResponse::ResultSet(result) = engine
         .execute_with_session(&mut session, "SELECT COUNT(*) FROM dst")

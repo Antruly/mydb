@@ -570,6 +570,10 @@ impl Database {
         warnings: &mut Vec<crate::engine::api::SqlWarning>,
         deadline: Option<Instant>,
     ) -> Result<usize, QueryError> {
+        let _elapsed = OnlineIndexTimer(&job.changes.replay_us, Instant::now());
+        if deadline.is_none() {
+            job.changes.catch_up_passes.fetch_add(1, Ordering::Relaxed);
+        }
         let defaults = AlterCopyDefaults::new(source, shadow, job)?;
         let snapshot = StorageReadSnapshot::new(self);
         let read = snapshot.txn;
@@ -988,12 +992,14 @@ impl Database {
                 // The live tree enforces the unchanged constraint while a
                 // reorganization copies the rows to their new locators.
                 if (!index.is_global() || private_global) && index.unique
-                    && (index.primary || !key.contains_null())
+                    && (index.primary || !key.0.iter().take(index.columns.len()).any(|k| matches!(k,KeyPart::Null)))
                 {
                     let owner = if index.is_global() { target.id } else { storage_id };
-                    let bound = IndexBound { key: key.clone(), inclusive: true };
+                    let mut logical = key.clone();
+                    logical.0.truncate(index.columns.len());
+                    let bound = IndexBound { key: logical, inclusive: true };
                     let occupied = self.with_index_read(owner, &index.name, |file| {
-                        if index.is_global() {
+                        if index.is_global() || !index.included_columns.is_empty() {
                             Ok(!file.range_entries_chunk(Some(&bound), Some(&bound), None, 1)?.is_empty())
                         } else {
                             Ok(file.get_unique_one(&key)?.is_some())
@@ -1102,6 +1108,10 @@ impl Database {
         warnings: &mut Vec<crate::engine::api::SqlWarning>,
         deadline: Option<Instant>,
     ) -> Result<std::collections::BTreeSet<u64>, QueryError> {
+        let _elapsed = OnlineIndexTimer(&job.changes.replay_us, Instant::now());
+        if deadline.is_none() {
+            job.changes.catch_up_passes.fetch_add(1, Ordering::Relaxed);
+        }
         let _timer = OnlineIndexTimer(&DDL_COPY_REPLAY_US, Instant::now());
         let compound_rows = Self::compound_row_plan(job);
         let defaults = if compound_rows.is_none() {
@@ -1781,7 +1791,12 @@ impl Database {
                             hook.pause();
                         }
                     }
+                    if attempt < 3 && job.changes.len() > 1024 {
+                        Self::check_alter_copy_cancelled(&job)?;
+                        continue;
+                    }
                     let started = Instant::now();
+                    let admission = OnlineIndexTimer(&job.changes.barrier_wait_us, started);
                     if Self::compound_copy_context(&job).is_some() {
                         self.compound_copy_barrier(&source, &job, owner)?;
                     } else if let Some(layout) = &rewrite {
@@ -1800,6 +1815,7 @@ impl Database {
                             || Self::check_alter_copy_cancelled(&job),
                         )?;
                     }
+                    drop(admission);
                     DDL_COPY_BARRIER_WAIT_US
                         .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
                     let held = OnlineCopyHoldTimer(Instant::now());

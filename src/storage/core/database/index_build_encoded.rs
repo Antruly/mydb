@@ -4330,13 +4330,6 @@ fn write_encoded_run_record<W: Write>(
         .map_err(io_err)
 }
 
-fn encoded_btree_build_eligible(index: &IndexSchema) -> bool {
-    index.index_type.eq_ignore_ascii_case("BTREE")
-        && !index.is_fulltext()
-        && !index.is_spatial()
-        && !index.is_vector()
-}
-
 const MIN_ENCODED_INDEX_SORTER_BYTES: usize = 4 * 1024 * 1024;
 
 struct OfflineIndexScratchAdmission {
@@ -5109,7 +5102,7 @@ impl Database {
                         format!("encoded ADD INDEX missing index '{name}'"),
                     )
                 })?;
-            if !encoded_btree_build_eligible(index) {
+            if !index.encoded_btree_build_eligible() {
                 return Err(error(
                     crate::error::catalog::ER_NOT_SUPPORTED_YET,
                     format!("encoded B-tree builder cannot build '{}'", index.name),

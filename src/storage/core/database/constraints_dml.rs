@@ -74,12 +74,9 @@ impl Database {
             .iter()
             .filter(|index| index.enforces_uniqueness())
         {
-            if !table.index_contains_row(index, values)? { continue; }
-            let key = table.index_key(index, values)?;
-            if key.0.iter().any(|part| matches!(part, KeyPart::Null)) && !index.primary {
-                continue;
+            for key in table.constraint_keys(index, values, false)? {
+                self.check_unique_constraint(table, txn, current, index, key)?;
             }
-            self.check_unique_constraint(table, txn, current, index, key)?;
         }
         Ok(())
     }
@@ -144,6 +141,23 @@ impl Database {
             .filter(|(_, index)| index.enforces_uniqueness())
         {
             if !index_may_be_affected_by_columns(table, index, changed_columns) {
+                continue;
+            }
+            if index.expanded_unique() {
+                let old = table.constraint_keys(index, old_values, true)?;
+                let _scope = if table.is_partitioned() {
+                    Some(crate::engine::executor::partition_router::push_pruned_partitions(vec![
+                        table.route_row_to_partition(new_values)?.storage_id,
+                    ]))
+                } else { None };
+                for key in table.constraint_keys(index, new_values, false)? {
+                    if old.binary_search(&key).is_err() {
+                        self.check_unique_constraint_excluding(
+                            table, txn, table.partitioning.is_none().then_some(current), index, key,
+                            released_keys.and_then(|keys| keys.get(index_pos)),
+                        )?;
+                    }
+                }
                 continue;
             }
             if !table.index_contains_row(index, new_values)? { continue; }
@@ -373,6 +387,19 @@ impl Database {
             if keys.is_empty() {
                 continue;
             }
+            if index.expanded_unique() {
+                for values in rows {
+                    let _scope = if table.is_partitioned() {
+                        Some(crate::engine::executor::partition_router::push_pruned_partitions(vec![
+                            table.route_row_to_partition(values)?.storage_id,
+                        ]))
+                    } else { None };
+                    for key in table.constraint_keys(index, values, false)? {
+                        self.check_unique_constraint(table, txn, None, index, key)?;
+                    }
+                }
+                continue;
+            }
             // B5 — the rightmost-leaf fast path and the merge-join both probe
             // the `table.id` index handle, which does not exist for a
             // partitioned table (each partition has its own index). Using them
@@ -448,7 +475,7 @@ impl Database {
         txn: TxnView,
         rows: &[Vec<Value>],
     ) -> Result<Option<usize>, QueryError> {
-        if table.is_partitioned() {
+        if table.is_partitioned() || table.indexes.iter().any(IndexSchema::expanded_unique) {
             let mut seen = table
                 .indexes
                 .iter()
@@ -456,24 +483,20 @@ impl Database {
                 .map(|index| (index, crate::util::fast_hash::ah_hash_set()))
                 .collect::<Vec<_>>();
             for (ordinal, values) in rows.iter().enumerate() {
-                let sid = table.route_row_to_partition(values)?.storage_id;
-                let _partition =
-                    crate::engine::executor::partition_router::push_pruned_partitions(vec![sid]);
+                let _scope = if table.is_partitioned() {
+                    Some(crate::engine::executor::partition_router::push_pruned_partitions(vec![
+                        table.route_row_to_partition(values)?.storage_id,
+                    ]))
+                } else { None };
                 for (index, keys) in &mut seen {
-                    if !table.index_contains_row(index, values)? { continue; }
-                    let key = table.index_key(index, values)?;
-                    if !index.primary && key.0.iter().any(|part| matches!(part, KeyPart::Null)) {
-                        continue;
-                    }
-                    if !keys.insert(key.clone()) {
-                        return Ok(Some(ordinal));
-                    }
-                    match self.check_unique_constraint(table, txn, None, index, key) {
-                        Err(err) if err.is(crate::error::catalog::ER_DUP_ENTRY) => {
-                            return Ok(Some(ordinal))
+                    for key in table.constraint_keys(index, values, false)? {
+                        if !keys.insert(key.clone()) {
+                            return Ok(Some(ordinal));
                         }
-                        Err(err) => return Err(err),
-                        Ok(()) => {}
+                        match self.check_unique_constraint(table, txn, None, index, key) {
+                            Err(err) if err.is(crate::error::catalog::ER_DUP_ENTRY) => return Ok(Some(ordinal)),
+                            result => result?,
+                        }
                     }
                 }
             }
@@ -842,7 +865,7 @@ impl Database {
         let Some(latest) = self.read_mvcc_row(storage_id, row_id)? else {
             return Ok(());
         };
-        if table.index_contains_row(index, &latest.values)? && table.stored_index_key(index, &latest.values)? == *key {
+        if table.stored_key_matches(index, &latest.values, key)? {
             let writer_status = self.txns_read()?.status(latest.header.last_txn_id);
             match writer_status {
                 Some(TxnStatus::Active | TxnStatus::Prepared)

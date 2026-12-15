@@ -760,15 +760,28 @@ fn quality_column_definition_contract_is_shared_by_alter() {
 
 #[test]
 fn quality_alter_rejects_invalid_column_attributes_consistently() {
-    for definition in [
-        "a INT PRIMARY KEY PRIMARY KEY",
-        "a INT PRIMARY KEY INVISIBLE",
-    ] {
-        let expected = parse_statement(&format!("CREATE TABLE t ({definition})")).unwrap_err();
-        for action in ["ADD COLUMN", "MODIFY COLUMN", "CHANGE COLUMN old_a"] {
+    let invalid = "a INT PRIMARY KEY PRIMARY KEY";
+    let expected = parse_statement(&format!("CREATE TABLE t ({invalid})")).unwrap_err();
+    for action in ["ADD COLUMN", "MODIFY COLUMN", "CHANGE COLUMN old_a"] {
+        let sql = format!("ALTER TABLE t {action} {invalid}");
+        let actual = parse_statement(&sql).expect_err(&sql);
+        assert_eq!(actual.code(), expected.code(), "{sql}");
+        for definition in ["a INT PRIMARY KEY INVISIBLE", "a INT INVISIBLE PRIMARY KEY"] {
             let sql = format!("ALTER TABLE t {action} {definition}");
-            let actual = parse_statement(&sql).expect_err(&sql);
-            assert_eq!(actual.code(), expected.code(), "{sql}");
+            let Statement::AlterTable(stmt) = parse_statement(&sql).unwrap() else {
+                panic!("{sql}")
+            };
+            let column = match &stmt.actions[0] {
+                AlterAction::AddColumn(def)
+                | AlterAction::ModifyColumn(def)
+                | AlterAction::ChangeColumn { new_def: def, .. } => def,
+                _ => panic!("{sql}"),
+            };
+            assert!(column.invisible && column.primary_key, "{sql}");
+            assert!(
+                matches!(stmt.actions.last(), Some(AlterAction::AddIndex(index)) if index.visible && index.name.as_deref()==Some("PRIMARY")),
+                "{sql}"
+            );
         }
     }
 }

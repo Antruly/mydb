@@ -4015,11 +4015,7 @@ enum PreparedLoadIndex {
 fn prepare_load_indexes(table: &TableSchema) -> Result<Vec<PreparedLoadIndex>, QueryError> {
     let mut prepared = Vec::with_capacity(table.indexes.len());
     for (index_idx, index) in table.indexes.iter().enumerate() {
-        if index.index_type.eq_ignore_ascii_case("BTREE")
-            && !index.is_fulltext()
-            && !index.is_spatial()
-            && !index.is_vector()
-        {
+        if index.encoded_btree_build_eligible() {
             let program = Arc::new(crate::storage::CompiledIndexKeyProgram::compile(
                 table, index,
             )?);

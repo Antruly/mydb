@@ -153,7 +153,8 @@ results or affected-row counts with MySQL:
 - The server rejects `DROP TABLE ... ON`, `DROP TABLE ... PURGE` and `DROP TEMPORARY INDEX` before removing objects. Use [DROP TABLE](statement/ddl/drop-table.md), [DROP INDEX](statement/ddl/drop-index.md) and the [recycle bin](recycle-bin.md) controls.
 - Keep LIKE separate from AS SELECT, table options and partition clauses. When a persistent LIKE target uses a session temporary source, the binlog carries the resolved CREATE definition.
 - Explicit CTAS columns must have distinct names. The merged definition requires at least one visible column. Declare foreign keys using table-level FOREIGN KEY clauses. Column-level REFERENCES is rejected.
-- Use [EXPLAIN ALTER TABLE](statement/ddl/alter-table.md#previewing-an-alter) to check the planned algorithm and metadata lock. The preview does not run data validation.
+- Use [EXPLAIN ALTER TABLE](statement/ddl/alter-table.md#previewing-an-alter) to check the planned algorithm and metadata lock. FORMAT=JSON adds source leaf counts, lock details and recorded heap size estimates. The preview does not run data validation.
+- Persistent partitioned CTAS supports GLOBAL indexes. [Unique B-tree indexes](statement/ddl/create-index.md) can enforce a scalar key with INCLUDE payload or the distinct array keys contributed by each row.
 
 #### Supported table DDL
 
@@ -206,7 +207,7 @@ results or affected-row counts with MySQL:
 - **`RENAME TABLE`**: ✅ cross-database renames supported; an existing source renamed to the same normalized name returns 1050, and a missing source returns 1146. Multiple pairs remain atomic.
 - **DDL recovery** uses the data dictionary and WAL, with operation-specific journals for CTAS, COPY, and partition reorganization. Persistent RENAME TABLE and RENAME INDEX update catalog names while stable IDs preserve physical paths. TRUNCATE publishes a fresh empty physical identity. DROP and TRUNCATE can retain the old data in the [recycle bin](recycle-bin.md) or retire it for cleanup after publication.
 - **Temporary table DDL**: CREATE/DROP TEMPORARY do not implicitly commit, but the object operations are not rollbackable (ROLLBACK
-  warnings 1751/1752); ALTER/CREATE INDEX/TRUNCATE do implicitly commit.
+  warnings 1751/1752). ALTER, CREATE INDEX, DROP INDEX and TRUNCATE implicitly commit. Execution errors such as an unsupported build algorithm can therefore leave earlier DML committed. If this commit drops a temporary target via ON COMMIT DROP, the statement fails with 1146 and leaves a same-name permanent table untouched. See [temporary ALTER](statement/ddl/alter-table.md#session-temporary-tables).
 - **Temporary table scope**: session-private and taking precedence over same-name persistent tables, supporting LIKE/CTAS, generated columns, CHECK,
   B-tree/functional indexes, transactional DML, and SAVEPOINTs; temporary-table FKs and partitioning are explicitly rejected.
   By default each session is limited to 1024 tables, 1 GiB allocated heap/LOB/index space, and 64 MiB undo,

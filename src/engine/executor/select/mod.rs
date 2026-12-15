@@ -5173,7 +5173,10 @@ pub(super) fn describe_statement_columns<'q>(
             analyze,
         }) => {
             if matches!(target.as_ref(), Statement::AlterTable(_)) {
-                return Ok(super::dispatch::alter_explain_columns());
+                return Ok(super::dispatch::alter_explain_columns(matches!(
+                    format,
+                    Some(crate::parser::ExplainFormat::Json)
+                )));
             }
             let supported = matches!(
                 crate::parser::QueryRef::from(target.as_ref()),

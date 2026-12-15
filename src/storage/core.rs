@@ -1992,6 +1992,10 @@ pub struct AlterCopyJobSnapshot {
     pub captured_entries: u64,
     pub replayed_rows: u64,
     pub capture_peak_bytes: u64,
+    pub capture_spill_bytes: u64,
+    pub replay_us: u64,
+    pub barrier_wait_us: u64,
+    pub catch_up_passes: u64,
     pub cutover_retries: u64,
     pub prepare_us: u64,
     pub publish_us: u64,
@@ -2058,6 +2062,10 @@ impl AlterCopyChangeLog {
 
 #[derive(Debug)]
 struct AlterCopyCapture {
+    spill_bytes: AtomicU64,
+    replay_us: AtomicU64,
+    barrier_wait_us: AtomicU64,
+    catch_up_passes: AtomicU64,
     captured_entries: AtomicU64,
     peak_bytes: AtomicU64,
     shards: [Mutex<AlterCopyChangeLog>; 16],
@@ -2069,6 +2077,10 @@ impl AlterCopyCapture {
     fn new(data_dir: &Path) -> Self {
         Self {
             shards: std::array::from_fn(|_| Mutex::new(AlterCopyChangeLog::new(data_dir))),
+            spill_bytes: AtomicU64::new(0),
+            replay_us: AtomicU64::new(0),
+            barrier_wait_us: AtomicU64::new(0),
+            catch_up_passes: AtomicU64::new(0),
             captured_entries: AtomicU64::new(0),
             peak_bytes: AtomicU64::new(0),
             rows: AtomicUsize::new(0),
@@ -2123,6 +2135,8 @@ impl AlterCopyCapture {
             .map(|shard| {
                 let mut log = shard.lock().unwrap_or_else(|p| p.into_inner());
                 let batch = std::mem::replace(&mut *log, AlterCopyChangeLog::new(data_dir));
+                self.spill_bytes
+                    .fetch_add(batch.spilled_rows.saturating_mul(24), Ordering::Relaxed);
                 self.rows.fetch_sub(batch.len(), Ordering::AcqRel);
                 batch
             })

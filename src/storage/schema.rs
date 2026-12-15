@@ -1111,6 +1111,16 @@ pub(crate) fn validate_supported_table_options(
             "TABLESPACE is not supported",
         ));
     }
+    for (key, value) in options {
+        if key.eq_ignore_ascii_case("KEY_BLOCK_SIZE")
+            && !matches!(value.as_str(), "0" | "1" | "2" | "4" | "8" | "16")
+        {
+            return Err(crate::storage::error(
+                crate::error::catalog::ER_ILLEGAL_HA,
+                "KEY_BLOCK_SIZE must be 0, 1, 2, 4, 8 or 16",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1506,7 +1516,7 @@ impl TableSchema {
                 if let Some(column) = index.columns.first().and_then(|name| {
                     self.columns
                         .iter()
-                        .find(|column| column.name.eq_ignore_ascii_case(name))
+                        .find(|column| column.matches_live_name(name))
                 }) {
                     meta.collation_id = Some(crate::charset::collation_id(
                         column.collation.as_deref().unwrap_or(&self.collation),
@@ -2354,6 +2364,13 @@ pub enum ColumnState {
     Dropped,
 }
 
+impl ColumnSchema {
+    /// Use on a candidate whose name map has not been built yet.
+    pub(crate) fn matches_live_name(&self, name: &str) -> bool {
+        self.state != ColumnState::Dropped && self.name.eq_ignore_ascii_case(name)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ColumnSchema {
     /// NOT NULL is an optimizer fact only for snapshots at/after validation.
@@ -2479,11 +2496,8 @@ pub struct IndexSchema {
     /// Columns appended to the key purely for covering. Standard SQL
     /// spelling: `CREATE INDEX ... INCLUDE (col1, col2)`. The execution
     /// path treats them as additional key parts at the end of the key,
-    /// so the binary layout stays a single sorted run; the only
-    /// observable difference from a composite index is that we forbid
-    /// `INCLUDE` on `UNIQUE` indexes (the unique constraint must apply
-    /// to the user-declared key columns alone, not to the included
-    /// suffix). Default empty for old catalogs without this field.
+    /// so the binary layout stays a single sorted run. Uniqueness is
+    /// checked on the declared key prefix only.
     #[serde(default)]
     pub included_columns: Vec<String>,
     /// Lifecycle state. `Public` is the steady state (and the default
@@ -2967,6 +2981,23 @@ impl IndexSchema {
         self.unique && self.state == IndexState::Public
     }
 
+    /// A constraint probe needs the declared prefix or a set of elements.
+    /// Neither shape can use the single exact physical key shortcuts.
+    pub(crate) fn expanded_unique(&self) -> bool {
+        self.unique && (!self.included_columns.is_empty() || self.has_multi_valued_parts())
+    }
+
+    /// The LOAD producer and the storage sorter must agree on the batch
+    /// representation. Encoded keys include the payload, so a unique prefix
+    /// requires the generic ordered logical-key checker.
+    pub(crate) fn encoded_btree_build_eligible(&self) -> bool {
+        self.index_type.eq_ignore_ascii_case("BTREE")
+            && (!self.unique || self.included_columns.is_empty())
+            && !self.is_fulltext()
+            && !self.is_spatial()
+            && !self.is_vector()
+    }
+
     /// One scalar key per row, ordered by the declared key parts.
     pub(crate) fn supports_scalar_access(&self) -> bool {
         self.index_type.eq_ignore_ascii_case("BTREE") && !self.has_multi_valued_parts()
@@ -3022,12 +3053,7 @@ impl IndexSchema {
         let binary = self
             .columns
             .first()
-            .and_then(|name| {
-                table
-                    .columns
-                    .iter()
-                    .find(|c| c.name.eq_ignore_ascii_case(name))
-            })
+            .and_then(|name| table.live_column(name))
             .is_some_and(|c| {
                 matches!(
                     c.data_type,
@@ -3096,10 +3122,10 @@ impl IndexSchema {
         if !self.has_multi_valued_parts() {
             return Ok(());
         }
-        if self.primary || self.unique {
+        if self.primary {
             return Err(error(
                 crate::error::catalog::ER_NOT_SUPPORTED_YET,
-                "UNIQUE or PRIMARY multi-valued indexes are not supported",
+                "PRIMARY multi-valued indexes are not supported",
             ));
         }
         if !self.index_type.eq_ignore_ascii_case("BTREE") {
@@ -4992,6 +5018,12 @@ impl TableSchema {
             .position(|column| column.auto_increment && column.state != ColumnState::Dropped)
     }
 
+    /// Resolve a SQL name, including INVISIBLE columns but never retired slots.
+    pub(crate) fn live_column(&self, name: &str) -> Option<&ColumnSchema> {
+        self.find_column_index(name)
+            .and_then(|idx| self.columns.get(idx))
+    }
+
     pub fn column_index(&self, name: &str) -> Result<usize, QueryError> {
         self.find_column_index(name).ok_or_else(|| {
             error(
@@ -5016,9 +5048,9 @@ impl TableSchema {
         // Slow-path linear scan also filters tombstone (Dropped)
         // columns so the failure mode for "name was dropped" matches
         // "name was never declared".
-        self.columns.iter().position(|column| {
-            column.state != ColumnState::Dropped && column.name.eq_ignore_ascii_case(name)
-        })
+        self.columns
+            .iter()
+            .position(|column| column.matches_live_name(name))
     }
 
     /// Iterator over columns currently visible to SQL (`Public` and
@@ -5404,6 +5436,58 @@ impl TableSchema {
             }
             result => result,
         }
+    }
+
+    pub(crate) fn stored_key_matches(
+        &self,
+        index: &IndexSchema,
+        values: &[Value],
+        key: &IndexKey,
+    ) -> Result<bool, QueryError> {
+        if index.has_multi_valued_parts() {
+            return Ok(self.stored_index_keys(index, values)?.contains(key));
+        }
+        if !self.index_contains_row(index, values)? {
+            return Ok(false);
+        }
+        let stored = self.stored_index_key(index, values)?;
+        if !index.included_columns.is_empty() && key.0.len() == index.columns.len() {
+            return Ok(stored.0.starts_with(&key.0));
+        }
+        Ok(stored == *key)
+    }
+
+    /// Logical identities used for locks, reservations and conflict checks.
+    /// Physical maintenance always retains the INCLUDE payload. Array entries
+    /// are ordered and deduplicated by index_keys before NULL filtering.
+    pub(crate) fn constraint_keys(
+        &self,
+        index: &IndexSchema,
+        values: &[Value],
+        stored: bool,
+    ) -> Result<SmallVec<[IndexKey; 1]>, QueryError> {
+        let mut keys = if index.has_multi_valued_parts() {
+            SmallVec::from_vec(if stored {
+                self.stored_index_keys(index, values)?
+            } else {
+                self.index_keys(index, values)?
+            })
+        } else {
+            if !self.index_contains_row(index, values)? {
+                return Ok(SmallVec::new());
+            }
+            let mut key = if stored {
+                self.stored_index_key(index, values)?
+            } else {
+                self.index_key(index, values)?
+            };
+            key.0.truncate(index.columns.len());
+            SmallVec::from_buf([key])
+        };
+        if !index.primary {
+            keys.retain(|key| !key.contains_null());
+        }
+        Ok(keys)
     }
 
     pub fn index_key(&self, index: &IndexSchema, values: &[Value]) -> Result<IndexKey, QueryError> {
@@ -5837,10 +5921,7 @@ impl TableSchema {
         (0..prefix_len.min(index.columns.len()))
             .map(|pos| match index.key_part(pos) {
                 Some(IndexKeyPart::Column(name)) => {
-                    let col = self
-                        .columns
-                        .iter()
-                        .find(|c| c.name.eq_ignore_ascii_case(name));
+                    let col = self.live_column(name);
                     match col {
                         Some(c) => {
                             index_column_key_byte_length(index, pos, &c.data_type)

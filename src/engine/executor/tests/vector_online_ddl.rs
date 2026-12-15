@@ -1359,6 +1359,19 @@ fn vector_online_ddl_mixed_indexes_converge_with_repeated_late_writers() {
                 before + 1,
                 "{backend}/{algo}"
             );
+            let jobs = engine.database().alter_copy_job_snapshots();
+            let job = jobs
+                .iter()
+                .find(|job| job.operation == "INDEX" && job.table == "t")
+                .expect("terminal mixed index job");
+            // Both bursts are complete before admission. Drain the 1,500-row
+            // burst and the follow-up vector change outside the write fence.
+            assert!(
+                job.catch_up_passes >= 4,
+                "expected both late writes to be replayed before cutover: {backend}/{algo}, passes={}",
+                job.catch_up_passes
+            );
+            assert_eq!(job.cutover_retries, 0, "{backend}/{algo}");
             let verify = |engine: &StorageQueryEngine| {
                 assert_eq!(
                     query_rows(engine, "SELECT COUNT(*) FROM t"),
