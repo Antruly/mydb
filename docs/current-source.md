@@ -3,6 +3,10 @@
 This checkout builds wodenbase **1.1.1**. See the
 [1.1.1 release notes](release-notes-1.1.1.md) for changes since `v1.1.0`,
 including replication defaults, monitoring and upgrade checks.
+The [official 1.1.1 release](https://github.com/yzsind/wodenbase/releases/tag/v1.1.1)
+was published on December 15, 2026 from source commit `83f10353`. Its
+[distribution notes](release-notes-1.1.1.md#distribution) describe PGO builds,
+platform validation and download verification.
 Physical compatibility is determined by the format versions below. For a
 downloaded package, use the documentation at its matching Git tag.
 

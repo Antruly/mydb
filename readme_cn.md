@@ -26,7 +26,7 @@ wodenbase 是使用 Rust 构建的通用数据库，面向 **HTAP（混合事务
 它兼容 **MySQL 语法与协议**，并扩展了 PostgreSQL 风格的序列、`RETURNING`、部分索引等高级功能，
 旨在成为 **MySQL 数据库替换升级的最佳选择**。
 
-当前源码构建 wodenbase **1.1.1**，新增能力与升级步骤见 [1.1.1 发布说明](docs/release-notes-1.1.1.md)。
+wodenbase **1.1.1** 已于 2026 年 12 月 15 日正式发布，新增能力与升级步骤见 [1.1.1 发布说明](docs/release-notes-1.1.1.md)。
 
 | 核心优势 | 带来的能力 |
 | --- | --- |
@@ -114,6 +114,8 @@ wodenbase 与 MySQL 的查询结果如下：
 ## 快速开始
 
 下载 [wodenbase 1.1.1](https://github.com/yzsind/wodenbase/releases/tag/v1.1.1)。发布包包含 `wodenbase`、`wodenbase-cli`、`wodenbase-backup` 和许可材料；Linux 发布包还包含 systemd 安装脚本。请使用 `SHA256SUMS` 校验下载文件。
+
+四个平台发布包均使用 PGO（基于运行剖面的优化）。平台验证范围和构建信息文件的内容见[发布说明](docs/release-notes-1.1.1.md#distribution)。GitHub 与中国加速下载地址提供相同文件。
 
 如需自行构建，请按照[从源码构建](#从源码构建)操作。
 

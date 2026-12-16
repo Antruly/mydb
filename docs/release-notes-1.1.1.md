@@ -1,5 +1,9 @@
 # wodenbase 1.1.1
 
+Released on December 15, 2026. See the
+[official release](https://github.com/yzsind/wodenbase/releases/tag/v1.1.1)
+for downloads. The release tag identifies source commit `83f10353`.
+
 These notes cover changes after [v1.1.0](release-notes-1.1.0.md) through
 source commit `daac2c09`. The MySQL compatibility baseline remains **8.0.46**.
 
@@ -152,3 +156,18 @@ For earlier versions, follow [changing versions](changing-versions.md).
    rejects the new collations, so moving affected tables back requires
    logical transfer with supported collations. Reconcile any writes made
    after cutover before returning to the original instance.
+
+## Distribution
+
+All four platform packages use profile-guided optimization (PGO) for the server,
+CLI, backup launcher and their Rust dependencies. Builds use Rust 1.95.0 and
+the release profile, with a separate training pass on an isolated SQL workload.
+Each archive contains the server, CLI, backup launcher and license materials
+in one top-level directory. Linux packages include the systemd installer.
+
+Linux x86_64 and ARM64 packages are built on the designated Ubuntu x86_64
+build server for glibc 2.17 or newer. ARM64 runtime validation uses user-mode
+emulation. macOS Apple Silicon and Windows x64 packages are built and checked
+on their native platforms. Build information records source identity, compiler
+flags, PGO profiles, archive contents and validation results. GitHub and the
+OSS China download links serve identical files.

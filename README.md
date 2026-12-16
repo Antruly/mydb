@@ -28,7 +28,7 @@ It combines **MySQL syntax and protocol compatibility** with advanced
 PostgreSQL-style features such as sequences, `RETURNING`, and partial indexes,
 aiming to be **the best replacement and upgrade for MySQL databases**.
 
-This checkout builds wodenbase **1.1.1**. See the
+wodenbase **1.1.1** was released on December 15, 2026. See the
 [1.1.1 release notes](docs/release-notes-1.1.1.md) for features and upgrade steps.
 
 | Core advantage | What it gives you |
@@ -130,6 +130,11 @@ for coverage boundaries, the excluded differential target, and its separate run.
 ## Quick Start
 
 Download [wodenbase 1.1.1](https://github.com/yzsind/wodenbase/releases/tag/v1.1.1). Packages include `wodenbase`, `wodenbase-cli`, `wodenbase-backup`, and license materials; Linux packages also include the systemd installer. Verify downloads with `SHA256SUMS`.
+
+All four platform packages use profile-guided optimization (PGO). The
+[release notes](docs/release-notes-1.1.1.md#distribution) describe platform
+validation and the contents of the build information file. GitHub and the
+China download acceleration links provide identical files.
 
 For a source build, follow [Build from source](#build-from-source).
 
