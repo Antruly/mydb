@@ -1978,6 +1978,30 @@ pub(crate) fn run_outer_hash_join_into(
     output_batch_rows: usize,
     emit: &mut dyn FnMut(Batch) -> Result<(), QueryError>,
 ) -> Result<(), QueryError> {
+    run_outer_hash_join_into_tracked(
+        build,
+        probe,
+        spec,
+        preserve_probe,
+        preserve_build,
+        output_batch_rows,
+        emit,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_outer_hash_join_into_tracked(
+    build: &mut dyn BatchOperator,
+    probe: &mut dyn BatchOperator,
+    spec: &VecJoinSpec<'_>,
+    preserve_probe: bool,
+    preserve_build: bool,
+    output_batch_rows: usize,
+    emit: &mut dyn FnMut(Batch) -> Result<(), QueryError>,
+    mut record: Option<&mut dyn FnMut(usize, usize) -> Result<(), QueryError>>,
+) -> Result<(), QueryError> {
+    let mut ordinal = 0usize;
     assert_eq!(
         spec.build_keys.len(),
         spec.probe_keys.len(),
@@ -1987,7 +2011,7 @@ pub(crate) fn run_outer_hash_join_into(
     let payload =
         collect_full_build_payload(build, spec.build_keys, spec.null_safe, spec.key_collations)?;
     let build_rows = payload.columns.first().map(ColumnVector::len).unwrap_or(0);
-    let mut matched_build = vec![false; build_rows];
+    let mut matched_build = vec![false; if preserve_build { build_rows } else { 0 }];
     let output_batch_rows = output_batch_rows.clamp(1, DEFAULT_BATCH_ROWS);
     let mut key_buf = Vec::with_capacity(64);
     let mut visible = Vec::new();
@@ -1998,6 +2022,8 @@ pub(crate) fn run_outer_hash_join_into(
         crate::engine::cancel::check_cancelled()?;
         fill_visible(&batch, &mut visible);
         for &probe_row in &visible {
+            let probe_ordinal = ordinal;
+            ordinal += 1;
             let usable = encode_join_key_with_collations(
                 &batch,
                 spec.probe_keys,
@@ -2032,7 +2058,12 @@ pub(crate) fn run_outer_hash_join_into(
                             continue;
                         }
                         probe_matched = true;
-                        matched_build[build_row as usize] = true;
+                        if let Some(record) = record.as_mut() {
+                            record(probe_ordinal, build_row as usize)?;
+                        }
+                        if preserve_build {
+                            matched_build[build_row as usize] = true;
+                        }
                         pair_build.push(build_row);
                         pair_probe.push(probe_row as u32);
                         if pair_build.len() >= output_batch_rows {
@@ -2197,6 +2228,36 @@ pub(crate) fn run_semi_anti_hash_join_into(
     residual: Option<(&BatchExprProgram, Arc<BatchSchema>)>,
     emit: &mut dyn FnMut(Batch) -> Result<(), QueryError>,
 ) -> Result<(), QueryError> {
+    run_semi_anti_hash_join_into_tracked(
+        build,
+        probe,
+        build_keys,
+        probe_keys,
+        key_collations,
+        null_safe,
+        is_anti,
+        out_schema,
+        residual,
+        emit,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_semi_anti_hash_join_into_tracked(
+    build: &mut dyn BatchOperator,
+    probe: &mut dyn BatchOperator,
+    build_keys: &[usize],
+    probe_keys: &[usize],
+    key_collations: &[Option<u16>],
+    null_safe: &[bool],
+    is_anti: bool,
+    out_schema: Arc<BatchSchema>,
+    residual: Option<(&BatchExprProgram, Arc<BatchSchema>)>,
+    emit: &mut dyn FnMut(Batch) -> Result<(), QueryError>,
+    mut record: Option<&mut dyn FnMut(usize, usize) -> Result<(), QueryError>>,
+) -> Result<(), QueryError> {
+    let mut ordinal = 0usize;
     assert_eq!(build_keys.len(), probe_keys.len(), "key arity mismatch");
 
     let mut key_buf = Vec::with_capacity(64);
@@ -2220,7 +2281,13 @@ pub(crate) fn run_semi_anti_hash_join_into(
                         &mut key_buf,
                     )?;
                     let matched = usable && set.contains(key_buf.as_slice());
-                    if matched != is_anti {
+                    let probe_ordinal = ordinal;
+                    ordinal += 1;
+                    if let Some(record) = record.as_mut() {
+                        if matched {
+                            record(probe_ordinal, 0)?;
+                        }
+                    } else if matched != is_anti {
                         sel.push(r as u32);
                     }
                 }
@@ -2277,7 +2344,13 @@ pub(crate) fn run_semi_anti_hash_join_into(
                             }
                         }
                     }
-                    if matched != is_anti {
+                    let probe_ordinal = ordinal;
+                    ordinal += 1;
+                    if let Some(record) = record.as_mut() {
+                        if matched {
+                            record(probe_ordinal, 0)?;
+                        }
+                    } else if matched != is_anti {
                         sel.push(r as u32);
                     }
                 }

@@ -552,12 +552,21 @@ bounds, including NULL bindings and unsigned values. Other correlated domains,
 preflight-only sources, locking reads, and nested-query shapes retain the general
 per-row path. Plans and results are not shared across statement invocations.
 
+A FULL JOIN with an independent LATERAL SELECT on the right can run as an
+ordinary FULL JOIN. A dependent right side cannot supply independent unmatched
+rows and returns 1235. For INNER and LEFT LATERAL joins, an empty left input
+binds result metadata without evaluating the body.
+
 Static EXPLAIN (traditional, TREE and JSON) describes LATERAL derived joins as
 structural dependent blocks. Inner access paths are chosen during execution,
 so these blocks do not advertise a fixed index or row estimate.
 Direct EXPLAIN ANALYZE reports actual bindings and expansion counts for
-[dependent series](generate-series.md). Other lateral derived joins return
-1235 without executing the query.
+[dependent series](generate-series.md) and eligible single INNER, CROSS or
+LEFT LATERAL SELECT joins over a base table. The derived body may read one
+base table or have no FROM. TREE and JSON report loops, rows consumed before
+ON filtering and maximum rows per binding. An empty outer input has zero
+loops. Complex sources, nested queries, locking reads and unsupported
+expressions retain the static EXPLAIN path and return 1235 for ANALYZE.
 LATERAL inside materialized CTE definitions continues to use the CTE ANALYZE path.
 
 Aggregates inside correlated scalar subqueries belong to the enclosing block
@@ -703,11 +712,19 @@ accept both formats, while variable reads return the canonical hyphenated name.
   of MySQL's JSON plan schema; consumers must traverse operator inputs instead
   of assuming a table is directly under `query_block.table`.
 - Hash-join probe tables are marked `Using join buffer (hash join)`.
+  The plan flag `partition_wise` indicates eligibility. When the row executor
+  pairs physical partitions, EXPLAIN ANALYZE reports `actual_leaf_pairs` for
+  the measured hash join. Tuple key order matters for partition routing.
 - Hash Join text equality keys are encoded with the common collation resolved from both side expressions; explicit
   `utf8mb4_bin` stays case/accent sensitive, and the NULL-safe bit of `<=>` enters the key specification.
   Under low memory it runs Grace spill and recursive repartitioning; hot keys use a bounded chunked
   Hash Join after depth exhaustion instead of silently falling back to a general NLJ. Related runtime metrics are
-  exposed by `information_schema.WB_ENGINE_STATUS`.
+  exposed by `information_schema.WB_ENGINE_STATUS`. The cumulative counters
+  `hash_join_spill_bytes` and `hash_join_spill_read_bytes` include row and
+  vector partition I/O. Repeated hot-partition reads count each pass. The
+  vector replay counters exclude downstream output spools. EXPLAIN ANALYZE
+  reports partition writes and reads as `spill_bytes` and `spill_bytes_read`
+  on executing vector hash joins.
 - ➕ The `TRADITIONAL`/`JSON` combinations for `ANALYZE` and ANALYZE over all DML are a deliberate wodenbase
   superset; MySQL 8.0's ANALYZE surface is narrower.
 

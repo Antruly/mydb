@@ -773,6 +773,10 @@ pub fn estimated_btree_height(entries: f64) -> f64 {
     (entries.log(fanout)).ceil().max(1.0)
 }
 
+pub(crate) fn hash_build_bytes(rows: f64, width: f64) -> f64 {
+    rows * (width + 64.0) * 1.25
+}
+
 /// Probe CPU after the optional runtime filter, shared with parallel costing.
 pub(crate) fn hash_join_probe_cpu(probe_rows: f64, match_rate: f64, filtered: bool) -> f64 {
     let consts = cbo_consts();
@@ -823,7 +827,7 @@ pub fn hash_join(
     // Include key/control/next-array state instead of treating a HashMap as a
     // fixed 1.5x row-payload multiplier. Probe width is derived conservatively
     // from the joined output; it affects spill I/O only, never plan memory.
-    let build_mem_bytes = build_rows * (build_width + 64.0) * 1.25;
+    let build_mem_bytes = hash_build_bytes(build_rows, build_width);
     let probe_width = (output_width - build_width).max(8.0);
     // The vector Grace path builds a bounded Bloom filter before partitioning
     // the probe side and rejects definite misses before they are serialized.

@@ -240,8 +240,8 @@ fn execute_adaptive_hash_join(
             record_adaptive_choice(AdaptiveJoinChoice::Hash, preferred);
             // AdaptiveJoin has no join-level output projection.
             return execute_hash_join(
-                db, txn, left, right, join_type, left_keys, right_keys, null_safe, build_side,
-                residual, None,
+                None, db, txn, left, right, join_type, left_keys, right_keys, null_safe,
+                build_side, residual, None,
             );
         }
         // Keep the ordinary hash join's columnar kernels when a candidate
@@ -359,7 +359,7 @@ fn execute_adaptive_hash_join(
         record_adaptive_choice(AdaptiveJoinChoice::NestedLoop, preferred);
         let spec = build_hash_join_spec(
             left, right, join_type, left_keys, right_keys, null_safe, build_side, residual,
-        );
+        )?;
         return execute_hash_join_nlj_fallback_from_spec(&spec, build_rows, probe_rows);
     }
 
@@ -405,14 +405,14 @@ fn build_hash_join_spec<'a>(
     null_safe: &'a [bool],
     build_side: BuildSide,
     residual: Option<&'a Expr>,
-) -> HashJoinSpec<'a> {
+) -> Result<HashJoinSpec<'a>, QueryError> {
     let (build_plan, build_keys, probe_plan, probe_keys, build_is_left) = match build_side {
         BuildSide::Right => (right, right_keys, left, left_keys, false),
         BuildSide::Left => (left, left_keys, right, right_keys, true),
     };
     let (build_key_plan, probe_key_plan) =
-        compile_hash_join_key_plans(build_plan, build_keys, probe_plan, probe_keys);
-    HashJoinSpec {
+        compile_hash_join_key_plans(build_plan, build_keys, probe_plan, probe_keys)?;
+    Ok(HashJoinSpec {
         left_plan: left,
         right_plan: right,
         join_type,
@@ -424,7 +424,7 @@ fn build_hash_join_spec<'a>(
         build_is_left,
         residual,
         output_projection: None,
-    }
+    })
 }
 
 fn inlj_fallback_right_seq_scan(
