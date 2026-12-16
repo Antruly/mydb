@@ -18,6 +18,7 @@ Creates a row-level BEFORE/AFTER INSERT, UPDATE, or DELETE trigger.
 
 ## Behavior and Limitations
 
+- A BEFORE trigger can pass a writable NEW field as an OUT or INOUT argument. Assignments to generated fields in BEFORE are ignored and the generated value is recomputed. All AFTER triggers on the row see the same final generated values.
 - The trigger body can reference OLD/NEW; writability depends on the timing and the event.
 - FOLLOWS/PRECEDES establish a deterministic order within the same table, timing, and event.
 - The table, definer, routine body, and recursion restrictions are validated at creation; DML and trigger effects belong to the same statement/transaction.

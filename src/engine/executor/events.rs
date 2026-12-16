@@ -347,8 +347,29 @@ fn event_worker_loop(inner: Arc<EventSchedulerInner>, receiver: Arc<Mutex<Receiv
             return;
         };
         let panicked = run_event_claim(&inner.claims, &inner.notify, &job.claim, || {
-            if !inner.shutdown.load(Ordering::Acquire) {
-                fire_event(&inner, &job.event, job.fire_ms);
+            if inner.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            let event = &job.event;
+            let eligible = scheduler_state() == EventSchedulerState::On
+                && !inner.db.physical_replica_mode()
+                && !(matches!(event.schedule, EventScheduleSchema::Recurring { .. })
+                    && schedule_expired(&event.schedule, current_unix_ms() / 1000));
+            if !eligible
+                || !inner.db.run_current_event(event, job.fire_ms, || {
+                    fire_event(&inner, event, job.fire_ms);
+                })
+            {
+                // An OFF/ON cycle may make a skipped tick eligible again.
+                let key = (
+                    event.database.clone(),
+                    event.name.clone(),
+                    event.schema_version,
+                );
+                let mut fired = inner.fired.lock().unwrap_or_else(|e| e.into_inner());
+                if fired.get(&key) == Some(&job.fire_ms) {
+                    fired.remove(&key);
+                }
             }
         });
         if panicked {
@@ -528,8 +549,10 @@ async fn scheduler_loop(inner: Arc<EventSchedulerInner>, workers: &EventWorkerPo
                         continue;
                     }
                 }
+                // Publish the marker before a fast worker can clear it on skip.
+                // try_enqueue never waits for a worker or for queue space.
+                let mut fired = inner.fired.lock().unwrap_or_else(|e| e.into_inner());
                 if workers.try_enqueue(&event, next_due) {
-                    let mut fired = inner.fired.lock().unwrap_or_else(|e| e.into_inner());
                     fired.insert(key, next_due);
                     // Trim stale fired entries to avoid unbounded
                     // growth.  Keys >10 minutes old can never affect
@@ -622,11 +645,13 @@ fn fire_event(inner: &Arc<EventSchedulerInner>, event: &EventSchema, fire_ms: u6
     }
     // A worker may finish after ALTER. Only its claimed definition may
     // receive the watermark or completion action.
-    if let Ok(Some(recorded)) =
-        inner
-            .db
-            .record_event_run(&event.database, &event.name, event.schema_version, fire_ms)
-    {
+    if let Ok(Some(recorded)) = inner.db.record_event_run_checked(
+        &event.database,
+        &event.name,
+        event.schema_version,
+        Some(event.created_ms),
+        fire_ms,
+    ) {
         if next_due_ms(&recorded, fire_ms.saturating_add(1)).is_none() {
             finalize_completed_event(inner, &recorded);
         }
@@ -812,6 +837,25 @@ fn finalize_completed_event(inner: &Arc<EventSchedulerInner>, event: &EventSchem
     let _ = inner.db.complete_event_if_version(event);
 }
 
+// Compare at SQL schedule precision so AT CURRENT_TIMESTAMP stays eligible.
+fn schedule_expired(schedule: &EventScheduleSchema, now_second: u64) -> bool {
+    match schedule {
+        EventScheduleSchema::OneShot { execute_at_ms } => *execute_at_ms / 1000 < now_second,
+        EventScheduleSchema::Recurring { ends_ms, .. } => {
+            ends_ms.is_some_and(|end| end / 1000 < now_second)
+        }
+    }
+}
+
+fn disable_expired(event: &mut EventSchema) {
+    event.status = EventStatusSchema::Disabled;
+    crate::engine::api::push_statement_warning(
+        crate::error::ConditionLevel::Note,
+        crate::error::catalog::ER_EVENT_EXEC_TIME_IN_THE_PAST,
+        "Event execution time is in the past. Event has been disabled".to_string(),
+    );
+}
+
 /// DDL handler for `CREATE EVENT`.
 pub(super) fn execute_create_event(
     db: &Arc<Database>,
@@ -850,47 +894,27 @@ pub(super) fn execute_create_event(
         }
     }
 
-    // Expired one-shot definitions never execute user DML during CREATE.
-    // Compare at schedule precision so CURRENT_TIMESTAMP remains schedulable.
-    if let EventScheduleSchema::OneShot { execute_at_ms } = &event.schedule {
-        if *execute_at_ms / 1000 < statement_second {
+    let mut event = event;
+    if schedule_expired(&event.schedule, statement_second) {
+        if !db.database_exists(&event.database) {
+            return Err(error(
+                crate::error::catalog::ER_BAD_DB_ERROR,
+                format!("unknown database '{}'", event.database),
+            ));
+        }
+        if event.on_completion == EventOnCompletionSchema::NotPreserve {
             crate::engine::api::push_statement_warning(
                 crate::error::ConditionLevel::Note,
                 crate::error::catalog::ER_EVENT_CANNOT_CREATE_IN_THE_PAST,
-                match event.on_completion {
-                    EventOnCompletionSchema::NotPreserve => "Event execution time is in the past and ON COMPLETION NOT PRESERVE is set. The event was dropped immediately after creation",
-                    EventOnCompletionSchema::Preserve => "Event execution time is in the past. Event has been disabled",
-                }.to_string(),
+                "Event execution time is in the past and ON COMPLETION NOT PRESERVE is set. The event was dropped immediately after creation".to_string(),
             );
-            match event.on_completion {
-                EventOnCompletionSchema::NotPreserve => {
-                    // Validate the target even when no object will be retained.
-                    if !db.database_exists(&event.database) {
-                        return Err(error(
-                            crate::error::catalog::ER_BAD_DB_ERROR,
-                            format!("unknown database '{}'", event.database),
-                        ));
-                    }
-                    if or_replace {
-                        db.drop_event(&event.database, &event.name, true)?;
-                    }
-                    return Ok(QueryResponse::Ok);
-                }
-                EventOnCompletionSchema::Preserve => {
-                    // Persist as DISABLED, never executed.
-                    let mut disabled = event;
-                    disabled.status = EventStatusSchema::Disabled;
-                    db.create_event(
-                        &session.current_database,
-                        disabled,
-                        or_replace,
-                        if_not_exists,
-                    )?;
-                    notify_all_schedulers();
-                    return Ok(QueryResponse::Ok);
-                }
+            if or_replace {
+                db.drop_event(&event.database, &event.name, true)?;
+                notify_all_schedulers();
             }
+            return Ok(QueryResponse::Ok);
         }
+        disable_expired(&mut event);
     }
 
     db.create_event(&session.current_database, event, or_replace, if_not_exists)?;
@@ -983,7 +1007,8 @@ pub(super) fn execute_alter_event(
         .as_ref()
         .map(|schedule| resolve_schedule(schedule, now, &session_tz))
         .transpose()?;
-    db.alter_event(&session.current_database, &stmt.name, rename_to, |event| {
+    let rescheduled = new_schedule.is_some();
+    db.alter_event_checked(&session.current_database, &stmt.name, rename_to, rescheduled, |event| {
         if let Some(schedule) = new_schedule {
             event.schedule = schedule;
             // G2: a re-specified schedule re-anchors the event's time
@@ -1006,6 +1031,9 @@ pub(super) fn execute_alter_event(
         }
         if let Some(body_sql) = stmt.body_sql {
             event.body_sql = body_sql;
+            event.sql_mode = session.sql_mode.clone();
+            event.character_set_client = session.character_set_client.clone();
+            event.collation_connection = session.collation_connection.clone();
         }
         // ALTER EVENT without DEFINER adopts the executing account. Keeping
         // the previous owner would let EVENT privilege rewrite a root-owned
@@ -1019,6 +1047,14 @@ pub(super) fn execute_alter_event(
         if !stmt.create_sql.is_empty() {
             event.create_sql = stmt.create_sql.clone();
         }
+        if rescheduled && schedule_expired(&event.schedule, now / 1000) {
+            if event.on_completion == EventOnCompletionSchema::NotPreserve {
+                return Err(error(crate::error::catalog::ER_EVENT_CANNOT_ALTER_IN_THE_PAST,
+                    "Event execution time is in the past and ON COMPLETION NOT PRESERVE is set. The event was not changed. Specify a time in the future."));
+            }
+            disable_expired(event);
+        }
+        Ok(())
     })?;
     // Events are invisible to the query planner — no SQL-cache flush needed.
     notify_all_schedulers();
@@ -1103,7 +1139,7 @@ fn resolve_schedule(
             if let Some(ends) = ends_ms {
                 if ends <= starts_ms {
                     return Err(error(
-                        crate::error::catalog::ER_EVENT_INTERVAL_NOT_POSITIVE_OR_TOO_BIG,
+                        crate::error::catalog::ER_EVENT_ENDS_BEFORE_STARTS,
                         "ENDS must be strictly after STARTS",
                     ));
                 }
@@ -1664,6 +1700,9 @@ pub fn next_due_ms(event: &EventSchema, from_ms: u64) -> Option<u64> {
             starts_ms,
             ends_ms,
         } => {
+            if ends_ms.is_some_and(|end| from_ms / 1000 > end / 1000) {
+                return None;
+            }
             // The first un-serviced aligned tick strictly after the most
             // recent run (or `starts_ms` if never run).
             let mut next = if event.last_executed_ms < *starts_ms {

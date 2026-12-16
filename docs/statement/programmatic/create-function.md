@@ -17,8 +17,9 @@ Creates or replaces an SQL stored function, declaring parameters, the return typ
 
 ## Behavior and Limitations
 
+- The declared return type supplies the character set and collation used in comparisons and the type reported for a direct function column in a view. Describing a column does not execute the function.
 - Function parameters are all input parameters; the RETURNS type governs call result conversion and metadata.
-- A function must execute RETURN to produce a result. Creation does not prove that every path returns: reaching the end without RETURN raises 1321 at execution. A body with no RETURN anywhere is rejected at creation with 1415. DETERMINISTIC and data-access characteristics are declared metadata and do not prove purity or enable constant folding.
+- A function must execute RETURN to produce a result. Creation does not prove that every path returns: reaching the end without RETURN raises 1321 at execution. A body with no RETURN anywhere is rejected at creation with 1320. DETERMINISTIC and data-access characteristics are declared metadata and do not prove purity or enable constant folding.
 - When a stored function has the same name as a built-in function, the qualified name and resolution rules distinguish them.
 - OR REPLACE is a wodenbase extension to MySQL 8.0. It creates the function if absent, or replaces its complete definition, including parameters, RETURNS, body, characteristics, definer, and creation-time session settings. Omitted characteristics take CREATE defaults; an omitted DEFINER defaults to the current account.
 - CREATE ROUTINE is required; replacing an existing function additionally requires ALTER ROUTINE on that function. Existing routine grants are preserved, and automatic_sp_privileges applies as for CREATE. Normal definer and binary-logging checks still apply.

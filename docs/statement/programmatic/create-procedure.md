@@ -22,6 +22,7 @@ Creates or replaces a stored procedure and saves its parameters, characteristics
 
 ## Behavior and Limitations
 
+- Static queries accept integer parameters and local variables in `LIMIT count`, `LIMIT offset, count` and `LIMIT count OFFSET offset`. Names are checked at creation (1327 for undeclared, 1064 for noninteger) and read on each execution. NULL counts as zero. Negative integers convert to unsigned counts. Validate caller input before using it as a bound.
 - When the parameter mode is omitted it defaults to IN; the defaults are NOT DETERMINISTIC, CONTAINS SQL, and SQL SECURITY DEFINER.
 - The routine body is fully parsed at CREATE time; an unsupported inner statement fails the DDL and nothing partial is saved.
 - IF NOT EXISTS produces a Note for an existing procedure; call privileges and definer/invoker privileges are validated at CALL time.

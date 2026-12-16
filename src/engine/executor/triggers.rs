@@ -15,6 +15,7 @@ pub(super) fn execute_create_trigger(
 ) -> Result<QueryResponse, QueryError> {
     super::implicit_commit_for_ddl(db, session)?;
     super::routines::bind_current_user_definer(session, &mut def.definer);
+    super::routines::validate_trigger_program(&def.body)?;
     validate_trigger_body(session, &def.body.statements)?;
     validate_trigger_rows(&mut def.body.statements, def.event, def.timing)?;
     let (database, table_name) =
@@ -270,6 +271,89 @@ pub(super) fn fire_after_delete(
     Ok(())
 }
 
+// Statement-local snapshots live strictly inside the table MDL guard.
+// Nested DML installs a separate cache, including on error or unwind.
+type TriggerList = Arc<Vec<TriggerSchema>>;
+type TriggerKey = (u64, u64, &'static str, &'static str);
+type TriggerLists =
+    std::collections::HashMap<TriggerKey, (TriggerList, super::mem_budget::ControlledMemoryCharge)>;
+
+fn trigger_list_bytes(list: &Vec<TriggerSchema>) -> usize {
+    let mut bytes = std::mem::size_of::<TriggerKey>()
+        + std::mem::size_of::<TriggerList>()
+        + list.capacity() * std::mem::size_of::<TriggerSchema>();
+    for t in list {
+        for s in [
+            &t.database,
+            &t.name,
+            &t.table_database,
+            &t.table_name,
+            &t.definer_user,
+            &t.definer_host,
+            &t.body_sql,
+            &t.create_sql,
+            &t.sql_mode,
+            &t.character_set_client,
+            &t.collation_connection,
+            &t.database_collation,
+        ] {
+            bytes = bytes.saturating_add(s.capacity());
+        }
+    }
+    bytes
+}
+thread_local! {
+    static LISTS: std::cell::RefCell<Option<TriggerLists>> = const { std::cell::RefCell::new(None) };
+}
+pub(super) struct TriggerStatement(Option<TriggerLists>);
+impl TriggerStatement {
+    pub(super) fn enter() -> Self {
+        Self(LISTS.with(|cell| cell.replace(Some(TriggerLists::new()))))
+    }
+}
+impl Drop for TriggerStatement {
+    fn drop(&mut self) {
+        LISTS.with(|cell| cell.replace(self.0.take()));
+    }
+}
+
+fn trigger_list(
+    db: &Database,
+    table: &TableSchema,
+    event: TriggerEventSchema,
+    timing: TriggerTimingSchema,
+) -> TriggerList {
+    let key = (
+        table.id,
+        table.schema_version,
+        event.as_str(),
+        timing.as_str(),
+    );
+    if let Some(list) = LISTS.with(|cell| {
+        cell.borrow()
+            .as_ref()?
+            .get(&key)
+            .map(|entry| entry.0.clone())
+    }) {
+        return list;
+    }
+    let list = Arc::new(db.triggers_for_table_event(&table.qualified_name(), event, timing));
+    // Caching is optional. Under pressure use the normal per-row lookup.
+    if LISTS.with(|cell| cell.borrow().is_some()) {
+        if let Some(charge) = super::mem_budget::ControlledMemoryCharge::try_new_optional(
+            super::mem_budget::ControlledMemoryCategory::Executor,
+            trigger_list_bytes(&list),
+        ) {
+            LISTS.with(|cell| {
+                if let Some(cache) = cell.borrow_mut().as_mut() {
+                    cache.insert(key, (list.clone(), charge));
+                }
+            });
+        }
+    }
+    list
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fire_row_triggers(
     db: &Arc<Database>,
@@ -284,8 +368,8 @@ fn fire_row_triggers(
 ) -> Result<Option<Vec<Value>>, QueryError> {
     let _rowid_scope = crate::storage::rowid::RowScope::suspend();
     let before = timing == TriggerTimingSchema::Before;
-    let triggers = db.triggers_for_table_event(&table.qualified_name(), event, timing);
-    for trigger in triggers {
+    let triggers = trigger_list(db, table, event, timing);
+    for trigger in triggers.iter() {
         if before {
             if let Some(values) = new_values.as_mut() {
                 db.materialize_generated_columns_for_insert(table, values)?;
@@ -294,7 +378,7 @@ fn fire_row_triggers(
         let result = super::routines::execute_trigger_body(
             db,
             session,
-            &trigger,
+            trigger,
             table,
             old_values.clone(),
             new_values.clone(),
@@ -401,7 +485,7 @@ fn validate_trigger_stmt(session: &SessionContext, stmt: &RoutineStmt) -> Result
             "dynamic SQL is not allowed in triggers",
         )),
         RoutineStmt::Sql(sql) => {
-            let statement = parse_statement(sql).map_err(|err| err.spec.error(err.message))?;
+            let statement = super::routines::parse_static_sql(sql)?;
             if trigger_statement_returns_rows(&statement) {
                 return Err(error(
                     crate::error::catalog::ER_SP_NO_RETSET,
@@ -512,7 +596,7 @@ impl TriggerRowValidator<'_> {
     }
 
     fn sql(&mut self, sql: &str) -> Result<(), QueryError> {
-        let mut statement = parse_statement(sql).map_err(|err| err.spec.error(err.message))?;
+        let mut statement = super::routines::parse_static_sql(sql)?;
         crate::parser::visit::visit_statement_mut(self, &mut statement);
         Ok(())
     }
