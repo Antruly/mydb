@@ -4290,7 +4290,11 @@ fn coerce_value_with_unsigned(
             Ok(Value::String(s))
         }
         DataTypeKind::Json => {
-            if matches!(value, Value::Null | Value::Json(_)) {
+            if let Value::Json(bytes) = &value {
+                crate::engine::json::validate_column_keys(bytes)?;
+                return Ok(value);
+            }
+            if matches!(value, Value::Null) {
                 return Ok(value);
             }
             crate::engine::json::column_value(&value, column)

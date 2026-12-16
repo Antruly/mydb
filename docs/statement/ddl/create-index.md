@@ -108,3 +108,38 @@ CREATE UNIQUE INDEX uq_external ON partitioned_orders (external_id) GLOBAL
 - [Syntax notation](../syntax-conventions.md)
 - [SHOW CREATE TABLE](../metadata/show-create-table.md)
 - [Storage format versions](../../storage-format-versions.md)
+
+## JSON index selection
+
+Use a generated column or a scalar expression for equality and range
+predicates over one extracted value. Match the indexed return type, path
+and collation in the query. A multi-valued index supports membership
+predicates over a collection of scalars.
+
+```sql
+CREATE TABLE events (
+  id INT PRIMARY KEY,
+  payload JSON,
+  n BIGINT GENERATED ALWAYS AS
+    (JSON_VALUE(payload, '$.n' RETURNING SIGNED)) STORED,
+  KEY by_n(n),
+  KEY by_tag((CAST(payload->'$.tags' AS UNSIGNED ARRAY)))
+);
+INSERT INTO events(id,payload) VALUES (1,'{"n":7,"tags":[1,2]}');
+SELECT id FROM events WHERE n BETWEEN 6 AND 8;
+SELECT id FROM events WHERE 2 MEMBER OF(payload->'$.tags');
+SELECT id FROM events WHERE JSON_CONTAINS(payload->'$.tags', '[1,2]');
+```
+
+An empty array, a missing path or SQL NULL contributes no element keys.
+Nested containers and JSON null elements are rejected. A composite key
+needs usable equality conditions for the ordinary leading parts. Repeated
+elements of one row do not create a uniqueness conflict within that row.
+
+For a nonempty scalar list in JSON_CONTAINS the planner can probe one
+required element and recheck the full predicate. For an OR it can combine
+probes only when every arm supplies a safe lookup on the same source.
+Text keys cannot cover all numerically equal JSON spellings, such as 1
+and 1.0. A numeric probe or unresolved parameter may therefore use a scan
+even with FORCE INDEX. Check EXPLAIN and compare with IGNORE INDEX when
+evaluating an index for a workload.
