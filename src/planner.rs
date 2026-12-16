@@ -8060,7 +8060,7 @@ fn add_base_predicate(base_predicates: &mut [Option<Expr>], idx: usize, predicat
     base_predicates[idx] = combine_optional(base_predicates[idx].take(), predicate);
 }
 
-fn where_pushdown_safe_tables(select: &Select, table_count: usize) -> Vec<bool> {
+pub(crate) fn where_pushdown_safe_tables(select: &Select, table_count: usize) -> Vec<bool> {
     let mut safe = vec![false; table_count];
     if table_count == 0 {
         return safe;
@@ -11005,43 +11005,44 @@ fn cte_scan_selectivity(
         } => {
             cte_scan_selectivity(stats, columns, left) * cte_scan_selectivity(stats, columns, right)
         }
+        _ => measured_cte_selectivity(stats, columns, predicate).unwrap_or(1.0),
+    }
+}
+
+/// An absent or capped distinct count carries no evidence about an equality.
+/// Keep this distinct from a measured single-value column (selectivity 1).
+fn measured_cte_selectivity(
+    stats: &crate::engine::api::CteStats,
+    columns: &[Column],
+    predicate: &Expr,
+) -> Option<f64> {
+    let (idx, count) = match predicate {
         Expr::Binary {
             op: BinaryOp::Eq,
             left,
             right,
         } => {
-            // col = const (column on either side, constant on the other).
             let idx = match (cte_col_index(left, columns), cte_col_index(right, columns)) {
-                (Some(i), None) if !expr_is_column(right) => Some(i),
-                (None, Some(i)) if !expr_is_column(left) => Some(i),
-                _ => None,
+                (Some(i), None) if !expr_is_column(right) => i,
+                (None, Some(i)) if !expr_is_column(left) => i,
+                _ => return None,
             };
-            idx.map(|i| cte_col_eq_selectivity(stats, i)).unwrap_or(1.0)
+            (idx, 1)
         }
         Expr::InList {
             expr,
             list,
             negated: false,
-        } => {
-            if let Some(i) = cte_col_index(expr, columns) {
-                let k = list.len().max(1) as f64;
-                (k * cte_col_eq_selectivity(stats, i)).min(1.0)
-            } else {
-                1.0
-            }
-        }
-        _ => 1.0,
+        } => (cte_col_index(expr, columns)?, list.len().max(1)),
+        _ => return None,
+    };
+    let column = stats.columns.get(idx)?;
+    let ndv = column.ndv?;
+    if ndv == 0 || stats.rows == 0 {
+        return None;
     }
-}
-
-/// Equality selectivity for CTE column `idx`: `1/NDV` when the NDV is known
-/// (≤ cap), else 1.0 (high-cardinality / unknown — stay conservative and do
-/// not reduce).
-fn cte_col_eq_selectivity(stats: &crate::engine::api::CteStats, idx: usize) -> f64 {
-    match stats.columns.get(idx).and_then(|c| c.ndv) {
-        Some(ndv) if ndv > 0 => 1.0 / ndv as f64,
-        _ => 1.0,
-    }
+    let non_null = column.non_null.min(stats.rows) as f64 / stats.rows as f64;
+    Some(non_null * (count as f64 / ndv as f64).min(1.0))
 }
 
 fn expr_is_column(expr: &Expr) -> bool {
@@ -13289,6 +13290,8 @@ fn choose_scan_for_source(
     }
     if let Some(mut scan) = try_plan_cte_scan(source) {
         if let PhysicalPlan::CteScan {
+            name,
+            columns,
             filter: scan_filter,
             estimated_rows,
             cost,
@@ -13297,7 +13300,17 @@ fn choose_scan_for_source(
         {
             if let Some(predicate) = filter {
                 let total_rows = (*estimated_rows).max(1.0);
-                let output_rows = estimate_filter_rows(&table.schema, &predicate, total_rows);
+                // Use a measured NDV only when it describes the predicate.
+                // A blanket floor for large spools turns selective lookups
+                // into full hash builds, especially across LIMIT barriers.
+                let output_rows = crate::engine::executor::cte::lookup_cte(name)
+                    .and_then(|cte| {
+                        cte.stats
+                            .as_ref()
+                            .and_then(|stats| measured_cte_selectivity(stats, columns, &predicate))
+                    })
+                    .map(|sel| (total_rows * sel).max(1.0))
+                    .unwrap_or_else(|| estimate_filter_rows(&table.schema, &predicate, total_rows));
                 *scan_filter = Some(predicate);
                 *estimated_rows = output_rows;
                 *cost = crate::engine::cbo::Cost::scalar(total_rows);
@@ -16094,6 +16107,15 @@ pub(crate) fn filter_rows_source(
     expr: &Expr,
 ) -> crate::engine::cbo::SelectivitySource {
     use crate::engine::cbo::SelectivitySource as S;
+    let null_source = |e: &Expr| {
+        if expr_column_name(e)
+            .is_some_and(|c| table.stats.columns.contains_key(&normalize_expr_column(c)))
+        {
+            S::Ndv
+        } else {
+            S::Default
+        }
+    };
     match expr {
         Expr::Binary { left, op, right } if *op == BinaryOp::And || *op == BinaryOp::Or => {
             worst_selectivity_source(
@@ -16119,13 +16141,12 @@ pub(crate) fn filter_rows_source(
             Some(column) => classify_column_source(table, column, BinaryOp::Gt, &Value::Null),
             None => S::Default,
         },
-        Expr::IsNull(e) | Expr::IsNotNull(e) => match expr_column_name(e)
-            .and_then(|c| table.stats.columns.get(&normalize_expr_column(c)))
-        {
-            // Null counts come straight from ColumnStats when present.
-            Some(_) => S::Ndv,
-            None => S::Default,
-        },
+        Expr::Function {
+            name,
+            args,
+            distinct: false,
+        } if name.eq_ignore_ascii_case("ISNULL") && args.len() == 1 => null_source(&args[0]),
+        Expr::IsNull(e) | Expr::IsNotNull(e) => null_source(e),
         Expr::InList { expr, list, .. } => {
             let Some(column) = expr_column_name(expr) else {
                 return S::Default;
@@ -25295,7 +25316,7 @@ fn split_conjuncts(expr: &Expr, out: &mut Vec<Expr>) {
     }
 }
 
-fn expr_has_volatile_evaluation(expr: &Expr) -> bool {
+pub(crate) fn expr_has_volatile_evaluation(expr: &Expr) -> bool {
     // Volatility is query-block scoped: an uncorrelated scalar subquery is
     // materialized once, even when its body uses RAND. Do not disable the
     // outer ordered range lookup for that statement-scoped value.
