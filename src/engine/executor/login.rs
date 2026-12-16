@@ -5,44 +5,44 @@ use crate::engine::auth::{
     self, access_denied, current_time_ms, AccountKey, AuthOutcome, AuthRequest,
     AuthorizationContext, UserAccount,
 };
-use crate::storage::Database;
 use crate::types::QueryError;
 
-pub(super) struct LoginAccount {
-    pub account: UserAccount,
+pub(super) struct LoginAccount<'a> {
+    pub account: &'a UserAccount,
     active_roles: auth::AuthCow<BTreeSet<AccountKey>>,
     epoch: u64,
     is_system_user: bool,
     is_connection_admin: bool,
 }
 
-impl LoginAccount {
-    pub fn load(db: &Database, username: &str, host: &str) -> Result<Self, QueryError> {
-        db.with_auth_catalog(|auth| {
-            let account = auth
-                .match_account(username, host)
-                .cloned()
-                .ok_or_else(|| access_denied(username, host))?;
-            let active_roles = auth::AuthCow::from(auth.login_active_roles(&account.key));
-            Ok(Self {
-                epoch: auth.epoch,
-                is_system_user: auth.account_is_system_user(&account.key),
-                is_connection_admin: auth.account_has_privilege(
-                    &AuthorizationContext {
-                        authenticated_as: account.key.clone(),
-                        active_roles: active_roles.clone(),
-                        epoch: auth.epoch,
-                    },
-                    &auth::RequiredPrivilege {
-                        privilege: auth::Privilege::Dynamic("CONNECTION_ADMIN".into()),
-                        scope: auth::PrivilegeScope::Global,
-                    },
-                    false,
-                ),
-                active_roles,
-                account,
-            })
-        })?
+impl<'a> LoginAccount<'a> {
+    pub fn load(
+        auth: &'a auth::AuthCatalog,
+        username: &str,
+        host: &str,
+    ) -> Result<Self, QueryError> {
+        let account = auth
+            .match_account(username, host)
+            .ok_or_else(|| access_denied(username, host))?;
+        let active_roles = auth::AuthCow::from(auth.login_active_roles(&account.key));
+        Ok(Self {
+            epoch: auth.epoch,
+            is_system_user: auth.account_is_system_user(&account.key),
+            is_connection_admin: auth.account_has_privilege(
+                &AuthorizationContext {
+                    authenticated_as: account.key.clone(),
+                    active_roles: active_roles.clone(),
+                    epoch: auth.epoch,
+                },
+                &auth::RequiredPrivilege {
+                    privilege: auth::Privilege::Dynamic("CONNECTION_ADMIN".into()),
+                    scope: auth::PrivilegeScope::Global,
+                },
+                false,
+            ),
+            active_roles,
+            account,
+        })
     }
 
     /// Call only after credential verification: account policy must not reveal
@@ -52,7 +52,7 @@ impl LoginAccount {
         username: &str,
         request: &AuthRequest<'_>,
     ) -> Result<bool, QueryError> {
-        let account = &self.account;
+        let account = self.account;
         if crate::engine::sysvar::builtin::replication::offline_mode() && !self.is_connection_admin
         {
             return Err(crate::error::catalog::ER_SERVER_OFFLINE_MODE
@@ -97,7 +97,7 @@ impl LoginAccount {
         password_expired: bool,
         previous: Option<&AccountKey>,
     ) -> Result<AuthOutcome, QueryError> {
-        let account = &self.account;
+        let account = self.account;
         auth::charge_reauthenticated_connection(
             &account.key,
             previous,

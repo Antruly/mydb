@@ -20,7 +20,7 @@ Displays the account's authentication plugin and policy attributes as `CREATE US
 
 Returns one VARCHAR column named `CREATE USER for <user>@<host>` for the exact account. Protect the result as credential metadata. An absent account returns an error. Reading this definition does not commit or change the account.
 
-Inspect role grants with [SHOW GRANTS](show-grants.md). Default assignments are stored separately in `mysql.default_roles`. For your own applicable roles, check `IS_DEFAULT` in `information_schema.APPLICABLE_ROLES`.
+Inspect role grants with [SHOW GRANTS](show-grants.md). Default assignments are stored separately in `mysql.default_roles`. Replay the definition using the same NO_BACKSLASH_ESCAPES setting. For outgoing binary logging, CREATE USER preserves its explicit DEFAULT ROLE clause separately from this display format. For your own applicable roles, check `IS_DEFAULT` in `information_schema.APPLICABLE_ROLES`.
 
 ## Examples
 

@@ -21,7 +21,7 @@ Selects the set of roles active in the current session.
 
 ## Privileges and Result Details
 
-No extra administration privilege is needed to activate applicable roles. An explicit role list is checked against direct/applicable and mandatory roles. ALL EXCEPT is subtractive; naming an ungranted exclusion does not grant it. DEFAULT uses the account default set; NONE clears explicit activation. mandatory_roles/activate_all_roles_on_login affect the applicable/default sets.
+No extra administration privilege is needed to activate applicable roles. An explicit role list is checked against direct/applicable and mandatory roles. ALL EXCEPT is subtractive; naming an ungranted exclusion does not grant it. DEFAULT uses the account default set; NONE clears explicit activation. mandatory_roles/activate_all_roles_on_login affect the applicable/default sets. In mandatory_roles, quote each component containing a comma or an at sign, for example `SET GLOBAL mandatory_roles = '"region,west"@"%","team@office"@"%"'`. A malformed list returns error 1231 and leaves the previous setting intact.
 
 This is current-session state, not a grant mutation or DDL implicit commit. Use CURRENT_ROLE() and SHOW GRANTS ... USING ... to inspect role context. Changing roles revalidates subsequent privilege-dependent executions, including prepared statements.
 

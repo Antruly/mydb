@@ -5066,6 +5066,13 @@ fn set_assignment_scope_for_auth(assignment: &SetAssignment) -> Option<SetScope>
     scope.or(Some(SetScope::Session))
 }
 
+/// Prepared SELECT and DML cache only decisions independent of session-local objects and roles.
+pub(super) fn prepared_auth_cache_allowed(session: &SessionContext) -> bool {
+    session.active_roles.is_empty()
+        && session.view_security_overrides.is_empty()
+        && session.temp_tables.is_empty()
+}
+
 pub(super) fn prepared_required_privileges(
     session: &SessionContext,
     statement: &Statement,
@@ -5923,7 +5930,7 @@ fn execute_create_user(
     let mut cache_seeds = Vec::new();
     let mut created_accounts = Vec::new();
     let mut generated_passwords = Vec::new();
-    db.mutate_auth_catalog(|auth| {
+    db.mutate_auth_catalog_if_changed(|auth| {
         let default_roles = stmt
             .default_roles
             .iter()
@@ -6034,6 +6041,7 @@ fn execute_create_user(
                     account.user_attributes_json.as_deref(),
                     spec.attribute_json.as_deref(),
                     spec.comment.as_deref(),
+                    true,
                 )?);
             }
             auth.accounts.insert(account_id(&key), account);
@@ -6054,7 +6062,7 @@ fn execute_create_user(
                 auth.default_roles.push(edge);
             }
         }
-        Ok(())
+        Ok(!created_accounts.is_empty())
     })?;
     for key in created_accounts {
         crate::engine::auth::failed_login_clear(&key);
@@ -6391,10 +6399,12 @@ fn apply_alter_user_with_password(
         //   2. password + pre_hashed → store verbatim
         //   3. password (plaintext) → hash via plugin
         //   4. no password change → leave alone
-        let new_auth_string: Option<String> = if let Some(ref plain) = generated_random_password {
-            Some(checked_password_auth_string(&account.plugin, plain)?)
-        } else if let Some(password) = password_override.or(stmt.password.as_deref()) {
-            if stmt.password_is_pre_hashed {
+        let new_password = generated_random_password
+            .as_deref()
+            .or(password_override)
+            .or(stmt.password.as_deref());
+        let new_auth_string: Option<String> = if let Some(password) = new_password {
+            if stmt.password_is_pre_hashed && generated_random_password.is_none() {
                 Some(password.to_owned())
             } else {
                 // Stage 3: validate_password enforcement on the new plaintext
@@ -6560,6 +6570,7 @@ fn apply_alter_user_with_password(
                 account.user_attributes_json.as_deref(),
                 stmt.attribute_json.as_deref(),
                 stmt.comment.as_deref(),
+                false,
             )?);
         }
         cache_credential = Some(account.authentication_string.clone());
@@ -6968,6 +6979,7 @@ fn merge_user_attributes(
     existing: Option<&str>,
     attribute_json: Option<&str>,
     comment: Option<&str>,
+    creating: bool,
 ) -> Result<String, QueryError> {
     let mut current: serde_json::Value = match existing {
         Some(s) => serde_json::from_str(s).unwrap_or(serde_json::json!({})),
@@ -6986,7 +6998,14 @@ fn merge_user_attributes(
                 "User attribute must be a JSON object",
             ));
         }
-        json_merge_patch(&mut current, &parsed);
+        if creating {
+            // CREATE installs the initial nested document verbatim. Only
+            // top-level null members are absent in the original definition.
+            current = parsed;
+            current.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+        } else {
+            json_merge_patch(&mut current, &parsed);
+        }
     }
     if let Some(comment) = comment {
         let Some(object) = current.as_object_mut() else {
@@ -6998,12 +7017,16 @@ fn merge_user_attributes(
         let metadata = object
             .entry("metadata")
             .or_insert_with(|| serde_json::json!({}));
-        if let Some(obj) = metadata.as_object_mut() {
-            obj.insert(
-                "comment".to_string(),
-                serde_json::Value::String(comment.to_string()),
-            );
-        }
+        let obj = metadata.as_object_mut().ok_or_else(|| {
+            error(
+                crate::error::catalog::ER_INVALID_USER_ATTRIBUTE_JSON,
+                "COMMENT requires the metadata attribute to be a JSON object",
+            )
+        })?;
+        obj.insert(
+            "comment".to_string(),
+            serde_json::Value::String(comment.to_string()),
+        );
     }
     serde_json::to_string(&current).map_err(|err| {
         error(
@@ -7015,6 +7038,9 @@ fn merge_user_attributes(
 
 fn json_merge_patch(target: &mut serde_json::Value, patch: &serde_json::Value) {
     use serde_json::Value;
+    if patch.is_object() && !target.is_object() {
+        *target = Value::Object(Default::default());
+    }
     match (target, patch) {
         (Value::Object(target_map), Value::Object(patch_map)) => {
             for (k, v) in patch_map {
@@ -7377,9 +7403,11 @@ fn execute_grant(
                                 });
                             if (stmt.grant_option || matches!(privilege, Privilege::GrantOption)) && !matches!(privilege, Privilege::Dynamic(_)) {
                                 for idx in positions.iter() {
-                                    let grant = &mut auth.grants[*idx];
-                                    if scope_equal(&grant.scope,&grant_scope) && !matches!(grant.privilege, Privilege::Dynamic(_)) {
-                                        grant.grant_option = true;
+                                    // Mutable indexing marks a slot dirty and clones shared
+                                    // rows. Inspect first so unrelated grants stay shared.
+                                    let grant = &auth.grants[*idx];
+                                    if !grant.grant_option && scope_equal(&grant.scope,&grant_scope) && !matches!(grant.privilege, Privilege::Dynamic(_)) {
+                                        auth.grants[*idx].grant_option = true;
                                     }
                                 }
                             }

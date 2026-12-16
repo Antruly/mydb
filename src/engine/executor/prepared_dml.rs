@@ -1631,7 +1631,7 @@ fn authorize_prepared_dml(
     session: &SessionContext,
     dp: &PreparedDmlPlan,
 ) -> Result<(), QueryError> {
-    if prepared_select_auth_cache_allowed(session)
+    if super::dispatch::prepared_auth_cache_allowed(session)
         && dp.authorization_account == session.authenticated_as
     {
         db.ensure_operational()?;
@@ -1646,19 +1646,13 @@ fn authorize_prepared_dml(
         &dp.statement,
         &dp.required_privileges,
     )?;
-    if prepared_select_auth_cache_allowed(session)
+    if super::dispatch::prepared_auth_cache_allowed(session)
         && dp.authorization_account == session.authenticated_as
     {
         dp.authorized_auth_epoch
             .store(authorized_epoch, Ordering::Release);
     }
     Ok(())
-}
-
-fn prepared_select_auth_cache_allowed(session: &SessionContext) -> bool {
-    session.active_roles.is_empty()
-        && session.view_security_overrides.is_empty()
-        && session.temp_tables.is_empty()
 }
 
 /// Indexed UPDATEs share assignment compilation with exact point writes.

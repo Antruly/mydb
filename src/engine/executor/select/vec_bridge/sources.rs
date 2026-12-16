@@ -358,6 +358,16 @@ pub(in crate::engine::executor::select) fn system_scan_request(
     if name.rsplit('.').next().is_some_and(|table| {
         table.eq_ignore_ascii_case("wb_zone_maps")
             || table.eq_ignore_ascii_case("wb_zone_map_storage")
+            || [
+                "user",
+                "user_attributes",
+                "user_privileges",
+                "table_privileges",
+                "schema_privileges",
+                "column_privileges",
+            ]
+            .iter()
+            .any(|name| table.eq_ignore_ascii_case(name))
     }) {
         return crate::engine::executor::select::diagnostic_scan_request(filter);
     }

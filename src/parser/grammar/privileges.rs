@@ -183,7 +183,7 @@ fn grant(cursor: &mut Cursor<'_>) -> Result<Statement, ParseError> {
     let mut grant_as = None;
     loop {
         if cursor.keyword(b"WITH")? {
-            if cursor.keyword(b"GRANT")? {
+            if !matches!(kind, GrantKind::Roles(_)) && cursor.keyword(b"GRANT")? {
                 cursor.expect_keyword(b"OPTION")?;
             } else if matches!(kind, GrantKind::Roles(_)) && cursor.keyword(b"ADMIN")? {
                 cursor.expect_keyword(b"OPTION")?;
@@ -342,6 +342,7 @@ mod tests {
             "GRANT SELECT ON test.t TO u WITH MAX_USER_CONNECTIONS 1",
             "GRANT SELECT ON test.t TO u AS grantor WITH ROLE ALL garbage",
             "GRANT SELECT ON test.t TO u WITH ADMIN OPTION",
+            "GRANT staff TO u WITH GRANT OPTION",
         ] {
             assert!(parse_privilege_statement(sql).is_err(), "{sql}");
         }

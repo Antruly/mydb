@@ -72,7 +72,7 @@ SHOW WB AUTH STATUS;
 
 The result contains aggregate values. Catalog counts and the epoch describe
 the current database. Runtime counters accumulate across the process until
-restart. Each metric is read independently during concurrent activity.
+restart. Each metric is read independently during concurrent activity. A CREATE USER or CREATE ROLE statement that skips every target with IF NOT EXISTS retains its normal commit and logging behavior without publishing a new authorization generation. FLUSH PRIVILEGES explicitly advances the generation.
 
 | Names | Meaning |
 | --- | --- |
