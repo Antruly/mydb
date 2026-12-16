@@ -77,3 +77,16 @@ names, invalid paths/types and unsupported column options fail explicitly. JSON
 paths and scalar conversion follow the [JSON reference](function/json/README.md).
 JSON_TABLE rows participate in ordinary joins, filtering, aggregation and memory
 admission; it is not a persistent table and cannot be a DML target.
+
+## Validation and conversions
+
+The row path, column paths and all NESTED paths are checked even when
+the input is SQL NULL or the row path matches nothing. Unused DEFAULT
+values retain lazy validation. A matched JSON null yields SQL NULL even
+for a JSON output column. EXISTS still reports a match.
+
+Integer columns accept integer strings. A quoted fractional or exponential
+number invokes ON ERROR, while numeric JSON values use numeric conversion.
+Binary widths count bytes. Character widths count characters. A SET value
+must consist of declared members and an ENUM label must match a declared
+value. Unsupported declarations such as GEOMETRY or VECTOR raise an error.

@@ -103,7 +103,8 @@ results or affected-row counts with MySQL:
   invalid. Regular expressions consistently reject mixed binary/text operands
   with error 3995, including when a numeric subject is converted to text.
 - Error locations and explanatory messages need not use MySQL's exact English
-  wording. JSON argument-type errors use the JSON error family; strict writes
+  wording. Most JSON argument-type errors use the JSON error family.
+  JSON_UNQUOTE reports 3064 for a non-string SQL scalar. Strict writes
   of non-finite DOUBLE strings use error 1367. These are explicit rejections.
 - For very large finite DOUBLE values, `ROUND`/`TRUNCATE` preserve the input
   when the requested decimal positions are below its numeric resolution;

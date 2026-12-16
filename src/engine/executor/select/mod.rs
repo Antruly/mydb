@@ -5650,6 +5650,7 @@ fn describe_bound_select_columns(db: &Database, stmt: &Select) -> Result<Vec<Col
         return describe_values_select_columns(stmt);
     }
     if let Some(source) = &stmt.json_table {
+        validate_json_table_paths(&source.path, &source.columns)?;
         return Ok(json_table_columns(source));
     }
     if stmt
@@ -6065,6 +6066,44 @@ fn describe_values_select_columns(stmt: &Select) -> Result<Vec<Column>, QueryErr
         .collect())
 }
 
+pub(crate) fn validate_json_table_paths(
+    path: &str,
+    columns: &[JsonTableColumnDef],
+) -> Result<(), QueryError> {
+    use crate::parser::DataType;
+    crate::engine::func_cache::cached_json_path(path)?;
+    for col in columns {
+        match col {
+            JsonTableColumnDef::Nested { path, columns } => {
+                validate_json_table_paths(path, columns)?
+            }
+            JsonTableColumnDef::Named {
+                path, data_type, ..
+            } => {
+                crate::engine::func_cache::cached_json_path(path)?;
+                if matches!(data_type, DataType::Binary(Some(n)) | DataType::Char(Some(n)) if *n>255)
+                {
+                    return Err(crate::error::catalog::ER_TOO_BIG_FIELDLENGTH
+                        .error("JSON_TABLE fixed column length exceeds 255"));
+                }
+                if matches!(
+                    data_type,
+                    DataType::Geometry(..)
+                        | DataType::Vector(..)
+                        | DataType::Bit(_)
+                        | DataType::EnumSetLiterals { .. }
+                        | DataType::TextLength(_)
+                ) {
+                    return Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
+                        .error("Unsupported JSON_TABLE column type"));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn json_table_columns(source: &JsonTableSource) -> Vec<Column> {
     let mut columns = Vec::new();
     push_json_table_columns(&source.columns, &mut columns);
@@ -6077,6 +6116,7 @@ fn push_json_table_columns(columns: &[JsonTableColumnDef], out: &mut Vec<Column>
             JsonTableColumnDef::Ordinality { name } => out.push(Column {
                 source: crate::types::ColumnSource {
                     flags: crate::mysql::protocol::UNSIGNED_FLAG,
+                    length: Some(10),
                     ..Default::default()
                 },
                 name: name.clone(),
@@ -6089,13 +6129,25 @@ fn push_json_table_columns(columns: &[JsonTableColumnDef], out: &mut Vec<Column>
                 exists,
                 ..
             } => {
-                let column_type = if *exists {
+                let length = match data_type {
+                    crate::parser::DataType::Char(Some(n))
+                    | crate::parser::DataType::VarChar(Some(n)) => {
+                        Some(n.saturating_mul(4).min(u32::MAX as usize) as u32)
+                    }
+                    crate::parser::DataType::Binary(Some(n))
+                    | crate::parser::DataType::VarBinary(Some(n)) => {
+                        Some((*n).min(u32::MAX as usize) as u32)
+                    }
+                    _ => None,
+                };
+                let column_type = if *exists && length.is_none() {
                     ColumnType::LongLong
                 } else {
                     crate::storage::schema::DataTypeKind::from(data_type.clone()).column_type()
                 };
                 out.push(Column {
                     source: crate::types::ColumnSource {
+                        length,
                         flags: if *unsigned {
                             crate::mysql::protocol::UNSIGNED_FLAG
                         } else {
@@ -6141,6 +6193,8 @@ type JsonNested<'a> = (usize, usize, &'a str, &'a [JsonTableColumnDef]);
 struct JsonTableLevel<'a> {
     columns: &'a [JsonTableColumnDef],
     matches: std::vec::IntoIter<std::ops::Range<usize>>,
+    // A wildcard over an array can stream without retaining one range per row.
+    payload: std::ops::Range<usize>,
     ordinal: u64,
     parent: Option<JsonTableParent<'a>>,
     _charge: super::mem_budget::ScopedCharge,
@@ -6158,10 +6212,10 @@ struct JsonTableParent<'a> {
 impl<'a> JsonTableRows<'a> {
     fn new(source: &'a crate::parser::JsonTableSource) -> Result<Self, QueryError> {
         let value = crate::engine::expr::eval_const(&source.expr)?;
-        let doc = if matches!(value, Value::Null) {
-            Vec::new()
-        } else {
-            json_table_doc_arg(&value)?
+        let doc = match value {
+            Value::Null => Vec::new(),
+            Value::Json(bytes) => bytes,
+            value => json_table_doc_arg(&value)?,
         };
         let mut charge = super::mem_budget::ScopedCharge::new(0);
         charge.add_non_spillable(doc.capacity())?;
@@ -6186,28 +6240,36 @@ impl<'a> JsonTableLevel<'a> {
         columns: &'a [JsonTableColumnDef],
     ) -> Result<Self, QueryError> {
         let mut charge = super::mem_budget::ScopedCharge::new(0);
+        let mut payload = 0..0;
         let matches = if doc.is_empty() {
             Vec::new()
         } else {
-            let root = crate::engine::json::JsonbRef::new(&doc[context])?;
+            let root = crate::engine::json::JsonbRef::new(&doc[context.clone()])?;
             let path = crate::engine::func_cache::cached_json_path(path)?;
-            let nodes = path.eval(root);
-            charge.add_non_spillable(
+            if path.array_wildcard() {
+                let range = root.array_payload();
+                payload = context.start + range.start..context.start + range.end;
+                Vec::new()
+            } else {
+                let nodes = path.eval(root);
+                charge.add_non_spillable(
+                    nodes
+                        .len()
+                        .saturating_mul(std::mem::size_of::<std::ops::Range<usize>>()),
+                )?;
                 nodes
-                    .len()
-                    .saturating_mul(std::mem::size_of::<std::ops::Range<usize>>()),
-            )?;
-            nodes
-                .into_iter()
-                .map(|node| {
-                    // Path evaluation only returns borrowed nodes of this document.
-                    let start = node.identity() - doc.as_ptr() as usize;
-                    start..start + node.as_bytes().len()
-                })
-                .collect()
+                    .into_iter()
+                    .map(|node| {
+                        // Path evaluation only returns borrowed nodes of this document.
+                        let start = node.identity() - doc.as_ptr() as usize;
+                        start..start + node.as_bytes().len()
+                    })
+                    .collect()
+            }
         };
         Ok(Self {
             columns,
+            payload,
             matches: matches.into_iter(),
             ordinal: 0,
             parent: None,
@@ -6219,7 +6281,14 @@ impl<'a> JsonTableLevel<'a> {
         loop {
             crate::engine::cancel::check_cancelled()?;
             if self.parent.is_none() {
-                let Some(context) = self.matches.next() else {
+                let context = if !self.payload.is_empty() {
+                    let start = self.payload.start;
+                    self.payload.start +=
+                        crate::engine::json::JsonbRef::node_len(&doc[self.payload.clone()])?;
+                    start..self.payload.start
+                } else if let Some(range) = self.matches.next() {
+                    range
+                } else {
                     return Ok(None);
                 };
                 self.ordinal += 1;
@@ -6332,19 +6401,37 @@ fn json_table_column_value(
     on_error: &JsonTableOnResponse,
 ) -> Result<Value, QueryError> {
     let path = crate::engine::func_cache::cached_json_path(path)?;
-    let matches = path.eval(crate::engine::json::JsonbRef::new(context)?);
+    let root = crate::engine::json::JsonbRef::new(context)?;
+    let matches = if !exists && matches!(data_type, crate::parser::DataType::Json) {
+        path.eval(root)
+    } else {
+        path.first_matches(root, if exists { 1 } else { 2 })
+    };
     if exists {
-        return Ok(Value::Int((!matches.is_empty()) as i64));
+        let present = i64::from(!matches.is_empty());
+        return match data_type {
+            crate::parser::DataType::Char(_) | crate::parser::DataType::VarChar(_) => {
+                Ok(Value::String(present.to_string()))
+            }
+            crate::parser::DataType::Binary(_) | crate::parser::DataType::VarBinary(_) => {
+                Ok(Value::Bytes(present.to_string().into_bytes()))
+            }
+            _ => Ok(Value::Int(present)),
+        };
     }
     let Some(first) = matches.first() else {
         return json_table_on_response(on_empty, data_type, unsigned, true, None);
     };
     if matches.len() != 1 {
         if matches!(data_type, crate::parser::DataType::Json) {
-            let values: Vec<_> = matches.iter().map(|node| node.to_owned_bytes()).collect();
-            return Ok(Value::Json(crate::engine::json::build_array(&values)));
+            let mut out = Vec::new();
+            crate::engine::json::append_borrowed_array(&matches, &mut out)?;
+            return crate::engine::expr::checked_json_value(out);
         }
         return json_table_on_response(on_error, data_type, unsigned, false, None);
+    }
+    if first.is_null() {
+        return Ok(Value::Null);
     }
     match json_table_jsonb_to_value(first.as_bytes(), data_type, unsigned) {
         Ok(value) => Ok(value),
@@ -6429,8 +6516,41 @@ fn json_table_jsonb_to_value(
     if matches!(data_type, DataType::Json) {
         return Ok(Value::Json(jsonb.to_vec()));
     }
+    if node.json_type() == JsonType::String
+        && matches!(
+            data_type,
+            DataType::TinyInt
+                | DataType::SmallInt
+                | DataType::MediumInt
+                | DataType::Int
+                | DataType::BigInt
+                | DataType::Year
+                | DataType::Bool
+        )
+    {
+        let s = node.as_str().unwrap_or_default().trim();
+        if s.parse::<i64>().is_err() && s.parse::<u64>().is_err() {
+            return Err(json_table_out_of_range());
+        }
+    }
     let scalar = match node.json_type() {
         JsonType::Null => return Ok(Value::Null),
+        JsonType::Boolean if matches!(data_type, DataType::Time { .. }) => {
+            return Err(json_table_out_of_range())
+        }
+        JsonType::Double
+            if matches!(
+                data_type,
+                DataType::Char(_)
+                    | DataType::VarChar(_)
+                    | DataType::Text(_)
+                    | DataType::Binary(_)
+                    | DataType::VarBinary(_)
+                    | DataType::Blob(_)
+            ) =>
+        {
+            Value::String(crate::engine::json::to_text(jsonb))
+        }
         JsonType::Boolean
             if matches!(
                 data_type,
@@ -6534,16 +6654,56 @@ fn json_table_jsonb_to_value(
             }
             Ok(Value::String(text))
         }
-        DataType::Text(_) | DataType::Enum(_) | DataType::Set(_) => {
-            Ok(Value::String(crate::engine::expr::string_value(&scalar)))
+        DataType::Text(limit) => {
+            let s = crate::engine::expr::string_value(&scalar);
+            if s.len() > *limit as usize {
+                return Err(json_table_out_of_range());
+            }
+            Ok(Value::String(s))
         }
-        DataType::Binary(_) | DataType::VarBinary(_) | DataType::Blob(_) => Ok(Value::Bytes(
-            crate::engine::expr::string_value(&scalar).into_bytes(),
-        )),
+        DataType::Enum(values) | DataType::Set(values) => {
+            let text = crate::engine::expr::string_value(&scalar);
+            if matches!(data_type, DataType::Enum(_)) {
+                if !values.contains(&text) {
+                    return Err(json_table_out_of_range());
+                }
+                Ok(Value::String(text))
+            } else {
+                if text.is_empty() {
+                    return Ok(Value::String(text));
+                }
+                let parts: std::collections::HashSet<_> = text.split(',').collect();
+                if parts.iter().any(|part| !values.iter().any(|v| v == part)) {
+                    return Err(json_table_out_of_range());
+                }
+                Ok(Value::String(
+                    values
+                        .iter()
+                        .filter(|v| parts.contains(v.as_str()))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ))
+            }
+        }
+        DataType::Binary(_) | DataType::VarBinary(_) | DataType::Blob(_) => {
+            let mut bytes = crate::engine::expr::string_value(&scalar).into_bytes();
+            let limit = match data_type {
+                DataType::Blob(n) => Some(*n as usize),
+                DataType::Binary(n) | DataType::VarBinary(n) => *n,
+                _ => None,
+            };
+            if limit.is_some_and(|n| bytes.len() > n) {
+                return Err(json_table_out_of_range());
+            }
+            if let DataType::Binary(Some(n)) = data_type {
+                bytes.resize(*n, 0);
+            }
+            Ok(Value::Bytes(bytes))
+        }
         _ => {
-            let mut text = String::new();
-            node.write_text(&mut text);
-            Ok(Value::String(text))
+            Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
+                .error("Unsupported JSON_TABLE column type"))
         }
     }
 }

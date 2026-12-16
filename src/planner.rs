@@ -6708,6 +6708,7 @@ fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<Physica
         return finish_plan(db, &cbo_ctx, select, scan);
     }
     if let Some(source) = &select.json_table {
+        crate::engine::executor::select::validate_json_table_paths(&source.path, &source.columns)?;
         let columns = crate::engine::executor::select::json_table_columns(source);
         let mut seen = std::collections::HashSet::new();
         if let Some(duplicate) = columns
@@ -14673,6 +14674,11 @@ fn choose_scan_checked(
             hints,
         ));
     };
+    // Identifier-only walks miss normalized expression and ARRAY keys.
+    let mut possible_keys = possible_keys;
+    if !possible_keys.contains(&choice.index.name) {
+        possible_keys.push(choice.index.name.clone());
+    }
     let height = index_cost_height(&table.schema, &choice.index, total_rows);
     // Compute the order-preserving-LIMIT signal before `filter` and
     // `expr` are consumed by the IndexAccessKind branches below. Used
@@ -18770,6 +18776,25 @@ fn multi_valued_index_access(
     if prefix.len() != multi_pos {
         return None;
     }
+    // Text keys cannot cover all JSON-equal numeric spellings. A deferred
+    // parameter can also change domain on the next execution.
+    if matches!(
+        expr_part.data_type,
+        DataTypeKind::VarChar { .. } | DataTypeKind::VarBinary { .. }
+    ) && !values.iter().all(|v| match v {
+        PlanConstraintValue::Concrete(Value::String(_) | Value::SmallString(_)) => true,
+        PlanConstraintValue::Concrete(Value::Json(bytes)) => {
+            crate::engine::json::JsonbRef::new(bytes).is_ok_and(|n| {
+                matches!(
+                    n.json_type(),
+                    crate::engine::json::JsonType::String | crate::engine::json::JsonType::Boolean
+                )
+            })
+        }
+        _ => false,
+    }) {
+        return None;
+    }
     let mut keys = Vec::with_capacity(values.len());
     for value in values {
         let part = match value {
@@ -20000,18 +20025,62 @@ fn collect_multi_valued_index_constraints(
             collect_multi_valued_index_constraints(left, values_by_expr);
             collect_multi_valued_index_constraints(right, values_by_expr);
         }
+        Expr::Binary {
+            op: BinaryOp::Or, ..
+        } => {
+            // A union is complete only when every arm has a necessary
+            // probe on the same indexed source.
+            let mut pending = vec![expr];
+            let mut union = Vec::new();
+            let mut source = None;
+            while let Some(arm) = pending.pop() {
+                if let Expr::Binary {
+                    left,
+                    op: BinaryOp::Or,
+                    right,
+                } = arm
+                {
+                    pending.push(right);
+                    pending.push(left);
+                    continue;
+                }
+                if !matches!(arm, Expr::Function { .. }) {
+                    return;
+                }
+                let mut probes = HashMap::new();
+                collect_multi_valued_index_constraints(arm, &mut probes);
+                let Some((fp, values)) = probes.into_iter().next() else {
+                    return;
+                };
+                if values.is_empty() || source.is_some_and(|old| old != fp) {
+                    return;
+                }
+                source = Some(fp);
+                union.extend(values);
+            }
+            if let Some(fp) = source {
+                values_by_expr.entry(fp).or_insert(union);
+            }
+        }
         Expr::Function { name, args, .. }
             if name.eq_ignore_ascii_case("__MEMBER_OF") && args.len() == 2 =>
         {
-            let Some(value) = expr_to_plan_constraint(&args[0]) else {
+            let Some(mut value) = expr_to_plan_constraint(&args[0]) else {
                 return;
             };
+            if crate::engine::expr::expr_is_boolean_typed(&args[0]) {
+                if let PlanConstraintValue::Concrete(v @ (Value::Int(_) | Value::UInt(_))) =
+                    &mut value
+                {
+                    *v = Value::Json(crate::engine::expr::value_to_jsonb_typed(v, true));
+                }
+            }
             if matches!(&value,PlanConstraintValue::Concrete(Value::Json(bytes)) if crate::engine::json::JsonbRef::new(bytes).is_ok_and(|node|node.is_null()||node.is_array()||node.is_object()))
             {
                 return;
             }
             let fp = crate::engine::expr_program::unqualified_expr_fingerprint(&args[1]);
-            values_by_expr.entry(fp).or_default().push(value);
+            values_by_expr.entry(fp).or_insert_with(|| vec![value]);
         }
         Expr::Function { name, args, .. }
             if name.eq_ignore_ascii_case("JSON_CONTAINS") && args.len() >= 2 =>
@@ -20022,18 +20091,18 @@ fn collect_multi_valued_index_constraints(
                 let Some(source) = json_extract_expr(&args[0], &args[2]) else {
                     return;
                 };
-                let Some(value) = expr_to_single_json_array_candidate(&args[1]) else {
+                let Some(value) = expr_to_required_json_candidate(&args[1]) else {
                     return;
                 };
                 let fp = crate::engine::expr_program::unqualified_expr_fingerprint(&source);
-                values_by_expr.entry(fp).or_default().push(value);
+                values_by_expr.entry(fp).or_insert_with(|| vec![value]);
                 return;
             };
-            let Some(value) = expr_to_single_json_array_candidate(value) else {
+            let Some(value) = expr_to_required_json_candidate(value) else {
                 return;
             };
             let fp = crate::engine::expr_program::unqualified_expr_fingerprint(source);
-            values_by_expr.entry(fp).or_default().push(value);
+            values_by_expr.entry(fp).or_insert_with(|| vec![value]);
         }
         Expr::Function { name, args, .. }
             if name.eq_ignore_ascii_case("JSON_OVERLAPS") && args.len() == 2 =>
@@ -20046,84 +20115,59 @@ fn collect_multi_valued_index_constraints(
                 return;
             };
             let fp = crate::engine::expr_program::unqualified_expr_fingerprint(source);
-            values_by_expr.entry(fp).or_default().extend(values);
+            if !values.is_empty() {
+                values_by_expr.entry(fp).or_insert(values);
+            }
         }
         _ => {}
     }
 }
 
-fn expr_to_single_json_array_candidate(expr: &Expr) -> Option<PlanConstraintValue> {
-    expr_to_json_array_candidates(expr).and_then(|mut values| {
-        if values.len() == 1 {
-            Some(values.remove(0))
-        } else {
-            None
-        }
-    })
+// Any element is necessary for containment. The original predicate
+// still verifies the entire document, including all other candidates.
+fn expr_to_required_json_candidate(expr: &Expr) -> Option<PlanConstraintValue> {
+    expr_to_json_array_candidates(expr)?.into_iter().next()
 }
 
 fn expr_to_json_array_candidates(expr: &Expr) -> Option<Vec<PlanConstraintValue>> {
-    match expr_literal_value(expr)? {
-        Value::Json(bytes) => json_array_values_to_plan_constraints(&bytes),
-        Value::String(text) | Value::Decimal(text) => crate::engine::json::parse_text_opt(&text)
-            .and_then(|bytes| json_array_values_to_plan_constraints(&bytes)),
-        Value::Bytes(bytes) => {
-            let text = String::from_utf8_lossy(&bytes);
-            crate::engine::json::parse_text_opt(&text)
-                .and_then(|bytes| json_array_values_to_plan_constraints(&bytes))
-        }
-        other => Some(vec![PlanConstraintValue::Concrete(other)]),
-    }
-}
-
-fn json_array_values_to_plan_constraints(bytes: &[u8]) -> Option<Vec<PlanConstraintValue>> {
-    let dom = crate::engine::json::to_serde(bytes).ok()?;
-    let serde_json::Value::Array(items) = dom else {
-        // Scalar candidate: single-element candidate list (treat like an
-        // array with one element per MySQL semantics for JSON_CONTAINS).
-        // Non-scalar (array/object) as the whole candidate is rejected —
-        // MVI keys are scalars only.
-        return match dom {
-            serde_json::Value::Null
-            | serde_json::Value::Object(_)
-            | serde_json::Value::Array(_) => None,
-            _ => Some(vec![PlanConstraintValue::Concrete(Value::Json(
-                bytes.to_vec(),
-            ))]),
-        };
+    use crate::engine::json::{parse_text_opt, JsonbRef};
+    let bytes = match expr_literal_value(expr)? {
+        Value::Json(bytes) => bytes,
+        Value::String(text) => parse_text_opt(&text)?,
+        Value::SmallString(text) => parse_text_opt(std::str::from_utf8(text.as_slice()).ok()?)?,
+        // Do not hide an invalid document diagnostic behind an empty probe.
+        _ => return None,
     };
-    let mut values = Vec::with_capacity(items.len());
-    for item in items {
-        if item.is_null() {
-            return None;
-        }
-        // M2/C4 (fixes P2-9): if ANY element in the candidate array is
-        // itself non-scalar (nested array or object), the MVI fast path
-        // is unsound — an MVI stores CAST(... AS <scalar type> ARRAY)
-        // entries, and cast_multi_valued_index_element rejects non-scalar
-        // elements with 3903. Without this bail-out the planner would
-        // silently coerce nested items to 0 and produce false positives.
-        // Falling back to the general row-eval path is always correct.
-        if item.is_object() || item.is_array() {
-            return None;
-        }
-        values.push(PlanConstraintValue::Concrete(Value::Json(
-            crate::engine::json::from_serde(&item),
-        )));
+    let root = JsonbRef::new(&bytes).ok()?;
+    if !root.is_array() {
+        return (!root.is_null() && !root.is_object())
+            .then(|| vec![PlanConstraintValue::Concrete(Value::Json(bytes))]);
     }
-    Some(values)
+    // Keep native decimal and temporal tags. Never probe a subset of an
+    // OVERLAPS disjunction when any candidate is unsupported.
+    root.array_iter()
+        .map(|node| {
+            if node.is_null() || node.is_array() || node.is_object() {
+                return None;
+            }
+            Some(PlanConstraintValue::Concrete(Value::Json(
+                node.to_owned_bytes(),
+            )))
+        })
+        .collect()
 }
 
 fn json_extract_expr(doc: &Expr, path: &Expr) -> Option<Expr> {
     let path_value = expr_literal_value(path)?;
     let path = match path_value {
-        Value::String(s) | Value::Decimal(s) => s,
-        Value::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
-        other => other.to_display_string(),
+        Value::String(s) => s,
+        Value::SmallString(s) => std::str::from_utf8(&s).ok()?.to_owned(),
+        _ => return None,
     };
-    if path.is_empty() {
-        return None;
-    }
+    crate::engine::json::JsonPath::parse(&path)
+        .ok()?
+        .concrete_legs()
+        .ok()?;
     Some(Expr::Binary {
         left: Box::new(doc.clone()),
         op: BinaryOp::Arrow,
