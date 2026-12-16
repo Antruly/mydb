@@ -705,7 +705,7 @@ fn authorize_prepared_template(
     session: &SessionContext,
     template: &PreparedSelectTemplate,
 ) -> Result<(), QueryError> {
-    if prepared_select_auth_cache_allowed(session)
+    if super::dispatch::prepared_auth_cache_allowed(session)
         && template.authorization_account == session.authenticated_as
     {
         db.ensure_operational()?;
@@ -722,7 +722,7 @@ fn authorize_prepared_template(
         &Statement::Select((*template.select).clone()),
         &template.required_privileges,
     )?;
-    if prepared_select_auth_cache_allowed(session)
+    if super::dispatch::prepared_auth_cache_allowed(session)
         && template.authorization_account == session.authenticated_as
     {
         template
@@ -737,7 +737,7 @@ fn authorize_prepared_select(
     session: &SessionContext,
     rp: &PreparedSelectMemo,
 ) -> Result<(), QueryError> {
-    if prepared_select_auth_cache_allowed(session)
+    if super::dispatch::prepared_auth_cache_allowed(session)
         && rp.authorization_account == session.authenticated_as
     {
         db.ensure_operational()?;
@@ -753,17 +753,11 @@ fn authorize_prepared_select(
         &Statement::Select((*rp.presentation_select).clone()),
         rp.compiled.required_privileges(),
     )?;
-    if prepared_select_auth_cache_allowed(session)
+    if super::dispatch::prepared_auth_cache_allowed(session)
         && rp.authorization_account == session.authenticated_as
     {
         rp.authorized_auth_epoch
             .store(authorized_epoch, Ordering::Release);
     }
     Ok(())
-}
-
-fn prepared_select_auth_cache_allowed(session: &SessionContext) -> bool {
-    session.active_roles.is_empty()
-        && session.view_security_overrides.is_empty()
-        && session.temp_tables.is_empty()
 }

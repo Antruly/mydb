@@ -32,8 +32,10 @@ fn parse_call(parser: &mut Parser) -> Result<Expr, ParserError> {
     }
     let mut args = parser.parse_comma_separated(Parser::parse_expr)?;
     if parser.consume_token(&Token::RParen) {
-        // Preserve ordinary calls and the seven-argument catalog form. The
-        // evaluator remains responsible for ordinary function arity errors.
+        // The seven-field lowered AST is internal, not a SQL overload.
+        if args.len() == 7 {
+            return parser.expected("JSON_VALUE response clauses", parser.peek_token());
+        }
         return Ok(call(name, args));
     }
     if args.len() != 2 {
@@ -55,7 +57,13 @@ fn parse_call(parser: &mut Parser) -> Result<Expr, ParserError> {
         } else if parser.parse_keyword(Keyword::ERROR) {
             ("ERROR", null())
         } else if parser.parse_keyword(Keyword::DEFAULT) {
-            ("DEFAULT", parser.parse_expr()?)
+            let default = parser.parse_expr()?;
+            if !matches!(&default, Expr::Value(value) if !matches!(value.value,Value::Null))
+                && !matches!(&default, Expr::UnaryOp{op:sqlparser::ast::UnaryOperator::Minus|sqlparser::ast::UnaryOperator::Plus,expr} if matches!(expr.as_ref(),Expr::Value(_)))
+            {
+                return parser.expected("literal JSON_VALUE default", parser.peek_token());
+            }
+            ("DEFAULT", default)
         } else {
             return parser.expected(
                 "NULL, ERROR or DEFAULT in JSON_VALUE response clause",
@@ -64,6 +72,9 @@ fn parse_call(parser: &mut Parser) -> Result<Expr, ParserError> {
         };
         parser.expect_keyword(Keyword::ON)?;
         let slot = if parser.parse_keyword(Keyword::EMPTY) {
+            if on_error.is_some() {
+                return parser.expected("ON EMPTY before ON ERROR", parser.peek_token());
+            }
             &mut on_empty
         } else if parser.parse_keyword(Keyword::ERROR) {
             &mut on_error
@@ -119,10 +130,22 @@ fn parse_returning_type(parser: &mut Parser) -> Result<String, ParserError> {
         let _ = parser.parse_keyword(Keyword::INTEGER);
     }
     if parser.consume_token(&Token::LParen) {
+        if !matches!(
+            name.as_str(),
+            "CHAR" | "DECIMAL" | "TIME" | "DATETIME" | "FLOAT"
+        ) {
+            return parser.expected(
+                "JSON_VALUE return type without parameters",
+                parser.peek_token(),
+            );
+        }
         let precision = parser.parse_literal_uint()?;
         name.push('(');
         name.push_str(&precision.to_string());
         if parser.consume_token(&Token::Comma) {
+            if !name.starts_with("DECIMAL(") {
+                return parser.expected("single return type parameter", parser.peek_token());
+            }
             name.push(',');
             name.push_str(&parser.parse_literal_uint()?.to_string());
         }

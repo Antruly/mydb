@@ -118,7 +118,10 @@ do not hold, wodenbase falls back to an executable regular plan. For example:
 - `HASH_JOIN` cannot build a hash join when the join has no extractable
   equi-join keys;
 - `INDEX_NLJ` cannot build an index nested-loop join when the inner table
-  has no usable join index;
+  has no usable join index. A DECIMAL probe into a FLOAT or DOUBLE index
+  can lose SQL-equal rows during key conversion. This lookup is ineligible
+  even with the hint. A legal hash alternative remains available when the
+  requested index join cannot be formed.
 - `INDEX_FFS` falls back to a regular access path when the specified index
   does not cover the columns required by the query;
 - `PARALLEL` still runs with a serial plan when there is no parallelizable

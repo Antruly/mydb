@@ -25,8 +25,8 @@ Atomically creates one or more accounts, configuring the authentication plugin, 
 
 - Supports caching_sha2_password, mysql_native_password, and sha256_password; AS accepts the plugin-format authentication string, while BY accepts plaintext and hashes it.
 - Multiple accounts are fully validated first and then committed atomically; target conflicts never overwrite existing accounts. IF NOT EXISTS produces a 3163 Note.
-- Options such as SSL, MAX_QUERIES/UPDATES/CONNECTIONS, MAX_USER_CONNECTIONS, and password history/expiration/locking apply to all accounts in the statement.
-- BY RANDOM PASSWORD returns a result row containing the generated credential; it is not a SHOW WARNINGS message. Treat the result as a secret.
+- Options such as SSL, MAX_QUERIES/UPDATES/CONNECTIONS, MAX_USER_CONNECTIONS, and password history/expiration/locking apply to all accounts in the statement. Put shared options after the last account. CREATE also accepts identical options repeated on earlier accounts when the final account specifies the same settings. Conflicting or unshared earlier options fail before any accounts are created.
+- BY RANDOM PASSWORD returns the generated credential in a result row. Treat the result as a secret. CREATE USER, ALTER USER, and SET PASSWORD generate 20-character passwords and enforce the installed validation policy. If the generated value does not satisfy it, the statement fails with error 1819.
 
 ## Account Options
 
@@ -57,7 +57,7 @@ Atomically creates one or more accounts, configuring the authentication plugin, 
 | ACCOUNT LOCK/UNLOCK | Explicit login lock, separate from temporary failed-login lockout |
 | PASSWORD EXPIRE/HISTORY/REUSE/REQUIRE CURRENT DEFAULT | Inherit the corresponding global policy; an explicit account override takes precedence |
 | FAILED_LOGIN_ATTEMPTS and PASSWORD_LOCK_TIME | Temporary failure threshold and lock duration in days; explicit ACCOUNT UNLOCK clears the failed-login lock |
-| COMMENT / ATTRIBUTE | Text comment or validated JSON account metadata; ALTER applies metadata patch semantics |
+| COMMENT / ATTRIBUTE | CREATE stores the initial JSON object, omitting top-level null members and preserving nested nulls. COMMENT writes to metadata.comment and requires object metadata. See [ALTER USER](alter-user.md) for merge rules. |
 | DEFAULT ROLE | Roles to grant/activate by default, checked under role-delegation authority |
 
 These are real account-level quotas/policies and are separate from unsupported RESOURCE GROUP/VCPU scheduling. Policy numeric ranges are validated by their target field; unknown or unsupported options are errors. Plaintext password changes are checked by validate_password when that component is installed. AS authentication strings are validated in the selected plugin's format rather than re-hashed as plaintext.

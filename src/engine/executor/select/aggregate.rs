@@ -560,7 +560,11 @@ pub(crate) fn json_objectagg_key_expr(expr: &Expr) -> Expr {
     Expr::Function {
         name: "CAST".into(),
         args: vec![
-            expr.clone(),
+            Expr::Function {
+                name: "__JSON_OBJECTAGG_KEY".into(),
+                args: vec![expr.clone()],
+                distinct: false,
+            },
             Expr::Literal(crate::parser::Literal::String("CHAR".into())),
         ],
         distinct: false,
@@ -3283,8 +3287,11 @@ impl Accumulator for JsonObjectAggAcc {
         if matches!(value, Value::Null) {
             return Ok(());
         }
-        // The planner feeds each row as a typed JSONB `JSON_ARRAY(key, value)`.
-        let encoded = value_to_jsonb_typed(&value, false);
+        // Consume the typed JSON_ARRAY(key, value) without cloning the pair.
+        let encoded = match value {
+            Value::Json(bytes) => bytes,
+            other => value_to_jsonb_typed(&other, false),
+        };
         let root = crate::engine::json::JsonbRef::new(&encoded)?;
         let mut items = root.array_iter();
         let Some(key_node) = items.next() else {
@@ -3300,27 +3307,26 @@ impl Accumulator for JsonObjectAggAcc {
             return Err(crate::error::catalog::ER_JSON_DOCUMENT_NULL_KEY
                 .error("JSON documents may not contain NULL member names."));
         }
-        let key = key_node
-            .as_str()
-            .map(str::to_string)
-            .unwrap_or_else(|| crate::engine::json::unquote_text(&key_node.to_owned_bytes()));
+        let key = match key_node.as_str() {
+            Some(key) => std::borrow::Cow::Borrowed(key),
+            None => std::borrow::Cow::Owned(crate::engine::json::unquote_text(key_node.as_bytes())),
+        };
         let json_value = value_node.to_owned_bytes();
-        // Inserting an equal key replaces only the value. Preserve the
-        // capacity of the key already owned by the map, including after clone.
-        let (key_bytes, prior_cost) =
-            self.map
-                .get_key_value(&key)
-                .map_or((key.capacity(), 0), |(key, prior)| {
-                    (
-                        key.capacity(),
-                        key.capacity().saturating_add(prior.capacity()),
-                    )
-                });
-        let entry_cost = key_bytes.saturating_add(json_value.capacity());
+        // Keep the original key allocation for duplicates. Only the value
+        // changes, so its capacity is the entire delta to the memory budget.
+        if let Some(prior) = self.map.get_mut(key.as_ref()) {
+            self.payload_bytes = self
+                .payload_bytes
+                .saturating_sub(prior.capacity())
+                .saturating_add(json_value.capacity());
+            *prior = json_value;
+            return Ok(());
+        }
+        let key = key.into_owned();
         self.payload_bytes = self
             .payload_bytes
-            .saturating_sub(prior_cost)
-            .saturating_add(entry_cost);
+            .saturating_add(key.capacity())
+            .saturating_add(json_value.capacity());
         self.map.insert(key, json_value);
         Ok(())
     }

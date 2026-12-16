@@ -230,6 +230,22 @@ ORDER BY revenue_rank, region;
 Enter `quit` to exit the client, then press **Ctrl+C** in the server terminal
 to stop it. Restart with the same data directory to reopen your data.
 
+### Windows service
+
+In Windows builds that include `install-windows-service.ps1`, run the following
+from the extracted directory in elevated 64-bit Windows PowerShell:
+
+```powershell
+.\install-windows-service.ps1
+Start-Service wodenbase
+```
+
+Review the private configuration before starting. Installation creates a
+virtual service account and a new data directory. See the
+[Windows service guide](docs/windows-service.md) for the initial password,
+boot startup, custom instances, shutdown and uninstall. The 1.1.1 archive
+predates the installer.
+
 ### Linux systemd service
 
 Linux release packages include a Bash installer for running the downloaded binary

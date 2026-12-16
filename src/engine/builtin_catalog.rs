@@ -146,6 +146,7 @@ macro_rules! scalar_catalog {
         enum FunctionKernel {
             IntegerCast { unsigned: bool, direct: bool },
             JsonScalar(crate::engine::json::SqlScalarSource),
+            JsonObjectAggKey,
             MemberOf(bool),
             WeightStringTyped(Option<u16>),
             OrdCharset(&'static str),
@@ -166,13 +167,13 @@ macro_rules! scalar_catalog {
             fn may_error(self, arity: usize) -> bool {
                 match self {
                     $(Self::$variant => ($diagnostic)(arity),)*
-                    Self::IntegerCast { .. } | Self::JsonScalar(_) | Self::MemberOf(_) | Self::WeightStringTyped(_) | Self::OrdCharset(_) | Self::TemporalString(_) | Self::DecimalString(_) | Self::BitString(_) | Self::Field(_) | Self::Math(_) | Self::Network(_) | Self::GeometryConstructor(..) | Self::Spatial(_) | Self::LegacyDeterministic(_) | Self::LegacySession(_) => true,
+                    Self::IntegerCast { .. } | Self::JsonScalar(_) | Self::JsonObjectAggKey | Self::MemberOf(_) | Self::WeightStringTyped(_) | Self::OrdCharset(_) | Self::TemporalString(_) | Self::DecimalString(_) | Self::BitString(_) | Self::Field(_) | Self::Math(_) | Self::Network(_) | Self::GeometryConstructor(..) | Self::Spatial(_) | Self::LegacyDeterministic(_) | Self::LegacySession(_) => true,
                 }
             }
             fn is_deterministic(self) -> bool {
                 match self {
                     $(Self::$variant => $deterministic,)*
-                    Self::IntegerCast { .. } | Self::JsonScalar(_) | Self::MemberOf(_) | Self::WeightStringTyped(_) | Self::OrdCharset(_) | Self::TemporalString(_) | Self::DecimalString(_) | Self::BitString(_) | Self::Field(_) | Self::Math(_) | Self::Network(_) | Self::GeometryConstructor(..) | Self::Spatial(_) | Self::LegacyDeterministic(_) => true,
+                    Self::IntegerCast { .. } | Self::JsonScalar(_) | Self::JsonObjectAggKey | Self::MemberOf(_) | Self::WeightStringTyped(_) | Self::OrdCharset(_) | Self::TemporalString(_) | Self::DecimalString(_) | Self::BitString(_) | Self::Field(_) | Self::Math(_) | Self::Network(_) | Self::GeometryConstructor(..) | Self::Spatial(_) | Self::LegacyDeterministic(_) => true,
                     Self::LegacySession(_) => false,
                 }
             }

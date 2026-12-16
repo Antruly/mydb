@@ -2626,12 +2626,99 @@ impl CtasSource {
     }
 }
 
+// A merged view exposes an integer expression through a reference. MySQL
+// derives its CTAS width from the expression range, unlike a direct function
+// call or a materialized column. Follow projection aliases, never row values.
+fn ctas_view_integer_types(
+    query: &crate::parser::QueryExpr,
+) -> Vec<Option<crate::parser::DataType>> {
+    use crate::parser::DataType;
+    use crate::storage::DataTypeKind;
+    let crate::parser::QueryExpr::Select(outer) = query else {
+        return Vec::new();
+    };
+    let Some(inner) = outer.derived.as_ref().and_then(|q| q.as_select()) else {
+        return Vec::new();
+    };
+    if !outer.joins.is_empty()
+        || inner.no_merge
+        || inner.from.is_empty()
+        || inner.distinct
+        || inner.limit.is_some()
+        || inner.offset.is_some()
+        || !inner.group_by.is_empty()
+        || inner.having.is_some()
+        || !inner.named_windows.is_empty()
+        || select_projection_has_aggregate(&inner.projection)
+        || inner.projection.iter().any(|item| match item {
+            SelectItem::Expr { expr, .. } => crate::parser::visit::any_expr(expr, |node| {
+                matches!(node, Expr::WindowFunction { .. })
+            }),
+            _ => true,
+        })
+    {
+        return Vec::new();
+    }
+    let mut by_name = HashMap::new();
+    let mut types = Vec::with_capacity(inner.projection.len());
+    for item in &inner.projection {
+        let ty = match item {
+            SelectItem::Expr {
+                expr: Expr::Function { name, .. },
+                alias: Some(alias),
+            } => {
+                let ty =
+                    crate::engine::expr::resolved_view_stored_function(name).and_then(|f| match f
+                        .return_type
+                        .as_ref()?
+                    {
+                        DataTypeKind::TinyInt
+                        | DataTypeKind::SmallInt
+                        | DataTypeKind::MediumInt => Some(DataType::Int),
+                        DataTypeKind::Int => Some(DataType::BigInt),
+                        _ => None,
+                    });
+                if let Some(ty) = &ty {
+                    by_name.insert(alias.to_ascii_lowercase(), ty.clone());
+                }
+                ty
+            }
+            _ => None,
+        };
+        types.push(ty);
+    }
+    if by_name.is_empty() {
+        return Vec::new();
+    }
+    let mut outputs = Vec::new();
+    for item in &outer.projection {
+        match item {
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
+                outputs.extend_from_slice(&types)
+            }
+            SelectItem::Expr { expr, .. } => {
+                let key = match expr {
+                    Expr::Identifier(name) => Some(name),
+                    Expr::CompoundIdentifier(parts) => parts.last(),
+                    _ => None,
+                };
+                outputs.push(
+                    key.and_then(|k| by_name.get(&k.to_ascii_lowercase()))
+                        .cloned(),
+                );
+            }
+        }
+    }
+    outputs
+}
+
 fn prepare_ctas_source(
     db: &Arc<Database>,
     session: &mut SessionContext,
     query: crate::parser::QueryExpr,
     registry: &SessionRegistry,
 ) -> Result<CtasSource, QueryError> {
+    let view_integers = ctas_view_integer_types(&query);
     let outer_nullable = ctas_outer_nullable_sources(&query);
     let static_nullable = ctas_static_projection_nullability(db, session, &query);
     let (group_concat_outputs, group_concat_collations) =
@@ -2651,7 +2738,10 @@ fn prepare_ctas_source(
         // Parent sinks consume rows themselves; suppress optional response
         // materialization while retaining blocking operators inside the plan.
         let _streaming = super::select::force_streaming_response_scope();
-        let response = execute_statement(db, session, query.into_statement(), registry)?;
+        // The outer CTAS already expanded the query. Preserve its private
+        // view call sites during validation and execution of this child.
+        let response =
+            execute_statement_inner(db, session, query.into_statement(), registry, true)?;
         crate::engine::expr::reject_strict_numeric_materialization_warnings()?;
         Ok(response)
     })?;
@@ -2690,6 +2780,9 @@ fn prepare_ctas_source(
                     || static_nullable.get(idx).copied().unwrap_or(false)
                     || col.source.flags & crate::mysql::protocol::NOT_NULL_FLAG == 0,
             )?;
+            if let Some(Some(ty)) = view_integers.get(idx) {
+                column.data_type = ty.clone();
+            }
             if group_concat_outputs.get(idx).copied().unwrap_or(false) {
                 let max_len =
                     super::select::aggregate::group_concat_max_len().min(u32::MAX as usize) as u32;
@@ -4978,6 +5071,13 @@ fn set_assignment_scope_for_auth(assignment: &SetAssignment) -> Option<SetScope>
     scope.or(Some(SetScope::Session))
 }
 
+/// Prepared SELECT and DML cache only decisions independent of session-local objects and roles.
+pub(super) fn prepared_auth_cache_allowed(session: &SessionContext) -> bool {
+    session.active_roles.is_empty()
+        && session.view_security_overrides.is_empty()
+        && session.temp_tables.is_empty()
+}
+
 pub(super) fn prepared_required_privileges(
     session: &SessionContext,
     statement: &Statement,
@@ -5835,7 +5935,7 @@ fn execute_create_user(
     let mut cache_seeds = Vec::new();
     let mut created_accounts = Vec::new();
     let mut generated_passwords = Vec::new();
-    db.mutate_auth_catalog(|auth| {
+    db.mutate_auth_catalog_if_changed(|auth| {
         let default_roles = stmt
             .default_roles
             .iter()
@@ -5946,6 +6046,7 @@ fn execute_create_user(
                     account.user_attributes_json.as_deref(),
                     spec.attribute_json.as_deref(),
                     spec.comment.as_deref(),
+                    true,
                 )?);
             }
             auth.accounts.insert(account_id(&key), account);
@@ -5966,7 +6067,7 @@ fn execute_create_user(
                 auth.default_roles.push(edge);
             }
         }
-        Ok(())
+        Ok(!created_accounts.is_empty())
     })?;
     for key in created_accounts {
         crate::engine::auth::failed_login_clear(&key);
@@ -6303,10 +6404,12 @@ fn apply_alter_user_with_password(
         //   2. password + pre_hashed → store verbatim
         //   3. password (plaintext) → hash via plugin
         //   4. no password change → leave alone
-        let new_auth_string: Option<String> = if let Some(ref plain) = generated_random_password {
-            Some(checked_password_auth_string(&account.plugin, plain)?)
-        } else if let Some(password) = password_override.or(stmt.password.as_deref()) {
-            if stmt.password_is_pre_hashed {
+        let new_password = generated_random_password
+            .as_deref()
+            .or(password_override)
+            .or(stmt.password.as_deref());
+        let new_auth_string: Option<String> = if let Some(password) = new_password {
+            if stmt.password_is_pre_hashed && generated_random_password.is_none() {
                 Some(password.to_owned())
             } else {
                 // Stage 3: validate_password enforcement on the new plaintext
@@ -6472,6 +6575,7 @@ fn apply_alter_user_with_password(
                 account.user_attributes_json.as_deref(),
                 stmt.attribute_json.as_deref(),
                 stmt.comment.as_deref(),
+                false,
             )?);
         }
         cache_credential = Some(account.authentication_string.clone());
@@ -6880,6 +6984,7 @@ fn merge_user_attributes(
     existing: Option<&str>,
     attribute_json: Option<&str>,
     comment: Option<&str>,
+    creating: bool,
 ) -> Result<String, QueryError> {
     let mut current: serde_json::Value = match existing {
         Some(s) => serde_json::from_str(s).unwrap_or(serde_json::json!({})),
@@ -6898,7 +7003,14 @@ fn merge_user_attributes(
                 "User attribute must be a JSON object",
             ));
         }
-        json_merge_patch(&mut current, &parsed);
+        if creating {
+            // CREATE installs the initial nested document verbatim. Only
+            // top-level null members are absent in the original definition.
+            current = parsed;
+            current.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+        } else {
+            json_merge_patch(&mut current, &parsed);
+        }
     }
     if let Some(comment) = comment {
         let Some(object) = current.as_object_mut() else {
@@ -6910,12 +7022,16 @@ fn merge_user_attributes(
         let metadata = object
             .entry("metadata")
             .or_insert_with(|| serde_json::json!({}));
-        if let Some(obj) = metadata.as_object_mut() {
-            obj.insert(
-                "comment".to_string(),
-                serde_json::Value::String(comment.to_string()),
-            );
-        }
+        let obj = metadata.as_object_mut().ok_or_else(|| {
+            error(
+                crate::error::catalog::ER_INVALID_USER_ATTRIBUTE_JSON,
+                "COMMENT requires the metadata attribute to be a JSON object",
+            )
+        })?;
+        obj.insert(
+            "comment".to_string(),
+            serde_json::Value::String(comment.to_string()),
+        );
     }
     serde_json::to_string(&current).map_err(|err| {
         error(
@@ -6927,6 +7043,9 @@ fn merge_user_attributes(
 
 fn json_merge_patch(target: &mut serde_json::Value, patch: &serde_json::Value) {
     use serde_json::Value;
+    if patch.is_object() && !target.is_object() {
+        *target = Value::Object(Default::default());
+    }
     match (target, patch) {
         (Value::Object(target_map), Value::Object(patch_map)) => {
             for (k, v) in patch_map {
@@ -7289,9 +7408,11 @@ fn execute_grant(
                                 });
                             if (stmt.grant_option || matches!(privilege, Privilege::GrantOption)) && !matches!(privilege, Privilege::Dynamic(_)) {
                                 for idx in positions.iter() {
-                                    let grant = &mut auth.grants[*idx];
-                                    if scope_equal(&grant.scope,&grant_scope) && !matches!(grant.privilege, Privilege::Dynamic(_)) {
-                                        grant.grant_option = true;
+                                    // Mutable indexing marks a slot dirty and clones shared
+                                    // rows. Inspect first so unrelated grants stay shared.
+                                    let grant = &auth.grants[*idx];
+                                    if !grant.grant_option && scope_equal(&grant.scope,&grant_scope) && !matches!(grant.privilege, Privilege::Dynamic(_)) {
+                                        auth.grants[*idx].grant_option = true;
                                     }
                                 }
                             }
@@ -12083,25 +12204,40 @@ pub(super) fn validate_into_column_count(
 pub(super) fn take_single_into_row(
     response: QueryResponse,
 ) -> Result<Option<Vec<Value>>, QueryError> {
+    map_single_into_row(response, Ok)
+}
+
+/// A routine handler for 1172 observes the already assigned first row.
+pub(super) fn map_single_into_row<T>(
+    response: QueryResponse,
+    assign: impl FnOnce(Vec<Value>) -> Result<T, QueryError>,
+) -> Result<Option<T>, QueryError> {
     let too_many = || {
         error(
             crate::error::catalog::ER_TOO_MANY_ROWS,
             "Result consisted of more than one row",
         )
     };
-    let from_rows = |rows: Vec<Vec<Value>>| {
-        if rows.len() > 1 {
-            Err(too_many())
-        } else {
-            Ok(rows.into_iter().next())
-        }
-    };
     match response {
-        QueryResponse::ResultSet(result) => from_rows(result.rows),
-        QueryResponse::SharedResultSet(result) => from_rows(result.rows),
+        QueryResponse::ResultSet(result) => {
+            let mut rows = result.rows.into_iter();
+            let first = rows.next().map(assign).transpose()?;
+            if rows.next().is_some() {
+                return Err(too_many());
+            }
+            Ok(first)
+        }
+        QueryResponse::SharedResultSet(result) => {
+            let mut rows = result.rows.into_iter();
+            let first = rows.next().map(assign).transpose()?;
+            if rows.next().is_some() {
+                return Err(too_many());
+            }
+            Ok(first)
+        }
         QueryResponse::StreamingResultSet(mut stream) => {
             let result = (|| {
-                let first = stream.cursor.next_row()?;
+                let first = stream.cursor.next_row()?.map(assign).transpose()?;
                 if first.is_some() && stream.cursor.next_row()?.is_some() {
                     return Err(too_many());
                 }

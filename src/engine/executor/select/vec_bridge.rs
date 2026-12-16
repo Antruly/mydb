@@ -1760,12 +1760,8 @@ pub(crate) static VEC_HASH_JOIN_HITS: std::sync::atomic::AtomicU64 =
 pub(crate) static VEC_HASH_JOIN_STREAM_HITS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// Whether the streaming vec HashJoin path is enabled. Today this is
-/// gated by `WB_VECTORIZED` (the streaming path is only safe
-/// for inner equi-joins without residual predicates / NULL-safe
-/// equality; the bridge enforces those preconditions before constructing
-/// the stream). The legacy row-based HashJoin remains the correctness
-/// owner for everything outside that envelope.
+/// Batch graph admission is independent of scalar versus vector kernel
+/// selection. Individual constructors validate keys, residuals and output.
 fn vec_hash_join_streaming_enabled(plan: &PhysicalPlan) -> bool {
     vectorize_enabled_for_plan(plan)
 }
@@ -2646,7 +2642,11 @@ impl AnalyzedBatchOperator<'_> {
                 key,
                 analyze_stats::take_pending_runtime_filter_rejected(),
             );
-            let (spill_bytes, spill_partitions) = analyze_stats::take_pending_hash_join_spill();
+            let (spill_bytes, spill_partitions, read) =
+                analyze_stats::take_pending_hash_join_spill();
+            if read > 0 {
+                analyze_stats::add_spill_bytes_read_key(key, read);
+            }
             if spill_bytes > 0 {
                 analyze_stats::add_spill_bytes(self.plan, spill_bytes);
                 analyze_stats::add_spill_shape(

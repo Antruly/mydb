@@ -85,6 +85,13 @@ eases incremental migration of existing configurations. Test, benchmark,
 crash-injection, and debug environment switches cannot be written into the config
 file.
 
+## Logical imports
+
+`ENGINE=MyISAM` declarations in logical SQL imports are converted to native
+transactional storage by default with SQL warning 1235; no startup switch is
+required. Metadata and binlog DDL report `InnoDB`. See [engine conversion and
+semantic differences](statement/ddl/create-table.md#engine-conversion-for-logical-imports).
+
 ## Logical replication credentials and write protection
 
 Configuring a MySQL replication channel enables `wb_replica_read_only` by
@@ -358,8 +365,8 @@ can close immediately.
   arguments, working directory, environment, and standard streams after the
   graceful shutdown sequence. The replacement has a new PID and waits for the
   old process to release the data-directory lock. Set `WB_RESTART_DISABLE=1`
-  when an external supervisor owns process replacement. Native Windows Service
-  registration and SCM lifecycle handling are not implemented.
+  when an external supervisor owns process replacement. The [Windows service](windows-service.md)
+  leaves restart to SCM. SQL `RESTART` returns error 3707 in service mode.
 - By default, startup is refused when the middle of the WAL is corrupted but
   record frames remain beyond it; the original is not truncated. Explicitly
   setting `WB_WAL_FORCE_RECOVER=1` allows lossy recovery, saving

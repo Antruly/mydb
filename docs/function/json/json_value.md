@@ -55,6 +55,16 @@ without a conversion warning.
   values. JSON_ARRAYAGG and JSON_OBJECTAGG likewise retain JSON result metadata
   in ordinary, empty and windowed aggregates.
 
+The parser validates RETURNING before evaluating the document. DECIMAL
+precision cannot exceed 65. Its scale cannot exceed 30 or the precision.
+TIME and DATETIME allow 0 through 6 fractional digits. SIGNED and UNSIGNED
+do not accept a width. Each response clause may occur once. The internal
+seven-field representation is not a SQL calling convention.
+
+An empty string converted to FLOAT or DOUBLE follows ON ERROR. A date-only
+string can convert to DATETIME at midnight. Out-of-range unsigned numbers
+follow the error policy without wrapping to a signed negative number.
+
 ## Related Functions
 
 [`JSON_EXTRACT`](json_extract.md), [`JSON_KEYS`](json_keys.md), [`JSON_LENGTH`](json_length.md), [`JSON_DEPTH`](json_depth.md).

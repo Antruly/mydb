@@ -6931,6 +6931,15 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
                 }
                 return compile_node(&args[0], schema);
             }
+            if name.eq_ignore_ascii_case("__JSON_OBJECTAGG_KEY") && args.len() == 1 {
+                return Ok(ExprNode::Function {
+                    kernel: FunctionKernel::JsonObjectAggKey,
+                    args: vec![compile_node(&args[0], schema)?],
+                    collation_id: None,
+                    suppress_string_truncation: false,
+                    result_coercion: None,
+                });
+            }
             if name.eq_ignore_ascii_case("__JSON_AGG_VALUE") && args.len() == 1 {
                 let node = compile_node(&args[0], schema)?;
                 return Ok(
@@ -7423,7 +7432,22 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
                     .iter()
                     .enumerate()
                     .map(|(index, arg)| {
-                        if crate::engine::expr::function_consumes_json_scalar(name,index) {
+                        let json_value =
+                            crate::engine::expr::function_consumes_json_scalar(name, index);
+                        let casts_json = index == 0
+                            && name.eq_ignore_ascii_case("CAST")
+                            && matches!(args.get(1), Some(Expr::Literal(Literal::String(target)))
+                                if target.eq_ignore_ascii_case("JSON"));
+                        // BoundValue cannot distinguish predicate results from 0/1.
+                        if (json_value || casts_json)
+                            && crate::engine::expr::expr_is_boolean_typed(arg)
+                        {
+                            return Ok(json_scalar_node(
+                                compile_node(arg, schema)?,
+                                crate::engine::json::SqlScalarSource::Boolean,
+                            ));
+                        }
+                        if json_value {
                             if let Some(source) = crate::engine::json::SqlScalarSource::for_type(&input_expr_type(arg,schema)) {
                                 return Ok(json_scalar_node(compile_node(arg,schema)?,source));
                             }
@@ -8899,8 +8923,15 @@ impl FunctionKernel {
             FunctionKernel::WeightStringTyped(collation) => {
                 eval_legacy_by_name("WEIGHT_STRING_TYPED", args, row, scratch, collation)
             }
+            FunctionKernel::JsonObjectAggKey => {
+                crate::engine::expr::json_objectagg_key(args[0].eval(row, scratch)?)
+            }
             FunctionKernel::JsonScalar(source) => {
-                Ok(Value::Json(source.encode(args[0].eval(row, scratch)?)))
+                let value = args[0].eval(row, scratch)?;
+                if matches!(value, Value::Null) {
+                    return Ok(Value::Null);
+                }
+                Ok(Value::Json(source.encode(value)))
             }
             FunctionKernel::BitString(bits) => {
                 crate::engine::expr::bit_string_value(args[0].eval(row, scratch)?, bits)

@@ -103,7 +103,8 @@ results or affected-row counts with MySQL:
   invalid. Regular expressions consistently reject mixed binary/text operands
   with error 3995, including when a numeric subject is converted to text.
 - Error locations and explanatory messages need not use MySQL's exact English
-  wording. JSON argument-type errors use the JSON error family; strict writes
+  wording. Most JSON argument-type errors use the JSON error family.
+  JSON_UNQUOTE reports 3064 for a non-string SQL scalar. Strict writes
   of non-finite DOUBLE strings use error 1367. These are explicit rejections.
 - For very large finite DOUBLE values, `ROUND`/`TRUNCATE` preserve the input
   when the requested decimal positions are below its numeric resolution;
@@ -214,8 +215,7 @@ results or affected-row counts with MySQL:
   configured via `WB_SESSION_TEMP_{TABLE,STORAGE,UNDO}_LIMIT`; exceeding the limits returns 1114.
   Rollback may retain reusable pages; TRUNCATE/DROP releases the storage quota.
   `ON COMMIT {PRESERVE ROWS|DELETE ROWS|DROP}` is a wodenbase extension.
-- **ENGINE**: only `wodenbase`/`InnoDB` registered in `SHOW ENGINES` are accepted; other names return
-  1286, and unimplemented physical-engine promises are no longer downgraded to metadata-only.
+- **ENGINE**: `wodenbase`/`InnoDB` select the native engine. `MyISAM` is accepted by default as a logical-import spelling and converted to native transactional storage with warning 1235; table metadata and binlog DDL use `InnoDB`. This covers CREATE TABLE, temporary tables, CTAS, and explicit partition/subpartition ENGINE options, including ALTER partition definitions. No startup switch is required. `SHOW ENGINES` still advertises only `wodenbase`/`InnoDB`; other names return 1286. `SET default_storage_engine=MyISAM` and `SET default_tmp_storage_engine=MyISAM` remain rejected. See [engine conversion](statement/ddl/create-table.md#engine-conversion-for-logical-imports).
 - **`ANALYZE TABLE t1, t2, ...`**: ✅ multi-table ordinary sampling returns status per table;
   `ANALYZE TABLE t PARTITION (p0,p1)` supports specifying partitions; UPDATE/DROP HISTOGRAM is limited to a single table.
 - **COMMENT length hard validation**: ✅ table 2048 / column 1024 / index 1024 / partition 1024 characters, independent of sql_mode (errno 1628/1629/1688/1793)
@@ -306,7 +306,7 @@ for syntax and operational limits.
 - `ANALYZE PARTITION` persists per-leaf row counts, heap pages, column/index sketches, and check status; the CBO merges costs over the pruned leaf set. Partition-wise hash join is enabled when the topology is identical and the equality join covers the full partition key, and partition-wise aggregate when `GROUP BY` covers the full partition key.
 - `ALTER TABLE ... ANALYZE PARTITION` permits writes during its pinned statistics scan by default and with `LOCK=NONE`. Aligned global deltas refresh the population baseline without combining leaf counts from different snapshots; busy scans preserve their baseline and live deltas.
 - Partition bulk DML, physical DDL, and partition statistics workspaces (including per-partition builders and leaf page lists) are charged to the unified governor categories `PartitionDmlBatch`, `PartitionDdl`, and `PartitionStats` respectively; current values and rejection counts are exposed via `SHOW STATUS`, `information_schema.WB_MEMORY_ADVISOR`, and the memory summary views.
-- Per-partition physical options: `ENGINE` accepts only the `wodenbase`/`InnoDB` current-engine aliases and is not persisted; `DATA/INDEX DIRECTORY`, `TABLESPACE`, `MAX_ROWS`, `MIN_ROWS`, and `NODEGROUP` return explicit not-supported errors and are never silently ignored.
+- Per-partition physical options: `ENGINE` accepts the `wodenbase`/`InnoDB` current-engine aliases and converts `MyISAM` with warning 1235; partition engine aliases are not persisted and binlog DDL uses `InnoDB` for the converted spelling; `DATA/INDEX DIRECTORY`, `TABLESPACE`, `MAX_ROWS`, `MIN_ROWS`, and `NODEGROUP` return explicit not-supported errors and are never silently ignored.
 - FULLTEXT, SPATIAL, HNSW, and IVF can be used on partitioned tables; this is a wodenbase extension enabled by default that no longer requires a runtime switch.
 
 ### Views (VIEW)
@@ -320,6 +320,7 @@ for syntax and operational limits.
 - **ALGORITHM tri-state**: `MERGE` / `UNDEFINED` / `TEMPTABLE` (genuinely materialized under `no_merge`).
 - **SQL SECURITY DEFINER / INVOKER**: ✅ the read path switches the privilege account. EXPLAIN additionally requires the caller to hold SHOW VIEW on referenced views and SELECT on their recursive dependencies; DEFINER execution privileges do not authorize plan disclosure.
 - **WITH CHECK OPTION** (LOCAL / CASCADED): ✅ genuinely enforced (post-DML image evaluation, failure 1369), including IN/EXISTS/scalar/ANY/ALL subquery predicates. Row-independent subqueries are materialized once per statement; correlated checks use each candidate post-image. Checks use the final image after BEFORE triggers and generated-column evaluation, including INSERT IGNORE filtering.
+- Single-target view UPDATE/DELETE inherits view ordering unless the outer statement supplies its own order. Function references in the view keep their defining context in DML, CHECK OPTION and CREATE TABLE AS SELECT.
 - **Updatable views**: single-table INSERT / UPDATE / DELETE ✅, including nested views with wildcards and renamed columns. Computed projection columns remain readable in DML predicates, while writes to those columns report 1348. As an extension, an explicit INSERT list containing only real columns can use base-table defaults even when the view also projects computed columns. REPLACE rejects deletion of conflicting rows outside the view with error 3059. Hidden base-table columns cannot be accessed via DML/locking reads.
 - **Read-side views**: multi-table UPDATE/DELETE may materialize aggregate or otherwise non-updatable views used only as read sources; writing such a view remains an error. Correlated WHERE subqueries in single-table views remain a supported extension: DML selects candidates from the statement read view, and CHECK OPTION evaluates candidate post-images.
 - **Maintenance**: CHECK TABLE validates view dependencies; ANALYZE/OPTIMIZE/REPAIR report that a view is not a base table. FLUSH TABLES accepts view names.
@@ -553,12 +554,21 @@ bounds, including NULL bindings and unsigned values. Other correlated domains,
 preflight-only sources, locking reads, and nested-query shapes retain the general
 per-row path. Plans and results are not shared across statement invocations.
 
+A FULL JOIN with an independent LATERAL SELECT on the right can run as an
+ordinary FULL JOIN. A dependent right side cannot supply independent unmatched
+rows and returns 1235. For INNER and LEFT LATERAL joins, an empty left input
+binds result metadata without evaluating the body.
+
 Static EXPLAIN (traditional, TREE and JSON) describes LATERAL derived joins as
 structural dependent blocks. Inner access paths are chosen during execution,
 so these blocks do not advertise a fixed index or row estimate.
 Direct EXPLAIN ANALYZE reports actual bindings and expansion counts for
-[dependent series](generate-series.md). Other lateral derived joins return
-1235 without executing the query.
+[dependent series](generate-series.md) and eligible single INNER, CROSS or
+LEFT LATERAL SELECT joins over a base table. The derived body may read one
+base table or have no FROM. TREE and JSON report loops, rows consumed before
+ON filtering and maximum rows per binding. An empty outer input has zero
+loops. Complex sources, nested queries, locking reads and unsupported
+expressions retain the static EXPLAIN path and return 1235 for ANALYZE.
 LATERAL inside materialized CTE definitions continues to use the CTE ANALYZE path.
 
 Aggregates inside correlated scalar subqueries belong to the enclosing block
@@ -703,11 +713,19 @@ accept both formats, while variable reads return the canonical hyphenated name.
   of MySQL's JSON plan schema; consumers must traverse operator inputs instead
   of assuming a table is directly under `query_block.table`.
 - Hash-join probe tables are marked `Using join buffer (hash join)`.
+  The plan flag `partition_wise` indicates eligibility. When the row executor
+  pairs physical partitions, EXPLAIN ANALYZE reports `actual_leaf_pairs` for
+  the measured hash join. Tuple key order matters for partition routing.
 - Hash Join text equality keys are encoded with the common collation resolved from both side expressions; explicit
   `utf8mb4_bin` stays case/accent sensitive, and the NULL-safe bit of `<=>` enters the key specification.
   Under low memory it runs Grace spill and recursive repartitioning; hot keys use a bounded chunked
   Hash Join after depth exhaustion instead of silently falling back to a general NLJ. Related runtime metrics are
-  exposed by `information_schema.WB_ENGINE_STATUS`.
+  exposed by `information_schema.WB_ENGINE_STATUS`. The cumulative counters
+  `hash_join_spill_bytes` and `hash_join_spill_read_bytes` include row and
+  vector partition I/O. Repeated hot-partition reads count each pass. The
+  vector replay counters exclude downstream output spools. EXPLAIN ANALYZE
+  reports partition writes and reads as `spill_bytes` and `spill_bytes_read`
+  on executing vector hash joins.
 - ➕ The `TRADITIONAL`/`JSON` combinations for `ANALYZE` and ANALYZE over all DML are a deliberate wodenbase
   superset; MySQL 8.0's ANALYZE surface is narrower.
 
@@ -1070,6 +1088,7 @@ Procedure bodies support the full procedural language: `BEGIN…END`, `DECLARE` 
 
 - **Stored functions execute row by row in SQL expressions**, matching MySQL stored-function evaluation: every user-defined function call executes per row; `DETERMINISTIC` / `NO SQL` remain declared metadata only and do not trigger inlining or constant folding.
 - Static SQL in routine bodies is validated at CREATE and compile-cached by schema_version + creation-time sql_mode; function expressions pin a `RoutineProgram` at parse time, so row-by-row execution no longer re-parses or contends for the global compile-cache lock.
+- Integer procedure parameters and locals can supply static LIMIT/OFFSET values. Cursors read current values from the declaration scope at OPEN. An in-routine SELECT INTO handler for 1172 sees the first row’s assignments.
 - In-procedure SQL-level `PREPARE` uses a connection-scoped lifetime and pre-parsed ASTs that can execute/deallocate across `CALL`s; dynamic SQL captures no locals, and functions/triggers continue to be rejected with 1336.
 - SQL PREPARE and COM_STMT prepared `CALL` support IN/OUT/INOUT placeholders; the binary protocol sets `SERVER_PS_OUT_PARAMS` on the OUT-parameter single-row result set.
 - `GET CURRENT/STACKED DIAGNOSTICS` uses a multi-condition, 1-based condition area; an `SQLWARNING` HANDLER can capture class-01 warnings produced by a statement, and named CONDITIONs can be used with SIGNAL/RESIGNAL.
@@ -1098,7 +1117,7 @@ Procedure bodies support the full procedural language: `BEGIN…END`, `DECLARE` 
 **✅** `{BEFORE|AFTER} {INSERT|UPDATE|DELETE} ... FOR EACH ROW [{FOLLOWS|PRECEDES}]`, `DROP TRIGGER`, `SHOW CREATE TRIGGER`, `SHOW TRIGGERS`, `I_S.TRIGGERS` (22 columns).
 
 - Full row-level coverage: multi-row INSERT / INSERT…SELECT / ODKU / REPLACE / IGNORE / LOAD DATA, single-table + multi-table UPDATE/DELETE, and partitioned tables.
-- NEW is writable only in BEFORE, OLD is never writable (1362); writes to the triggering table are rejected (1442); illegal `OLD` in INSERT / `NEW` in DELETE → 1363; generated columns are readable, assignment → 3105.
+- NEW is writable only in BEFORE, OLD is never writable (1362); writes to the triggering table are rejected (1442); illegal `OLD` in INSERT / `NEW` in DELETE → 1363; generated columns are readable. BEFORE assignments to generated fields are ignored and storage recomputes their values. AFTER triggers share the final row image.
 - Non-base-table targets: views → 1347, temporary tables → 1361; DEFINER privilege violation → 1227.
 - Trigger chains have a resource-protection depth limit of 32 by default, including enclosing routine frames. `WB_TRIGGER_MAX_DEPTH` overrides this server limit; exceeding it reports 1456 and rolls back the statement. Direct and indirect writes to an active triggering table report 1442 independently of this limit.
 - ❌ Deliberately not done: `FOR EACH STATEMENT` (absent from MySQL 8.0), FK cascades firing no triggers (same as MySQL), `TRUNCATE` firing no triggers.
@@ -1107,6 +1126,7 @@ Procedure bodies support the full procedural language: `BEGIN…END`, `DECLARE` 
 
 **✅/➕** `CREATE [DEFINER=...] EVENT [IF NOT EXISTS]`, `ALTER`/`DROP EVENT`, `SHOW EVENTS`/`SHOW CREATE EVENT`, `information_schema.events`, and the `event_scheduler` sysvar. `CREATE OR REPLACE EVENT` is a wodenbase extension.
 
+- Workers revalidate queued definitions before starting. An expired AT or ENDS with PRESERVE disables the event (1544). Without PRESERVE, CREATE skips it (1588) and ALTER rejects the new schedule (1589). ALTER EVENT DO captures the replacement body’s SQL mode and connection character settings.
 - Persisted `mysql.events` (sql_mode / time_zone snapshots); a per-engine background scheduler thread uses `Notify` wakeups and a bounded worker pool, independent events may run concurrently, and bodies check privileges under the definer identity.
 - Recurring executions of the same event may overlap, as in MySQL 8.0. Each execution starts with a fresh statement clock and replays the stored mode, including an empty `sql_mode`.
 - `ALTER EVENT` without an explicit DEFINER adopts the altering account as definer to prevent retaining another account's authority. `ORIGINATOR` currently reports the local `server_id`; the original creator's server ID is not persisted across native replication.
@@ -1379,6 +1399,10 @@ WAL, undo, and crash recovery. `SHOW ENGINES` and `information_schema.ENGINES`
 also show the `InnoDB` compatibility alias;
 `ENGINE=InnoDB` is still executed by the wodenbase engine. It neither reads nor
 writes InnoDB tablespaces, redo/undo, or data dictionary formats.
+`ENGINE=MyISAM` declarations are converted to this same native transactional
+storage with warning 1235 and normalized to `InnoDB` in metadata and binlog
+DDL. Native rollback, locking, and foreign-key enforcement apply; MyISAM
+nontransactional behavior, table locks, and `.MYD`/`.MYI` files are not preserved.
 
 - **MVCC**: the source of truth for visibility is the heap row header; index-only scans check the heap MVCC
   header when necessary and can short-circuit when the B-tree leaf `page_max_trx_id` satisfies the safety condition. The project has removed
@@ -1544,10 +1568,7 @@ degenerate into no-ops.
 - `XA START ... JOIN/RESUME` and `XA END ... SUSPEND` return 1235.
   MySQL 8.0 recognizes these clauses without implementing branch join,
   resume, or suspension. [MySQL XA restrictions](https://dev.mysql.com/doc/refman/8.0/en/xa-restrictions.html)
-- The MEMORY, CSV, ARCHIVE, MyISAM, and other physical engines for user tables;
-  the corresponding `ENGINE=` returns 1286 and is not accepted as a metadata
-  placeholder. CSV-compatible display of system log tables does not mean CSV
-  user tables can be created.
+- The MEMORY, CSV, ARCHIVE, MyISAM, and other physical engines for user tables are not implemented. `ENGINE=MyISAM` is a warned conversion to native storage, not MyISAM support; the other engine declarations return 1286. CSV-compatible display of system log tables does not mean CSV user tables can be created.
 - InnoDB tablespace/redo/undo/data dictionary file compatibility, and the InnoDB plugin ABI.
 - DDL, settings, and dedicated catalog views for TABLESPACE and RESOURCE GROUP return explicit not-supported errors; no name catalogs are maintained and no metadata-level placeholder operations are accepted. INNODB physical table file views still reflect actual storage.
 

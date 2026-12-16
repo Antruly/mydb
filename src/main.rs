@@ -43,6 +43,23 @@ fn main() -> std::io::Result<()> {
         // SAFETY: early dispatch precedes configuration and thread creation.
         std::process::exit(unsafe { wodenbase::admin::cli_main(args.collect()) });
     }
+    #[cfg(windows)]
+    if first_arg.as_deref() == Some(std::ffi::OsStr::new("--windows-service")) {
+        return wodenbase::windows_service::dispatch(args, move |args| {
+            wodenbase::util::system_memory::configure_allocator_page_policy();
+            wodenbase::engine::initialize_server_status_clock();
+            // SCM owns process replacement. Leave the restart capability unset.
+            let startup = startup_config::bootstrap(args).map_err(std::io::Error::other)?;
+            let data = startup_config::var_os("WB_DATA_DIR").map(PathBuf::from);
+            if !data.is_some_and(|path| path.is_absolute()) {
+                return Err(std::io::Error::other(
+                    "service requires an absolute data_dir",
+                ));
+            }
+            wodenbase::windows_service::starting()?;
+            run_server(startup, startup_started)
+        });
+    }
     if first_arg.is_some_and(|arg| arg == "backup") {
         let Ok(args) = args.map(std::ffi::OsString::into_string).collect() else {
             eprintln!("wodenbase-backup: arguments must be valid UTF-8");
@@ -101,6 +118,10 @@ fn main() -> std::io::Result<()> {
         print_help();
         return Ok(());
     }
+    run_server(startup, startup_started)
+}
+
+fn run_server(startup: StartupConfig, startup_started: Instant) -> std::io::Result<()> {
     let server_version = wodenbase::engine::sysvar::builtin::server::WB_VERSION_STRING;
     let compat_version = server_version
         .split_once("-wodenbase-")
@@ -329,6 +350,8 @@ async fn async_main(startup: StartupConfig, startup_started: Instant) -> std::io
     };
     let binlog_recovery =
         (!snapshot && config.binlog.enabled).then(wodenbase::binlog::startup::begin_server_open);
+    #[cfg(windows)]
+    wodenbase::windows_service::starting()?;
     let engine = if let Some(runtime) = runtime {
         StorageQueryEngine::open_backup_image(
             data_dir.clone(),
@@ -434,6 +457,8 @@ async fn async_main(startup: StartupConfig, startup_started: Instant) -> std::io
         if config.binlog.enabled { "ON" } else { "OFF" },
         config.slow_sql_ms,
     ));
+    #[cfg(windows)]
+    wodenbase::windows_service::ready()?;
     log_message("wodenbase startup complete; ready for connections");
     let result = server.run_with_listener(listener).await;
     if let Some(task) = rest_task {
@@ -510,6 +535,11 @@ impl Config {
 }
 
 fn print_help() {
+    #[cfg(windows)]
+    println!(
+        "Windows service installation: use install-windows-service.ps1 from the Windows package."
+    );
+
     println!("Offline recovery: wodenbase admin reset-root-password --help");
     println!(
         "Usage: wodenbase [OPTIONS]\n\

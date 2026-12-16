@@ -425,3 +425,341 @@ fn role_report_fails_explicitly_on_overdeep_graph() {
     );
     assert_eq!(rows(&e, &mut s, "SELECT 1")[0][0], "1");
 }
+
+#[test]
+fn account_revision_create_event_preserves_default_roles() {
+    let d = tempfile::tempdir().unwrap();
+    let e = open_test_engine(d.path());
+    let mut s = SessionContext::default();
+    run(&e, &mut s, "CREATE ROLE `a,b`,`x``y`@`office`");
+    for names in ["src1", "src2,src3"] {
+        let sql = format!(
+            "CREATE USER IF NOT EXISTS {names} DEFAULT ROLE `a,b`,`x``y`@`office` ACCOUNT LOCK"
+        );
+        run(&e, &mut s, &sql);
+        let event = super::super::credential_safe_binlog_sql_from_catalog(
+            &e.db.auth_catalog(),
+            &s.authenticated_as,
+            &sql,
+        )
+        .unwrap();
+        run(&e, &mut s, &event.replace("src", "dst"));
+        for name in names.split(',') {
+            let a = e.db.auth_catalog();
+            let target = AccountKey::new(name.replace("src", "dst"), "%");
+            let expected = a.active_default_roles(&AccountKey::new(name, "%"));
+            assert_eq!(expected.len(), 2);
+            assert_eq!(a.active_default_roles(&target), expected);
+            assert_eq!(a.roles_granted_directly(&target), expected);
+        }
+    }
+}
+
+#[test]
+fn account_revision_ddl_literals_round_trip_in_both_modes() {
+    let d = tempfile::tempdir().unwrap();
+    let e = open_test_engine(d.path());
+    let mut s = SessionContext::default();
+    for (i, mode) in ["", "NO_BACKSLASH_ESCAPES"].iter().enumerate() {
+        run(&e, &mut s, &format!("SET sql_mode='{mode}'"));
+        let sql = format!(
+            r#"CREATE USER src{i} REQUIRE SUBJECT 'O''Brien' ACCOUNT LOCK COMMENT '中文 "Q"
+D:\\name'"#
+        );
+        run(&e, &mut s, &sql);
+        let ddl = rows(&e, &mut s, &format!("SHOW CREATE USER src{i}"))[0][0].clone();
+        run(&e, &mut s, &ddl.replacen("src", "dst", 1));
+        let query = format!(
+            "SELECT ATTRIBUTE FROM information_schema.user_attributes \
+             WHERE USER IN ('src{i}','dst{i}') ORDER BY USER"
+        );
+        let values = rows(&e, &mut s, &query);
+        assert_eq!(values.len(), 2);
+        assert_eq!(values[0], values[1]);
+    }
+}
+
+#[test]
+fn account_revision_mandatory_roles_keep_quoted_names() {
+    let d = tempfile::tempdir().unwrap();
+    let e = open_test_engine(d.path());
+    let mut s = SessionContext::default();
+    run(
+        &e,
+        &mut s,
+        "CREATE ROLE `west`,`west,group`,`dept@corp`,`x``y`",
+    );
+    run(
+        &e,
+        &mut s,
+        "SET GLOBAL mandatory_roles='`west,group`@`%`,`dept@corp`,`x``y`'",
+    );
+    let expected =
+        BTreeSet::from(["west,group", "dept@corp", "x`y"].map(|n| AccountKey::new(n, "%")));
+    assert_eq!(e.db.auth_catalog().mandatory_role_keys(), expected);
+    for bad in ["`oops", "west,", "west,,west"] {
+        assert_eq!(
+            e.execute_with_session(&mut s, &format!("SET GLOBAL mandatory_roles='{bad}'"))
+                .unwrap_err()
+                .code(),
+            1231
+        );
+        assert_eq!(e.db.auth_catalog().mandatory_role_keys(), expected);
+    }
+    run(&e, &mut s, "SET GLOBAL mandatory_roles=''");
+}
+
+#[test]
+fn account_revision_multi_user_options_are_statement_wide() {
+    let d = tempfile::tempdir().unwrap();
+    let e = open_test_engine(d.path());
+    let mut s = SessionContext::default();
+    for clause in [
+        "WITH MAX_QUERIES_PER_HOUR 3",
+        "ACCOUNT LOCK",
+        "REQUIRE SSL",
+        "COMMENT 'test'",
+        "PASSWORD HISTORY DEFAULT",
+    ] {
+        let sql = format!("CREATE USER u1 {clause},u2 WITH MAX_USER_CONNECTIONS 10");
+        assert_eq!(
+            e.execute_with_session(&mut s, &sql).unwrap_err().code(),
+            1064
+        );
+        assert!(rows(
+            &e,
+            &mut s,
+            "SELECT User FROM mysql.user WHERE User IN ('u1','u2')"
+        )
+        .is_empty());
+    }
+    run(
+        &e,
+        &mut s,
+        "CREATE USER u1,u2 WITH MAX_QUERIES_PER_HOUR 3 MAX_USER_CONNECTIONS 10",
+    );
+    assert_eq!(
+        rows(
+            &e,
+            &mut s,
+            "SELECT max_questions,max_user_connections FROM mysql.user WHERE User IN ('u1','u2')"
+        ),
+        [["3", "10"], ["3", "10"]]
+    );
+}
+
+#[test]
+fn account_revision_comment_conflict_is_atomic() {
+    let d = tempfile::tempdir().unwrap();
+    let e = open_test_engine(d.path());
+    let mut s = SessionContext::default();
+    run(&e, &mut s, "CREATE USER first_user");
+    run(
+        &e,
+        &mut s,
+        r#"CREATE USER other_user ATTRIBUTE '{"metadata":"v1"}'"#,
+    );
+    let before = e.db.auth_catalog();
+    assert_eq!(
+        e.execute_with_session(&mut s, "ALTER USER first_user,other_user COMMENT 'hello'")
+            .unwrap_err()
+            .code(),
+        3982
+    );
+    assert_eq!(before.epoch, e.db.auth_catalog().epoch);
+    assert_eq!(
+        rows(
+            &e,
+            &mut s,
+            "SELECT ATTRIBUTE FROM information_schema.user_attributes WHERE USER='other_user'"
+        ),
+        [[r#"{"metadata":"v1"}"#]]
+    );
+}
+
+#[test]
+fn account_revision_nested_attribute_merge_is_idempotent() {
+    let d = tempfile::tempdir().unwrap();
+    let e = open_test_engine(d.path());
+    let mut s = SessionContext::default();
+    run(
+        &e,
+        &mut s,
+        r#"CREATE USER u ATTRIBUTE '{"other":1,"a":false}'"#,
+    );
+    for _ in 0..2 {
+        run(
+            &e,
+            &mut s,
+            r#"ALTER USER u ATTRIBUTE '{"a":{"del":null},"b":{"c":{"x":null,"keep":[null]}}}'"#,
+        );
+        let v = rows(
+            &e,
+            &mut s,
+            "SELECT ATTRIBUTE FROM information_schema.user_attributes WHERE USER='u'",
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&v[0][0]).unwrap(),
+            serde_json::json!({"other":1,"a":{},"b":{"c":{"keep":[null]}}})
+        );
+    }
+}
+
+#[test]
+fn account_revision_random_password_respects_policy() {
+    let d = tempfile::tempdir().unwrap();
+    let e = open_test_engine(d.path());
+    let mut s = SessionContext::default();
+    run(&e, &mut s, "CREATE USER u ACCOUNT LOCK");
+    run(
+        &e,
+        &mut s,
+        "INSTALL COMPONENT 'file://component_validate_password'",
+    );
+    run(&e, &mut s, "SET GLOBAL validate_password.length=24");
+    for sql in [
+        "CREATE USER v IDENTIFIED BY RANDOM PASSWORD",
+        "SET PASSWORD FOR u TO RANDOM",
+        "ALTER USER u IDENTIFIED BY RANDOM PASSWORD",
+    ] {
+        let before = e.db.auth_catalog().epoch;
+        let r = e.execute_with_session(&mut s, sql);
+        assert_eq!(r.err().map(|e| e.code()), Some(1819));
+        assert_eq!(e.db.auth_catalog().epoch, before);
+    }
+    run(&e, &mut s, "SET GLOBAL validate_password.length=8");
+}
+
+#[test]
+fn account_revision_idempotent_create_preserves_generation() {
+    let d = tempfile::tempdir().unwrap();
+    let e = open_test_engine(d.path());
+    let mut s = SessionContext::default();
+    run(&e, &mut s, "CREATE USER u ACCOUNT LOCK");
+    let before = e.db.auth_catalog().epoch;
+    run(&e, &mut s, "CREATE USER IF NOT EXISTS u");
+    assert_eq!(e.db.auth_catalog().epoch, before);
+    assert_eq!(rows(&e, &mut s, "SHOW WARNINGS")[0][1], "3163");
+    run(&e, &mut s, "CREATE USER IF NOT EXISTS u,v ACCOUNT LOCK");
+    let changed = e.db.auth_catalog().epoch;
+    assert!(changed > before);
+    run(&e, &mut s, "FLUSH PRIVILEGES");
+    assert!(e.db.auth_catalog().epoch > changed);
+}
+
+#[test]
+fn account_revision_filtered_metadata_matches_unpruned_predicates() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let mut root = SessionContext::default();
+    for sql in [
+        "CREATE USER 'Mixed'@'office','mixed'@'office','míxed'@'office','123'@'%','0123'@'%','O''Brien'@'%' ACCOUNT LOCK",
+        "GRANT SELECT ON test.* TO 'Mixed'@'office','mixed'@'office'",
+        "GRANT PROCESS ON *.* TO 'Mixed'@'office'",
+    ] {
+        run(&e, &mut root, sql);
+    }
+    for table in ["mysql.user", "information_schema.user_attributes"] {
+        for condition in [
+            "User='mixed' AND Host='OFFICE'",
+            "User='mixed '",
+            "User='O''Brien'",
+            "User=123",
+            "User IS NULL",
+            "User='Mixed' OR User='123'",
+        ] {
+            let base = format!("SELECT User,Host FROM {table} WHERE {condition}");
+            let mut filtered = rows(&e, &mut root, &base);
+            let mut reference = rows(&e, &mut root, &format!("{base} OR 1=0"));
+            filtered.sort();
+            reference.sort();
+            assert_eq!(filtered, reference, "{base}");
+        }
+    }
+    for table in ["user_privileges", "schema_privileges"] {
+        let base = format!(
+            "SELECT GRANTEE, PRIVILEGE_TYPE FROM information_schema.{table} \
+                            WHERE GRANTEE='''Mixed''@''office'''"
+        );
+        let mut filtered = rows(&e, &mut root, &base);
+        let mut reference = rows(&e, &mut root, &format!("{base} OR 1=0"));
+        filtered.sort();
+        reference.sort();
+        assert!(!reference.is_empty());
+        assert_eq!(filtered, reference);
+    }
+    let mut ordinary = session(&e, "mixed", "office");
+    assert!(rows(&e,&mut ordinary,"SELECT PRIVILEGE_TYPE FROM information_schema.user_privileges WHERE GRANTEE='''Mixed''@''office''' AND PRIVILEGE_TYPE='PROCESS'").is_empty());
+}
+
+#[test]
+fn account_revision_combined_charge_retains_question_order() {
+    let key = AccountKey::new("combined_limits", "%");
+    auth::charge_statement(&key, 2, 1).unwrap();
+    let err = auth::charge_statement(&key, 2, 1).unwrap_err();
+    assert!(err.message().contains("max_updates"));
+    let err = auth::charge_statement(&key, 2, 1).unwrap_err();
+    assert!(err.message().contains("max_questions"));
+    auth::clear_user_resources(&key);
+}
+
+#[test]
+fn account_revision_identical_batch_policy_remains_compatible() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let mut root = SessionContext::default();
+    run(
+        &e,
+        &mut root,
+        "CREATE USER u1 WITH MAX_QUERIES_PER_HOUR 3, u2 WITH MAX_QUERIES_PER_HOUR 3",
+    );
+    assert_eq!(
+        rows(
+            &e,
+            &mut root,
+            "SELECT max_questions FROM mysql.user WHERE User IN ('u1','u2')"
+        ),
+        [["3"], ["3"]]
+    );
+    assert!(e
+        .execute_with_session(
+            &mut root,
+            "CREATE USER u3 WITH MAX_QUERIES_PER_HOUR 1, u4 WITH MAX_QUERIES_PER_HOUR 2"
+        )
+        .is_err());
+}
+
+#[test]
+fn account_revision_create_document_and_role_retry_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    for initial in [true, false] {
+        let e = open_relaxed_test_engine(dir.path());
+        let mut s = SessionContext::default();
+        if initial {
+            run(&e, &mut s, "CREATE ROLE staff");
+            let before = e.db.auth_catalog().epoch;
+            run(&e, &mut s, "CREATE ROLE IF NOT EXISTS staff");
+            assert_eq!(e.db.auth_catalog().epoch, before);
+            run(&e, &mut s, "CREATE USER prior ACCOUNT LOCK");
+            run(
+                &e,
+                &mut s,
+                r#"CREATE USER IF NOT EXISTS fresh,prior DEFAULT ROLE staff
+                ACCOUNT LOCK ATTRIBUTE '{"root":null,"nested":{"child":null}}'"#,
+            );
+            run(&e, &mut s, "ALTER USER fresh COMMENT 'keep'");
+        }
+        let attr = rows(
+            &e,
+            &mut s,
+            "SELECT ATTRIBUTE FROM information_schema.user_attributes WHERE USER='fresh'",
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&attr[0][0]).unwrap(),
+            serde_json::json!({"nested":{"child":null},"metadata":{"comment":"keep"}})
+        );
+        assert_eq!(rows(&e, &mut s,
+            "SELECT USER,DEFAULT_ROLE_USER FROM mysql.default_roles WHERE USER IN ('prior','fresh')"),
+            [["fresh", "staff"]]);
+    }
+}

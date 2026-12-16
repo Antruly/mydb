@@ -108,8 +108,8 @@ instruction status `0xC000001D`. Expose POPCNT in the VM CPU configuration.
 
 The verified scope is normal executable operation on local NTFS: an ordinary
 account on Windows 11 and Administrator/SYSTEM in the Windows Server 2022 VM.
-An external scheduled task supervises the isolated Server Core test instance;
-Windows Service registration/SCM lifecycle is not implemented. Windows
+The original Server Core test used an external scheduled task. See the
+[Windows service guide](windows-service.md) for native SCM installation. Windows
 ARM64, 32-bit Windows, Nano Server, Windows containers, ReFS, SMB, and whole-machine
 power-loss behavior have not been accepted.
 

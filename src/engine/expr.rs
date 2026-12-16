@@ -1103,28 +1103,53 @@ pub(crate) fn resolved_stored_function_type(
         if resolved.is_empty() {
             return None;
         }
-        let routine = &resolved.get(&name.to_ascii_lowercase())?.routine;
-        let data_type = routine.return_type.as_ref()?;
-        let collation = crate::charset::resolve_collation(&routine.database_collation).ok();
-        let max_octets = match data_type {
-            crate::storage::DataTypeKind::Char { len }
-            | crate::storage::DataTypeKind::VarChar { len } => {
-                let mbmaxlen = collation
-                    .and_then(|collation| crate::charset::resolve_charset(collation.charset).ok())
-                    .map_or(1, |charset| u32::from(charset.max_len));
-                len.and_then(|len| u32::try_from(len).ok())
-                    .map(|len| len.saturating_mul(mbmaxlen))
-            }
-            _ => None,
-        };
-        Some(crate::engine::expr_type::ExprType::from_data_type(
-            data_type,
-            routine.return_unsigned,
-            true,
-            max_octets,
-            collation.map(|c| c.id),
-        ))
+        resolved
+            .get(&name.to_ascii_lowercase())?
+            .program
+            .return_domain
     })
+}
+
+/// Isolate temporary metadata bindings from other definitions being
+/// revalidated by the same DDL. This never evaluates the function body.
+pub(crate) fn with_function_description<T>(work: impl FnOnce() -> T) -> T {
+    struct Restore(HashMap<String, ResolvedStoredFunction>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RESOLVED_STORED_FUNCTIONS.with(|r| r.replace(std::mem::take(&mut self.0)));
+        }
+    }
+    let _restore = Restore(RESOLVED_STORED_FUNCTIONS.with(|r| r.take()));
+    work()
+}
+
+pub(crate) fn stored_function_domain(
+    routine: &crate::storage::RoutineSchema,
+) -> Option<crate::engine::expr_type::ExprType> {
+    let data_type = routine.return_type.as_ref()?;
+    let collation = crate::engine::information_schema::routine_declared_collation(
+        routine,
+        data_type,
+        routine.return_type_sql.as_deref().unwrap_or_default(),
+    );
+    let max_octets = match data_type {
+        crate::storage::DataTypeKind::Char { len }
+        | crate::storage::DataTypeKind::VarChar { len } => {
+            let mbmaxlen = collation
+                .and_then(|collation| crate::charset::resolve_charset(collation.charset).ok())
+                .map_or(1, |charset| u32::from(charset.max_len));
+            len.and_then(|len| u32::try_from(len).ok())
+                .map(|len| len.saturating_mul(mbmaxlen))
+        }
+        _ => None,
+    };
+    Some(crate::engine::expr_type::ExprType::from_data_type(
+        data_type,
+        routine.return_unsigned,
+        true,
+        max_octets,
+        collation.map(|c| c.id),
+    ))
 }
 
 /// Evaluate user-defined stored function `name` with already-evaluated
@@ -6200,8 +6225,8 @@ pub(crate) fn json_unquote_value(value: &Value) -> Result<Value, QueryError> {
         value,
         Value::String(_) | Value::SmallString(_) | Value::Bytes(_)
     ) {
-        return Err(crate::error::catalog::ER_INVALID_TYPE_FOR_JSON
-            .error("Invalid data type for JSON data in argument 1 to function json_unquote"));
+        return Err(crate::error::catalog::ER_INCORRECT_TYPE
+            .error("Incorrect type for argument 1 in function json_unquote"));
     }
     if matches!(value, Value::Bytes(_)) {
         return Err(crate::engine::json::binary_charset_error());
@@ -9694,13 +9719,14 @@ fn eval_function_inner(
                     } else {
                         compiler_keyword
                     };
-                    let document_location = format!("#{}", failure.instance_path());
+                    let document_location =
+                        json_schema_location(&failure.instance_path().to_string());
                     let mut schema_path = failure.schema_path().to_string();
                     let keyword_suffix = format!("/{compiler_keyword}");
                     if schema_path.ends_with(&keyword_suffix) {
                         schema_path.truncate(schema_path.len() - keyword_suffix.len());
                     }
-                    let schema_location = format!("#{schema_path}");
+                    let schema_location = json_schema_location(&schema_path);
                     serde_json::json!({
                         "valid": false,
                         "reason": format!(
@@ -9843,6 +9869,7 @@ fn eval_function_inner(
             }
             checked_json_value(crate::engine::json::build_object(&pairs))
         }
+        "__JSON_OBJECTAGG_KEY" => json_objectagg_key(eval_one(name, args, &mut eval_arg)?),
         "__JSON_AGG_VALUE" => eval_one(name, args, &mut eval_arg),
         "JSON_ARRAY" => {
             let mut nodes: Vec<Vec<u8>> = Vec::with_capacity(args.len());
@@ -19204,6 +19231,13 @@ fn resolve_tz_spec_uncached(trimmed: &str) -> Result<TzSpec, QueryError> {
     }
 }
 
+pub(crate) fn json_objectagg_key(value: Value) -> Result<Value, QueryError> {
+    if matches!(value, Value::Bytes(_) | Value::Geometry(_)) {
+        return Err(crate::engine::json::binary_charset_error());
+    }
+    Ok(value)
+}
+
 fn json_doc_arg(
     value: &Value,
     arg: usize,
@@ -19231,6 +19265,21 @@ fn json_doc_arg(
     }
 }
 
+// The validator returns a JSON Pointer. Escape its UTF-8 bytes as a URI
+// fragment without escaping the pointer separators or tilde sequences.
+fn json_schema_location(pointer: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::from("#");
+    for byte in pointer.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
 /// Preserve schema-before-document parsing errors on a miss. A text cache
 /// hit already proves the schema valid, so only the document needs decoding.
 fn json_schema_validator_and_document(
@@ -19245,6 +19294,22 @@ fn json_schema_validator_and_document(
     QueryError,
 > {
     use crate::engine::func_cache::JsonSchemaInput;
+    use crate::engine::json::schema_numbers;
+    if schema_numbers::needs_exact(schema_value) || schema_numbers::needs_exact(document_value) {
+        let schema = json_doc_bytes(schema_value, 1, function)?;
+        let document = json_doc_bytes(document_value, 2, function)?;
+        let (schema, document) = schema_numbers::project(&schema, &document)?;
+        if !schema.is_object() {
+            return Err(crate::error::catalog::ER_INVALID_JSON_TYPE
+                .error("The JSON Schema document must be an object."));
+        }
+        // The projected bounds may depend on the document. Only the
+        // canonical schema cache may be used, never a raw-input alias.
+        return Ok((
+            crate::engine::func_cache::cached_json_schema(&schema)?,
+            document,
+        ));
+    }
     let input = match schema_value {
         Value::String(text) => Some(JsonSchemaInput::Text(text)),
         Value::SmallString(text) => std::str::from_utf8(text).ok().map(JsonSchemaInput::Text),
@@ -19589,7 +19654,7 @@ where
             return Ok(Value::Null);
         }
         let jp = crate::engine::func_cache::cached_json_path(&json_path_text(path)?)?;
-        if jp.eval(root).is_empty() {
+        if jp.first_matches(root, 1).is_empty() {
             all_hit = false;
             if one {
                 continue;
@@ -19756,21 +19821,69 @@ where
     })
 }
 
+// Sort borrowed nodes only when repeated scans would dominate. The
+// comparator also handles equal numbers with distinct JSONB tags.
+fn json_sorted_members(
+    indexed: crate::engine::json::JsonbRef<'_>,
+    probes: crate::engine::json::JsonbRef<'_>,
+    all: bool,
+) -> Option<bool> {
+    use crate::engine::json::{compare_nodes, JsonbRef};
+    let len = indexed.container_len()?;
+    if len < 32 || probes.container_len()? < 32 {
+        return None;
+    }
+    let mut charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+    charge
+        .add_non_spillable(len.checked_mul(std::mem::size_of::<JsonbRef>())?)
+        .ok()?;
+    let mut sorted = Vec::with_capacity(len);
+    for n in indexed.array_iter() {
+        // A nested element can contain a candidate without equalling it.
+        if all && (n.is_array() || n.is_object()) {
+            return None;
+        }
+        sorted.push(n);
+    }
+    sorted.sort_unstable_by(|a, b| compare_nodes(*a, *b));
+    let found = |candidate| {
+        sorted
+            .binary_search_by(|v| compare_nodes(*v, candidate))
+            .is_ok()
+    };
+    Some(if all {
+        probes.array_iter().all(found)
+    } else {
+        probes.array_iter().any(found)
+    })
+}
+
 pub(crate) fn json_overlaps(
     left: crate::engine::json::JsonbRef<'_>,
     right: crate::engine::json::JsonbRef<'_>,
 ) -> bool {
     let equal = |a, b| crate::engine::json::compare_nodes(a, b) == std::cmp::Ordering::Equal;
     if left.is_array() && right.is_array() {
-        left.array_iter()
-            .any(|a| right.array_iter().any(|b| equal(a, b)))
+        let (small, large) = if left.container_len() <= right.container_len() {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let mut candidates = large.array_iter();
+        let Some(first) = candidates.next() else {
+            return false;
+        };
+        if small.array_iter().any(|v| equal(v, first)) {
+            return true;
+        }
+        json_sorted_members(small, large, false)
+            .unwrap_or_else(|| candidates.any(|a| small.array_iter().any(|b| equal(a, b))))
     } else if left.is_array() {
         left.array_iter().any(|a| equal(a, right))
     } else if right.is_array() {
         right.array_iter().any(|b| equal(left, b))
     } else if left.is_object() && right.is_object() {
-        left.object_iter()
-            .any(|(key, value)| right.get(key).is_some_and(|other| equal(value, other)))
+        json_object_members(right, left, false)
     } else {
         equal(left, right)
     }
@@ -20185,7 +20298,7 @@ where
         }
     };
     let path = crate::engine::func_cache::cached_json_path(&path_text)?;
-    let nodes = path.eval(crate::engine::json::JsonbRef::new(&doc)?);
+    let nodes = path.first_matches(crate::engine::json::JsonbRef::new(&doc)?, 2);
     if nodes.len() > 1 {
         if on_error.eq_ignore_ascii_case("ERROR") {
             return Err(crate::error::catalog::ER_MULTIPLE_JSON_VALUES
@@ -22365,6 +22478,18 @@ fn expr_collation_checked(
         if name.eq_ignore_ascii_case("JSON_UNQUOTE") {
             return Some(JSON_UNQUOTE_COLLATION);
         }
+        if let Some(ty) = resolved_stored_function_type(name) {
+            if let Some(info) = ty
+                .collation_id
+                .and_then(crate::charset::resolve_collation_id)
+            {
+                return Some(ExprCollation {
+                    charset: info.charset,
+                    collation_id: info.id,
+                    coercibility: 2,
+                });
+            }
+        }
         if name.eq_ignore_ascii_case("__TYPED_CONST") {
             let ty = crate::engine::expr_type::typed_constant_descriptor(args)?;
             let info = crate::charset::resolve_collation_id(ty.collation_id?)?;
@@ -24050,6 +24175,17 @@ fn binary_operand_collation_id(left: &Expr, right: &Expr, table: &TableSchema) -
         }
     }
     None
+}
+
+pub(crate) fn compare_routine_case(
+    left: &Expr,
+    right: &Expr,
+    a: &Value,
+    b: &Value,
+) -> Result<Value, QueryError> {
+    let collation =
+        aggregate_expr_collations([left, right].into_iter(), empty_expr_schema(), "comparison")?;
+    with_compare_collation(collation, || null_cmp_binary(a, BinaryOp::Eq, b))
 }
 
 pub(crate) fn null_cmp_binary(l: &Value, op: BinaryOp, r: &Value) -> Result<Value, QueryError> {
@@ -32300,6 +32436,8 @@ pub(crate) fn expr_is_boolean_typed(expr: &Expr) -> bool {
                 | "JSON_CONTAINS_PATH"
                 | "JSON_OVERLAPS"
                 | "JSON_VALID"
+                | "JSON_SCHEMA_VALID"
+                | "__MEMBER_OF"
                 | "ST_CONTAINS"
                 | "ST_WITHIN"
                 | "ST_EQUALS"
@@ -32434,26 +32572,62 @@ pub(crate) fn value_to_json(val: &Value) -> serde_json::Value {
     }
 }
 
+// Stored object keys are unique and ordered by byte length, then bytes.
+// A single forward pass serves recursive containment and exact overlap.
+fn json_object_members(
+    target: crate::engine::json::JsonbRef<'_>,
+    candidate: crate::engine::json::JsonbRef<'_>,
+    all: bool,
+) -> bool {
+    use crate::engine::json::{compare_nodes, key_order};
+    let mut entries = target.object_iter().peekable();
+    for (key, wanted) in candidate.object_iter() {
+        while entries
+            .peek()
+            .is_some_and(|(k, _)| key_order(k.as_bytes(), key.as_bytes()).is_lt())
+        {
+            entries.next();
+        }
+        let Some((_, value)) = entries.next_if(|(k, _)| *k == key) else {
+            if all {
+                return false;
+            }
+            continue;
+        };
+        if all {
+            if !json_contains(value, wanted) {
+                return false;
+            }
+        } else if compare_nodes(value, wanted).is_eq() {
+            return true;
+        }
+    }
+    all
+}
+
 fn json_contains(
     target: crate::engine::json::JsonbRef<'_>,
     candidate: crate::engine::json::JsonbRef<'_>,
 ) -> bool {
     if target.is_array() {
         if candidate.is_array() {
-            candidate
-                .array_iter()
-                .all(|value| target.array_iter().any(|item| json_contains(item, value)))
+            let mut values = candidate.array_iter();
+            let Some(first) = values.next() else {
+                return true;
+            };
+            if !target.array_iter().any(|item| json_contains(item, first)) {
+                return false;
+            }
+            json_sorted_members(target, candidate, true).unwrap_or_else(|| {
+                values.all(|value| target.array_iter().any(|item| json_contains(item, value)))
+            })
         } else {
             target
                 .array_iter()
                 .any(|item| json_contains(item, candidate))
         }
     } else if target.is_object() && candidate.is_object() {
-        candidate.object_iter().all(|(key, value)| {
-            target
-                .get(key)
-                .is_some_and(|item| json_contains(item, value))
-        })
+        json_object_members(target, candidate, true)
     } else {
         crate::engine::json::compare_nodes(target, candidate) == std::cmp::Ordering::Equal
     }

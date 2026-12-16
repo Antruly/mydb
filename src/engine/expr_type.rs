@@ -2610,6 +2610,9 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
             }
             match normalized.as_str() {
                 "JSON_UNQUOTE" if args.len() == 1 => json_unquote_result_type(),
+                // The key guard checks the charset before CAST AS CHAR.
+                // Preserve temporal FSP, decimal scale and other source metadata.
+                "__JSON_OBJECTAGG_KEY" if args.len() == 1 => infer_expr_type(&args[0], context),
                 "__JSON_AGG_VALUE" if args.len() == 1 => {
                     let input = infer_expr_type(&args[0], context);
                     if crate::engine::json::SqlScalarSource::for_type(&input).is_some() {
@@ -3501,6 +3504,9 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                             .saturating_add(2 * u32::from(context.connection_mbmaxlen))
                     });
                     result
+                }
+                "JSON_VALUE" if crate::engine::expr::expression_metadata_length(expr).is_some() => {
+                    fixed_string_result(crate::engine::expr::expression_metadata_length(expr), true)
                 }
                 "JSON_VALUE"
                     if matches!(args.get(2), Some(Expr::Literal(Literal::String(target)))

@@ -5404,6 +5404,11 @@ fn convert_expr_inner(expr: &SqlExpr) -> Result<Expr, ParseError> {
                 }
             }
             let mut args = convert_function_args(&function.args)?;
+            if name.eq_ignore_ascii_case("JSON_VALUE") {
+                if let Some(Expr::Literal(Literal::String(target))) = args.get(2) {
+                    validate_json_value_target(target)?;
+                }
+            }
             if name.eq_ignore_ascii_case("DEFAULT") {
                 if let [Expr::CompoundIdentifier(parts)] = args.as_slice() {
                     return Ok(Expr::DefaultQualified(parts.clone()));
@@ -6527,6 +6532,35 @@ fn validate_function_syntax(
     Ok(())
 }
 
+fn validate_json_value_target(target: &str) -> Result<(), ParseError> {
+    use crate::error::catalog::{ER_M_BIGGER_THAN_D, ER_TOO_BIG_PRECISION, ER_TOO_BIG_SCALE};
+    let Some((name, params)) = target.split_once('(') else {
+        return Ok(());
+    };
+    let mut values = params.trim_end_matches(')').split(',');
+    let precision = values
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(u64::MAX);
+    let scale = values
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let spec = match name {
+        "DECIMAL" if precision > 65 => ER_TOO_BIG_PRECISION,
+        "DECIMAL" if scale > 30 => ER_TOO_BIG_SCALE,
+        "DECIMAL" if scale > precision => ER_M_BIGGER_THAN_D,
+        "DATETIME" | "TIME" if precision > 6 => ER_TOO_BIG_PRECISION,
+        "FLOAT" if precision > 53 => ER_TOO_BIG_PRECISION,
+        "CHAR" if precision > u32::MAX as u64 => ER_TOO_BIG_PRECISION,
+        _ => return Ok(()),
+    };
+    Err(parse_error_with_spec_at_zero(
+        spec,
+        format!("Invalid JSON_VALUE return type {target}"),
+    ))
+}
+
 fn convert_function_args(args: &FunctionArguments) -> Result<Vec<Expr>, ParseError> {
     match args {
         FunctionArguments::None => Ok(Vec::new()),
@@ -7542,10 +7576,12 @@ fn convert_table_factor(
                     .to_owned()
                     .into());
             }
-            let alias_name = alias
-                .as_ref()
-                .map(table_alias_name)
-                .unwrap_or_else(|| "json_table".to_string());
+            let alias_name = alias.as_ref().map(table_alias_name).ok_or_else(|| {
+                parse_error_with_spec_at_zero(
+                    crate::error::catalog::ER_TF_MUST_HAVE_ALIAS,
+                    "Every table function must have an alias",
+                )
+            })?;
             let source = JsonTableSource {
                 expr: convert_expr(json_expr)?,
                 path: json_table_path_value(json_path)?,
@@ -7647,8 +7683,11 @@ fn convert_json_table_columns(
                 })
             }
             sqlparser::ast::JsonTableColumn::Named(named) => {
-                let (data_type, unsigned) =
+                let (mut data_type, unsigned) =
                     convert_data_type_with_unsigned("", named.r#type.clone())?;
+                data_type
+                    .resolve_enum_set_literals("utf8mb4")
+                    .map_err(|_| parse_error_at_zero("Invalid JSON_TABLE ENUM or SET"))?;
                 Ok(JsonTableColumnDef::Named {
                     name: named.name.value.clone(),
                     data_type,
@@ -8761,12 +8800,9 @@ fn create_table_options(
                         sql: sql.to_string(),
                     }));
                 }
-                // wodenbase is single-engine. Accept ANY engine name (InnoDB,
-                // MyISAM, MEMORY, …) as metadata: recorded for SHOW CREATE
-                // round-trip, physically served by wodenbase's MVCC engine —
-                // the same accept+ignore treatment metadata-only options
-                // get. Rejecting a specific engine name would cascade-fail
-                // every upstream test that declares e.g. ENGINE=MyISAM.
+                // Preserve the declaration for storage-layer validation.
+                // Native aliases round-trip; MyISAM is converted with a
+                // warning and unsupported engines return 1286.
                 if !engine.is_empty() {
                     parsed.engine = Some(engine.to_string());
                 }
@@ -9932,10 +9968,15 @@ fn generate_series_args(table_args: &TableFunctionArgs) -> Result<Vec<Expr>, Tab
 }
 
 fn json_table_path_value(value: &SqlValue) -> Result<String, ParseError> {
-    value
+    let path = value
         .clone()
         .into_string()
-        .ok_or_else(|| parse_error_at_zero("JSON_TABLE path must be a string literal"))
+        .ok_or_else(|| parse_error_at_zero("JSON_TABLE path must be a string literal"))?;
+    // PREPARE may only request a descriptor and never build a physical plan.
+    crate::engine::func_cache::cached_json_path(&path).map_err(|err| {
+        parse_error_with_spec_at_zero(crate::error::catalog::ER_INVALID_JSON_PATH, err.to_string())
+    })?;
+    Ok(path)
 }
 
 fn is_dual_table(table: &TableRef) -> bool {

@@ -1174,9 +1174,16 @@ pub(crate) const AUTH_TABLES: &[&str] = &[
     "component",
 ];
 
-pub(crate) fn rows(db: &Database, table: &str) -> Result<Vec<Vec<Value>>, QueryError> {
+pub(crate) fn rows(
+    db: &Database,
+    table: &str,
+    request: &super::information_schema::SystemScanRequest,
+) -> Result<Vec<Vec<Value>>, QueryError> {
     match table {
-        "user" => Ok(mysql_user_rows(db)),
+        "user" => Ok(mysql_user_rows(
+            db,
+            super::information_schema::AccountFilter::from_request(request),
+        )),
         "global_grants" => Ok(mysql_global_grants_rows(db)),
         "role_edges" => Ok(mysql_role_edges_rows(db)),
         "default_roles" => Ok(mysql_default_roles_rows(db)),
@@ -1567,10 +1574,14 @@ pub(crate) fn column_key(def: &SystemTableDef, column: &str) -> &'static str {
     ""
 }
 
-fn mysql_user_rows(db: &Database) -> Vec<Vec<Value>> {
+fn mysql_user_rows(
+    db: &Database,
+    filter: super::information_schema::AccountFilter<'_>,
+) -> Vec<Vec<Value>> {
     let auth = db.auth_catalog();
     auth.accounts
         .values()
+        .filter(|account| filter.matches(&account.key))
         .map(|account| {
             let mut globals = BTreeSet::new();
             let mut has_global_grant_option = false;

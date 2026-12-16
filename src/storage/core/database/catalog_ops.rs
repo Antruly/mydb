@@ -1610,14 +1610,12 @@ impl Database {
             return Vec::new();
         }
         let (database, table_name) = split_table_name(DEFAULT_DATABASE, table_name);
-        let database_key = normalize_name(&database);
-        let table_key_name = normalize_name(&table_name);
         let mut triggers = catalog
             .triggers
             .values()
             .filter(|trigger| {
-                normalize_name(&trigger.table_database) == database_key
-                    && normalize_name(&trigger.table_name) == table_key_name
+                trigger.table_database.eq_ignore_ascii_case(&database)
+                    && trigger.table_name.eq_ignore_ascii_case(&table_name)
                     && trigger.event == event
                     && trigger.timing == timing
             })
@@ -1626,6 +1624,10 @@ impl Database {
         drop(catalog);
         sort_triggers(&mut triggers);
         triggers
+    }
+
+    pub(crate) fn has_triggers(&self) -> bool {
+        self.catalog.read().is_ok_and(|catalog| !catalog.triggers.is_empty())
     }
 
     pub fn table_has_trigger_event(&self, table_name: &str, event: TriggerEventSchema) -> bool {
@@ -1637,11 +1639,9 @@ impl Database {
             return false;
         }
         let (database, table_name) = split_table_name(DEFAULT_DATABASE, table_name);
-        let database_key = normalize_name(&database);
-        let table_key_name = normalize_name(&table_name);
         catalog.triggers.values().any(|trigger| {
-            normalize_name(&trigger.table_database) == database_key
-                && normalize_name(&trigger.table_name) == table_key_name
+            trigger.table_database.eq_ignore_ascii_case(&database)
+                && trigger.table_name.eq_ignore_ascii_case(&table_name)
                 && trigger.event == event
         })
     }
@@ -1677,7 +1677,9 @@ impl Database {
             event.database_collation = catalog.databases[&database].collation.clone();
             if let Some(existing) = catalog.events.get(&key) {
                 if or_replace {
-                    event.schema_version = existing.schema_version.saturating_add(1).max(1);
+                    event.schema_version = existing.schema_version;
+                    event.bump_schema_version();
+                    self.catalog.event_version_highwater.fetch_max(event.schema_version, Ordering::Relaxed);
                     event.created_ms = existing.created_ms;
                 } else if if_not_exists {
                     return Ok(false);
@@ -1689,7 +1691,8 @@ impl Database {
                     ));
                 }
             } else {
-                event.schema_version = 1;
+                // Workers may still hold the old name after DROP followed by CREATE.
+                event.schema_version = self.next_event_version()?;
             }
             event.database = database.clone();
             event.name = name.clone();
@@ -1704,12 +1707,62 @@ impl Database {
         Ok(true)
     }
 
+    /// Linearize the transition from queued to running with ALTER/DROP. The
+    /// guard is dropped even if the worker unwinds while executing the body.
+    pub(crate) fn run_current_event(&self, expected: &EventSchema, tick: u64, run: impl FnOnce()) -> bool {
+        type Active = (String, u64, u64);
+        struct Running<'a>(&'a parking_lot::Mutex<HashSet<Active>>, Active);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) { self.0.lock().remove(&self.1); }
+        }
+        let key = event_key(&expected.database, &expected.name);
+        let active = &self.catalog.running_events;
+        let _running = {
+            let Ok(catalog) = self.catalog.read() else { return false; };
+            let Some(current) = catalog.events.get(&key) else { return false; };
+            if current.status != crate::storage::EventStatusSchema::Enabled
+                || current.schema_version != expected.schema_version
+                || current.created_ms != expected.created_ms
+                || current.schedule != expected.schedule
+                || current.body_sql != expected.body_sql
+                || current.last_executed_ms >= tick {
+                return false;
+            }
+            let job = (key, current.schema_version, tick);
+            if !active.lock().insert(job.clone()) {return false;}
+            Running(active, job)
+        };
+        run();
+        true
+    }
+
+    fn next_event_version(&self) -> Result<u64, QueryError> {
+        self.catalog.event_version_highwater
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+            .map(|previous| previous + 1)
+            .map_err(|_| error(crate::error::catalog::ER_UNKNOWN_ERROR, "event version exhausted"))
+    }
+
     pub fn alter_event(
         &self,
         current_database: &str,
         name: &str,
         rename: Option<String>,
         mutate: impl FnOnce(&mut EventSchema),
+    ) -> Result<EventSchema, QueryError> {
+        self.alter_event_checked(current_database, name, rename, false, |event| {
+            mutate(event);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn alter_event_checked(
+        &self,
+        current_database: &str,
+        name: &str,
+        rename: Option<String>,
+        rescheduled: bool,
+        mutate: impl FnOnce(&mut EventSchema) -> Result<(), QueryError>,
     ) -> Result<EventSchema, QueryError> {
         let (database, event_name) = split_table_name(current_database, name);
         let key = event_key(&database, &event_name);
@@ -1722,9 +1775,18 @@ impl Database {
                     format!("Unknown event '{}'", name),
                 )
             })?;
-            mutate(&mut event);
+            let original_schedule = event.schedule.clone();
+            mutate(&mut event)?;
+            // A claimed but still queued job is superseded. A body already
+            // started belongs to this schedule even if its comment changes.
+            if !rescheduled && event.schedule == original_schedule {
+                for (name, version, tick) in self.catalog.running_events.lock().iter() {
+                    if name == &key && *version == event.schema_version {
+                        event.last_executed_ms = event.last_executed_ms.max(*tick);
+                    }
+                }
+            }
             event.last_altered_ms = now;
-            event.bump_schema_version();
             let final_key = if let Some(new_name) = rename {
                 let (new_db, new_name) = split_table_name(current_database, &new_name);
                 if !catalog.databases.contains_key(&new_db) {
@@ -1746,6 +1808,8 @@ impl Database {
             } else {
                 key.clone()
             };
+            event.bump_schema_version();
+            self.catalog.event_version_highwater.fetch_max(event.schema_version, Ordering::Relaxed);
             catalog.events.remove(&key);
             catalog.events.insert(final_key.clone(), event.clone());
             event
@@ -1831,13 +1895,25 @@ impl Database {
         expected_version: u64,
         executed_ms: u64,
     ) -> Result<Option<EventSchema>, QueryError> {
+        self.record_event_run_checked(database, name, expected_version, None, executed_ms)
+    }
+
+    pub(crate) fn record_event_run_checked(
+        &self,
+        database: &str,
+        name: &str,
+        expected_version: u64,
+        created_ms: Option<u64>,
+        executed_ms: u64,
+    ) -> Result<Option<EventSchema>, QueryError> {
         let key = event_key(database, name);
         let snapshot = {
             let mut catalog = self.catalog_write()?;
             let Some(event) = catalog.events.get_mut(&key) else {
                 return Ok(None);
             };
-            if event.schema_version != expected_version {
+            if event.schema_version != expected_version
+                || created_ms.is_some_and(|created| created != event.created_ms) {
                 return Ok(None);
             }
             event.last_executed_ms = event.last_executed_ms.max(executed_ms);
@@ -1882,7 +1958,7 @@ impl Database {
             let Some(event) = catalog.events.get_mut(&key) else {
                 return Ok(false);
             };
-            if event.schema_version != expected.schema_version {
+            if event.schema_version != expected.schema_version || event.created_ms != expected.created_ms {
                 return Ok(false);
             }
             if event.on_completion == crate::storage::EventOnCompletionSchema::Preserve {
@@ -1979,6 +2055,16 @@ impl Database {
     where
         F: FnOnce(&mut crate::engine::auth::AuthCatalog) -> Result<(), QueryError>,
     {
+        self.mutate_auth_catalog_if_changed(|auth| f(auth).map(|()| true))
+    }
+
+    /// A fully skipped CREATE still has transactional and binlog semantics.
+    /// Only the caller that proves no account was created can opt out of
+    /// publishing a new authorization generation. FLUSH always publishes.
+    pub(crate) fn mutate_auth_catalog_if_changed<F>(&self, f: F) -> Result<(), QueryError>
+    where
+        F: FnOnce(&mut crate::engine::auth::AuthCatalog) -> Result<bool, QueryError>,
+    {
         use crate::engine::auth::stats;
         let _mdl = self.lock_auth_catalog_write_mdl()?;
         let waiting = stats::WRITER_WAIT.time();
@@ -2012,7 +2098,12 @@ impl Database {
         candidate.role_edges.begin_mutation();
         candidate.default_roles.begin_mutation();
         candidate.restrictions.begin_mutation();
-        f(&mut candidate)?;
+        if !f(&mut candidate)? {
+            crate::engine::cancel::check_cancelled()?;
+            drop(validating);
+            let _commit = stats::DD_COMMIT.time();
+            return self.commit_auth_catalog_delta(&snapshot, &snapshot);
+        }
         let mut retired = std::collections::BTreeSet::new();
         for change in snapshot.accounts.diff(&candidate.accounts) {
             if let imbl::ordmap::DiffItem::Remove(_, account) = change {
