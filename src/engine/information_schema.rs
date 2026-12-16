@@ -4783,7 +4783,7 @@ fn trigger_row(trigger: &TriggerSchema) -> Vec<Value> {
     ]
 }
 
-fn routine_declared_collation(
+pub(crate) fn routine_declared_collation(
     routine: &RoutineSchema,
     kind: &DataTypeKind,
     declared: &str,

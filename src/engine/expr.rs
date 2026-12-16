@@ -1103,28 +1103,53 @@ pub(crate) fn resolved_stored_function_type(
         if resolved.is_empty() {
             return None;
         }
-        let routine = &resolved.get(&name.to_ascii_lowercase())?.routine;
-        let data_type = routine.return_type.as_ref()?;
-        let collation = crate::charset::resolve_collation(&routine.database_collation).ok();
-        let max_octets = match data_type {
-            crate::storage::DataTypeKind::Char { len }
-            | crate::storage::DataTypeKind::VarChar { len } => {
-                let mbmaxlen = collation
-                    .and_then(|collation| crate::charset::resolve_charset(collation.charset).ok())
-                    .map_or(1, |charset| u32::from(charset.max_len));
-                len.and_then(|len| u32::try_from(len).ok())
-                    .map(|len| len.saturating_mul(mbmaxlen))
-            }
-            _ => None,
-        };
-        Some(crate::engine::expr_type::ExprType::from_data_type(
-            data_type,
-            routine.return_unsigned,
-            true,
-            max_octets,
-            collation.map(|c| c.id),
-        ))
+        resolved
+            .get(&name.to_ascii_lowercase())?
+            .program
+            .return_domain
     })
+}
+
+/// Isolate temporary metadata bindings from other definitions being
+/// revalidated by the same DDL. This never evaluates the function body.
+pub(crate) fn with_function_description<T>(work: impl FnOnce() -> T) -> T {
+    struct Restore(HashMap<String, ResolvedStoredFunction>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RESOLVED_STORED_FUNCTIONS.with(|r| r.replace(std::mem::take(&mut self.0)));
+        }
+    }
+    let _restore = Restore(RESOLVED_STORED_FUNCTIONS.with(|r| r.take()));
+    work()
+}
+
+pub(crate) fn stored_function_domain(
+    routine: &crate::storage::RoutineSchema,
+) -> Option<crate::engine::expr_type::ExprType> {
+    let data_type = routine.return_type.as_ref()?;
+    let collation = crate::engine::information_schema::routine_declared_collation(
+        routine,
+        data_type,
+        routine.return_type_sql.as_deref().unwrap_or_default(),
+    );
+    let max_octets = match data_type {
+        crate::storage::DataTypeKind::Char { len }
+        | crate::storage::DataTypeKind::VarChar { len } => {
+            let mbmaxlen = collation
+                .and_then(|collation| crate::charset::resolve_charset(collation.charset).ok())
+                .map_or(1, |charset| u32::from(charset.max_len));
+            len.and_then(|len| u32::try_from(len).ok())
+                .map(|len| len.saturating_mul(mbmaxlen))
+        }
+        _ => None,
+    };
+    Some(crate::engine::expr_type::ExprType::from_data_type(
+        data_type,
+        routine.return_unsigned,
+        true,
+        max_octets,
+        collation.map(|c| c.id),
+    ))
 }
 
 /// Evaluate user-defined stored function `name` with already-evaluated
@@ -22172,6 +22197,18 @@ fn expr_collation_checked(
         if name.eq_ignore_ascii_case("JSON_UNQUOTE") {
             return Some(JSON_UNQUOTE_COLLATION);
         }
+        if let Some(ty) = resolved_stored_function_type(name) {
+            if let Some(info) = ty
+                .collation_id
+                .and_then(crate::charset::resolve_collation_id)
+            {
+                return Some(ExprCollation {
+                    charset: info.charset,
+                    collation_id: info.id,
+                    coercibility: 2,
+                });
+            }
+        }
         if name.eq_ignore_ascii_case("__TYPED_CONST") {
             let ty = crate::engine::expr_type::typed_constant_descriptor(args)?;
             let info = crate::charset::resolve_collation_id(ty.collation_id?)?;
@@ -23846,6 +23883,17 @@ fn binary_operand_collation_id(left: &Expr, right: &Expr, table: &TableSchema) -
         }
     }
     None
+}
+
+pub(crate) fn compare_routine_case(
+    left: &Expr,
+    right: &Expr,
+    a: &Value,
+    b: &Value,
+) -> Result<Value, QueryError> {
+    let collation =
+        aggregate_expr_collations([left, right].into_iter(), empty_expr_schema(), "comparison")?;
+    with_compare_collation(collation, || null_cmp_binary(a, BinaryOp::Eq, b))
 }
 
 pub(crate) fn null_cmp_binary(l: &Value, op: BinaryOp, r: &Value) -> Result<Value, QueryError> {

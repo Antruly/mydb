@@ -2621,12 +2621,99 @@ impl CtasSource {
     }
 }
 
+// A merged view exposes an integer expression through a reference. MySQL
+// derives its CTAS width from the expression range, unlike a direct function
+// call or a materialized column. Follow projection aliases, never row values.
+fn ctas_view_integer_types(
+    query: &crate::parser::QueryExpr,
+) -> Vec<Option<crate::parser::DataType>> {
+    use crate::parser::DataType;
+    use crate::storage::DataTypeKind;
+    let crate::parser::QueryExpr::Select(outer) = query else {
+        return Vec::new();
+    };
+    let Some(inner) = outer.derived.as_ref().and_then(|q| q.as_select()) else {
+        return Vec::new();
+    };
+    if !outer.joins.is_empty()
+        || inner.no_merge
+        || inner.from.is_empty()
+        || inner.distinct
+        || inner.limit.is_some()
+        || inner.offset.is_some()
+        || !inner.group_by.is_empty()
+        || inner.having.is_some()
+        || !inner.named_windows.is_empty()
+        || select_projection_has_aggregate(&inner.projection)
+        || inner.projection.iter().any(|item| match item {
+            SelectItem::Expr { expr, .. } => crate::parser::visit::any_expr(expr, |node| {
+                matches!(node, Expr::WindowFunction { .. })
+            }),
+            _ => true,
+        })
+    {
+        return Vec::new();
+    }
+    let mut by_name = HashMap::new();
+    let mut types = Vec::with_capacity(inner.projection.len());
+    for item in &inner.projection {
+        let ty = match item {
+            SelectItem::Expr {
+                expr: Expr::Function { name, .. },
+                alias: Some(alias),
+            } => {
+                let ty =
+                    crate::engine::expr::resolved_view_stored_function(name).and_then(|f| match f
+                        .return_type
+                        .as_ref()?
+                    {
+                        DataTypeKind::TinyInt
+                        | DataTypeKind::SmallInt
+                        | DataTypeKind::MediumInt => Some(DataType::Int),
+                        DataTypeKind::Int => Some(DataType::BigInt),
+                        _ => None,
+                    });
+                if let Some(ty) = &ty {
+                    by_name.insert(alias.to_ascii_lowercase(), ty.clone());
+                }
+                ty
+            }
+            _ => None,
+        };
+        types.push(ty);
+    }
+    if by_name.is_empty() {
+        return Vec::new();
+    }
+    let mut outputs = Vec::new();
+    for item in &outer.projection {
+        match item {
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
+                outputs.extend_from_slice(&types)
+            }
+            SelectItem::Expr { expr, .. } => {
+                let key = match expr {
+                    Expr::Identifier(name) => Some(name),
+                    Expr::CompoundIdentifier(parts) => parts.last(),
+                    _ => None,
+                };
+                outputs.push(
+                    key.and_then(|k| by_name.get(&k.to_ascii_lowercase()))
+                        .cloned(),
+                );
+            }
+        }
+    }
+    outputs
+}
+
 fn prepare_ctas_source(
     db: &Arc<Database>,
     session: &mut SessionContext,
     query: crate::parser::QueryExpr,
     registry: &SessionRegistry,
 ) -> Result<CtasSource, QueryError> {
+    let view_integers = ctas_view_integer_types(&query);
     let outer_nullable = ctas_outer_nullable_sources(&query);
     let static_nullable = ctas_static_projection_nullability(db, session, &query);
     let (group_concat_outputs, group_concat_collations) =
@@ -2646,7 +2733,10 @@ fn prepare_ctas_source(
         // Parent sinks consume rows themselves; suppress optional response
         // materialization while retaining blocking operators inside the plan.
         let _streaming = super::select::force_streaming_response_scope();
-        let response = execute_statement(db, session, query.into_statement(), registry)?;
+        // The outer CTAS already expanded the query. Preserve its private
+        // view call sites during validation and execution of this child.
+        let response =
+            execute_statement_inner(db, session, query.into_statement(), registry, true)?;
         crate::engine::expr::reject_strict_numeric_materialization_warnings()?;
         Ok(response)
     })?;
@@ -2685,6 +2775,9 @@ fn prepare_ctas_source(
                     || static_nullable.get(idx).copied().unwrap_or(false)
                     || col.source.flags & crate::mysql::protocol::NOT_NULL_FLAG == 0,
             )?;
+            if let Some(Some(ty)) = view_integers.get(idx) {
+                column.data_type = ty.clone();
+            }
             if group_concat_outputs.get(idx).copied().unwrap_or(false) {
                 let max_len =
                     super::select::aggregate::group_concat_max_len().min(u32::MAX as usize) as u32;
@@ -12078,25 +12171,40 @@ pub(super) fn validate_into_column_count(
 pub(super) fn take_single_into_row(
     response: QueryResponse,
 ) -> Result<Option<Vec<Value>>, QueryError> {
+    map_single_into_row(response, Ok)
+}
+
+/// A routine handler for 1172 observes the already assigned first row.
+pub(super) fn map_single_into_row<T>(
+    response: QueryResponse,
+    assign: impl FnOnce(Vec<Value>) -> Result<T, QueryError>,
+) -> Result<Option<T>, QueryError> {
     let too_many = || {
         error(
             crate::error::catalog::ER_TOO_MANY_ROWS,
             "Result consisted of more than one row",
         )
     };
-    let from_rows = |rows: Vec<Vec<Value>>| {
-        if rows.len() > 1 {
-            Err(too_many())
-        } else {
-            Ok(rows.into_iter().next())
-        }
-    };
     match response {
-        QueryResponse::ResultSet(result) => from_rows(result.rows),
-        QueryResponse::SharedResultSet(result) => from_rows(result.rows),
+        QueryResponse::ResultSet(result) => {
+            let mut rows = result.rows.into_iter();
+            let first = rows.next().map(assign).transpose()?;
+            if rows.next().is_some() {
+                return Err(too_many());
+            }
+            Ok(first)
+        }
+        QueryResponse::SharedResultSet(result) => {
+            let mut rows = result.rows.into_iter();
+            let first = rows.next().map(assign).transpose()?;
+            if rows.next().is_some() {
+                return Err(too_many());
+            }
+            Ok(first)
+        }
         QueryResponse::StreamingResultSet(mut stream) => {
             let result = (|| {
-                let first = stream.cursor.next_row()?;
+                let first = stream.cursor.next_row()?.map(assign).transpose()?;
                 if first.is_some() && stream.cursor.next_row()?.is_some() {
                     return Err(too_many());
                 }

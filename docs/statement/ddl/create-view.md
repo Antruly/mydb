@@ -53,4 +53,8 @@ SELECT customer_id, SUM(total) FROM orders GROUP BY customer_id;
 
 The view query body supports plain SELECT, set operations, and non-recursive CTEs, including shared materialization for multiple references. Recursive CTE view definitions are unsupported and return 1235 at creation time.
 Parenthesized joins with `USING` or `NATURAL JOIN` retain their merged output columns when read through a view, including nested groups and LEFT/RIGHT joins. Wildcard expansion, explicit column references, and prepared-result metadata use the same merged column order and types.
+For a single-target UPDATE or DELETE on an updatable view, an explicit outer ORDER BY takes precedence. Otherwise the view order determines which rows a LIMIT affects, including through nested projections. Use a unique tie-breaker for predictable results. Stored functions in view expressions and CHECK OPTION predicates use the view’s bindings even when the writer has selected another database.
+
+A view column that directly calls a stored function reports the function's declared return type. When CREATE TABLE AS SELECT reads that column from a single mergeable view, integer expressions can widen in the destination. TINYINT, SMALLINT and MEDIUMINT become INT, and INT becomes BIGINT. Direct calls and TEMPTABLE view columns retain the declared integer type.
+
 The view body cannot contain user variables, system variables, or prepared-statement parameters (including LIMIT/OFFSET parameters); a plain parameterless CREATE VIEW can be executed through SQL PREPARE/EXECUTE.
