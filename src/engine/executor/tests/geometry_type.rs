@@ -795,27 +795,48 @@ fn srid_round_trips_through_column() {
 }
 
 #[test]
-fn unsupported_constructive_ops_fail_explicitly_and_buffer_tokens_remain_available() {
+fn planar_constructive_ops_and_buffer_tokens() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open_test_engine(dir.path());
     let left = "ST_GeomFromText('POLYGON((0 0,2 0,2 2,0 2,0 0))')";
     let right = "ST_GeomFromText('POLYGON((1 1,3 1,3 3,1 3,1 1))')";
-    for function in [
-        "ST_Union",
-        "ST_Intersection",
-        "ST_Difference",
-        "ST_SymDifference",
+    for (function, expected) in [
+        ("ST_Union", "7"),
+        ("ST_Intersection", "1"),
+        ("ST_Difference", "3"),
+        ("ST_SymDifference", "6"),
     ] {
-        let err = engine
-            .execute(&format!("SELECT {function}({left}, {right})"))
-            .unwrap_err();
-        assert_eq!(err.code(), 1305, "{function}: {err}");
+        assert_eq!(
+            scalar(&engine, &format!("ST_Area({function}({left},{right}))")),
+            expected
+        );
     }
-    let err = engine
-        .execute("SELECT ST_Buffer(Point(0,0), 1)")
-        .unwrap_err();
-    assert_eq!(err.code(), 1305);
-
+    assert_eq!(
+        scalar(
+            &engine,
+            "ST_NumPoints(ST_ExteriorRing(ST_Buffer(Point(0,0),1)))"
+        ),
+        "33"
+    );
+    let left = "ST_GeomFromText('LINESTRING(0 0,3 0)')";
+    let right = "ST_GeomFromText('LINESTRING(4 0,2 0)')";
+    for (function, expected) in [
+        ("ST_Union", "4"),
+        ("ST_Intersection", "1"),
+        ("ST_Difference", "2"),
+        ("ST_SymDifference", "3"),
+    ] {
+        assert_eq!(
+            scalar(&engine, &format!("ST_Length({function}({left},{right}))")),
+            expected
+        );
+    }
+    for sql in [
+        "SELECT ST_Buffer(ST_SRID(Point(0,0),4326),1)",
+        "SELECT ST_Intersection(ST_SRID(Point(1,1),4326),ST_SRID(Point(0,0),4326))",
+    ] {
+        assert_eq!(engine.execute(sql).unwrap_err().code(), 3618);
+    }
     // MySQL's buffer strategy token is a stable 12-byte little-endian
     // binary string: u32 strategy id followed by the f64 parameter.
     assert_eq!(

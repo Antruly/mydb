@@ -21,6 +21,11 @@ BIT_OR(expr) OVER (window_spec)
 
 Returns the bitwise OR of non-NULL inputs. Numeric evaluation is unsigned 64-bit; empty or all-NULL numeric input returns 0. Binary-string evaluation uses equal-length operands and a zero-filled neutral value of that length. OVER applies the same rule within a frame.
 
+A binary group or window frame with no non-NULL value uses the declared
+operand width for its neutral bytes. For example, an empty frame over
+`VARBINARY(4)` produces `00000000` in hexadecimal. Nonempty frames keep the
+actual byte length. Binary operands are limited to 511 bytes.
+
 ## Examples
 
 ```sql

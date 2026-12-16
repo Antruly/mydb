@@ -1444,6 +1444,7 @@ pub enum IndexAggOp {
 
 #[derive(Debug, Clone)]
 pub struct PhysicalWindowSpec {
+    pub modifier: Option<crate::parser::WindowModifier>,
     pub name: String,
     pub args: Vec<Expr>,
     pub partition_by: Vec<Expr>,
@@ -4119,6 +4120,7 @@ fn bind_rollup_expr(
                 order_by,
                 frame,
                 inherits,
+                modifier,
                 direct_reference,
             } = *spec;
             Expr::WindowFunction {
@@ -4161,6 +4163,7 @@ fn bind_rollup_expr(
                         })
                         .transpose()?,
                     inherits,
+                    modifier,
                     direct_reference,
                 }),
             }
@@ -24942,16 +24945,14 @@ pub(crate) fn expr_is_deterministic(expr: &Expr) -> bool {
                 {
                     return Err(());
                 }
-                let upper = name.to_ascii_uppercase();
+                let upper = crate::engine::sys_schema::NormalizedFuncName::uppercase(name);
                 if crate::storage::schema::is_nondeterministic_function(name)
                     || matches!(
-                        crate::engine::cbo::function_cost::function_class(
-                            &name.to_ascii_lowercase()
-                        ),
+                        crate::engine::cbo::function_cost::function_class(upper.as_str()),
                         crate::engine::builtin_catalog::CostClass::Volatile
                     )
                     || name.contains('.')
-                    || !(crate::engine::cbo::function_cost::is_known_builtin_function(name)
+                    || !(crate::engine::cbo::function_cost::known_uppercase_builtin(upper.as_str())
                         || crate::parser::is_aggregate_function(name)
                         || crate::parser::IntrinsicFunction::from_name(name).is_some())
                     || matches!(

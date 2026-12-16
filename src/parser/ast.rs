@@ -3217,8 +3217,16 @@ pub struct Delete {
     pub returning: Option<ReturningClause>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum WindowModifier {
+    IgnoreNulls,
+    Distinct,
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WindowSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modifier: Option<WindowModifier>,
     pub partition_by: Vec<Expr>,
     pub order_by: Vec<OrderBy>,
     pub frame: Option<WindowFrame>,

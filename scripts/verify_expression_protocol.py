@@ -64,7 +64,8 @@ def main():
         cur.execute(f"CREATE DATABASE `{database}`")
         try:
             cur.execute(f"USE `{database}`")
-            cur.execute("SET sql_mode='STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION', time_zone='+00:00'")
+            strict_mode = 'STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'
+            cur.execute("SET sql_mode=%s, time_zone='+00:00'", (strict_mode,))
             cur.execute("CREATE TABLE t(id INT PRIMARY KEY,d DATE,dt DATETIME(6),tm TIME(6),b BLOB,e ENUM('small','medium','large'),g BIGINT AS(d+1) STORED)")
             cur.execute("INSERT INTO t(id,d,dt,tm,b,e) VALUES(1,'2020-01-01','2020-01-01 10:11:12.123456','10:11:12.500000',x'E9FF','small')")
 
@@ -86,6 +87,22 @@ def main():
                     require([row[1] for row in diagnostic] == warnings, (sql, diagnostic))
                 records.append(dict(sql=sql, rows=repr(actual), metadata=metadata, warnings=diagnostic))
 
+            check("SELECT BIN(1e-20), OCT(1e15), CONV(9.9e20,10,16)", ["1", "1", "9"], warnings=[])
+            check("SELECT FROM_UNIXTIME('1.5'),FROM_UNIXTIME(1e0),FROM_UNIXTIME(1.50)",
+                  [datetime.datetime(1970,1,1,0,0,1,500000), datetime.datetime(1970,1,1,0,0,1),
+                   datetime.datetime(1970,1,1,0,0,1,500000)], [12,12,12], scales=[6,6,2])
+            sql = "SELECT HEX(LEFT(_binary 0xC380FF61,2)), 'ab' REGEXP '^a' = 1"
+            for mode, not_null in [("ERROR_FOR_DIVISION_BY_ZERO", 1), (strict_mode, 0)]:
+                cur.execute("SET sql_mode=%s", (mode,))
+                cur.execute(sql)
+                fields = cur._result.fields
+                require(cur.fetchall() == (("C380", 1),), sql)
+                metadata = [(f.length, f.flags & 1) for f in fields]
+                require(metadata == [(16, not_null), (1, 1)], (sql, mode, metadata))
+                records.append(dict(sql=sql, sql_mode=mode, metadata=metadata))
+            check("SELECT TIME('2024-02-29 23:59:59.9999999'),"
+                  "CAST('2024-02-29 23:59:59.9999999' AS TIME(3))",
+                  [datetime.timedelta(days=1)] * 2, [FIELD_TYPE.TIME] * 2, scales=[6, 3])
             check("SELECT dt+0,d+0,g FROM t", [Decimal('20200101101112.123456'),20200101,20200102], [246,8,8], scales=[6,0,0])
             check("SELECT tm+INTERVAL 1 HOUR,TIMEDIFF(tm,'08:00:00') FROM t",[datetime.timedelta(seconds=40272,microseconds=500000),datetime.timedelta(seconds=7872,microseconds=500000)],[11,11],scales=[6,6])
             check("SELECT -(x'414243'),-(b'101'),ABS(x'41'),b'101' AND 1,NOT b'101',UNHEX('E9')=0xE9",[-4276803,-5,65,1,0,1])
@@ -128,6 +145,39 @@ def main():
             require(result["types"] == [8, 8, 8], result)
             require(result["values"] == [2020, 3421780262, 3], result)
             records.append(dict(binary_computed_integers=result))
+
+            # A following integer exposes wrong-width writes even when the
+            # first value happens to have a valid prefix for another type.
+            cur.execute("CREATE TABLE bits(i INT PRIMARY KEY, b VARBINARY(4))")
+            cur.execute("INSERT INTO bits VALUES (1,X'0102'),(2,NULL),(3,X'0003')")
+            for expression, code, value in [
+                ("-(-1)", FIELD_TYPE.NEWDECIMAL, "1"),
+                ("REGEXP_REPLACE('aaa','(a)','$1')", FIELD_TYPE.LONG_BLOB, b"aaa"),
+                ("REGEXP_REPLACE(NULL,'a','x')", FIELD_TYPE.LONG_BLOB, None),
+                ("0x41+2.5", FIELD_TYPE.NEWDECIMAL, "67.5"),
+                ("'2.5'+0x41", FIELD_TYPE.DOUBLE, 67.5),
+                ("NULL+1", FIELD_TYPE.DOUBLE, None),
+                ("NULL=1", FIELD_TYPE.LONGLONG, None),
+                ("YEAR(NULL)", FIELD_TYPE.LONGLONG, None),
+                ("0xFFFFFFFF+1", FIELD_TYPE.LONGLONG, 4294967296),
+                ("-(9223372036854775808)", FIELD_TYPE.LONGLONG, -(1 << 63)),
+                ("-(9223372036854775809)", FIELD_TYPE.NEWDECIMAL, "-9223372036854775809"),
+                ("-(18446744073709551615)", FIELD_TYPE.NEWDECIMAL, "-18446744073709551615"),
+                ("SUBVECTOR(STRING_TO_VECTOR('[1,2]'),1,2)", 242, struct.pack("<ff", 1, 2)),
+                ("L2_NORMALIZE(STRING_TO_VECTOR('[1,2]'))", 242,
+                 struct.pack("<ff", 1 / (5 ** 0.5), 2 / (5 ** 0.5))),
+                ("CONCAT('a',NULL)", FIELD_TYPE.VAR_STRING, None),
+                ("BIT_OR(b) OVER()", FIELD_TYPE.VAR_STRING, bytes.fromhex("0103")),
+                ("BIT_XOR(b) OVER()", FIELD_TYPE.VAR_STRING, bytes.fromhex("0101")),
+                ("BIT_AND(b) OVER(ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING)",
+                 FIELD_TYPE.VAR_STRING, bytes.fromhex("ffffffff")),
+            ]:
+                suffix = " FROM bits ORDER BY i LIMIT 1" if "OVER" in expression else ""
+                sql = f"SELECT {expression},42{suffix}"
+                result = prepared(connection, sql, stable_types=True)
+                require(result["types"] == [code, FIELD_TYPE.LONGLONG], (sql, result))
+                require(result["values"] == [value, 42], (sql, result))
+                records.append(dict(sql=sql, stable_binary_types=result["types"]))
 
             # Presentation metadata is independent of row count and folding.
             for suffix in ("", " WHERE 0", " LIMIT 0"):

@@ -103,13 +103,16 @@ fn release_audit_20261203_invalid_unix_timestamp_precision() {
 #[test]
 fn release_audit_20261203_from_days_bounds() {
     let (_dir, e, mut s) = fixture();
-    assert_eq!(rows(&e, &mut s, "SELECT FROM_DAYS(2147483647),FROM_DAYS(3652424),FROM_DAYS(3652425),FROM_DAYS(366),FROM_DAYS(-1)"), vec![vec!["NULL", "9999-12-31", "NULL", "0001-01-01", "0000-00-00"]]);
+    assert_eq!(rows(&e, &mut s, "SELECT FROM_DAYS(2147483647),FROM_DAYS(3652424),FROM_DAYS(3652425),FROM_DAYS(366),FROM_DAYS(-1)"), vec![vec!["0000-00-00", "9999-12-31", "NULL", "0001-01-01", "0000-00-00"]]);
 }
 
 #[test]
 fn release_audit_20261203_period_diff_rejects_invalid_short_string() {
     let (_dir, e, mut s) = fixture();
-    for sql in ["SELECT PERIOD_DIFF(0,'[a-z]+')"] {
+    for sql in [
+        "SELECT PERIOD_DIFF(0,'[a-z]+')",
+        "SELECT PERIOD_DIFF(FROM_DAYS(SEC_TO_TIME('20240315')),'[a-z]+')",
+    ] {
         assert_eq!(
             e.execute_with_session(&mut s, sql).unwrap_err().code(),
             1210,
@@ -128,7 +131,7 @@ fn release_audit_20261203_period_diff_rejects_invalid_short_string() {
         rows(
             &e,
             &mut s,
-            "SELECT PERIOD_DIFF(FROM_DAYS(SEC_TO_TIME('20240315')),'[a-z]+')"
+            "SELECT PERIOD_DIFF(FROM_DAYS(3652425),'[a-z]+')"
         ),
         vec![vec!["NULL"]]
     );

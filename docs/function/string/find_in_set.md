@@ -35,6 +35,8 @@ Result:
 
 ## Notes
 
+- For a comma-separated string, a search string longer in bytes than the entire list cannot match. The check precedes collation matching. Under `utf8mb4_0900_ai_ci`, `FIND_IN_SET('á','a')` returns 0 and `FIND_IN_SET('á','a,b')` returns 1.
+
 - See [text and binary semantics](README.md#text-and-binary-semantics) for encoding, indexing and result-size limits.
 
 ## Related Functions

@@ -246,7 +246,16 @@ fn warn_statement_digest_charset_conversion(sql: &str) {
                     matches!(
                         token,
                         Token::Word(word)
-                            if word.value.chars().any(|ch| u32::from(ch) > 0xFFFF)
+                            if digest_text_may_contain_supplementary(&word.value)
+                               // Decoding introduced literals can synthesize a
+                               // quoted projection label containing the original
+                               // expression. Its literals are not identifiers.
+                               && !(word.quote_style == Some('`')
+                                   && word.value.contains('\'')
+                                   && Tokenizer::new(&MySqlDialect {}, &word.value)
+                                        .tokenize().is_ok_and(|inner| inner.iter().any(|t|
+                                            matches!(t,Token::SingleQuotedString(v) if digest_text_may_contain_supplementary(v)))
+                                            && !inner.iter().any(|t| matches!(t,Token::Word(w) if digest_text_may_contain_supplementary(&w.value)))))
                     )
                 })
             });

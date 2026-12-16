@@ -49,3 +49,8 @@ Result:
 ## Related Functions
 
 [`FROM_UNIXTIME`](from_unixtime.md), [`CONVERT_TZ`](convert_tz.md).
+
+The [MySQL 8.0 expression compatibility option](../../configuration.md#mysql-80-expression-compatibility)
+limits the maximum epoch second to 32536771199. Fractional arguments
+retain their declared precision up to six digits, including carries into
+the next second.

@@ -687,3 +687,19 @@ on effective memory/CPU. Inspect SHOW GLOBAL VARIABLES for registered SQL values
 - [Operations and backup settings](configuration-operations.md)
 - [AI HTTP and REST settings](configuration-services.md)
 - [Precedence](#precedence-and-when-settings-take-effect) and [persistence](#system-variable-scope-and-persistence-protection)
+
+## MySQL 8.0 expression compatibility
+
+Set `mysql80_expression_compat=ON` in the startup configuration or use
+`WB_MYSQL80_EXPRESSION_COMPAT=ON` before starting the server. The default is
+OFF. The setting is process-wide and requires a restart. It changes the
+following expression results to follow MySQL 8.0.46 on 64-bit platforms.
+
+* `UNIX_TIMESTAMP(value)` returns zero beyond 3001-01-18 23:59:59 UTC (epoch second 32536771199). The default supports timestamps through year 9999.
+* A JSON text cast converts integer tokens beyond signed and unsigned 64-bit range to double precision. This can round large integers. The default preserves the digits.
+* An integer branch of a decimal conditional can display without fractional padding.
+* In non-strict floating-point arithmetic, a VARCHAR field with exactly two unparsed bytes after its numeric prefix can convert without warning 1292. Literal and strict conversion diagnostics are unchanged.
+
+The option does not change the storage format or rewrite existing rows. Keep
+it consistent across nodes. Before switching, check generated columns,
+expression indexes and materialized values for dependencies on these rules.

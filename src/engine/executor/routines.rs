@@ -6201,7 +6201,7 @@ fn eval_routine_expr(
         } => {
             let v = eval_routine_expr(session, locals, expr)?;
             let mut iter = list.iter();
-            crate::engine::expr::eval_in_list(v, *negated, || {
+            crate::engine::expr::eval_ast_in_list(v, list, *negated, || {
                 iter.next()
                     .map(|item| eval_routine_expr(session, locals, item))
                     .transpose()

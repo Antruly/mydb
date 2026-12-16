@@ -3508,6 +3508,18 @@ pub(in crate::engine::executor::select) fn build_covering_index_aggregate_spec(
     for slot in &mut slots {
         if matches!(
             slot.kind(),
+            Some(
+                super::aggregate::AggregateKind::BitAnd
+                    | super::aggregate::AggregateKind::BitOr
+                    | super::aggregate::AggregateKind::BitXor
+            )
+        ) {
+            slot.bind_input_domain(|expr| {
+                crate::engine::expr_type::infer_expr_type_in_table(expr, &table.schema)
+            });
+        }
+        if matches!(
+            slot.kind(),
             Some(super::aggregate::AggregateKind::Min | super::aggregate::AggregateKind::Max)
         ) {
             slot.comparison_collation = slot

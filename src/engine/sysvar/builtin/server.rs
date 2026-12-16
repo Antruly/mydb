@@ -236,7 +236,7 @@ fn detect_port() -> u16 {
         .unwrap_or(crate::startup_config::DEFAULT_PORT)
 }
 
-fn detect_datadir() -> String {
+pub(crate) fn detect_datadir() -> String {
     crate::util::env::var("WB_DATA_DIR")
         .ok()
         .unwrap_or_else(|| "./data".to_string())

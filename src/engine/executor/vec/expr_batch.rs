@@ -3443,7 +3443,8 @@ fn regexp_replace_utf8_column(
     output_offsets.push(0);
     let mut previous: Option<(usize, usize, usize, usize)> = None;
     for (row, pair) in offsets.windows(2).enumerate() {
-        if !validity.get(row) {
+        // A valid empty subject stays empty, even for a zero-width match.
+        if !validity.get(row) || pair[0] == pair[1] {
             output_offsets.push(u32::try_from(output.len()).ok()?);
             continue;
         }

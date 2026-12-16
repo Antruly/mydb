@@ -1866,6 +1866,11 @@ fn type_derived_ctas_column(
             } else {
                 crate::parser::Literal::Int(0)
             })),
+            // Computed, non-null bounded strings receive an empty default.
+            // Direct source columns retain their original catalog defaults.
+            crate::parser::DataType::VarChar(_) | crate::parser::DataType::VarBinary(_) => {
+                Some(Expr::Literal(crate::parser::Literal::String(String::new())))
+            }
             // Strict CTAS must not synthesize an invalid temporal default.
             // MySQL supplies the zero default only in permissive modes.
             crate::parser::DataType::DateTime { .. }
@@ -12484,6 +12489,7 @@ mod window_cancellation_tests {
                 order_by: vec![],
                 frame: None,
                 inherits: None,
+                modifier: None,
                 direct_reference: false,
             }),
         };

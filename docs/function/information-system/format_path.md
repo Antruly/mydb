@@ -18,7 +18,7 @@ FORMAT_PATH(path)
 
 ## Return Value
 
-Returns text with a leading server-process HOME directory replaced by ~, or the original path when that prefix does not match. SQL NULL returns NULL. It does not implement all MySQL Performance Schema path-variable substitutions.
+A leading server data directory becomes `@@datadir/`. A leading server-process HOME directory becomes `~`. The data directory takes precedence and both matches require a directory boundary. Other paths are returned unchanged. SQL NULL returns NULL. It does not implement all MySQL Performance Schema path-variable substitutions.
 
 ## Examples
 
@@ -32,7 +32,7 @@ Result:
 /var/lib/mysql/test/t.ibd
 ```
 
-This output assumes the path is outside the server process HOME. A matching HOME prefix is shortened to `~`.
+This output assumes the path is outside the server data directory and the server process HOME. A matching HOME prefix is shortened to `~`.
 
 ## Notes
 

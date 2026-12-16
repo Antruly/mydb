@@ -20,6 +20,10 @@ DATE(temporal_value)
 
 Returns a DATE value; SQL NULL input returns NULL. Invalid dates follow the current sql_mode and temporal-conversion rules.
 
+Text datetime input is rounded to microseconds before extracting the
+calendar date. For example, `DATE('2024-02-29 23:59:59.9999999')` returns
+`2024-03-01`. With `TIME_TRUNCATE_FRACTIONAL` it returns `2024-02-29`.
+
 ## Examples
 
 ```sql

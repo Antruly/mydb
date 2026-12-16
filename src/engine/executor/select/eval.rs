@@ -863,6 +863,9 @@ fn eval_plan_in_list(
                         .transpose()
                 },
                 |value, item, index| {
+                    if crate::engine::expr::dynamic_in_matches(value, item, list) {
+                        return Ok(Some(std::cmp::Ordering::Equal));
+                    }
                     crate::engine::expr::with_numeric_comparison_context(
                         expr,
                         &list[index],
@@ -1214,12 +1217,7 @@ fn eval_plan_expr_legacy_inner(expr: &Expr, row: &PlanRow) -> Result<Value, Quer
                 BinaryOp::Sub,
             )?;
             crate::engine::expr::duplicate_negated_int_div_zero_warning(expr, &value);
-            let evaluate = || {
-                crate::engine::expr::eval_negate_typed(
-                    value,
-                    crate::engine::expr::negate_uses_runtime_integer_domain(expr),
-                )
-            };
+            let evaluate = || crate::engine::expr::eval_negate_expression(value, expr);
             if plan_expr_uses_silent_implicit_string_conversion(expr, row) {
                 crate::engine::expr::with_suppressed_expression_warnings(evaluate)
             } else {
@@ -2952,12 +2950,7 @@ fn eval_plan_expr_with_db_inner(
                     eval_plan_expr_with_db(db, txn, expr, row, eval_ctx)?,
                     BinaryOp::Sub,
                 )?;
-                let evaluate = || {
-                    crate::engine::expr::eval_negate_typed(
-                        value,
-                        crate::engine::expr::negate_uses_runtime_integer_domain(expr),
-                    )
-                };
+                let evaluate = || crate::engine::expr::eval_negate_expression(value, expr);
                 if eval_ctx
                     .row_expr_metadata(expr, row)
                     .silent_implicit_string_conversion
@@ -3262,12 +3255,7 @@ fn eval_aggregate_expr_inner(
                     eval_aggregate_expr(expr, group, row)?,
                     BinaryOp::Sub,
                 )?;
-                let evaluate = || {
-                    crate::engine::expr::eval_negate_typed(
-                        value,
-                        crate::engine::expr::negate_uses_runtime_integer_domain(expr),
-                    )
-                };
+                let evaluate = || crate::engine::expr::eval_negate_expression(value, expr);
                 if plan_expr_uses_silent_implicit_string_conversion(expr, row) {
                     crate::engine::expr::with_suppressed_expression_warnings(evaluate)
                 } else {

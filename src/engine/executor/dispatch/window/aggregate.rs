@@ -374,3 +374,94 @@ mod tests {
         assert_eq!(bound_error.message(), original_error.message());
     }
 }
+
+// A two-stack aggregate queue. The consumed part of the input buffer
+// holds suffixes, so the moving frame needs no second partition buffer.
+// Each entry enters the back once and is transferred to the front at most once.
+pub(super) fn sliding_bits(
+    mode: &'static str,
+    width: Option<usize>,
+    values: &mut [Value],
+    frames: &[WindowFrameRange],
+    mut emit: impl FnMut(usize, Value) -> Result<(), QueryError>,
+) -> Result<bool, QueryError> {
+    use crate::engine::cancel::check_cancelled;
+    use crate::engine::expr::BitAggregateState;
+    if frames.last().is_none_or(|r| r.start == 0) {
+        return Ok(false);
+    }
+    let mut domain = None;
+    let mut last = (0, 0);
+    for (i, (frame, v)) in frames.iter().zip(values.iter()).enumerate() {
+        if i % 256 == 0 {
+            check_cancelled()?;
+        }
+        if !matches!(frame.exclusion, super::WindowFrameExclusion::NoOthers) {
+            return Ok(false);
+        }
+        if frame.start <= frame.end {
+            if frame.start < last.0 || frame.end < last.1 {
+                return Ok(false);
+            }
+            last = (frame.start, frame.end);
+        }
+        // Decline before mutation. Width errors are meaningful only for
+        // values that actually meet, and conversions may publish warnings.
+        let lane = match v {
+            Value::Null => continue,
+            Value::Int(_) | Value::UInt(_) => None,
+            Value::Bytes(b) if b.len() <= 511 => Some(b.len()),
+            _ => return Ok(false),
+        };
+        if *domain.get_or_insert(lane) != lane {
+            return Ok(false);
+        }
+    }
+    let empty = || BitAggregateState::new_with_binary_width(mode, width);
+    let mut back = empty();
+    let (mut front, mut split, mut end) = (0, 0, 0);
+    for (pos, r) in frames.iter().enumerate() {
+        if pos % 256 == 0 {
+            check_cancelled()?;
+        }
+        if r.start > r.end {
+            emit(pos, empty().finish()?)?;
+            continue;
+        }
+        if r.start > split {
+            let mut suffix = empty();
+            for i in (r.start..end).rev() {
+                if i % 256 == 0 {
+                    check_cancelled()?;
+                }
+                if !matches!(values[i], Value::Null) {
+                    suffix.update(&values[i])?;
+                    values[i] = suffix.clone().finish()?;
+                }
+            }
+            back = empty();
+            end = end.max(r.start);
+            split = end;
+        }
+        front = front.max(r.start);
+        while front < split && matches!(values[front], Value::Null) {
+            if front % 256 == 0 {
+                check_cancelled()?;
+            }
+            front += 1;
+        }
+        while end <= r.end {
+            if end % 256 == 0 {
+                check_cancelled()?;
+            }
+            back.update(&values[end])?;
+            end += 1;
+        }
+        let mut output = back.clone();
+        if front < split {
+            output.update(&values[front])?;
+        }
+        emit(pos, output.finish()?)?;
+    }
+    Ok(true)
+}

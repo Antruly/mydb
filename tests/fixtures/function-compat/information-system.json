@@ -1037,7 +1037,7 @@
             ],
             "warning_codes": []
           },
-          "mysql_sql": "SELECT sys.format_bytes(1024)",
+          "mysql_sql": "SELECT FORMAT_BYTES(1024)",
           "mysql_probe": {
             "status": "ok",
             "rows": [
@@ -1045,23 +1045,21 @@
                 "1.00 KiB"
               ]
             ],
-            "warning_codes": [
-              1585
-            ],
+            "warning_codes": [],
             "columns": [
               {
-                "name": "sys.format_bytes(1024)",
-                "type": "BLOB",
-                "length": 262140,
-                "decimals": 0,
+                "name": "FORMAT_BYTES(1024)",
+                "type": "VAR_STRING",
+                "length": 44,
+                "decimals": 31,
                 "flags": [
-                  "BLOB"
+                  "NOT_NULL"
                 ],
                 "collation": "utf8mb4_0900_ai_ci (255)"
               }
             ],
             "column_types": [
-              "Blob"
+              "VarString"
             ]
           },
           "wb_probe": {
@@ -1071,9 +1069,7 @@
                 "1.00 KiB"
               ]
             ],
-            "warning_codes": [
-              1585
-            ],
+            "warning_codes": [],
             "columns": [
               {
                 "name": "FORMAT_BYTES(1024)",
@@ -1089,7 +1085,7 @@
             ]
           },
           "metadata_comparison": "contract",
-          "metadata_difference_reason": "Captured protocol metadata differs or MySQL Community lacks this function; mysql=[{'type': 'BLOB', 'length': 262140, 'decimals': 0, 'flags': ['BLOB'], 'collation': 'utf8mb4_0900_ai_ci (255)'}], wodenbase=[{'type': 'VAR_STRING', 'length': 65535, 'decimals': 31, 'flags': [], 'collation': 'utf8mb4_0900_ai_ci (255)'}]."
+          "metadata_difference_reason": "The native functions return identical text with different declared lengths."
         },
         {
           "id": "null_or_boundary",
@@ -1110,7 +1106,7 @@
             ],
             "warning_codes": []
           },
-          "mysql_sql": "SELECT sys.format_bytes(NULL)",
+          "mysql_sql": "SELECT FORMAT_BYTES(NULL)",
           "mysql_probe": {
             "status": "ok",
             "rows": [
@@ -1118,9 +1114,7 @@
                 "NULL"
               ]
             ],
-            "warning_codes": [
-              1585
-            ],
+            "warning_codes": [],
             "columns": []
           },
           "wb_probe": {
@@ -1130,9 +1124,7 @@
                 "NULL"
               ]
             ],
-            "warning_codes": [
-              1585
-            ],
+            "warning_codes": [],
             "columns": []
           }
         },
@@ -1185,7 +1177,7 @@
             "status": "ok",
             "rows": [
               [
-                "/tmp/mydb-function-compat-meta.21XACk/test/t.ibd"
+                "@@datadir/test/t.ibd"
               ]
             ],
             "warning_codes": []
@@ -1217,7 +1209,7 @@
             "status": "ok",
             "rows": [
               [
-                "/tmp/mydb-function-compat-meta.21XACk/test/t.ibd"
+                "@@datadir/test/t.ibd"
               ]
             ],
             "warning_codes": [],
@@ -1236,7 +1228,7 @@
             ]
           },
           "comparison": "contract",
-          "difference_reason": "FORMAT_PATH abbreviates the active server data directory, so MySQL and wodenbase legitimately render different host-local prefixes; each side is captured and the wodenbase contract is asserted offline.",
+          "difference_reason": "The MySQL datadir includes a trailing separator. wodenbase renders one separator at the directory boundary.",
           "metadata_comparison": "contract",
           "metadata_difference_reason": "Captured protocol metadata differs or MySQL Community lacks this function; mysql=[{'type': 'VAR_STRING', 'length': 2048, 'decimals': 0, 'flags': [], 'collation': 'utf8mb4_0900_ai_ci (255)'}], wodenbase=[{'type': 'VAR_STRING', 'length': 65535, 'decimals': 31, 'flags': [], 'collation': 'utf8mb4_0900_ai_ci (255)'}]."
         },

@@ -24,6 +24,10 @@ JSON_VALUE(json_doc, path [RETURNING type] [on_empty] [on_error])
 
 Returns the selected scalar converted to RETURNING type, default CHAR(512). No match uses ON EMPTY (default NULL); non-scalar/conversion failures use ON ERROR (default NULL). SQL NULL document returns NULL. Invalid document/path and SQL errors are not all caught by ON ERROR.
 
+A malformed literal path raises error 3143 before document evaluation,
+including for SQL NULL, an invalid document or a query that returns no rows.
+The `ON ERROR` clause cannot suppress this syntax error.
+
 ## Examples
 
 ```sql

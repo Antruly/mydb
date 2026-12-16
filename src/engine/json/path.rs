@@ -23,7 +23,7 @@ use super::json_err;
 use super::jsonb::JsonbRef;
 use crate::types::QueryError;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Leg {
     Member(String),
     MemberWild,
@@ -33,7 +33,7 @@ enum Leg {
     Recursive,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IdxSpec {
     FromStart(usize),
     FromLast(usize),
@@ -44,9 +44,9 @@ enum IdxSpec {
 /// and JSON_VALUE require a path that addresses at most one location; MySQL
 /// rejects `*` / `**` / `[*]` there with error 3149.
 #[derive(Debug, Clone)]
-pub(crate) enum ConcreteLeg {
+pub(crate) enum ConcreteLeg<'a> {
     /// `.key` / `."quoted key"`.
-    Member(String),
+    Member(&'a str),
     /// `[N]` counted from the start of the array.
     Index(usize),
     /// `[last]` (offset 0) / `[last - N]` counted from the end.
@@ -171,11 +171,15 @@ impl JsonPath {
         self.eval_one_mode::<false>(node)
     }
 
-    fn eval_one_mode<'a, const AUTO_WRAP: bool>(
-        &self,
+    fn eval_one_mode<'a, const AUTO_WRAP: bool>(&self, node: JsonbRef<'a>) -> Option<JsonbRef<'a>> {
+        Self::navigate::<AUTO_WRAP>(node, &self.legs)
+    }
+
+    fn navigate<'a, const AUTO_WRAP: bool>(
         mut node: JsonbRef<'a>,
+        legs: &[Leg],
     ) -> Option<JsonbRef<'a>> {
-        for leg in &self.legs {
+        for leg in legs {
             node = match leg {
                 Leg::Member(key) => node.get(key)?,
                 Leg::Index(spec) => resolve_index::<AUTO_WRAP>(node, *spec)?,
@@ -183,6 +187,30 @@ impl JsonPath {
             };
         }
         Some(node)
+    }
+
+    // Each concrete path can reuse the parent (including a missing
+    // parent) of the preceding sibling. The cache lives for one document.
+    pub(crate) fn eval_sibling<'a>(
+        &self,
+        root: JsonbRef<'a>,
+        previous: Option<(&Self, Option<JsonbRef<'a>>)>,
+    ) -> (Option<JsonbRef<'a>>, Option<JsonbRef<'a>>) {
+        debug_assert!(!self.has_wildcard);
+        let Some((last, prefix)) = self.legs.split_last() else {
+            return (None, Some(root));
+        };
+        let parent = match previous {
+            _ if prefix.is_empty() => Some(root),
+            Some((path, parent)) if path.legs.split_last().is_some_and(|(_, p)| p == prefix) => {
+                parent
+            }
+            _ => Self::navigate::<true>(root, prefix),
+        };
+        (
+            parent,
+            parent.and_then(|node| Self::navigate::<true>(node, std::slice::from_ref(last))),
+        )
     }
 
     /// All nodes matching the path under `root`, in document order.
@@ -303,11 +331,13 @@ impl JsonPath {
     /// wildcard / recursive-descent token. Used by the single-location
     /// operations (mutators, JSON_CONTAINS, JSON_VALUE) that MySQL forbids
     /// from using `*`, `**`, or `[*]`.
-    pub(crate) fn concrete_legs(&self) -> Result<Vec<ConcreteLeg>, QueryError> {
-        let mut out = Vec::with_capacity(self.legs.len());
+    pub(crate) fn concrete_legs(
+        &self,
+    ) -> Result<smallvec::SmallVec<[ConcreteLeg<'_>; 8]>, QueryError> {
+        let mut out = smallvec::SmallVec::with_capacity(self.legs.len());
         for leg in &self.legs {
             out.push(match leg {
-                Leg::Member(key) => ConcreteLeg::Member(key.clone()),
+                Leg::Member(key) => ConcreteLeg::Member(key),
                 Leg::Index(IdxSpec::FromStart(i)) => ConcreteLeg::Index(*i),
                 Leg::Index(IdxSpec::FromLast(off)) => ConcreteLeg::IndexFromLast(*off),
                 Leg::MemberWild | Leg::IndexWild | Leg::Range(_, _) | Leg::Recursive => {

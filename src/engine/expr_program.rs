@@ -6256,7 +6256,10 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
         }
         Expr::Unary { op, expr } => Ok(ExprNode::Unary {
             op: *op,
-            expr: Box::new(compile_node(expr, schema)?),
+            expr: Box::new(match (op, crate::engine::expr::negated_hex_real(expr)) {
+                (UnaryOp::Neg, Some(real)) => ExprNode::Const(Value::Double(real)),
+                _ => compile_node(expr, schema)?,
+            }),
             enforce_unsigned_runtime_domain: matches!(op, UnaryOp::Neg)
                 && crate::engine::expr::negate_uses_runtime_integer_domain(expr),
             suppress_string_truncation: operand_uses_silent_bitwise_string_conversion(expr, schema),
@@ -7983,6 +7986,7 @@ fn checked_integer_binary(left: i64, op: BinaryOp, right: i64) -> Option<i64> {
         BinaryOp::Add => left.checked_add(right),
         BinaryOp::Sub => left.checked_sub(right),
         BinaryOp::Mul => left.checked_mul(right),
+        BinaryOp::IntDiv if left == i64::MIN && right == 1 => None,
         BinaryOp::IntDiv => left.checked_div(right),
         BinaryOp::Mod => left.checked_rem(right),
         _ => None,
@@ -8525,12 +8529,21 @@ fn eval_binary_node(
                     );
                     let left_value = left_temporal.as_ref().unwrap_or(l.as_value());
                     let right_value = right_temporal.as_ref().unwrap_or(r.as_value());
+                    let field_operand = |node: &ExprNode, value: &Value| {
+                        if matches!(node, ExprNode::Column(_)) {
+                            crate::engine::expr::field_real_operand(value)
+                        } else {
+                            None
+                        }
+                    };
                     let left_numeric = (semantics.exact_left_numeric)
                         .then(|| crate::engine::expr::exact_numeric_string_operand(left_value))
-                        .flatten();
+                        .flatten()
+                        .or_else(|| field_operand(left, left_value));
                     let right_numeric = (semantics.exact_right_numeric)
                         .then(|| crate::engine::expr::exact_numeric_string_operand(right_value))
-                        .flatten();
+                        .flatten()
+                        .or_else(|| field_operand(right, right_value));
                     let evaluate = || {
                         eval_arithmetic(
                             left_numeric.as_ref().unwrap_or(left_value),
@@ -8648,6 +8661,14 @@ fn eval_in_list_node(
                     None => Ok(None),
                 },
                 |value, item, index| {
+                    if list.len() > 1
+                        && crate::engine::expr::integer_bits_equal(value, item)
+                        && !list.iter().all(|item| {
+                            matches!(item, ExprNode::Const(_) | ExprNode::Placeholder(_))
+                        })
+                    {
+                        return Ok(Some(Ordering::Equal));
+                    }
                     crate::engine::expr::with_numeric_comparison_context_from_provenance(
                         node_comparison_provenance(expr, &list[index]),
                         value,
@@ -9698,7 +9719,10 @@ impl FunctionKernel {
                     Some(node) => {
                         let value = node.eval(row, scratch)?;
                         null_or(value, |value| {
-                            crate::engine::expr::eval_unix_timestamp_scalar_value(&value)
+                            crate::engine::expr::eval_unix_timestamp_scalar_value(
+                                &value,
+                                !matches!(node, ExprNode::Const(_)),
+                            )
                         })
                     }
                 }
@@ -10076,6 +10100,23 @@ fn eval_legacy_by_name(
     scratch: &mut EvalScratch,
     source_collation: Option<u16>,
 ) -> Result<Value, QueryError> {
+    // These kernels consume a single value and never inspect argument syntax.
+    // Keep arity errors and collation wrappers on the original path.
+    if let ([arg], None) = (args, source_collation) {
+        use crate::engine::expr as scalar;
+        let kernel: Option<fn(&Value) -> Result<Value, QueryError>> = match name {
+            "BIT_COUNT" => Some(scalar::eval_bit_count),
+            "FROM_BASE64" => Some(scalar::eval_from_base64),
+            "JSON_QUOTE" => Some(scalar::eval_json_quote),
+            "COMPRESS" => Some(scalar::eval_compress),
+            "UNCOMPRESS" => Some(scalar::eval_uncompress),
+            "UNCOMPRESSED_LENGTH" => Some(scalar::eval_uncompressed_length),
+            _ => None,
+        };
+        if let Some(kernel) = kernel {
+            return kernel(arg.eval_ref(row, scratch)?.as_value());
+        }
+    }
     let mut bound_args = smallvec::SmallVec::<[Expr; 4]>::with_capacity(args.len());
     for (index, arg) in args.iter().enumerate() {
         let value = Expr::BoundValue(arg.eval(row, scratch)?);
@@ -10120,11 +10161,11 @@ fn eval_regexp_like(
     let text = args[0].eval(row, scratch)?;
     let pattern = args[1].eval(row, scratch)?;
     let match_type = args.get(2).map(|arg| arg.eval(row, scratch)).transpose()?;
-    let mut values = vec![text, pattern];
     if let Some(flags) = match_type {
-        values.push(flags);
+        crate::engine::expr::eval_regexp_like_values(&[text, pattern, flags])
+    } else {
+        crate::engine::expr::eval_regexp_like_values(&[text, pattern])
     }
-    crate::engine::expr::eval_regexp_like_values(&values)
 }
 
 fn eval_regexp_replace(
@@ -13498,6 +13539,46 @@ mod empty_scratch_scope_tests {
 #[cfg(test)]
 mod native_catalog_contract_tests {
     use super::*;
+    #[test]
+    fn compression_stays_compiled_and_preserves_corrupt_input_results() {
+        let schema = InputSchema::new(vec![InputColumn {
+            table: "t".into(),
+            alias: None,
+            name: "v".into(),
+            column_type: ColumnType::VarString,
+            unsigned: false,
+            collation_id: Some(255),
+        }]);
+        let before = expr_program_stats().legacy_escape_rows;
+        for name in ["COMPRESS", "UNCOMPRESS", "UNCOMPRESSED_LENGTH"] {
+            let expr = Expr::Function {
+                name: name.into(),
+                args: vec![Expr::Identifier("v".into())],
+                distinct: false,
+            };
+            let program = ExprCompiler::compile(&expr, &schema).unwrap();
+            assert!(!FunctionRegistry::global()
+                .resolve(name)
+                .unwrap()
+                .is_deterministic());
+            for input in [Value::Null, Value::String("abc".into())] {
+                let is_null = matches!(input, Value::Null);
+                let values = [input];
+                let row = RowView::from_values(&values);
+                let output = with_eval_scratch(|scratch| program.eval_row(&row, scratch)).unwrap();
+                match name {
+                    _ if is_null => assert_eq!(output, Value::Null),
+                    "COMPRESS" => assert!(
+                        matches!(output, Value::Bytes(b) if b.starts_with(&3u32.to_le_bytes()))
+                    ),
+                    "UNCOMPRESS" => assert_eq!(output, Value::Null),
+                    _ => assert_eq!(output, Value::UInt(0)),
+                }
+            }
+        }
+        assert_eq!(expr_program_stats().legacy_escape_rows, before);
+    }
+
     #[test]
     fn native_aliases_keep_fold_policy_and_qualified_names() {
         let registry = FunctionRegistry::global();

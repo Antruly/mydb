@@ -196,6 +196,9 @@ fn read_uvarint_slow(b: &[u8], pos: &mut usize) -> Result<u64, QueryError> {
 /// `error 3141` (mentioning `func` / `arg_pos`) on invalid input.
 pub(crate) fn parse_text(text: &str, arg_pos: usize, func: &str) -> Result<Vec<u8>, QueryError> {
     let dom = parse_dom(text, |_| invalid_json_text(arg_pos, func))?;
+    if func.eq_ignore_ascii_case("cast") && crate::engine::expr::mysql80_expression_compat() {
+        return Ok(jsonb::encode_text_dom(&dom));
+    }
     encode_document(text, &dom)
 }
 

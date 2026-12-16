@@ -294,12 +294,39 @@ fn expression_column_source_for_expr(
             width: crate::engine::expr_type::IntegerWidth::Int,
             ..
         }
-    ) && matches!(expr,Expr::Function { name,.. } if matches!(crate::engine::sys_schema::NormalizedFuncName::new(name).as_str(),
-        "YEAR" | "DATEDIFF" | "DAYOFWEEK" | "DAYOFMONTH" | "DAYOFYEAR" | "QUARTER"
-        | "MONTH" | "WEEKDAY" | "WEEK" | "WEEKOFYEAR" | "ASCII" | "STRCMP"
-        | "CHAR_LENGTH" | "CHARACTER_LENGTH" | "CRC32"))
+    ) && crate::engine::expr_type::computed_int_uses_bigint_wire(expr)
     {
         source.wire_type = Some(8);
+    }
+    // Protocol string families may differ from the in-memory value or
+    // from the compact type chosen when materializing a table.
+    if let Some((wire, length)) =
+        crate::engine::expr_type::string_wire_override(expr, descriptor.column_type())
+    {
+        source.wire_type = Some(wire);
+        source.length = length.or(source.length);
+    }
+    match expr {
+        Expr::Function { name, .. }
+            if name.eq_ignore_ascii_case("GROUP_CONCAT")
+                && self::aggregate::group_concat_max_len() > 512 =>
+        {
+            source.wire_type = Some(251)
+        }
+        Expr::Binary {
+            op: crate::parser::BinaryOp::LongArrow,
+            ..
+        } => source.wire_type = Some(251),
+        Expr::Case { .. }
+            if matches!(
+                descriptor.kind,
+                crate::engine::expr_type::ExprTypeKind::Temporal { .. }
+            ) =>
+        {
+            source.flags &=
+                !(crate::mysql::protocol::BINARY_FLAG | crate::mysql::protocol::UNSIGNED_FLAG);
+        }
+        _ => {}
     }
     source.dynamic_parameter |= crate::engine::expr::xml::parameter_dependent_result(expr);
     source
@@ -603,7 +630,10 @@ fn execute_select_with_cte_joins_inner(
         }
         let aggregate_calls = planner::collect_aggregate_calls_scoped(db, &stmt);
         slot_exprs.extend(aggregate_calls.iter());
-        let slots: Vec<AggregateSlot> = collect_aggregate_slots(&slot_exprs);
+        let mut slots: Vec<AggregateSlot> = collect_aggregate_slots(&slot_exprs);
+        for slot in &mut slots {
+            slot.bind_input_domain(|expr| infer_expr_descriptor(expr, &all_sources));
+        }
 
         struct GroupBucket {
             keys: Vec<Value>,
@@ -3169,7 +3199,6 @@ fn validate_bit_aggregate_operand_widths(
                 "Binary operands of bitwise aggregate functions must not exceed 511 bytes",
             ));
         }
-        self::aggregate::register_bit_aggregate_width_hint(slot.key, declared_max);
     }
     Ok(())
 }
@@ -3424,7 +3453,6 @@ pub(super) fn validate_cached_temporal_literals(
 }
 
 fn validate_single_base_select_exprs(db: &Database, stmt: &Select) -> Result<(), QueryError> {
-    self::aggregate::clear_bit_aggregate_width_hints();
     if !stmt.joins.is_empty() || stmt.derived.is_some() {
         return validate_scoped_temporal_literals(db, stmt);
     }
@@ -7841,7 +7869,15 @@ fn execute_const_aggregate_select(
     }
     let owned = planner::collect_aggregate_calls_scoped(db, &stmt);
     slot_exprs.extend(owned.iter());
-    let slots = collect_aggregate_slots(&slot_exprs);
+    let mut slots = collect_aggregate_slots(&slot_exprs);
+    for slot in &mut slots {
+        slot.bind_input_domain(|expr| {
+            crate::engine::expr_type::infer_expr_type(
+                expr,
+                &crate::engine::expr_type::TypeContext::context_free(&|_| None, &|_| None),
+            )
+        });
+    }
 
     // Feed the single implicit input row into every accumulator.
     let implicit_row = PlanRow::default();

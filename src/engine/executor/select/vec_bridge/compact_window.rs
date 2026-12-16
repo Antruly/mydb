@@ -545,6 +545,9 @@ pub(super) fn prepare_with_limit<'a>(
     let Some(leader) = windows.first() else {
         return Ok(Preparation::Streaming(input));
     };
+    if windows.iter().any(|w| w.modifier.is_some()) {
+        return Ok(Preparation::Streaming(input));
+    }
     // Newly admitted variable payloads must retain their existing bounded
     // candidate prefilter instead of materializing all ranking input.
     if windows.len() == 1
@@ -1005,6 +1008,7 @@ pub(super) fn prepare_with_limit<'a>(
                     order_by: window.order_by.clone(),
                     frame: window.frame.clone(),
                     inherits: None,
+                    modifier: window.modifier,
                     direct_reference: false,
                 }),
             };

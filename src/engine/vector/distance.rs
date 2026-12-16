@@ -2923,21 +2923,30 @@ pub(crate) fn typed_ordering_distance<
                 "BINARY vectors require HAMMING or JACCARD and two BINARY operands",
             ));
         }
+        // Full words need no temporary padded copies. The tail retains
+        // the codec's zero-padding invariant for partial bytes.
+        let (left, lhs_tail) = a.payload().as_chunks::<8>();
+        let (right, rhs_tail) = b.payload().as_chunks::<8>();
         let mut different = 0u64;
         let mut intersection = 0u64;
         let mut union = 0u64;
-        for (x, y) in a.payload().chunks(8).zip(b.payload().chunks(8)) {
-            let mut xb = [0; 8];
-            let mut yb = [0; 8];
-            xb[..x.len()].copy_from_slice(x);
-            yb[..y.len()].copy_from_slice(y);
-            let x = u64::from_le_bytes(xb);
-            let y = u64::from_le_bytes(yb);
-            if metric == Metric::Hamming {
-                different += (x ^ y).count_ones() as u64;
-            } else {
-                intersection += (x & y).count_ones() as u64;
-                union += (x | y).count_ones() as u64;
+        if metric == Metric::Hamming {
+            for (x, y) in left.iter().zip(right) {
+                different +=
+                    u64::from((u64::from_ne_bytes(*x) ^ u64::from_ne_bytes(*y)).count_ones());
+            }
+            for (x, y) in lhs_tail.iter().zip(rhs_tail) {
+                different += u64::from((x ^ y).count_ones());
+            }
+        } else {
+            for (x, y) in left.iter().zip(right) {
+                let (x, y) = (u64::from_ne_bytes(*x), u64::from_ne_bytes(*y));
+                intersection += u64::from((x & y).count_ones());
+                union += u64::from((x | y).count_ones());
+            }
+            for (x, y) in lhs_tail.iter().zip(rhs_tail) {
+                intersection += u64::from((x & y).count_ones());
+                union += u64::from((x | y).count_ones());
             }
         }
         return Ok(if metric == Metric::Hamming {
