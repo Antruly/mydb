@@ -266,14 +266,15 @@ impl<'a> Conditional<'a> {
         }) {
             return None;
         }
-        let numeric = |column: &ColumnVector, row| -> Option<i128> {
+        // Simple CASE compares integer bit patterns, including mixed signs.
+        let numeric = |column: &ColumnVector, row| -> Option<u64> {
             if column.is_null(row) {
                 return None;
             }
             match column {
-                ColumnVector::I64 { data, .. } => Some(i128::from(data[row])),
-                ColumnVector::U64 { data, .. } => Some(i128::from(data[row])),
-                ColumnVector::Bool { values, .. } => Some(i128::from(values.get(row))),
+                ColumnVector::I64 { data, .. } => Some(data[row] as u64),
+                ColumnVector::U64 { data, .. } => Some(data[row]),
+                ColumnVector::Bool { values, .. } => Some(u64::from(values.get(row))),
                 _ => None,
             }
         };

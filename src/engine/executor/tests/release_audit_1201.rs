@@ -90,8 +90,8 @@ fn release1201_regex_positions_and_zero_width_replacements() {
         ("SELECT REGEXP_SUBSTR('abc','^b',2)", "NULL"),
         ("SELECT REGEXP_SUBSTR(_binary'abc',_binary'^b',2)", "NULL"),
         ("SELECT REGEXP_INSTR('abc','b',2)", "2"),
-        ("SELECT REGEXP_REPLACE('','^$','X')", "X"),
-        ("SELECT REGEXP_REPLACE('','.*','X')", "X"),
+        ("SELECT REGEXP_REPLACE('','^$','X')", ""),
+        ("SELECT REGEXP_REPLACE('','.*','X')", ""),
         ("SELECT REGEXP_REPLACE('ab','a*','X')", "XXbX"),
         ("SELECT REGEXP_REPLACE('aabb','a*','X')", "XXbXbX"),
     ] {
@@ -113,7 +113,7 @@ fn release1201_regex_positions_and_zero_width_replacements() {
             &mut session,
             "SELECT REGEXP_REPLACE(s,'^$','X'),REGEXP_REPLACE(s,'a*','X') FROM t ORDER BY id"
         ),
-        vec![vec!["X", "X"], vec!["ab", "XXbX"]]
+        vec![vec!["", ""], vec!["ab", "XXbX"]]
     );
 }
 

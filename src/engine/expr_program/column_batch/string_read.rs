@@ -77,7 +77,7 @@ pub(super) enum Unary<'a> {
     Quote,
     Unhex,
     Insert(i64, i64, Text<'a>),
-    Conv(u32, i64),
+    Conv(i64, i64),
     Soundex,
     Base64Encode,
     Base64Decode,
@@ -540,12 +540,14 @@ impl<'a> StringRead<'a> {
                 Text::node(&args[3])?,
             ),
             FunctionKernel::LegacyDeterministic("CONV") if args.len() == 3 => {
-                let from = integer(&args[1])?.unsigned_abs();
+                let from = integer(&args[1])?;
                 let to = integer(&args[2])?;
-                if !(2..=36).contains(&from) || !(2..=36).contains(&to.unsigned_abs()) {
+                if !(2..=36).contains(&from.unsigned_abs())
+                    || !(2..=36).contains(&to.unsigned_abs())
+                {
                     return None;
                 }
-                Unary::Conv(from as u32, to)
+                Unary::Conv(from, to)
             }
             _ => return None,
         };
@@ -865,18 +867,7 @@ impl<'a> StringRead<'a> {
                         0
                     } else {
                         let haystack = std::str::from_utf8(bytes_at(&column, row)?).ok()?;
-                        if haystack.is_empty() && needle.is_empty() {
-                            0
-                        } else {
-                            haystack
-                                .split(',')
-                                .position(|part| {
-                                    crate::engine::expr::find_in_set_strings_equal(
-                                        part, needle, *collation,
-                                    )
-                                })
-                                .map_or(0, |i| i + 1)
-                        }
+                        crate::engine::expr::find_in_set_text(needle, haystack, *collation)
                     };
                     data.push(i64::try_from(position).ok()?);
                 }

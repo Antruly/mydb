@@ -352,6 +352,10 @@ impl<'a> RegexpRead<'a> {
             if !input.is_null(row) {
                 let text = std::str::from_utf8(bytes_at(input, row)?).ok()?;
                 if let Kind::ReplacementLength(bytes) = self.kind {
+                    if text.is_empty() {
+                        numbers.push(0);
+                        continue;
+                    }
                     let mut last = 0;
                     let mut search = 0;
                     let mut length = 0usize;

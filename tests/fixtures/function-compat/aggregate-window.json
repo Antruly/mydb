@@ -441,6 +441,82 @@
             "errno": 1064,
             "sqlstate": "42000"
           }
+        },
+        {
+          "id": "table_input",
+          "tags": [
+            "column",
+            "table_input",
+            "null",
+            "boundary"
+          ],
+          "setup": [
+            "CREATE TEMPORARY TABLE typed_input(i INT PRIMARY KEY,v VARBINARY(4))",
+            "INSERT INTO typed_input VALUES (1,NULL),(2,X'0102'),(3,NULL),(4,X'0003'),(5,X'0003')"
+          ],
+          "sql": "SELECT HEX(BIT_AND(v) OVER (ORDER BY i ROWS UNBOUNDED PRECEDING)) FROM typed_input WHERE i<5 ORDER BY i",
+          "cleanup": [
+            "DROP TEMPORARY TABLE typed_input"
+          ],
+          "expected": {
+            "status": "ok",
+            "rows": [
+              [
+                "FFFFFFFF"
+              ],
+              [
+                "0102"
+              ],
+              [
+                "0102"
+              ],
+              [
+                "0002"
+              ]
+            ],
+            "warning_codes": [],
+            "column_types": [
+              "VarString"
+            ]
+          },
+          "mysql_probe": {
+            "status": "ok",
+            "rows": [
+              [
+                "FFFFFFFF"
+              ],
+              [
+                "0102"
+              ],
+              [
+                "0102"
+              ],
+              [
+                "0002"
+              ]
+            ],
+            "warning_codes": [],
+            "columns": []
+          },
+          "wb_probe": {
+            "status": "ok",
+            "rows": [
+              [
+                "FFFFFFFF"
+              ],
+              [
+                "0102"
+              ],
+              [
+                "0102"
+              ],
+              [
+                "0002"
+              ]
+            ],
+            "warning_codes": [],
+            "columns": []
+          }
         }
       ]
     },
@@ -586,6 +662,82 @@
             "errno": 1064,
             "sqlstate": "42000"
           }
+        },
+        {
+          "id": "table_input",
+          "tags": [
+            "column",
+            "table_input",
+            "null",
+            "boundary"
+          ],
+          "setup": [
+            "CREATE TEMPORARY TABLE typed_input(i INT PRIMARY KEY,v VARBINARY(4))",
+            "INSERT INTO typed_input VALUES (1,NULL),(2,X'0102'),(3,NULL),(4,X'0003'),(5,X'0003')"
+          ],
+          "sql": "SELECT HEX(BIT_OR(v) OVER (ORDER BY i ROWS UNBOUNDED PRECEDING)) FROM typed_input WHERE i<5 ORDER BY i",
+          "cleanup": [
+            "DROP TEMPORARY TABLE typed_input"
+          ],
+          "expected": {
+            "status": "ok",
+            "rows": [
+              [
+                "00000000"
+              ],
+              [
+                "0102"
+              ],
+              [
+                "0102"
+              ],
+              [
+                "0103"
+              ]
+            ],
+            "warning_codes": [],
+            "column_types": [
+              "VarString"
+            ]
+          },
+          "mysql_probe": {
+            "status": "ok",
+            "rows": [
+              [
+                "00000000"
+              ],
+              [
+                "0102"
+              ],
+              [
+                "0102"
+              ],
+              [
+                "0103"
+              ]
+            ],
+            "warning_codes": [],
+            "columns": []
+          },
+          "wb_probe": {
+            "status": "ok",
+            "rows": [
+              [
+                "00000000"
+              ],
+              [
+                "0102"
+              ],
+              [
+                "0102"
+              ],
+              [
+                "0103"
+              ]
+            ],
+            "warning_codes": [],
+            "columns": []
+          }
         }
       ]
     },
@@ -730,6 +882,82 @@
             "status": "error",
             "errno": 1064,
             "sqlstate": "42000"
+          }
+        },
+        {
+          "id": "table_input",
+          "tags": [
+            "column",
+            "table_input",
+            "null",
+            "boundary"
+          ],
+          "setup": [
+            "CREATE TEMPORARY TABLE typed_input(i INT PRIMARY KEY,v VARBINARY(4))",
+            "INSERT INTO typed_input VALUES (1,NULL),(2,X'0102'),(3,NULL),(4,X'0003'),(5,X'0003')"
+          ],
+          "sql": "SELECT HEX(BIT_XOR(v) OVER (ORDER BY i ROWS UNBOUNDED PRECEDING)) FROM typed_input WHERE i<5 ORDER BY i",
+          "cleanup": [
+            "DROP TEMPORARY TABLE typed_input"
+          ],
+          "expected": {
+            "status": "ok",
+            "rows": [
+              [
+                "00000000"
+              ],
+              [
+                "0102"
+              ],
+              [
+                "0102"
+              ],
+              [
+                "0101"
+              ]
+            ],
+            "warning_codes": [],
+            "column_types": [
+              "VarString"
+            ]
+          },
+          "mysql_probe": {
+            "status": "ok",
+            "rows": [
+              [
+                "00000000"
+              ],
+              [
+                "0102"
+              ],
+              [
+                "0102"
+              ],
+              [
+                "0101"
+              ]
+            ],
+            "warning_codes": [],
+            "columns": []
+          },
+          "wb_probe": {
+            "status": "ok",
+            "rows": [
+              [
+                "00000000"
+              ],
+              [
+                "0102"
+              ],
+              [
+                "0102"
+              ],
+              [
+                "0101"
+              ]
+            ],
+            "warning_codes": [],
+            "columns": []
           }
         }
       ]

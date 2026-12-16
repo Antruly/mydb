@@ -4622,6 +4622,18 @@ fn literal_bytes_to_u64(bytes: &[u8]) -> u64 {
         .fold(0u64, |value, byte| (value << 8) | u64::from(*byte))
 }
 
+// Approximate numeric functions and unary minus consume the numeric
+// magnitude of a bit string through the DOUBLE domain, unlike arithmetic.
+fn real_literal_operand(expr: &mut Expr) {
+    if let Expr::Literal(Literal::HexBytes(bytes) | Literal::BitBytes(bytes)) = expr {
+        if bytes.len() <= 8 {
+            *expr = Expr::Literal(Literal::Float(literal_bytes_to_u64(bytes) as f64));
+            return;
+        }
+    }
+    numeric_literal_operand(expr);
+}
+
 fn is_hexbit_literal(expr: &Expr) -> bool {
     matches!(
         expr,
@@ -4808,6 +4820,17 @@ fn convert_expr_checked(expr: &SqlExpr) -> Result<Expr, ParseError> {
             parsed.spec = crate::error::catalog::ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT;
             parsed
         })?;
+        // A literal path is a property of the expression, independent
+        // of the document, ON ERROR and whether any row reaches execution.
+        if name.eq_ignore_ascii_case("JSON_VALUE") {
+            if let Some(Expr::Literal(Literal::String(path))) = args.get(1) {
+                crate::engine::func_cache::cached_json_path(path).map_err(|error| {
+                    let mut parsed = ParseError::at_zero(error.message());
+                    parsed.spec = crate::error::catalog::ER_INVALID_JSON_PATH;
+                    parsed
+                })?;
+            }
+        }
     }
     if matches!(&converted, Expr::Function { name, args, .. }
         if name.eq_ignore_ascii_case("NULLIF") && args.len() == 2 && nullif_compares_numerically(args))
@@ -4834,6 +4857,16 @@ fn convert_expr_checked(expr: &SqlExpr) -> Result<Expr, ParseError> {
     }
     if has_numeric_literal_children(&converted) {
         match &mut converted {
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                expr,
+            } if matches!(expr.as_ref(),Expr::Literal(Literal::HexBytes(b)) if b.len()<=8 && literal_bytes_to_u64(b)<=i64::MAX as u64) => {
+                numeric_literal_operand(expr)
+            }
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                expr,
+            } => real_literal_operand(expr),
             Expr::Unary { expr, .. } => numeric_literal_operand(expr),
             Expr::Binary { left, op, right } => {
                 // Hex literals already evaluate numerically in arithmetic and
@@ -4878,7 +4911,17 @@ fn convert_expr_checked(expr: &SqlExpr) -> Result<Expr, ParseError> {
             Expr::Function { name, args, .. } => {
                 for (index, arg) in args.iter_mut().enumerate() {
                     if function_numeric_arg(name, index) {
-                        numeric_literal_operand(arg);
+                        if index == 0
+                            && is_hexbit_literal(arg)
+                            && matches!(
+                                name.to_ascii_uppercase().as_str(),
+                                "ABS" | "CEIL" | "CEILING" | "FLOOR" | "ROUND" | "TRUNCATE"
+                            )
+                        {
+                            real_literal_operand(arg);
+                        } else {
+                            numeric_literal_operand(arg);
+                        }
                     }
                 }
             }
@@ -5334,14 +5377,21 @@ fn convert_expr_inner(expr: &SqlExpr) -> Result<Expr, ParseError> {
             })
         }
         SqlExpr::Function(function) => {
-            if function.null_treatment == Some(sqlparser::ast::NullTreatment::IgnoreNulls)
-                || !function.within_group.is_empty()
+            let ignore_nulls =
+                function.null_treatment == Some(sqlparser::ast::NullTreatment::IgnoreNulls);
+            let name = scalar_call_name(function, function_object_name(&function.name)?)?;
+            if !function.within_group.is_empty()
+                || (ignore_nulls
+                    && (function.over.is_none()
+                        || !matches!(
+                            name.to_ascii_uppercase().as_str(),
+                            "LEAD" | "LAG" | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE"
+                        )))
             {
                 let mut err = parse_error_at_zero("IGNORE NULLS / WITHIN GROUP is not supported");
                 err.spec = crate::error::catalog::ER_NOT_SUPPORTED_YET;
                 return Err(err);
             }
-            let name = scalar_call_name(function, function_object_name(&function.name)?)?;
             validate_function_syntax(function, &name)?;
             if name.eq_ignore_ascii_case("DATE_ADD") || name.eq_ignore_ascii_case("DATE_SUB") {
                 let valid = matches!(&function.args, FunctionArguments::List(list)
@@ -5562,6 +5612,13 @@ fn convert_expr_inner(expr: &SqlExpr) -> Result<Expr, ParseError> {
             }
             if let Some(over) = &function.over {
                 use sqlparser::ast::WindowType;
+                let modifier = if ignore_nulls {
+                    Some(crate::parser::WindowModifier::IgnoreNulls)
+                } else if function_args_distinct(&function.args) {
+                    Some(crate::parser::WindowModifier::Distinct)
+                } else {
+                    None
+                };
                 match over {
                     WindowType::NamedWindow(window_name) => {
                         return Ok(Expr::WindowFunction {
@@ -5572,6 +5629,7 @@ fn convert_expr_inner(expr: &SqlExpr) -> Result<Expr, ParseError> {
                                 order_by: Vec::new(),
                                 frame: None,
                                 inherits: Some(window_name.value.clone()),
+                                modifier,
                                 direct_reference: true,
                             }),
                         });
@@ -5591,6 +5649,7 @@ fn convert_expr_inner(expr: &SqlExpr) -> Result<Expr, ParseError> {
                                 order_by,
                                 frame,
                                 inherits,
+                                modifier,
                                 direct_reference: false,
                             }),
                         });
@@ -6418,7 +6477,14 @@ fn validate_function_syntax(
                 "wildcard argument is not allowed for {name}"
             )));
         }
-        if over.is_some() && list.duplicate_treatment == Some(DuplicateTreatment::Distinct) {
+        if over.is_some()
+            && list.duplicate_treatment == Some(DuplicateTreatment::Distinct)
+            && (list.args.len() != 1
+                || !matches!(
+                    name.to_ascii_uppercase().as_str(),
+                    "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
+                ))
+        {
             return Err(parse_error_with_spec_at_zero(
                 crate::error::catalog::ER_NOT_SUPPORTED_YET,
                 format!(

@@ -194,21 +194,20 @@ pub(crate) fn compare(a: &[u8], b: &[u8]) -> Ordering {
 /// Convert valid internal geometry to its structured JSON representation.
 pub(crate) fn json_value(bytes: &[u8]) -> serde_json::Value {
     read_geometry(bytes)
-        .and_then(|geometry| geometry_json_value(&geometry))
+        .and_then(geometry_json_value)
         .unwrap_or(serde_json::Value::Null)
 }
 
 pub(super) fn geometry_json_value(
-    geometry: &types::Geometry,
+    mut geometry: types::Geometry,
 ) -> Result<serde_json::Value, QueryError> {
     if matches!(
         srs::require(geometry.srid, "GeoJSON conversion")?.axis_order,
         srs::AxisOrder::LatLong
     ) {
-        let mut geom = geometry.geom.clone();
-        geom.for_each_coord_mut(&mut |coord| std::mem::swap(&mut coord.x, &mut coord.y));
-        Ok(geojson::geom_json(&geom))
-    } else {
-        Ok(geojson::geom_json(&geometry.geom))
+        geometry
+            .geom
+            .for_each_coord_mut(&mut |coord| std::mem::swap(&mut coord.x, &mut coord.y));
     }
+    Ok(geojson::geom_json(&geometry.geom))
 }

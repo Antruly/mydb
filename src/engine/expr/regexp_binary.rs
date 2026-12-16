@@ -144,6 +144,9 @@ pub(super) fn evaluate(name: &str, values: &[Value]) -> Result<Value, QueryError
             })
             .unwrap_or(Value::Null));
     }
+    if subject.is_empty() {
+        return Ok(Value::Bytes(Vec::new()));
+    }
     let Value::Bytes(replacement) = &values[2] else {
         unreachable!()
     };

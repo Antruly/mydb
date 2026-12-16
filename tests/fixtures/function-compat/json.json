@@ -4145,6 +4145,82 @@
             "errno": 1582,
             "sqlstate": "42000"
           }
+        },
+        {
+          "id": "table_input",
+          "tags": [
+            "column",
+            "table_input",
+            "null",
+            "boundary"
+          ],
+          "setup": [
+            "CREATE TEMPORARY TABLE typed_input(i INT PRIMARY KEY,v VARCHAR(40))",
+            "INSERT INTO typed_input VALUES (1,'{\"k\":-2}'),(2,NULL),(3,'{}'),(4,'{\"k\":0}'),(5,'invalid')"
+          ],
+          "sql": "SELECT JSON_VALUE(v,'$.k' RETURNING SIGNED) FROM typed_input WHERE i<5 ORDER BY i",
+          "cleanup": [
+            "DROP TEMPORARY TABLE typed_input"
+          ],
+          "expected": {
+            "status": "ok",
+            "rows": [
+              [
+                "-2"
+              ],
+              [
+                "NULL"
+              ],
+              [
+                "NULL"
+              ],
+              [
+                "0"
+              ]
+            ],
+            "warning_codes": [],
+            "column_types": [
+              "LongLong"
+            ]
+          },
+          "mysql_probe": {
+            "status": "ok",
+            "rows": [
+              [
+                "-2"
+              ],
+              [
+                "NULL"
+              ],
+              [
+                "NULL"
+              ],
+              [
+                "0"
+              ]
+            ],
+            "warning_codes": [],
+            "columns": []
+          },
+          "wb_probe": {
+            "status": "ok",
+            "rows": [
+              [
+                "-2"
+              ],
+              [
+                "NULL"
+              ],
+              [
+                "NULL"
+              ],
+              [
+                "0"
+              ]
+            ],
+            "warning_codes": [],
+            "columns": []
+          }
         }
       ]
     }

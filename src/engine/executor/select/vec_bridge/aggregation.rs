@@ -1822,7 +1822,7 @@ pub(super) fn build_scalar_aggregate_kernel_stream<'a>(
     let mut aggregate_keys = Vec::with_capacity(aggregates.len());
     let mut output_aggregate_fields = Vec::with_capacity(aggregates.len());
     for (slot_index, aggregate) in aggregates.iter().enumerate() {
-        let Some(slot) =
+        let Some(mut slot) =
             crate::engine::executor::select::aggregate::AggregateSlot::from_expr(aggregate)
         else {
             return Ok(None);
@@ -1883,6 +1883,16 @@ pub(super) fn build_scalar_aggregate_kernel_stream<'a>(
                 private_fields.get(column - template.len())
             }
         });
+        // This adapter creates its own slots after lowering the physical
+        // plan. Bind against the actual (possibly computed) batch fields.
+        if let Some(field) = input_field {
+            slot.bind_input_domain(|_| {
+                crate::engine::expr_type::ExprType::from_column_type(
+                    field.column_type,
+                    &field.source,
+                )
+            });
+        }
         if matches!(slot.name.to_ascii_uppercase().as_str(), "MIN" | "MAX")
             && arg_type == Some(ColumnType::Geometry)
         {

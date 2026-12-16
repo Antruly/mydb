@@ -391,19 +391,7 @@ fn eval_checked(upper: &str, name: &str, values: &[Value]) -> Result<Value, Quer
             apply_axis_option(name, &mut g.geom, g.srid, values.get(1))?;
             Ok(Value::Bytes(write_wkb(&g.geom)))
         }
-        "ST_ASGEOJSON" => {
-            if values.len() > 1 {
-                return Err(geo_err(
-                    crate::error::catalog::ER_NOT_SUPPORTED_YET,
-                    "ST_AsGeoJSON precision/options are not supported",
-                ));
-            }
-            check_range(name, values, 1, 3)?;
-            let g = geom_value(&values[0], name)?;
-            Ok(Value::Json(crate::engine::json::from_serde(
-                &super::geometry_json_value(&g)?,
-            )))
-        }
+        "ST_ASGEOJSON" => as_geojson(name, values),
 
         // ---- properties ----
         "ST_GEOMETRYTYPE" => {
@@ -528,7 +516,7 @@ fn eval_checked(upper: &str, name: &str, values: &[Value]) -> Result<Value, Quer
 
         // ---- constructive set ops ----
         "ST_UNION" | "ST_INTERSECTION" | "ST_DIFFERENCE" | "ST_SYMDIFFERENCE" | "ST_BUFFER" => {
-            constructive_operation_unsupported(name)
+            constructive::evaluate(upper, values)
         }
         "ST_BUFFER_STRATEGY" => st_buffer_strategy(name, values),
         "ST_COLLECT" => Err(geo_err(
@@ -966,6 +954,105 @@ fn from_wkb(name: &str, values: &[Value], require: Option<u32>) -> Result<Value,
         }
     }
     geom_to_value(Geometry::new(srid, geom))
+}
+
+fn geojson_integer(value: &Value, index: usize, max: i64) -> Result<i64, QueryError> {
+    if !matches!(
+        value,
+        Value::Int(_) | Value::UInt(_) | Value::String(_) | Value::SmallString(_) | Value::Bytes(_)
+    ) {
+        return Err(geo_err(
+            crate::error::catalog::ER_INCORRECT_TYPE,
+            format!("Incorrect type for argument {index} in function ST_AsGeoJSON"),
+        ));
+    }
+    let n = as_i64(value)?;
+    if !(0..=max).contains(&n) {
+        return Err(geo_err(
+            crate::error::catalog::ER_WRONG_VALUE_FOR_TYPE,
+            format!("Incorrect integer value '{n}' for argument {index} in function ST_AsGeoJSON"),
+        ));
+    }
+    Ok(n)
+}
+
+// Compute boxes after axis conversion and rounding. Children in a collection
+// have individual boxes, while the CRS belongs only to the top-level object.
+fn geojson_bbox(node: &mut serde_json::Value) -> Option<[f64; 4]> {
+    use serde_json::Value as J;
+    let mut bounds: Option<[f64; 4]> = None;
+    let children = match node {
+        J::Object(fields) => {
+            if fields.contains_key("coordinates") {
+                fields.get_mut("coordinates")
+            } else {
+                fields.get_mut("geometries")
+            }
+        }
+        J::Array(items) if items.len() == 2 && items[0].is_number() => {
+            let (x, y) = (items[0].as_f64()?, items[1].as_f64()?);
+            return Some([x, y, x, y]);
+        }
+        J::Array(items) => {
+            for item in items {
+                if let Some(b) = geojson_bbox(item) {
+                    let out = bounds.get_or_insert(b);
+                    out[0] = out[0].min(b[0]);
+                    out[1] = out[1].min(b[1]);
+                    out[2] = out[2].max(b[2]);
+                    out[3] = out[3].max(b[3]);
+                }
+            }
+            return bounds;
+        }
+        _ => return None,
+    };
+    let b = geojson_bbox(children?)?;
+    node["bbox"] = serde_json::json!(b);
+    Some(b)
+}
+
+fn as_geojson(name: &str, values: &[Value]) -> Result<Value, QueryError> {
+    check_range(name, values, 1, 3)?;
+    let digits = values
+        .get(1)
+        .map(|v| geojson_integer(v, 2, i64::from(i32::MAX)))
+        .transpose()?;
+    let flags = values
+        .get(2)
+        .map(|v| geojson_integer(v, 3, 7))
+        .transpose()?
+        .unwrap_or(0);
+    let mut g = geom_value(&values[0], name)?;
+    let srid = g.srid;
+    if let Some(n) = digits.filter(|n| *n <= 308) {
+        let factor = 10f64.powi(n as i32);
+        let round = |v: f64| {
+            let scaled = v * factor;
+            if scaled.is_finite() {
+                scaled.round_ties_even() / factor
+            } else {
+                v
+            }
+        };
+        g.geom.for_each_coord_mut(&mut |c| {
+            c.x = round(c.x);
+            c.y = round(c.y);
+        });
+    }
+    let mut json = super::geometry_json_value(g)?;
+    if flags & 1 != 0 {
+        geojson_bbox(&mut json);
+    }
+    if flags & 6 != 0 && srid != 0 {
+        let id = if flags & 4 != 0 {
+            format!("urn:ogc:def:crs:EPSG::{srid}")
+        } else {
+            format!("EPSG:{srid}")
+        };
+        json["crs"] = serde_json::json!({"type":"name","properties":{"name":id}});
+    }
+    Ok(Value::Json(crate::engine::json::from_serde(&json)))
 }
 
 fn geom_from_geojson(name: &str, values: &[Value]) -> Result<Value, QueryError> {
@@ -1409,12 +1496,7 @@ fn reject_geographic_srs(name: &str, srs: &super::srs::SrsDefinition) -> Result<
     ))
 }
 
-fn constructive_operation_unsupported(name: &str) -> Result<Value, QueryError> {
-    Err(geo_err(
-        crate::error::catalog::ER_SP_DOES_NOT_EXIST,
-        format!("spatial function {name} (constructive set operation) is not yet supported"),
-    ))
-}
+mod constructive;
 
 fn st_buffer_strategy(name: &str, values: &[Value]) -> Result<Value, QueryError> {
     let strategy = unit_argument_display(
@@ -1424,6 +1506,7 @@ fn st_buffer_strategy(name: &str, values: &[Value]) -> Result<Value, QueryError>
     )
     .to_ascii_lowercase();
     let (kind, parameter) = match strategy.as_str() {
+        "point_square" if values.len() == 1 => (6u32, 0.0),
         "end_flat" if values.len() == 1 => (2u32, 0.0),
         "end_round" | "join_round" | "join_miter" | "point_circle" if values.len() == 2 => {
             let parameter =

@@ -3223,6 +3223,14 @@ pub fn column_definition_packet_full_into_with_fallback(
             Some(MYSQL_TYPE_STRING | MYSQL_TYPE_VAR_STRING)
         ) {
             default_flags & !BLOB_FLAG
+        } else if source.org_table.is_empty()
+            && source.collation_id.is_some_and(|id| id != 63)
+            && matches!(
+                column_type,
+                ColumnType::Date | ColumnType::DateTime { .. } | ColumnType::Time { .. }
+            )
+        {
+            default_flags & !(UNSIGNED_FLAG | BINARY_FLAG)
         } else if source.wire_type == Some(MYSQL_TYPE_DOUBLE) && source.org_table.is_empty() {
             default_flags & !NUM_FLAG
         } else {

@@ -107,7 +107,7 @@ struct LikeCacheEntry {
 }
 
 fn borrowed_hash(value: impl Hash) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = ahash::AHasher::default();
     value.hash(&mut hasher);
     hasher.finish()
 }
@@ -136,7 +136,7 @@ struct SchemaInputEntry {
 thread_local! {
     static GTID_SET_CACHE: RefCell<LruCache<String, Arc<Governed<crate::engine::expr::GtidSet>>, ahash::RandomState>> =
         RefCell::new(LruCache::with_hasher(NonZeroUsize::new(GTID_SET_CACHE_CAPACITY).unwrap(),ahash::RandomState::new()));
-    static REGEX_CACHE: RefCell<LruCache<u64, Vec<RegexCacheEntry>, ahash::RandomState>> =
+    static REGEX_CACHE: RefCell<LruCache<u64, RegexCacheEntry, ahash::RandomState>> =
         RefCell::new(LruCache::with_hasher(
             NonZeroUsize::new(REGEX_CACHE_CAPACITY).unwrap(),
             ahash::RandomState::new(),
@@ -144,7 +144,7 @@ thread_local! {
     static LIKE_PLAN_CACHE: RefCell<
         LruCache<
             u64,
-            Vec<LikeCacheEntry>,
+            LikeCacheEntry,
             ahash::RandomState,
         >,
     > = RefCell::new(LruCache::with_hasher(
@@ -221,17 +221,18 @@ pub(crate) fn cached_regex(
 ) -> Result<Arc<Governed<crate::engine::mysql_regex::Regex>>, QueryError> {
     REGEX_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
+        // A repeated constant is already most recent. Check its full key
+        // without hashing or detaching the entry from the recency list.
+        let matches =
+            |entry: &RegexCacheEntry| entry.pattern == pattern && entry.match_type == match_type;
+        if let Some((_, entry)) = cache.peek_mru().filter(|(_, entry)| matches(entry)) {
+            REGEX_HITS.fetch_add(1, Ordering::Relaxed);
+            return Ok(Arc::clone(&entry.regex));
+        }
         let hash = borrowed_hash((pattern, match_type));
-        // Hash the borrowed inputs, then verify the rare collision in-bucket:
-        // the hit path performs no String allocation.
-        if let Some(bucket) = cache.get(&hash) {
-            if let Some(entry) = bucket
-                .iter()
-                .find(|entry| entry.pattern == pattern && entry.match_type == match_type)
-            {
-                REGEX_HITS.fetch_add(1, Ordering::Relaxed);
-                return Ok(Arc::clone(&entry.regex));
-            }
+        if let Some(entry) = cache.get(&hash).filter(|entry| matches(entry)) {
+            REGEX_HITS.fetch_add(1, Ordering::Relaxed);
+            return Ok(Arc::clone(&entry.regex));
         }
         REGEX_MISSES.fetch_add(1, Ordering::Relaxed);
         let bytes = std::mem::size_of::<RegexCacheEntry>()
@@ -253,7 +254,7 @@ pub(crate) fn cached_regex(
             };
             // A hash collision replaces the old candidate. Equality above
             // still guards reuse, and each bucket owns at most one entry.
-            cache.put(hash, vec![entry]);
+            cache.put(hash, entry);
         }
         Ok(re)
     })
@@ -289,6 +290,20 @@ fn compile_mysql_regex(
         return Err(crate::error::catalog::ER_REGEXP_RULE_SYNTAX.error(
             "A vertical-space class cannot be used as a range endpoint; use a character-class union"));
     }
+    // Only a complete, bounded, noncapturing positive assertion can
+    // reuse a linear search without introducing a backtracking engine.
+    let ahead = pattern
+        .strip_prefix("(?=")
+        .and_then(|p| p.strip_suffix(')'))
+        .filter(|p| {
+            !p.is_empty()
+                && regex_syntax::Parser::new().parse(p).is_ok_and(|hir| {
+                    let props = hir.properties();
+                    props.explicit_captures_len() == 0
+                        && props.maximum_len().is_some_and(|n| n <= 256)
+                })
+        });
+    let pattern = ahead.unwrap_or(pattern);
     let insensitive = match_type
         .chars()
         .filter(|c| matches!(c, 'i' | 'c'))
@@ -363,6 +378,7 @@ fn compile_mysql_regex(
         match_type.contains('u'),
         anchors,
     )
+    .map(|re| re.as_lookahead(ahead.is_some()))
     .map_err(|_| {
         crate::error::catalog::ER_REGEXP_INTERNAL_ERROR
             .error("regular expression exceeded the implementation resource limit")
@@ -381,16 +397,19 @@ pub(crate) fn cached_like_plan(
 ) -> Arc<Governed<crate::engine::expr_program::LikePlan>> {
     LIKE_PLAN_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
+        // A repeated constant is already most recent. Check its full key
+        // without hashing or detaching the entry from the recency list.
+        let matches = |entry: &LikeCacheEntry| {
+            entry.pattern == pattern && entry.escape == escape && entry.collation_id == collation_id
+        };
+        if let Some((_, entry)) = cache.peek_mru().filter(|(_, entry)| matches(entry)) {
+            LIKE_PLAN_HITS.fetch_add(1, Ordering::Relaxed);
+            return Arc::clone(&entry.plan);
+        }
         let hash = borrowed_hash((pattern, escape, collation_id));
-        if let Some(bucket) = cache.get(&hash) {
-            if let Some(entry) = bucket.iter().find(|entry| {
-                entry.pattern == pattern
-                    && entry.escape == escape
-                    && entry.collation_id == collation_id
-            }) {
-                LIKE_PLAN_HITS.fetch_add(1, Ordering::Relaxed);
-                return Arc::clone(&entry.plan);
-            }
+        if let Some(entry) = cache.get(&hash).filter(|entry| matches(entry)) {
+            LIKE_PLAN_HITS.fetch_add(1, Ordering::Relaxed);
+            return Arc::clone(&entry.plan);
         }
         LIKE_PLAN_MISSES.fetch_add(1, Ordering::Relaxed);
         let info = collation_id.and_then(crate::charset::resolve_collation_id);
@@ -410,7 +429,7 @@ pub(crate) fn cached_like_plan(
             };
             // A hash collision replaces the old candidate. Equality above
             // still guards reuse, and each bucket owns at most one entry.
-            cache.put(hash, vec![entry]);
+            cache.put(hash, entry);
         }
         plan
     })
@@ -420,6 +439,10 @@ pub(crate) fn cached_like_plan(
 pub(crate) fn cached_json_path(path: &str) -> Result<Arc<Governed<JsonPath>>, QueryError> {
     JSON_PATH_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
+        if let Some((_, parsed)) = cache.peek_mru().filter(|(key, _)| key.as_str() == path) {
+            JSON_PATH_HITS.fetch_add(1, Ordering::Relaxed);
+            return Ok(Arc::clone(parsed));
+        }
         if let Some(parsed) = cache.get(path) {
             JSON_PATH_HITS.fetch_add(1, Ordering::Relaxed);
             return Ok(Arc::clone(parsed));
@@ -709,26 +732,22 @@ pub(crate) fn stats() -> FuncCacheStats {
         cache
             .borrow()
             .iter()
-            .fold((0_u64, 0_u64), |acc, (_, bucket)| {
-                bucket.iter().fold(acc, |(entries, bytes), entry| {
-                    (
-                        entries + 1,
-                        bytes.saturating_add(entry.regex.charged_bytes() as u64),
-                    )
-                })
+            .fold((0_u64, 0_u64), |(entries, bytes), (_, entry)| {
+                (
+                    entries + 1,
+                    bytes.saturating_add(entry.regex.charged_bytes() as u64),
+                )
             })
     });
     let (like_plan_entries, like_plan_bytes) = LIKE_PLAN_CACHE.with(|cache| {
         cache
             .borrow()
             .iter()
-            .fold((0_u64, 0_u64), |acc, (_, bucket)| {
-                bucket.iter().fold(acc, |(entries, bytes), entry| {
-                    (
-                        entries + 1,
-                        bytes.saturating_add(entry.plan.charged_bytes() as u64),
-                    )
-                })
+            .fold((0_u64, 0_u64), |(entries, bytes), (_, entry)| {
+                (
+                    entries + 1,
+                    bytes.saturating_add(entry.plan.charged_bytes() as u64),
+                )
             })
     });
     let (json_path_entries, json_path_bytes) = JSON_PATH_CACHE.with(|cache| {
@@ -823,35 +842,36 @@ mod tests {
         REGEX_CACHE.with(|cache| {
             cache.borrow_mut().put(
                 hash,
-                vec![RegexCacheEntry {
+                RegexCacheEntry {
                     pattern: "^old$".into(),
                     match_type: String::new(),
                     regex: old,
-                }],
+                },
             );
         });
         let new = cached_regex("^new$", "").unwrap();
         assert!(new.is_match("new"));
         assert!(!new.is_match("old"));
-        REGEX_CACHE.with(|cache| assert_eq!(cache.borrow().peek(&hash).unwrap().len(), 1));
+        REGEX_CACHE.with(|cache| assert_eq!(cache.borrow().peek(&hash).unwrap().pattern, "^new$"));
 
         let old = cached_like_plan("old%", None, None);
         let hash = borrowed_hash(("new%", None::<char>, None::<u16>));
         LIKE_PLAN_CACHE.with(|cache| {
             cache.borrow_mut().put(
                 hash,
-                vec![LikeCacheEntry {
+                LikeCacheEntry {
                     pattern: "old%".into(),
                     escape: None,
                     collation_id: None,
                     plan: old.clone(),
-                }],
+                },
             );
         });
         let new = cached_like_plan("new%", None, None);
         assert!(!Arc::ptr_eq(&old, &new));
         assert!(Arc::ptr_eq(&new, &cached_like_plan("new%", None, None)));
-        LIKE_PLAN_CACHE.with(|cache| assert_eq!(cache.borrow().peek(&hash).unwrap().len(), 1));
+        LIKE_PLAN_CACHE
+            .with(|cache| assert_eq!(cache.borrow().peek(&hash).unwrap().pattern, "new%"));
     }
 
     #[test]

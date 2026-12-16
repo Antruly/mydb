@@ -260,7 +260,6 @@ fn dynamic_value_matches(function: &str, actual: &str) -> bool {
             actual.parse::<u64>().is_ok()
         }
         "ROW_COUNT" => actual.parse::<i64>().is_ok(),
-        "FORMAT_PATH" => actual.ends_with("/test/t.ibd"),
         "USER" | "SESSION_USER" | "SYSTEM_USER" | "CURRENT_USER" => actual.contains('@'),
         "VERSION" => actual.starts_with("8.0.46"),
         "UUID" => Regex::new(r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")

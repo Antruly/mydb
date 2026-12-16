@@ -312,6 +312,7 @@ impl BatchOperator for WindowBatchOperator<'_> {
                             order_by: window.order_by.clone(),
                             frame: window.frame.clone(),
                             inherits: None,
+                            modifier: window.modifier,
                             direct_reference: false,
                         }),
                     };

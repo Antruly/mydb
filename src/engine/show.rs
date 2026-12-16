@@ -192,6 +192,7 @@ pub(crate) fn show_columns(
         return Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)));
     }
     if let Ok(table) = db.table(&qualified) {
+        let temporary = session.resolve_temp_table_name(table_name).is_some();
         // SHOW COLUMNS / SHOW FULL COLUMNS must hide tombstones left
         // behind by INSTANT DROP COLUMN — those columns are gone as
         // far as SQL is concerned.
@@ -209,7 +210,12 @@ pub(crate) fn show_columns(
                     Value::String(if column.nullable { "YES" } else { "NO" }.to_string()),
                     Value::String(key.to_string()),
                     column_default_value(column),
-                    Value::String(column_extra(column)),
+                    // MySQL reports the literal text "NULL" for an empty
+                    // Extra field only in a temporary table's SHOW output.
+                    Value::String(match column_extra(column) {
+                        s if temporary && s.is_empty() => "NULL".to_string(),
+                        s => s,
+                    }),
                 ];
                 if full {
                     row.insert(2, column_collation_for_show(column));
@@ -2085,6 +2091,9 @@ pub(crate) fn column_default_value(column: &crate::storage::ColumnSchema) -> Val
         }
     }
     if let Some(Value::Bytes(bytes)) = &column.default {
+        if bytes.is_empty() {
+            return Value::String(String::new());
+        }
         return Value::String(format!("0x{}", crate::util::hex::encode_upper(bytes)));
     }
     column.default.clone().unwrap_or(Value::Null)

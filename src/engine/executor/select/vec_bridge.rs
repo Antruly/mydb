@@ -3547,10 +3547,12 @@ pub(super) fn precompute_read_only_projection(
     }
     // Session-stable expressions may run ahead only if no sibling can mutate
     // session state. Unknown routines keep their original observable order.
-    let read_only = projection.iter().all(|item| match item {
-        VecResultProjection::Column(_) => true,
-        VecResultProjection::Expr(program) => program.has_column_contract(batch.schema()),
-        VecResultProjection::Scalar(_) => false,
+    let read_only = std::cell::LazyCell::new(|| {
+        projection.iter().all(|item| match item {
+            VecResultProjection::Column(_) => true,
+            VecResultProjection::Expr(program) => program.has_column_contract(batch.schema()),
+            VecResultProjection::Scalar(_) => false,
+        })
     });
     let columns = projection
         .iter()
@@ -3558,25 +3560,15 @@ pub(super) fn precompute_read_only_projection(
             let VecResultProjection::Expr(program) = item else {
                 return None;
             };
-            if !read_only && !program.column_parallel_safe(batch.schema()) {
+            let prepared = program.prepare_column(batch)?;
+            if !prepared.parallel_safe() && !*read_only {
                 return None;
             }
-            let prepared = if batch.selection().is_none() {
-                Some(program.prepare_column(batch)?)
-            } else {
-                None
-            };
-            let reservation = match &prepared {
-                Some(prepared) => prepared.output_bound()?,
-                None => program.column_output_bound(batch)?,
-            };
+            let reservation = prepared.output_bound()?;
             if !retained.add_within(reservation, cap) {
                 return None;
             }
-            let column = match prepared {
-                Some(prepared) => prepared.evaluate(),
-                None => program.try_eval_column(batch),
-            };
+            let column = prepared.evaluate();
             if let Some(column) = column {
                 let bytes = column.memory_bytes();
                 if bytes <= reservation {

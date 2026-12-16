@@ -89,6 +89,10 @@ pub(crate) struct ColumnEvaluation<'a> {
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 impl ColumnEvaluation<'_> {
+    pub(crate) fn parallel_safe(&self) -> bool {
+        !self.session_dependent
+    }
+
     pub(crate) fn retained_bound(&self) -> Option<usize> {
         self.payload.checked_mul(2)
     }
@@ -110,6 +114,15 @@ impl ColumnEvaluation<'_> {
         } else {
             (self.payload, self.work)
         };
+        if self.batch.selection().is_some() {
+            let column = evaluate_selected(
+                &self.program.root,
+                self.batch,
+                self.program.referenced_columns(),
+            )?;
+            record_column_eval_rows(self.batch.visible_rows() as u64);
+            return Some(column);
+        }
         let work = if matches!(self.program.root, ExprNode::Column(_)) {
             payload
         } else {
@@ -147,22 +160,11 @@ impl ExprProgram {
     pub(crate) fn column_parallel_safe(&self, schema: &BatchSchema) -> bool {
         contract(&self.root, schema).is_some_and(|c| c.parallel)
     }
-    /// Reservation for a retained output, independent of speculative workspace limits.
-    pub(crate) fn column_retained_bound(&self, batch: &Batch) -> Option<usize> {
-        contract(&self.root, batch.schema())?;
-        workspace(&self.root, batch)?.0.checked_mul(2)
-    }
-    pub(crate) fn column_output_bound(&self, batch: &Batch) -> Option<usize> {
-        contract(&self.root, batch.schema())?;
-        let (payload, _) = workspace(&self.root, batch)?;
-        let limit = crate::engine::executor::vec::evaluated_batch::byte_target().saturating_mul(2);
-        let capacity = payload.checked_mul(2)?;
-        (capacity <= limit).then_some(capacity)
+    #[cfg(test)]
+    fn column_output_bound(&self, batch: &Batch) -> Option<usize> {
+        self.prepare_column(batch)?.output_bound()
     }
     pub(crate) fn prepare_column<'a>(&'a self, batch: &'a Batch) -> Option<ColumnEvaluation<'a>> {
-        if batch.selection().is_some() {
-            return None;
-        }
         let proof = contract(&self.root, batch.schema())?;
         let (payload, work) = workspace(&self.root, batch)?;
         Some(ColumnEvaluation {
@@ -183,7 +185,7 @@ impl ExprProgram {
             return prepared.evaluate();
         }
         contract(&self.root, batch.schema())?;
-        let column = evaluate_selected(&self.root, batch)?;
+        let column = evaluate_selected(&self.root, batch, self.referenced_columns())?;
         record_column_eval_rows(batch.visible_rows() as u64);
         Some(column)
     }
@@ -1274,7 +1276,118 @@ fn evaluate_in_chunks(
 }
 
 /// Compact only visible rows; invisible values never enter speculative kernels.
-fn evaluate_selected(node: &ExprNode, batch: &Batch) -> Option<ColumnVector> {
+// Fuse an ASCII case conversion with a column slice. Build physical offsets
+// directly for monotone selections. The ordinary kernels own
+// Unicode mappings, non-text inputs and expressions needing diagnostics.
+fn ascii_case_slice(node: &ExprNode, batch: &Batch) -> Option<ColumnVector> {
+    let ExprNode::Function {
+        kernel: case, args, ..
+    } = node
+    else {
+        return None;
+    };
+    let upper = match case {
+        FunctionKernel::Upper => true,
+        FunctionKernel::Lower => false,
+        _ => return None,
+    };
+    let (input, start, len) = match args.first()? {
+        ExprNode::Function {
+            kernel: kind @ (FunctionKernel::Left | FunctionKernel::Right),
+            args,
+            ..
+        } => {
+            let count = integer(args.get(1)?)?.max(0);
+            (
+                args.first()?,
+                if matches!(kind, FunctionKernel::Left) {
+                    1
+                } else {
+                    -count
+                },
+                Some(count),
+            )
+        }
+        ExprNode::SubstringConst { expr, start, len } => (expr.as_ref(), *start, *len),
+        _ => return None,
+    };
+    let ExprNode::Column(index) = input else {
+        return None;
+    };
+    let column = batch.columns().get(*index)?;
+    let ColumnVector::Utf8 { data, .. } = column else {
+        return None;
+    };
+    let rows = batch.num_rows();
+    let max_len = len.map_or(usize::MAX, |n| {
+        usize::try_from(n.max(0)).unwrap_or(usize::MAX)
+    });
+    let bound = batch.visible_rows().saturating_mul(max_len).min(data.len());
+    let size = bound.checked_add(rows.checked_mul(5)?)?.checked_add(64)?;
+    if size > crate::engine::executor::vec::evaluated_batch::byte_target() {
+        return None;
+    }
+    let mut charge = batch.memory_charge();
+    if !charge.add_within(size, usize::MAX) {
+        return None;
+    }
+    let mut valid = Bitmap::new_all_invalid(rows);
+    let mut out = Vec::with_capacity(bound);
+    let mut offsets = Vec::with_capacity(rows + 1);
+    offsets.push(0);
+    for row in batch.visible_indices() {
+        if row >= rows || row + 1 < offsets.len() {
+            return None;
+        }
+        offsets.resize(row + 1, u32::try_from(out.len()).ok()?);
+        if !column.is_null(row) {
+            let bytes = bytes_at(column, row)?;
+            if !bytes.is_ascii() {
+                return None;
+            }
+            let start = if start > 0 {
+                (start - 1) as usize
+            } else if start < 0 {
+                // RIGHT clamps to the whole input. SUBSTRING with an
+                // out-of-range negative position returns the empty string.
+                bytes
+                    .len()
+                    .checked_sub(start.unsigned_abs() as usize)
+                    .unwrap_or_else(|| {
+                        if matches!(args.first(), Some(ExprNode::SubstringConst { .. })) {
+                            bytes.len()
+                        } else {
+                            0
+                        }
+                    })
+            } else {
+                bytes.len()
+            };
+            let lo = start.min(bytes.len());
+            let hi = lo.saturating_add(max_len).min(bytes.len());
+            out.extend_from_slice(&bytes[lo..hi]);
+            valid.set_true(row);
+        }
+        offsets.push(u32::try_from(out.len()).ok()?);
+    }
+    offsets.resize(rows + 1, u32::try_from(out.len()).ok()?);
+    if upper {
+        out.make_ascii_uppercase()
+    } else {
+        out.make_ascii_lowercase()
+    }
+    Some(ColumnVector::Utf8 {
+        data: out,
+        offsets,
+        nulls: Some(valid),
+    })
+}
+
+fn evaluate_selected(node: &ExprNode, batch: &Batch, referenced: &[usize]) -> Option<ColumnVector> {
+    if let Some(output) = ascii_case_slice(node, batch) {
+        return Some(output);
+    }
+
     if let Some(read) = VectorRead::bind(node, batch.schema()) {
         let (_, work) = read.workspace(batch)?;
         let mut charge = batch.memory_charge();
@@ -1285,13 +1398,20 @@ fn evaluate_selected(node: &ExprNode, batch: &Batch) -> Option<ColumnVector> {
     }
     let rows = batch.num_rows();
     let input_bytes = batch.visible_indices().try_fold(0usize, |bytes, row| {
-        batch.columns().iter().try_fold(bytes, |bytes, column| {
+        referenced.iter().try_fold(bytes, |bytes, &index| {
+            let column = batch.columns().get(index)?;
             bytes.checked_add(column.owned_value_bytes(row))
         })
     })?;
     let estimate = input_bytes
         .checked_mul(2)?
-        .checked_add(rows.checked_mul(16)?)?;
+        .checked_add(rows.checked_mul(16)?)?
+        .checked_add(
+            batch
+                .columns()
+                .len()
+                .checked_mul(std::mem::size_of::<ColumnVector>())?,
+        )?;
     if estimate > crate::engine::executor::vec::evaluated_batch::byte_target() {
         return None;
     }
@@ -1306,7 +1426,15 @@ fn evaluate_selected(node: &ExprNode, batch: &Batch) -> Option<ColumnVector> {
     let columns = batch
         .columns()
         .iter()
-        .map(|column| column.take_indices_exact(&indices))
+        .enumerate()
+        .map(|(index, column)| {
+            // Keep the physical column numbers stable without copying unrelated payloads.
+            if referenced.binary_search(&index).is_ok() {
+                column.take_indices_exact(&indices)
+            } else {
+                ColumnVector::Null { len: indices.len() }
+            }
+        })
         .collect();
     let compact = Batch::with_row_count(batch.schema().clone(), columns, indices.len());
     let (_, work) = workspace(node, &compact)?;
@@ -1414,6 +1542,10 @@ fn operand<'a>(node: &ExprNode, batch: &'a Batch) -> Option<std::borrow::Cow<'a,
 }
 
 fn evaluate(node: &ExprNode, batch: &Batch) -> Option<ColumnVector> {
+    if let Some(output) = ascii_case_slice(node, batch) {
+        return Some(output);
+    }
+
     if let Some(cast) = FloatingCast::bind(node, batch.schema()) {
         return cast.evaluate(batch);
     }

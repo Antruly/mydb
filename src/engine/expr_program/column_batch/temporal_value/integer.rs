@@ -94,7 +94,7 @@ pub(super) fn evaluate(
             let first = lanes[0].integer(row);
             match name.as_str() {
                 "FROM_DAYS" => {
-                    if first <= 365 {
+                    if !(366..3_652_500).contains(&first) {
                         Some(i64::from(crate::types::ZERO_DATE))
                     } else {
                         let ce = i32::try_from(first.checked_sub(365)?).ok()?;

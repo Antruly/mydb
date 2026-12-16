@@ -107,6 +107,7 @@ See [interface stability](configuration.md#interface-stability).
 | `mcp_max_result_rows` | `WB_MCP_MAX_RESULT_ROWS` | `Integer 1..1073741824` | — | Yes |
 | `memory_target` | `WB_MEMORY_TARGET` | `MiB (bare number)` | wb_memory_target_mb | No |
 | `min_examined_row_limit` | `WB_MIN_EXAMINED_ROW_LIMIT` | `Unsigned 64-bit integer` | — | Yes |
+| `mysql80_expression_compat` | `WB_MYSQL80_EXPRESSION_COMPAT` | `ON/OFF` | — | No |
 | `object_store_config` | `WB_OBJECT_STORE_CONFIG` | `Nonempty string` | — | No |
 | `open_files_limit` | `WB_OPEN_FILES_LIMIT` | `Unsigned 64-bit integer` | — | No |
 | `parallel_degree` | `WB_PARALLEL_DEGREE` | `Unsigned 64-bit integer` | — | No |

@@ -619,6 +619,16 @@
             "status": "error",
             "errno": 50001,
             "sqlstate": "22018"
+          },
+          "mysql_probe": {
+            "status": "error",
+            "errno": 1305,
+            "sqlstate": "42000"
+          },
+          "wb_probe": {
+            "status": "error",
+            "errno": 50001,
+            "sqlstate": "22018"
           }
         }
       ]
@@ -1833,6 +1843,16 @@
           "sql": "SELECT VEC_DISTANCE(NULL)",
           "cleanup": [],
           "expected": {
+            "status": "error",
+            "errno": 50001,
+            "sqlstate": "22018"
+          },
+          "mysql_probe": {
+            "status": "error",
+            "errno": 1305,
+            "sqlstate": "42000"
+          },
+          "wb_probe": {
             "status": "error",
             "errno": 50001,
             "sqlstate": "22018"

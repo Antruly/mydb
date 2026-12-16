@@ -61,6 +61,10 @@ def invoke(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        # Column type reports include the raw row after the field section.
+        # A native vector payload need not be valid UTF-8.
+        encoding="utf-8",
+        errors="surrogateescape",
     )
 
 
@@ -140,11 +144,19 @@ def mysql_type_to_rust(type_name: str) -> str | None:
 def capture_outcome(ep: Endpoint, case: dict[str, object]) -> dict[str, object]:
     setup = [*SESSION_SETUP, *case.get("setup", [])]
     cleanup = case.get("cleanup", [])
+    query = str(case["mysql_sql"] if ep.name == "mysql" and case.get("mysql_sql") else case["sql"])
+    result_query = query
+    if ep.name == "wodenbase" and case.get("wb_probe", {}).get("column_types") == ["Vector"]:
+        # The CLI's raw mode cannot delimit arbitrary bytes. Compare the
+        # canonical vector text but request metadata on the original SQL.
+        if not query.upper().startswith("SELECT "):
+            raise ValueError(f"Expected a single vector projection: {query}")
+        result_query = "SELECT VECTOR_TO_STRING(" + query[7:] + ")"
     sql = "; ".join(
         [
             *setup,
             f"SELECT '{BEGIN_RESULT}'",
-            str(case["mysql_sql"] if ep.name == "mysql" and case.get("mysql_sql") else case["sql"]),
+            result_query,
             "SHOW WARNINGS",
             f"SELECT '{END_RESULT}' AS marker",
             *cleanup,
@@ -179,9 +191,8 @@ def capture_outcome(ep: Endpoint, case: dict[str, object]) -> dict[str, object]:
         # The END marker SELECT contributes its own column header.
         if warning_lines and warning_lines[-1] == "marker":
             warning_lines.pop()
-    except ValueError:
-        result_lines = []
-        warning_lines = []
+    except ValueError as exc:
+        raise RuntimeError(f"{ep.name}: missing result markers for {query}") from exc
     rows = [line.split("\t") for line in result_lines]
     warning_codes = []
     for line in warning_lines:
@@ -191,7 +202,7 @@ def capture_outcome(ep: Endpoint, case: dict[str, object]) -> dict[str, object]:
 
     columns: list[dict[str, object]] = []
     if "metadata" in case.get("tags", []):
-        type_sql = "; ".join([*setup, str(case.get("mysql_sql") if ep.name == "mysql" and case.get("mysql_sql") else case["sql"])])
+        type_sql = "; ".join([*setup, query])
         type_proc = invoke(ep, type_sql, type_info=True)
         columns = parse_columns(type_proc.stdout) if type_proc.returncode == 0 else []
     outcome: dict[str, object] = {
@@ -347,7 +358,7 @@ def semantic_cell_equal(function: str, left: object, right: object, *, kind='tex
             return False
     if left == right:
         return True
-    if function.startswith('ST_') and left.startswith(('POINT(', 'LINESTRING(', 'POLYGON(', 'MULTI', 'GEOMETRYCOLLECTION(')) and right.startswith(('POINT(', 'LINESTRING(', 'POLYGON(', 'MULTI', 'GEOMETRYCOLLECTION(')):
+    if (function.startswith('ST_') or function == 'MULTIPOINT') and left.startswith(('POINT(', 'LINESTRING(', 'POLYGON(', 'MULTI', 'GEOMETRYCOLLECTION(')) and right.startswith(('POINT(', 'LINESTRING(', 'POLYGON(', 'MULTI', 'GEOMETRYCOLLECTION(')):
         if normalize_wkt(left) == normalize_wkt(right):
             return True
         number = re.compile(r'-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?')

@@ -97,8 +97,8 @@ macro_rules! filtered_lookup {
         macro_rules! declare_cost_class {
             () => {
                 #[inline]
-                pub(crate) fn function_class(lower: &str) -> FunctionClass {
-                    match lower { $($arms)* _ => FunctionClass::Unknown }
+                pub(crate) fn function_class(upper: &str) -> FunctionClass {
+                    match upper { $($arms)* _ => FunctionClass::Unknown }
                 }
             };
         }
@@ -195,8 +195,8 @@ macro_rules! scalar_catalog {
             matches!(upper, $($($($name)|+)|+)|* | $($($($other)|+)|+)|*)
         }
         filtered_lookup!(@cost [];
-            $($([$($lower),+] => $cost;)+)*
-            $($([$($other_lower),+] => $other_cost;)+)*
+            $($([$($name),+] => $cost;)+)*
+            $($([$($other),+] => $other_cost;)+)*
         );
         filtered_lookup!(@column [];
             $($([$($name),+] => $column;)+)*
@@ -424,12 +424,12 @@ scalar_catalog! {
             [("WEEKOFYEAR", "weekofyear")] => (DateTimeImmutable, LongLong, None, false);
         }
         DateAdd => (true, |_arity| true) {
-            [("DATE_ADD", "date_add")] => (DateTimeImmutable, DateTime, None, false);
-            [("ADDDATE", "adddate")] => (DateTimeImmutable, Date, None, false);
+            [("DATE_ADD", "date_add")] => (DateTimeImmutable, DateTime, None, true);
+            [("ADDDATE", "adddate")] => (DateTimeImmutable, Date, None, true);
         }
         DateSub => (true, |_arity| true) {
-            [("DATE_SUB", "date_sub")] => (DateTimeImmutable, DateTime, None, false);
-            [("SUBDATE", "subdate")] => (DateTimeImmutable, Date, None, false);
+            [("DATE_SUB", "date_sub")] => (DateTimeImmutable, DateTime, None, true);
+            [("SUBDATE", "subdate")] => (DateTimeImmutable, Date, None, true);
         }
         Date => (false, |_arity| true) {
             [("DATE", "date")] => (DateTimeImmutable, Date, (Temporal, 1, 2, Immutable, fixed_temporal_result(Date, true)), false);
@@ -573,10 +573,13 @@ scalar_catalog! {
             [("INET_NTOA", "inet_ntoa")] => (Unknown, VarString, ( InetNtoa, 1, 1, Immutable, fixed_string_result(Some(31), true)), false);
             [("CAST", "cast")] => (Unknown, VarString, None, true);
             [("CONV", "conv")] => (Unknown, VarString, (Conv, 3, 3, Immutable, fixed_string_result(Some(65 * 4), true)), true);
-            [("GREATEST", "greatest"), ("LEAST", "least"), ("INSERT", "insert"), ("BIN_TO_UUID", "bin_to_uuid"), ("INET6_NTOA", "inet6_ntoa"), ("CONVERT_USING", "convert_using"), ("COLLATE", "collate")] => (Unknown, VarString, None, false);
+            [("GREATEST", "greatest"), ("LEAST", "least")] => (Unknown, VarString, None, true);
+            [("INSERT", "insert"), ("BIN_TO_UUID", "bin_to_uuid"), ("INET6_NTOA", "inet6_ntoa"), ("CONVERT_USING", "convert_using"), ("COLLATE", "collate")] => (Unknown, VarString, None, false);
         }
         LegacySession {
-
+            // Preserve per-execution diagnostics and compression budgets.
+            [("COMPRESS", "compress"), ("UNCOMPRESS", "uncompress")] => (CryptoHash, Blob, None, false);
+            [("UNCOMPRESSED_LENGTH", "uncompressed_length")] => (Unknown, LongLong, None, false);
             [("MAKEDATE", "makedate")] => (DateTimeImmutable, Date, (Temporal, 1, 2, Immutable, fixed_temporal_result(Date, true)), false);
             [("TIMEDIFF", "timediff")] => (DateTimeImmutable, Time, (Temporal, 2, 2, Immutable, fixed_temporal_result(Time, true)), false);
             [("PERIOD_ADD", "period_add"), ("PERIOD_DIFF", "period_diff")] => (DateTimeImmutable, VarString, ( Period, 2, 2, Immutable, fixed_integer_result(Big, false, true)), false);
@@ -597,7 +600,7 @@ scalar_catalog! {
             [("MAKETIME", "maketime")] => (DateTimeImmutable, VarString, (Temporal, 3, 3, Immutable, fixed_temporal_result(Time, true)), false);
             [("TIMESTAMPDIFF", "timestampdiff")] => (DateTimeImmutable, LongLong, None, false);
             [("TIMESTAMPADD", "timestampadd"), ("ADDTIME", "addtime"), ("SUBTIME", "subtime")] => (DateTimeImmutable, DateTime, None, false);
-            [("YEARWEEK", "yearweek")] => (DateTimeImmutable, VarString, ( YearWeek, 1, 2, Immutable, fixed_integer_result(Int, false, true)), false);
+            [("YEARWEEK", "yearweek")] => (DateTimeImmutable, VarString, ( YearWeek, 1, 2, Immutable, fixed_integer_result(Int, false, true)), true);
             [("FROM_UNIXTIME", "from_unixtime")] => (DateTimeStable, DateTime, ( Temporal, 1, 2, Stable, fixed_temporal_result(DateTime, true)), false);
             [("SYSTEM_USER", "system_user"), ("CURRENT_ROLE", "current_role"), ("CHARSET", "charset"), ("COLLATION", "collation"), ("ICU_VERSION", "icu_version")] => (SessionDependent, VarString, None, false);
             [("LAST_INSERT_ID", "last_insert_id")] => (SessionDependent, LongLong, ( StatementCounter, 0, 1, Volatile, fixed_integer_result(Big, true, false)), false);
@@ -607,7 +610,7 @@ scalar_catalog! {
             [("REGEXP_INSTR", "regexp_instr")] => (RegexOrComplex, LongLong, None, false);
             [("JSON_SET", "json_set"), ("JSON_INSERT", "json_insert"), ("JSON_REPLACE", "json_replace"), ("JSON_REMOVE", "json_remove"), ("JSON_ARRAY_APPEND", "json_array_append"), ("JSON_ARRAY_INSERT", "json_array_insert"), ("JSON_MERGE", "json_merge"), ("JSON_SEARCH", "json_search")] => (RegexOrComplex, Json, None, false);
             [("STATEMENT_DIGEST", "statement_digest")] => (CryptoHash, VarString, None, true);
-            [("AES_ENCRYPT", "aes_encrypt"), ("AES_DECRYPT", "aes_decrypt"), ("COMPRESS", "compress"), ("UNCOMPRESS", "uncompress"), ("RANDOM_BYTES", "random_bytes")] => (CryptoHash, Blob, None, false);
+            [("AES_ENCRYPT", "aes_encrypt"), ("AES_DECRYPT", "aes_decrypt"), ("RANDOM_BYTES", "random_bytes")] => (CryptoHash, Blob, None, false);
             [("RAND", "rand")] => (Volatile, Double, None, false);
             [("UUID", "uuid")] => (Volatile, VarString, ( Uuid, 0, 0, Volatile, fixed_string_result(Some(36 * 3), false)), false);
             [("UUID_SHORT", "uuid_short")] => (Volatile, VarString, ( UuidShort, 0, 0, Volatile, fixed_integer_result(Big, true, false)), false);
@@ -623,7 +626,7 @@ scalar_catalog! {
             [("FT_TOKEN_TRACE", "ft_token_trace"), ("FT_TOKENS", "ft_tokens"), ("FT_EXPLAIN", "ft_explain")] => (Unknown, Json, None, false);
             [("FT_HIGHLIGHT", "ft_highlight")] => (Unknown, VarString, None, false);
             [("__MATCH_AGAINST", "__match_against")] => (Unknown, Double, None, false);
-            [("EXTRACT_COMPOUND", "extract_compound"), ("TO_SECONDS", "to_seconds"), ("KEYRING_KEY_GENERATE", "keyring_key_generate"), ("KEYRING_KEY_STORE", "keyring_key_store"), ("KEYRING_KEY_REMOVE", "keyring_key_remove"), ("KEYRING_KEY_LENGTH", "keyring_key_length"), ("KEYRING_KEY_LENGTH_FETCH", "keyring_key_length_fetch"), ("UNCOMPRESSED_LENGTH", "uncompressed_length")] => (Unknown, LongLong, None, false);
+            [("EXTRACT_COMPOUND", "extract_compound"), ("TO_SECONDS", "to_seconds"), ("KEYRING_KEY_GENERATE", "keyring_key_generate"), ("KEYRING_KEY_STORE", "keyring_key_store"), ("KEYRING_KEY_REMOVE", "keyring_key_remove"), ("KEYRING_KEY_LENGTH", "keyring_key_length"), ("KEYRING_KEY_LENGTH_FETCH", "keyring_key_length_fetch")] => (Unknown, LongLong, None, false);
             [("SYSDATE", "sysdate")] => (Unknown, DateTime, ( CurrentTemporal, 0, 1, Stable, fixed_temporal_result(DateTime, false)), false);
             [("TIMESTAMP", "timestamp")] => (Unknown, DateTime, ( Temporal, 1, 2, Immutable, fixed_temporal_result(DateTime, true)), false);
             [("JSON_SCHEMA_VALIDATION_REPORT", "json_schema_validation_report"), ("JSON_ARRAYAGG", "json_arrayagg"), ("JSON_OBJECTAGG", "json_objectagg")] => (Unknown, Json, None, false);
@@ -660,7 +663,11 @@ mod tests {
             builtin_spec("DATE").unwrap().volatility,
             Volatility::Immutable
         );
-        assert_eq!(cost_class("date"), CostClass::DateTimeImmutable);
+        assert_eq!(cost_class("DATE"), CostClass::DateTimeImmutable);
+        assert_eq!(
+            crate::engine::cbo::function_call_cost("date"),
+            crate::engine::cbo::function_call_cost("DATE")
+        );
         assert!(!crate::engine::expr_program::catalog_kernel_deterministic(
             "__TIMESTAMP_LITERAL"
         ));

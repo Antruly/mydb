@@ -607,8 +607,7 @@ sorts, and low-budget spills are supported; actual routing depends on
 data types, frames, and function shapes.
 
 `GROUPS` / `EXCLUDE` and constant-foldable parameter expressions (for example
-`NTILE(2+1)`) are wodenbase capabilities beyond MySQL 8.0. `IGNORE NULLS` and
-`DISTINCT` on window aggregates are explicitly rejected; windows cannot be
+`NTILE(2+1)`) are wodenbase capabilities beyond MySQL 8.0. Value navigation with `IGNORE NULLS` and single-argument `DISTINCT` on COUNT, SUM, AVG, MIN and MAX are also extensions. Windows cannot be
 used in prohibited contexts such as WHERE/HAVING or generated columns.
 For MySQL's restrictions on window frames/parameters see
 [Window Function Restrictions](https://dev.mysql.com/doc/refman/8.0/en/window-function-restrictions.html);
@@ -1001,7 +1000,7 @@ replication. Planar area, length, and distance use Rust geometry kernels.
 
 `ST_Buffer_Strategy` returns MySQL-format 12-byte tokens. `ST_Buffer`,
 `ST_Union`, `ST_Intersection`, `ST_Difference`, and `ST_SymDifference` are
-unsupported and return 1305 for valid non-NULL inputs. `ST_Area`,
+available for [supported planar inputs](function/spatial/README.md#planar-constructive-functions). `ST_Area`,
 `ST_Length`, and `ST_Distance` reject geographic SRS input with 3618.
 `ST_Distance_Sphere` supports Point and MultiPoint inputs within its
 documented SRID rules.
@@ -1559,7 +1558,7 @@ degenerate into no-ops.
 - Non-SQL LANGUAGE for stored routines and UNDO handlers; triggers have no `FOR EACH STATEMENT`
   (MySQL 8.0 itself also lacks the latter two).
 - GIS gaps include geographic `ST_Area`, `ST_Length`, and `ST_Distance`,
-  `ST_Buffer`, all four geometry set operations listed in §6.1, and
+  geographic buffers and overlays, some mixed-dimension overlays, and
   nonidentity transforms outside EPSG:4326 ↔ EPSG:3857.
 
 **Transactions and Storage**
@@ -1737,3 +1736,17 @@ source UUID for crash-safe row receipts, rejects invalid GTID sequence numbers
 and missing TABLE_MAP events, and preserves binary-charset row values as bytes.
 `SQL_AFTER_MTS_GAPS` stops at a transaction boundary even for anonymous source
 transactions.
+
+### Scalar conversions and regular expressions
+
+See [MySQL 8.0 expression compatibility](configuration.md#mysql-80-expression-compatibility)
+for the opt-in limits on Unix seconds, JSON text numbers, conditional
+formatting and VARCHAR diagnostics. Date functions can parse colon-delimited
+calendar fields with warning 4095. Clock functions interpret an untyped date
+string as a numeric time prefix with warning 1292.
+
+Regular expression functions accept a standalone positive lookahead
+`(?=pattern)` with no captures and a statically bounded match of at most
+256 bytes. It consumes zero characters. The next search advances by a
+Unicode character after an empty match. General nested lookaround and
+unbounded assertions remain unsupported.
