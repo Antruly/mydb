@@ -41,7 +41,7 @@ for current behavior and physical compatibility requirements.
 - TABLESPACE and RESOURCE GROUP are currently unsupported. Related DDL/SET statements, named tablespace options, and dedicated catalog views explicitly return 1235; no name or attribute catalog is maintained.
 - [Composite property indexes and directional edge ranges](graph-queries.md) and node/edge property projections build online with concurrent reads and writes. Published projections remain current through transactional per-element overlays. See [graph DDL semantics and limits](graph-rag.md#online-graph-ddl-operations).
 
-wodenbase has a single native transactional storage engine. `ENGINE=InnoDB` and `ENGINE=wodenbase` use the same implementation; any other name not registered in `SHOW ENGINES` returns MySQL error 1286, and a physical engine promise is never silently downgraded to metadata.
+wodenbase has a single native transactional storage engine. `ENGINE=InnoDB` and `ENGINE=wodenbase` use the same implementation. `ENGINE=MyISAM` declarations are accepted by default for logical imports, converted to native storage with warning 1235, and reported and binlogged as `InnoDB`. MyISAM storage, nontransactional behavior, and file formats are not implemented; native transaction, locking, and foreign-key rules apply. `SHOW ENGINES` advertises only wodenbase and its InnoDB alias; other engine names return 1286. See [engine conversion](statement/ddl/create-table.md#engine-conversion-for-logical-imports).
 
 ### 2.2 DML
 

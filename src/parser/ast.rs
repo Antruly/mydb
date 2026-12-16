@@ -1569,11 +1569,10 @@ pub struct CreateTable {
     /// hints. Keys are canonical uppercase; values are validated at
     /// parse time (see `accept_generic_table_option`).
     pub table_options: Vec<(String, String)>,
-    /// The requested storage engine name from `ENGINE=...`, if any. wodenbase
-    /// is single-engine, so this is metadata only — recorded so SHOW
-    /// CREATE TABLE / SHOW TABLE STATUS echo the declared engine while
-    /// every table physically uses wodenbase's MVCC engine. `None` = no ENGINE
-    /// clause.
+    /// The requested storage engine name from `ENGINE=...`, if any. Storage
+    /// validates native aliases, converts MyISAM to InnoDB with a warning,
+    /// and rejects unsupported names. Every accepted table uses the native
+    /// MVCC engine. `None` means no ENGINE clause.
     pub engine: Option<String>,
 }
 

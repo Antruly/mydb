@@ -85,6 +85,13 @@ eases incremental migration of existing configurations. Test, benchmark,
 crash-injection, and debug environment switches cannot be written into the config
 file.
 
+## Logical imports
+
+`ENGINE=MyISAM` declarations in logical SQL imports are converted to native
+transactional storage by default with SQL warning 1235; no startup switch is
+required. Metadata and binlog DDL report `InnoDB`. See [engine conversion and
+semantic differences](statement/ddl/create-table.md#engine-conversion-for-logical-imports).
+
 ## Logical replication credentials and write protection
 
 Configuring a MySQL replication channel enables `wb_replica_read_only` by
