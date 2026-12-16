@@ -101,7 +101,6 @@ fn main() -> std::io::Result<()> {
         print_help();
         return Ok(());
     }
-    wodenbase::storage::set_allow_myisam_import(startup.allow_myisam_import);
     let server_version = wodenbase::engine::sysvar::builtin::server::WB_VERSION_STRING;
     let compat_version = server_version
         .split_once("-wodenbase-")
@@ -525,7 +524,6 @@ fn print_help() {
          \x20 --slow-sql-ms MS               Legacy slow SQL threshold\n\
          \x20 --ssl-mode auto|disabled       TLS advertisement mode\n\
          \x20 --ssl-cert PATH --ssl-key PATH Configured TLS certificate and key\n\
-         \x20 --allow-myisam-import ON|OFF  Accept ENGINE=MyISAM for restore (default OFF)\n\
          \nMCP server (shared REST HTTP listener):\n\
          \x20 --mcp-enabled ON|OFF           Enable /mcp (default OFF)\n\
          \x20 --mcp-max-inflight N           MCP SQL concurrency (default 16)\n\

@@ -8681,12 +8681,9 @@ fn create_table_options(
                         sql: sql.to_string(),
                     }));
                 }
-                // wodenbase is single-engine. Accept ANY engine name (InnoDB,
-                // MyISAM, MEMORY, …) as metadata: recorded for SHOW CREATE
-                // round-trip, physically served by wodenbase's MVCC engine —
-                // the same accept+ignore treatment metadata-only options
-                // get. Rejecting a specific engine name would cascade-fail
-                // every upstream test that declares e.g. ENGINE=MyISAM.
+                // Preserve the declaration for storage-layer validation.
+                // Native aliases round-trip; MyISAM is converted with a
+                // warning and unsupported engines return 1286.
                 if !engine.is_empty() {
                     parsed.engine = Some(engine.to_string());
                 }

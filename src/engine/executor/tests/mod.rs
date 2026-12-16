@@ -447,6 +447,7 @@ mod m4_dml;
 mod m5_dml;
 mod memory_status;
 mod mtr;
+mod myisam_import;
 mod mysql80_compat_auth;
 mod mysql80_compat_binlog_multi;
 mod mysql80_compat_checksum;

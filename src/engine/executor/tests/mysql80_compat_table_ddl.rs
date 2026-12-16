@@ -3949,14 +3949,12 @@ fn column_charset_synonym_matches_character_set() {
 }
 
 /// MySQL resolves ENGINE names against SHOW ENGINES. wodenbase advertises only
-/// wodenbase and its InnoDB compatibility alias, so every other name must return
-/// ER_UNKNOWN_STORAGE_ENGINE (1286); accepting and merely echoing a physical
-/// engine promise is not compatible or safe.
+/// wodenbase and its InnoDB compatibility alias. MyISAM is converted with a
+/// warning; unsupported names return ER_UNKNOWN_STORAGE_ENGINE (1286).
 #[test]
 fn myisam_import_compatibility_accepts_create_table_and_normalizes_engine() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open_test_engine(dir.path());
-    let _scope = crate::storage::with_allow_myisam_import_for_test(true);
     let mut session = SessionContext::default();
     engine
         .execute_with_session(
@@ -3965,7 +3963,7 @@ fn myisam_import_compatibility_accepts_create_table_and_normalizes_engine() {
         )
         .unwrap();
 
-    let warning_text = "ENGINE=MyISAM is accepted for restore compatibility";
+    let warning_text = "ENGINE=MyISAM is converted to Wodenbase native transactional storage";
     assert!(
         session
             .warnings
@@ -4012,7 +4010,7 @@ fn myisam_import_compatibility_accepts_create_table_and_normalizes_engine() {
     };
     assert_eq!(tables.rows[0][0], Value::String("InnoDB".into()));
 
-    // Partition-level ENGINE declarations accept the same import spelling.
+    // Partitioned tables normalize the table-level declaration too.
     engine
         .execute(
             "CREATE TABLE e_myisam_partitioned (id INT) ENGINE=MyISAM \
@@ -4027,7 +4025,7 @@ fn create_table_rejects_unadvertised_engine_and_round_trips_supported_aliases() 
     let dir = tempfile::tempdir().unwrap();
     let engine = open_test_engine(dir.path());
 
-    for name in ["MyISAM", "unknown_engine_xyz"] {
+    for name in ["MEMORY", "CSV", "ARCHIVE", "unknown_engine_xyz"] {
         let err = exec_err(
             &engine,
             &format!("CREATE TABLE e_bad_{name} (a INT) ENGINE={name}"),

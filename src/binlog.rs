@@ -36,6 +36,7 @@ use admin::AdminCommand;
 #[cfg(test)]
 mod audit_tests;
 pub(crate) mod baseline;
+mod ddl_engine;
 mod disk;
 mod history;
 pub(crate) mod prepared;
@@ -2982,10 +2983,11 @@ pub fn record_ddl_autocommit_with(
     if should_skip_recording() {
         return Ok(());
     }
+    let sql = ddl_engine::normalize_engine_aliases(sql, ctx.sql_mode)?;
     let manager = require_manager()?;
     let (file, end_pos) = {
         let _commit_gate = commit_gate();
-        manager.append_query_event(database, sql, ctx)?
+        manager.append_query_event(database, &sql, ctx)?
     };
     manager.semi_sync_wait(&file, end_pos);
     Ok(())
@@ -3004,6 +3006,7 @@ pub fn record_ddl_transactional_with(
     if should_skip_recording() {
         return Ok(());
     }
+    let sql = ddl_engine::normalize_engine_aliases(sql, ctx.sql_mode)?;
     let manager = require_manager()?;
     manager.push_op(
         txn_id,

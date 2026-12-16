@@ -153,9 +153,6 @@ pub(crate) use core::{
     ProjectedReadPlan, RowDecodePlan, PAGE_SIZE,
 };
 pub(crate) use core::{NodeId, VecId, VectorIndexFile};
-#[cfg(test)]
-pub(crate) use engine_compat::with_allow_myisam_import_for_test;
-pub use engine_compat::{allow_myisam_import, set_allow_myisam_import};
 pub(crate) use engine_compat::{engine_support, EngineSupport, MYISAM_IMPORT_WARNING};
 pub use mdl::{MdlDuration, MdlLockType, MdlObjectKey, MdlObjectType, MdlRequest, MetadataLockRow};
 pub use naming::{

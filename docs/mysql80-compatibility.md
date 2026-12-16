@@ -213,8 +213,7 @@ results or affected-row counts with MySQL:
   configured via `WB_SESSION_TEMP_{TABLE,STORAGE,UNDO}_LIMIT`; exceeding the limits returns 1114.
   Rollback may retain reusable pages; TRUNCATE/DROP releases the storage quota.
   `ON COMMIT {PRESERVE ROWS|DELETE ROWS|DROP}` is a wodenbase extension.
-- **ENGINE**: only `wodenbase`/`InnoDB` registered in `SHOW ENGINES` are accepted; other names return
-  1286, and unimplemented physical-engine promises are no longer downgraded to metadata-only.
+- **ENGINE**: `wodenbase`/`InnoDB` select the native engine. `MyISAM` is accepted by default as a logical-import spelling and converted to native transactional storage with warning 1235; table metadata and binlog DDL use `InnoDB`. This covers CREATE TABLE, temporary tables, CTAS, and explicit partition/subpartition ENGINE options, including ALTER partition definitions. No startup switch is required. `SHOW ENGINES` still advertises only `wodenbase`/`InnoDB`; other names return 1286. `SET default_storage_engine=MyISAM` and `SET default_tmp_storage_engine=MyISAM` remain rejected. See [engine conversion](statement/ddl/create-table.md#engine-conversion-for-logical-imports).
 - **`ANALYZE TABLE t1, t2, ...`**: ✅ multi-table ordinary sampling returns status per table;
   `ANALYZE TABLE t PARTITION (p0,p1)` supports specifying partitions; UPDATE/DROP HISTOGRAM is limited to a single table.
 - **COMMENT length hard validation**: ✅ table 2048 / column 1024 / index 1024 / partition 1024 characters, independent of sql_mode (errno 1628/1629/1688/1793)
@@ -305,7 +304,7 @@ for syntax and operational limits.
 - `ANALYZE PARTITION` persists per-leaf row counts, heap pages, column/index sketches, and check status; the CBO merges costs over the pruned leaf set. Partition-wise hash join is enabled when the topology is identical and the equality join covers the full partition key, and partition-wise aggregate when `GROUP BY` covers the full partition key.
 - `ALTER TABLE ... ANALYZE PARTITION` permits writes during its pinned statistics scan by default and with `LOCK=NONE`. Aligned global deltas refresh the population baseline without combining leaf counts from different snapshots; busy scans preserve their baseline and live deltas.
 - Partition bulk DML, physical DDL, and partition statistics workspaces (including per-partition builders and leaf page lists) are charged to the unified governor categories `PartitionDmlBatch`, `PartitionDdl`, and `PartitionStats` respectively; current values and rejection counts are exposed via `SHOW STATUS`, `information_schema.WB_MEMORY_ADVISOR`, and the memory summary views.
-- Per-partition physical options: `ENGINE` accepts only the `wodenbase`/`InnoDB` current-engine aliases and is not persisted; `DATA/INDEX DIRECTORY`, `TABLESPACE`, `MAX_ROWS`, `MIN_ROWS`, and `NODEGROUP` return explicit not-supported errors and are never silently ignored.
+- Per-partition physical options: `ENGINE` accepts the `wodenbase`/`InnoDB` current-engine aliases and converts `MyISAM` with warning 1235; partition engine aliases are not persisted and binlog DDL uses `InnoDB` for the converted spelling; `DATA/INDEX DIRECTORY`, `TABLESPACE`, `MAX_ROWS`, `MIN_ROWS`, and `NODEGROUP` return explicit not-supported errors and are never silently ignored.
 - FULLTEXT, SPATIAL, HNSW, and IVF can be used on partitioned tables; this is a wodenbase extension enabled by default that no longer requires a runtime switch.
 
 ### Views (VIEW)
@@ -1294,6 +1293,10 @@ WAL, undo, and crash recovery. `SHOW ENGINES` and `information_schema.ENGINES`
 also show the `InnoDB` compatibility alias;
 `ENGINE=InnoDB` is still executed by the wodenbase engine. It neither reads nor
 writes InnoDB tablespaces, redo/undo, or data dictionary formats.
+`ENGINE=MyISAM` declarations are converted to this same native transactional
+storage with warning 1235 and normalized to `InnoDB` in metadata and binlog
+DDL. Native rollback, locking, and foreign-key enforcement apply; MyISAM
+nontransactional behavior, table locks, and `.MYD`/`.MYI` files are not preserved.
 
 - **MVCC**: the source of truth for visibility is the heap row header; index-only scans check the heap MVCC
   header when necessary and can short-circuit when the B-tree leaf `page_max_trx_id` satisfies the safety condition. The project has removed
@@ -1459,10 +1462,7 @@ degenerate into no-ops.
 - `XA START ... JOIN/RESUME` and `XA END ... SUSPEND` return 1235.
   MySQL 8.0 recognizes these clauses without implementing branch join,
   resume, or suspension. [MySQL XA restrictions](https://dev.mysql.com/doc/refman/8.0/en/xa-restrictions.html)
-- The MEMORY, CSV, ARCHIVE, MyISAM, and other physical engines for user tables;
-  the corresponding `ENGINE=` returns 1286 and is not accepted as a metadata
-  placeholder. CSV-compatible display of system log tables does not mean CSV
-  user tables can be created.
+- The MEMORY, CSV, ARCHIVE, MyISAM, and other physical engines for user tables are not implemented. `ENGINE=MyISAM` is a warned conversion to native storage, not MyISAM support; the other engine declarations return 1286. CSV-compatible display of system log tables does not mean CSV user tables can be created.
 - InnoDB tablespace/redo/undo/data dictionary file compatibility, and the InnoDB plugin ABI.
 - DDL, settings, and dedicated catalog views for TABLESPACE and RESOURCE GROUP return explicit not-supported errors; no name catalogs are maintained and no metadata-level placeholder operations are accepted. INNODB physical table file views still reflect actual storage.
 

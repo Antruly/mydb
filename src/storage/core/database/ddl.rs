@@ -1128,7 +1128,7 @@ fn validate_table_column_identifiers(table: &TableSchema) -> Result<(), QueryErr
 /// accepted only as import compatibility, so the caller normalizes the
 /// persisted engine name. Unsupported names keep the MySQL 1286 error.
 fn accept_requested_engine(engine: &str) -> Result<bool, QueryError> {
-    match crate::storage::engine_support(engine, crate::storage::allow_myisam_import()) {
+    match crate::storage::engine_support(engine) {
         crate::storage::EngineSupport::Native => Ok(false),
         crate::storage::EngineSupport::MyisamImport => {
             crate::engine::api::push_statement_warning(

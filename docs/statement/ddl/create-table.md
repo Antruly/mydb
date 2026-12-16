@@ -27,7 +27,7 @@ Creates a persistent table or a session temporary table, defining columns, const
 - Supports primary keys, unique keys, CHECK, foreign keys, generated columns, invisible columns, column/table character sets, and the implemented forms of B-tree, FULLTEXT, SPATIAL, vector, and multi-valued indexes.
 - Table-level primary, unique, and ordinary BTREE indexes can place `GLOBAL` or `LOCAL` immediately after the key columns. `GLOBAL` requires a persistent partitioned table and enforces uniqueness across all leaves. A global primary or unique key can omit the partitioning columns. [Index scope and maintenance](create-index.md#behavior-and-limitations)
 - An inline INDEX/KEY or UNIQUE definition can end with `WHERE <expr>` to create a [partial index](../../partial-indexes.md). Predicates use deterministic local expressions; a primary key cannot be partial, and foreign keys need complete supporting indexes.
-- Table options and partitions are accepted only within the documented syntax and limitations. `ENGINE=InnoDB` and `ENGINE=wodenbase` select the same native engine; unknown engines return 1286. Named TABLESPACE options are unsupported and return 1235. Accepted metadata-only options such as ROW_FORMAT are persisted and diagnosed; see [compatibility](../../mysql80-compatibility.md#table-ddl).
+- Table options and partitions are accepted only within the documented syntax and limitations. `ENGINE=InnoDB` and `ENGINE=wodenbase` select the same native engine; `ENGINE=MyISAM` is converted to it with warning 1235 (see below). Unknown engines return 1286. Named TABLESPACE options are unsupported and return 1235. Accepted metadata-only options such as ROW_FORMAT are persisted and diagnosed; see [compatibility](../../mysql80-compatibility.md#table-ddl).
 - TEMPORARY tables belong to the session and take precedence over persistent tables of the same name; ON COMMIT behavior applies only to supported temporary table forms.
 - Functional string indexes preserve the expression result collation fixed at creation. Numeric keys preserve DECIMAL precision and scale. Expressions referencing TIMESTAMP are maintained but excluded from query access and ordering because their result may depend on the reader's time zone; FORCE INDEX does not bypass this restriction.
 - Long-lived indexes and table data go into the unified storage and memory governor; once creation succeeds, the data dictionary is the authoritative source of the catalog.
@@ -64,6 +64,7 @@ create an enforced constraint.
 | Option group | Current effect |
 | --- | --- |
 | ENGINE=InnoDB or wodenbase | The same native engine; unknown names return 1286 |
+| ENGINE=MyISAM | Converted by default to native transactional storage with warning 1235; metadata and binlog DDL use InnoDB |
 | DEFAULT CHARACTER SET / CHARSET / COLLATE | Stored defaults used when deriving columns |
 | AUTO_INCREMENT, COMMENT | Actual counter start/next value and catalog comment |
 | PCTFREE/PCTUSED, Zone Map controls | Native storage/planning options within their validated ranges |
@@ -113,3 +114,35 @@ CREATE TABLE partitioned_orders (
 - [DDL category index](README.md)
 - [Syntax notation](../syntax-conventions.md)
 - [SHOW CREATE TABLE](../metadata/show-create-table.md)
+
+## Engine Conversion for Logical Imports
+
+`ENGINE=MyISAM` is accepted by default, without a startup option, to restore
+logical SQL dumps. Engine names are case-insensitive. Persistent and temporary
+CREATE TABLE, CTAS, and explicit partition/subpartition ENGINE declarations
+use the native engine; ALTER partition definitions follow the same rule.
+Each converted declaration emits SQL warning 1235, visible in the protocol
+warning count and `SHOW WARNINGS`:
+
+```sql
+CREATE TABLE legacy_rows (id INT PRIMARY KEY) ENGINE=MyISAM;
+SHOW WARNINGS;
+SHOW CREATE TABLE legacy_rows; -- ENGINE=InnoDB
+```
+
+SHOW CREATE TABLE, SHOW TABLE STATUS, and `information_schema.tables.ENGINE`
+report `InnoDB`. Binary-log DDL also uses `InnoDB`, including explicit partition
+and subpartition declarations, so downstream replay does not recreate MyISAM
+storage. CREATE TABLE LIKE copies the already normalized engine.
+
+This conversion does not implement MyISAM storage, nontransactional writes,
+table-level locking behavior, `.MYD`/`.MYI` files, repair operations, or other
+engine-specific commands. Native rollback, isolation, locking, foreign keys,
+and AUTO_INCREMENT rules apply; a dump relying on MyISAM-specific definitions
+or data semantics can still fail and may need migration changes. Unsupported
+SQL/options continue to return explicit errors.
+
+`SHOW ENGINES` does not advertise MyISAM. `SET default_storage_engine=MyISAM`
+and `SET default_tmp_storage_engine=MyISAM` still return 1286; choose `InnoDB`
+or `wodenbase` for native defaults. Other unsupported ENGINE names, including
+MEMORY, CSV, and ARCHIVE, return 1286.

@@ -52,8 +52,6 @@ pub struct StartupConfig {
     pub warnings: Vec<String>,
     pub sysvars: Vec<StartupSysVarAssignment>,
     pub help: bool,
-    /// Opt-in restore compatibility for dumps that declare ENGINE=MyISAM.
-    pub allow_myisam_import: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,12 +141,6 @@ static OPTION_SPECS: &[OptionSpec] = &[
         "startup_log_detail",
         "WB_STARTUP_LOG_DETAIL",
         OptionKind::Enum(&["summary", "debug"])
-    ),
-    spec!(
-        cli,
-        "allow_myisam_import",
-        "WB_ALLOW_MYISAM_IMPORT",
-        OptionKind::Bool
     ),
     spec!(cli, "mcp_enabled", "WB_MCP_ENABLED", OptionKind::Bool),
     spec!(
@@ -1262,12 +1254,6 @@ pub fn var_os(key: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(key)
 }
 
-fn allow_myisam_import_from_resolved(resolved: &BTreeMap<String, String>) -> bool {
-    resolved
-        .get("WB_ALLOW_MYISAM_IMPORT")
-        .is_some_and(|value| value == "ON")
-}
-
 /// Parse CLI + the optional file, validate all supported options, and install
 /// the immutable startup overlay. Must run before any worker thread starts.
 pub fn bootstrap(args: &[String]) -> Result<StartupConfig, ConfigError> {
@@ -1289,8 +1275,6 @@ pub fn bootstrap(args: &[String]) -> Result<StartupConfig, ConfigError> {
     })?;
     apply_cli(args, &mut resolved)?;
     validate_cross_options(&resolved, &env)?;
-
-    let allow_myisam_import = allow_myisam_import_from_resolved(&resolved);
 
     // Environment options are process-start configuration too, including
     // absent experimental knobs. Retain their snapshot rather than taking
@@ -1314,7 +1298,6 @@ pub fn bootstrap(args: &[String]) -> Result<StartupConfig, ConfigError> {
         warnings,
         sysvars,
         help,
-        allow_myisam_import,
     })
 }
 
@@ -2194,42 +2177,6 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("--port requires a value"));
         assert!(scan_config_path(&["--config".into(), "--port".into()]).is_err());
-    }
-
-    #[test]
-    fn allow_myisam_import_defaults_off_and_parses_file_env_and_cli() {
-        assert!(!allow_myisam_import_from_resolved(&BTreeMap::new()));
-        for raw in ["ON", "true", "1", "yes"] {
-            let entries =
-                parse(format!("[wodenbase]\nallow_myisam_import={raw}\n").as_bytes()).unwrap();
-            let resolved = resolve_fixed_entries(&entries, &BTreeMap::new()).unwrap();
-            assert_eq!(resolved["WB_ALLOW_MYISAM_IMPORT"], "ON", "{raw}");
-            assert!(allow_myisam_import_from_resolved(&resolved));
-        }
-        let entries = parse(b"[wodenbase]\nallow_myisam_import=OFF\n").unwrap();
-        let resolved = resolve_fixed_entries(&entries, &BTreeMap::new()).unwrap();
-        assert_eq!(resolved["WB_ALLOW_MYISAM_IMPORT"], "OFF");
-        assert!(!allow_myisam_import_from_resolved(&resolved));
-        let env = BTreeMap::from([("WB_ALLOW_MYISAM_IMPORT".to_string(), "true".to_string())]);
-        let resolved = resolve_fixed_entries(&[], &env).unwrap();
-        assert!(allow_myisam_import_from_resolved(&resolved));
-        for args in [
-            vec!["--allow-myisam-import"],
-            vec!["--allow-myisam-import", "ON"],
-        ] {
-            let mut resolved = BTreeMap::new();
-            apply_cli(
-                &args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>(),
-                &mut resolved,
-            )
-            .unwrap();
-            assert!(allow_myisam_import_from_resolved(&resolved), "{args:?}");
-        }
-        let mut resolved = BTreeMap::new();
-        apply_cli(&["--allow-myisam-import=OFF".to_string()], &mut resolved).unwrap();
-        assert!(!allow_myisam_import_from_resolved(&resolved));
-        let env = BTreeMap::from([("WB_ALLOW_MYISAM_IMPORT".to_string(), "maybe".to_string())]);
-        assert!(resolve_fixed_entries(&[], &env).is_err());
     }
 
     #[test]
