@@ -2,6 +2,9 @@
 
 Public product, SQL, deployment, and operations documentation. Start with the
 [project README](../README.md) for downloads and a first query.
+The current release is [wodenbase 1.1.1](release-notes-1.1.1.md), published
+on December 15, 2026, with PGO packages for macOS Apple Silicon, Linux x86_64,
+Linux ARM64 and Windows x64.
 
 These guides describe the current source checkout. For a release package, use
 the matching Git tag's documentation. For upgrades, follow
@@ -12,8 +15,7 @@ the matching Git tag's documentation. For upgrades, follow
 | Document | Contents |
 | --- | --- |
 | [Project README](../README.md) | Downloads, quick start, building, and client examples |
-| [wodenbase 1.1.0 Release Notes](release-notes-1.1.0.md) | Graph and search updates, parallel MySQL replication, resource governance, and migration from 1.0.9 |
-| [wodenbase 1.0.9 Release Notes](release-notes-1.0.9.md) | Online graph DDL, atomic compound ALTER, ShangMi SQL, and upgrade instructions |
+| [wodenbase 1.1.1 Release Notes](release-notes-1.1.1.md) | MySQL compatibility, monitoring, DDL, replica retries, backup recovery and upgrade checks |
 | [Why wodenbase](why-wodenbase.md) | HTAP mixed workloads, AI capabilities, application benefits, and performance evidence |
 | [Feature Overview](feature-overview.md) | Product capabilities, architecture, and deployment planning |
 | [Character sets and collations](character-sets.md) | Repertoires, conversion, comparisons, and storage compatibility |
@@ -110,10 +112,12 @@ redirects to the November 24 report; it does not establish a separate measuremen
 
 These notes record the capabilities, interfaces and migration requirements
 of each earlier version.
-For the current version, start with the [1.1.0 release notes](release-notes-1.1.0.md).
+For the current version, start with the [1.1.1 release notes](release-notes-1.1.1.md).
 
 | Release | Highlights |
 | --- | --- |
+| [wodenbase 1.1.0](release-notes-1.1.0.md) | Graph and search updates, parallel MySQL replication, resource governance, and migration from 1.0.9 |
+| [wodenbase 1.0.9](release-notes-1.0.9.md) | Online graph DDL, atomic compound ALTER, ShangMi SQL, and upgrade instructions |
 | [wodenbase 1.0.8](release-notes-1.0.8.md) | Workload priority, online DDL concurrency, hybrid TLS, and systemd installation |
 | [wodenbase 1.0.7](release-notes-1.0.7.md) | Global partition indexes, object storage backups, prime functions, and AI SQL |
 | [wodenbase 1.0.6](release-notes-1.0.6.md) | Graph tables in SQL, vector search, and transactional read improvements |

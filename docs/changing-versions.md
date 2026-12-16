@@ -5,6 +5,11 @@ changing binaries. Incompatible formats require logical transfer into a fresh
 data directory and backup repository, with native replicas recreated using
 the destination build.
 
+The [1.1.1 upgrade checklist](release-notes-1.1.1.md#moving-from-110-to-111)
+covers changes to replication defaults, persisted settings and rollback.
+The recorded formats match 1.1.0. Older binaries cannot use tables created
+with the newly supported collations.
+
 The current catalog is version 80. It stores the creation settings
 for [functional indexes](statement/ddl/create-index.md). For catalog 79 or earlier, use the
 matching source binary to export logically. Before creating each functional
