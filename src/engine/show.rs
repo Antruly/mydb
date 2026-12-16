@@ -3478,13 +3478,9 @@ pub(crate) fn show_grants_result(
     //     (L11/L12).
     use std::collections::BTreeMap;
     let mut by_scope: BTreeMap<PrivilegeScope, ScopeBucket> = BTreeMap::new();
-    for grant in principals
-        .iter()
-        .flat_map(|p| auth.grants_for(p))
-        .filter(|g| {
-            principals.contains(&g.grantee) && !matches!(g.scope, PrivilegeScope::Proxy { .. })
-        })
-    {
+    for grant in auth.grants_for_principals(&principals).filter(|g| {
+        principals.contains(&g.grantee) && !matches!(g.scope, PrivilegeScope::Proxy { .. })
+    }) {
         ScopeBucket::insert(&mut by_scope, grant);
     }
 
@@ -3537,14 +3533,10 @@ pub(crate) fn show_grants_result(
         by_kind.entry(kind).or_default().push(scope);
     }
 
-    for grant in principals
-        .iter()
-        .flat_map(|p| auth.grants_for(p))
-        .filter(|grant| {
-            matches!(&grant.privilege, Privilege::Dynamic(name) if name == "PROXY")
-                && matches!(grant.scope, PrivilegeScope::Proxy { .. })
-        })
-    {
+    for grant in auth.grants_for_principals(&principals).filter(|grant| {
+        matches!(&grant.privilege, Privilege::Dynamic(name) if name == "PROXY")
+            && matches!(grant.scope, PrivilegeScope::Proxy { .. })
+    }) {
         let suffix = if grant.grant_option {
             " WITH GRANT OPTION"
         } else {
@@ -3573,9 +3565,8 @@ pub(crate) fn show_grants_result(
     {
         use std::collections::BTreeMap;
         let mut by_db: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
-        let privileges: std::collections::BTreeSet<_> = principals
-            .iter()
-            .flat_map(|p| auth.grants_for(p))
+        let privileges: std::collections::BTreeSet<_> = auth
+            .grants_for_principals(&principals)
             .filter(|g| matches!(g.scope, PrivilegeScope::Global))
             .map(|g| g.privilege.clone())
             .collect();
@@ -3931,7 +3922,7 @@ fn render_create_user(
     };
     let mut sql = format!(
         "CREATE USER {} IDENTIFIED WITH '{}' AS {}",
-        account.display(),
+        account.sql_literal(),
         sql_quote(&user.plugin),
         if reveal {
             format!("'{}'", sql_quote(&user.authentication_string))
@@ -4049,8 +4040,15 @@ fn render_create_user(
     }))
 }
 
-fn sql_quote(value: &str) -> String {
-    value.replace('\'', "''")
+pub(super) fn sql_quote(value: &str) -> String {
+    if crate::parser::current_parser_sql_mode_bits()
+        & crate::engine::api::SQL_MODE_NO_BACKSLASH_ESCAPES
+        != 0
+    {
+        value.replace('\'', "''")
+    } else {
+        value.replace('\\', "\\\\").replace('\'', "''")
+    }
 }
 
 pub(crate) fn show_privileges_result() -> QueryResponse {

@@ -243,16 +243,17 @@ pub(in crate::engine::executor) fn enforce_account_resource_limits(
         return Ok(()); // bootstrap root is exempt, matches MySQL's `mysql.*` bypass
     }
     let limits = &session.account_limits;
-    crate::engine::auth::charge_question(&session.authenticated_as, limits.max_questions)?;
-    // Classifying the statement walks it; an unlimited account needs no
-    // update charge, so skip the classification entirely.
-    if limits.max_updates != 0 {
+    let updates = if limits.max_updates != 0 {
         let effects = crate::statement_effects::statement_effects(statement);
         if effects.writes_data || effects.changes_catalog {
-            crate::engine::auth::charge_update(&session.authenticated_as, limits.max_updates)?;
+            limits.max_updates
+        } else {
+            0
         }
-    }
-    Ok(())
+    } else {
+        0
+    };
+    crate::engine::auth::charge_statement(&session.authenticated_as, limits.max_questions, updates)
 }
 
 /// Apply the session's `sql_select_limit` to a SELECT that didn't

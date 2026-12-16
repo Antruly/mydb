@@ -176,6 +176,64 @@ pub(crate) struct SystemScanRequest {
     pub equalities: Vec<(String, Value)>,
 }
 
+/// A conservative candidate filter. Keep non-ASCII, control characters
+/// and non-text comparisons for the full collation/coercion evaluator.
+/// Fold ASCII case and padding even for case-sensitive/no-pad columns.
+#[derive(Default)]
+pub(crate) struct AccountFilter<'a> {
+    user: Option<&'a str>,
+    host: Option<&'a str>,
+}
+
+impl<'a> AccountFilter<'a> {
+    fn text(request: &'a SystemScanRequest, column: &str) -> Option<&'a str> {
+        request.equalities.iter().find_map(|(name, value)| {
+            if name != column {
+                return None;
+            }
+            let s = crate::types::value_str(value)?;
+            s.bytes()
+                .all(|b| b.is_ascii_graphic() || b == b' ')
+                .then_some(s)
+        })
+    }
+    pub(crate) fn from_request(request: &'a SystemScanRequest) -> Self {
+        Self {
+            user: Self::text(request, "user"),
+            host: Self::text(request, "host"),
+        }
+    }
+    fn grantee(request: &'a SystemScanRequest) -> Self {
+        // Optimize only simple display labels. Embedded quotes are doubled.
+        let Some((user, host)) = Self::text(request, "grantee")
+            .and_then(|v| {
+                v.trim_end_matches(' ')
+                    .strip_prefix("'")?
+                    .strip_suffix("'")?
+                    .split_once("'@'")
+            })
+            .filter(|(u, h)| !u.contains("'") && !h.contains("'"))
+        else {
+            return Self::default();
+        };
+        Self {
+            user: Some(user),
+            host: Some(host),
+        }
+    }
+    pub(crate) fn matches(&self, key: &AccountKey) -> bool {
+        fn possible(expected: Option<&str>, actual: &str) -> bool {
+            expected.is_none_or(|text| {
+                actual
+                    .trim_end_matches(' ')
+                    .eq_ignore_ascii_case(text.trim_end_matches(' '))
+                    || !actual.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+            })
+        }
+        possible(self.user, &key.user) && possible(self.host, &key.host)
+    }
+}
+
 // Captured MySQL metadata can report independent display, character and octet lengths.
 macro_rules! string_column {
     ($name:literal, $kind:literal, $sql:literal, $chars:literal, $octets:literal, $nullable:expr) => {
@@ -2703,10 +2761,10 @@ fn rows(
             db,
             crate::engine::sysvar::Scope::Session,
         ),
-        ("information_schema", "user_privileges") => Ok(user_privileges_rows(db)),
-        ("information_schema", "schema_privileges") => Ok(schema_privileges_rows(db)),
-        ("information_schema", "table_privileges") => Ok(table_privileges_rows(db)),
-        ("information_schema", "column_privileges") => Ok(column_privileges_rows(db)),
+        ("information_schema", "user_privileges") => Ok(user_privileges_rows(db, request)),
+        ("information_schema", "schema_privileges") => Ok(schema_privileges_rows(db, request)),
+        ("information_schema", "table_privileges") => Ok(table_privileges_rows(db, request)),
+        ("information_schema", "column_privileges") => Ok(column_privileges_rows(db, request)),
         ("information_schema", "applicable_roles") => Ok(applicable_roles_rows(db, false)),
         ("information_schema", "administrable_role_authorizations") => {
             Ok(applicable_roles_rows(db, true))
@@ -2728,7 +2786,7 @@ fn rows(
         ("information_schema", "table_constraints_extensions") => {
             Ok(table_constraints_extensions_rows(db))
         }
-        ("information_schema", "user_attributes") => Ok(user_attributes_rows(db)),
+        ("information_schema", "user_attributes") => Ok(user_attributes_rows(db, request)),
         ("information_schema", "tablespaces" | "tablespaces_extensions") => Err(crate::storage::error(
             crate::error::catalog::ER_NOT_SUPPORTED_YET, "TABLESPACE is not supported")),
         ("information_schema", "optimizer_trace") => Ok(crate::engine::cbo::trace::rows()),
@@ -2802,7 +2860,7 @@ fn rows(
             )?, 0, 1,
         )),
         ("mysql", table) if find_system_table("mysql", table).is_some() => {
-            crate::engine::mysql_schema::rows(db, table)
+            crate::engine::mysql_schema::rows(db, table, request)
         }
         _ if schema.eq_ignore_ascii_case("information_schema") => {
             match find_information_schema_registration(table) {
@@ -5093,65 +5151,50 @@ pub(crate) fn system_variables_rows_scoped(
     })
 }
 
-fn user_privileges_rows(db: &Database) -> Vec<Vec<Value>> {
+fn user_privileges_rows(db: &Database, request: &SystemScanRequest) -> Vec<Vec<Value>> {
     let auth = db.auth_catalog();
-    let visible = current_privilege_grantees(&auth);
-    let mut rows: Vec<Vec<Value>> = visible
-        .iter()
-        .flat_map(|p| auth.grants_for(p))
-        .filter(|grant| {
-            visible.contains(&grant.grantee)
-                && matches!(grant.scope, PrivilegeScope::Global)
-                && !matches!(grant.privilege, Privilege::GrantOption)
-        })
-        .map(|grant| {
-            vec![
-                s(&grant.grantee.display()),
-                s("def"),
-                s(&grant.privilege.sql_name()),
-                yes_no(auth.metadata_grantable(grant)),
-            ]
-        })
-        .collect();
-    let static_grantees: std::collections::BTreeSet<_> = visible
-        .iter()
-        .flat_map(|p| auth.grants_for(p))
-        .filter(|grant| {
-            matches!(grant.scope, PrivilegeScope::Global)
-                && !matches!(
-                    grant.privilege,
-                    Privilege::Dynamic(_) | Privilege::GrantOption
-                )
-        })
-        .map(|grant| &grant.grantee)
-        .collect();
+    let visible = current_privilege_grantees(&auth, AccountFilter::grantee(request));
+    let mut rows = Vec::new();
+    let mut static_grantees = std::collections::BTreeSet::new();
+    let mut grantable = std::collections::BTreeSet::new();
+    for grant in auth.grants_for_principals(&visible) {
+        if !matches!(grant.scope, PrivilegeScope::Global) {
+            continue;
+        }
+        if !matches!(grant.privilege, Privilege::Dynamic(_)) && grant.grant_option {
+            grantable.insert(&grant.grantee);
+        }
+        if matches!(grant.privilege, Privilege::GrantOption) {
+            continue;
+        }
+        if !matches!(grant.privilege, Privilege::Dynamic(_)) {
+            static_grantees.insert(&grant.grantee);
+        }
+        rows.push(vec![
+            s(&grant.grantee.display()),
+            s("def"),
+            s(&grant.privilege.sql_name()),
+            yes_no(auth.metadata_grantable(grant)),
+        ]);
+    }
     for principal in &visible {
         if !static_grantees.contains(principal) {
             rows.push(vec![
                 s(&principal.display()),
                 s("def"),
                 s("USAGE"),
-                yes_no(auth.grants_for(principal).any(|g| {
-                    matches!(g.scope, PrivilegeScope::Global)
-                        && g.grant_option
-                        && !matches!(g.privilege, Privilege::Dynamic(_))
-                })),
+                yes_no(grantable.contains(principal)),
             ]);
         }
     }
     rows
 }
 
-fn schema_privileges_rows(db: &Database) -> Vec<Vec<Value>> {
+fn schema_privileges_rows(db: &Database, request: &SystemScanRequest) -> Vec<Vec<Value>> {
     let auth = db.auth_catalog();
-    let visible = current_privilege_grantees(&auth);
-    visible
-        .iter()
-        .flat_map(|p| auth.grants_for(p))
+    let visible = current_privilege_grantees(&auth, AccountFilter::grantee(request));
+    auth.grants_for_principals(&visible)
         .filter_map(|grant| {
-            if !visible.contains(&grant.grantee) {
-                return None;
-            }
             if matches!(grant.privilege, Privilege::GrantOption)
                 && auth.grants_for(&grant.grantee).any(|g| {
                     g.scope == grant.scope && !matches!(g.privilege, Privilege::GrantOption)
@@ -5177,16 +5220,11 @@ fn schema_privileges_rows(db: &Database) -> Vec<Vec<Value>> {
         .collect()
 }
 
-fn table_privileges_rows(db: &Database) -> Vec<Vec<Value>> {
+fn table_privileges_rows(db: &Database, request: &SystemScanRequest) -> Vec<Vec<Value>> {
     let auth = db.auth_catalog();
-    let visible = current_privilege_grantees(&auth);
-    visible
-        .iter()
-        .flat_map(|p| auth.grants_for(p))
+    let visible = current_privilege_grantees(&auth, AccountFilter::grantee(request));
+    auth.grants_for_principals(&visible)
         .filter_map(|grant| {
-            if !visible.contains(&grant.grantee) {
-                return None;
-            }
             if matches!(grant.privilege, Privilege::GrantOption)
                 && auth.grants_for(&grant.grantee).any(|g| {
                     g.scope == grant.scope && !matches!(g.privilege, Privilege::GrantOption)
@@ -5213,16 +5251,11 @@ fn table_privileges_rows(db: &Database) -> Vec<Vec<Value>> {
         .collect()
 }
 
-fn column_privileges_rows(db: &Database) -> Vec<Vec<Value>> {
+fn column_privileges_rows(db: &Database, request: &SystemScanRequest) -> Vec<Vec<Value>> {
     let auth = db.auth_catalog();
-    let visible = current_privilege_grantees(&auth);
-    visible
-        .iter()
-        .flat_map(|p| auth.grants_for(p))
+    let visible = current_privilege_grantees(&auth, AccountFilter::grantee(request));
+    auth.grants_for_principals(&visible)
         .filter_map(|grant| {
-            if !visible.contains(&grant.grantee) {
-                return None;
-            }
             let PrivilegeScope::Column {
                 database,
                 table,
@@ -5262,7 +5295,10 @@ fn can_read_all_accounts(
         )
 }
 
-fn current_privilege_grantees(auth: &AuthCatalog) -> std::collections::BTreeSet<AccountKey> {
+fn current_privilege_grantees(
+    auth: &AuthCatalog,
+    filter: AccountFilter<'_>,
+) -> std::collections::BTreeSet<AccountKey> {
     let Some((ctx, system)) = crate::engine::expr::current_authorization_context() else {
         return std::collections::BTreeSet::new();
     };
@@ -5272,12 +5308,17 @@ fn current_privilege_grantees(auth: &AuthCatalog) -> std::collections::BTreeSet<
         return auth
             .accounts
             .values()
+            .filter(|account| filter.matches(&account.key))
             .map(|account| account.key.clone())
             .collect();
     }
     let mut principals = std::collections::BTreeSet::new();
-    principals.extend(auth.effective_roles(&ctx));
-    principals.insert(ctx.authenticated_as);
+    auth.with_effective_roles(&ctx, |roles| {
+        principals.extend(roles.iter().filter(|r| filter.matches(r)).cloned())
+    });
+    if filter.matches(&ctx.authenticated_as) {
+        principals.insert(ctx.authenticated_as);
+    }
     principals
 }
 
@@ -5335,9 +5376,7 @@ fn enabled_roles_rows(db: &Database) -> Vec<Vec<Value>> {
 fn role_table_grants_rows(db: &Database) -> Vec<Vec<Value>> {
     let auth = db.auth_catalog();
     let visible = current_visible_roles(&auth);
-    visible
-        .iter()
-        .flat_map(|p| auth.grants_for(p))
+    auth.grants_for_principals(&visible)
         .filter_map(|grant| {
             if matches!(grant.privilege, Privilege::GrantOption) {
                 return None;
@@ -5345,9 +5384,6 @@ fn role_table_grants_rows(db: &Database) -> Vec<Vec<Value>> {
             let PrivilegeScope::Table { database, table } = &grant.scope else {
                 return None;
             };
-            if !visible.contains(&grant.grantee) {
-                return None;
-            }
             Some(vec![
                 s(&grant.grantor.user),
                 s(&grant.grantor.host),
@@ -5366,9 +5402,7 @@ fn role_table_grants_rows(db: &Database) -> Vec<Vec<Value>> {
 fn role_column_grants_rows(db: &Database) -> Vec<Vec<Value>> {
     let auth = db.auth_catalog();
     let visible = current_visible_roles(&auth);
-    visible
-        .iter()
-        .flat_map(|p| auth.grants_for(p))
+    auth.grants_for_principals(&visible)
         .filter(|grant| !matches!(grant.privilege, Privilege::GrantOption))
         .filter_map(|grant| {
             let PrivilegeScope::Column {
@@ -5379,9 +5413,6 @@ fn role_column_grants_rows(db: &Database) -> Vec<Vec<Value>> {
             else {
                 return None;
             };
-            if !visible.contains(&grant.grantee) {
-                return None;
-            }
             Some(vec![
                 s(&grant.grantor.user),
                 s(&grant.grantor.host),
@@ -5401,9 +5432,7 @@ fn role_column_grants_rows(db: &Database) -> Vec<Vec<Value>> {
 fn role_routine_grants_rows(db: &Database) -> Vec<Vec<Value>> {
     let auth = db.auth_catalog();
     let visible = current_visible_roles(&auth);
-    visible
-        .iter()
-        .flat_map(|p| auth.grants_for(p))
+    auth.grants_for_principals(&visible)
         .filter(|grant| !matches!(grant.privilege, Privilege::GrantOption))
         .filter_map(|grant| {
             let PrivilegeScope::Routine {
@@ -5414,9 +5443,6 @@ fn role_routine_grants_rows(db: &Database) -> Vec<Vec<Value>> {
             else {
                 return None;
             };
-            if !visible.contains(&grant.grantee) {
-                return None;
-            }
             Some(vec![
                 s(&grant.grantor.user),
                 s(&grant.grantor.host),
@@ -5754,16 +5780,19 @@ fn table_constraints_extensions_rows(db: &Database) -> Vec<Vec<Value>> {
     rows
 }
 
-fn user_attributes_rows(db: &Database) -> Vec<Vec<Value>> {
+fn user_attributes_rows(db: &Database, request: &SystemScanRequest) -> Vec<Vec<Value>> {
     let auth = db.auth_catalog();
     let Some((ctx, system)) = crate::engine::expr::current_authorization_context() else {
         return Vec::new();
     };
     let all_accounts = can_read_all_accounts(&auth, &ctx, system);
+    let filter = AccountFilter::from_request(request);
     let mut rows = auth
         .accounts
         .values()
-        .filter(|account| all_accounts || account.key == ctx.authenticated_as)
+        .filter(|account| {
+            (all_accounts || account.key == ctx.authenticated_as) && filter.matches(&account.key)
+        })
         .map(|account| {
             vec![
                 s(&account.key.user),

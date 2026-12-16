@@ -32,7 +32,7 @@ pub fn authorization_generation() -> u64 {
 /// Immutable authorization settings inherited by all evaluations of a statement.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PolicySnapshot {
-    mandatory_roles: Option<Arc<str>>,
+    mandatory_roles: Option<Arc<MandatoryRoles>>,
     partial_revokes: bool,
     activate_all_roles: bool,
     role_generation: u64,
@@ -45,11 +45,7 @@ impl PolicySnapshot {
         if let Some(snapshot) = STATEMENT_POLICY.with(|slot| slot.borrow().clone()) {
             return snapshot;
         }
-        let mandatory_roles = if MANDATORY_ROLES_EMPTY.load(Ordering::Acquire) {
-            None
-        } else {
-            Some(Arc::from(mandatory_roles_raw()))
-        };
+        let mandatory_roles = configured_roles();
         Self {
             mandatory_roles,
             partial_revokes: PARTIAL_REVOKES.load(Ordering::Acquire),
@@ -125,34 +121,51 @@ pub fn set_activate_all_roles_on_login(value: bool) {
     invalidate_authorization_cache();
 }
 
-/// `mandatory_roles` (MySQL 8.0). Roles listed here are implicitly granted to
-/// every account: they are applicable to everyone, cannot be revoked while
-/// mandatory, and are activated at login when `activate_all_roles_on_login`
-/// is ON. Stored as the raw sysvar string (round-trips through
-/// `SHOW VARIABLES`); parsed on demand into `AccountKey`s.
-static MANDATORY_ROLES_RAW: Mutex<String> = Mutex::new(String::new());
+/// Keep the original spelling for SHOW and the parsed identities for execution.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct MandatoryRoles {
+    raw: String,
+    keys: Vec<AccountKey>,
+}
+static MANDATORY_ROLES: Mutex<Option<Arc<MandatoryRoles>>> = Mutex::new(None);
 static MANDATORY_ROLES_EMPTY: AtomicBool = AtomicBool::new(true);
 
-pub fn mandatory_roles_raw() -> String {
-    if let Some(raw) = STATEMENT_POLICY.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|p| p.mandatory_roles.as_deref().unwrap_or_default().to_string())
-    }) {
-        return raw;
+fn configured_roles() -> Option<Arc<MandatoryRoles>> {
+    if MANDATORY_ROLES_EMPTY.load(Ordering::Acquire) {
+        return None;
     }
-    MANDATORY_ROLES_RAW
+    MANDATORY_ROLES
         .lock()
-        .map(|g| g.clone())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+fn current_mandatory_roles() -> Option<Arc<MandatoryRoles>> {
+    STATEMENT_POLICY
+        .with(|slot| slot.borrow().as_ref().map(|p| p.mandatory_roles.clone()))
+        .unwrap_or_else(configured_roles)
+}
+
+pub fn mandatory_roles_raw() -> String {
+    current_mandatory_roles()
+        .map(|roles| roles.raw.clone())
         .unwrap_or_default()
 }
 
+pub(crate) fn publish_mandatory_roles(raw: String, keys: Vec<AccountKey>) {
+    let next = (!raw.is_empty()).then(|| Arc::new(MandatoryRoles { raw, keys }));
+    let mut g = MANDATORY_ROLES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *g = next;
+    MANDATORY_ROLES_EMPTY.store(g.is_none(), Ordering::Release);
+    ROLE_POLICY_GENERATION.fetch_add(1, Ordering::Release);
+    invalidate_authorization_cache();
+}
+
 pub fn set_mandatory_roles_raw(value: &str) {
-    if let Ok(mut g) = MANDATORY_ROLES_RAW.lock() {
-        *g = value.to_string();
-        MANDATORY_ROLES_EMPTY.store(value.is_empty(), Ordering::Release);
-        ROLE_POLICY_GENERATION.fetch_add(1, Ordering::Release);
-        invalidate_authorization_cache();
+    if let Ok(keys) = checked_mandatory_roles(value) {
+        publish_mandatory_roles(value.to_owned(), keys);
     }
 }
 
@@ -241,28 +254,63 @@ pub fn password_lifetime_expired(
     elapsed_ms >= lifetime_ms
 }
 
-/// Parse the `mandatory_roles` string into role account keys. Accepts the
-/// MySQL forms `role@host`, `` `role`@`host` ``, and bare `role` (host
-/// defaults to `%`), comma-separated. Malformed entries are skipped.
-pub fn parse_mandatory_roles(raw: &str) -> Vec<AccountKey> {
-    let mut out = Vec::new();
-    for part in raw.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
+/// Parse the variable independently of the session that later consumes it.
+/// Bare hosts can include wildcards and address punctuation, unlike SQL names.
+pub(crate) fn checked_mandatory_roles(raw: &str) -> Result<Vec<AccountKey>, QueryError> {
+    fn component(rest: &mut &str) -> Option<String> {
+        use crate::sql_lex::{SqlLexMode, SqlTokenCursor};
+        let text = rest.trim_start();
+        if text.starts_with(['\'', '"', '`']) {
+            let mut lexer = SqlTokenCursor::new(
+                text,
+                SqlLexMode::default(),
+                crate::server_version::MYSQL_COMPAT_VERSION_ID,
+            );
+            let token = lexer.next().ok()??;
+            let value = lexer.decoded_quoted_text(&token)?;
+            *rest = text[token.span.end..].trim_start();
+            return Some(value);
         }
-        let (user, host) = match part.split_once('@') {
-            Some((u, h)) => (u.trim(), h.trim()),
-            None => (part, "%"),
-        };
-        let user = user.trim_matches(|c| c == '`' || c == '\'' || c == '"');
-        let host = host.trim_matches(|c| c == '`' || c == '\'' || c == '"');
-        if user.is_empty() {
-            continue;
+        let end = text.find([',', '@']).unwrap_or(text.len());
+        let part = text[..end].trim_end();
+        if part.is_empty()
+            || part.contains(['\'', '"', '`', ';'])
+            || part.contains(char::is_whitespace)
+        {
+            return None;
         }
-        out.push(AccountKey::new(user, host));
+        *rest = &text[end..];
+        Some(part.to_owned())
     }
-    out
+    let bad = || {
+        crate::error::catalog::ER_WRONG_VALUE_FOR_VAR
+            .error("Invalid account list for mandatory_roles")
+    };
+    let mut rest = raw.trim();
+    let mut roles = Vec::new();
+    if rest.is_empty() {
+        return Ok(roles);
+    }
+    loop {
+        let name = component(&mut rest)
+            .filter(|n| !n.is_empty())
+            .ok_or_else(bad)?;
+        let host = if let Some(tail) = rest.strip_prefix('@') {
+            rest = tail;
+            component(&mut rest).ok_or_else(bad)?
+        } else {
+            "%".to_owned()
+        };
+        roles.push(AccountKey::new(name, host));
+        if rest.is_empty() {
+            return Ok(roles);
+        }
+        rest = rest.strip_prefix(',').ok_or_else(bad)?;
+    }
+}
+
+pub fn parse_mandatory_roles(raw: &str) -> Vec<AccountKey> {
+    checked_mandatory_roles(raw).unwrap_or_default()
 }
 
 /// L8: per-account quota counters. Hour-window questions / updates / new
@@ -321,34 +369,43 @@ mod resource_limits {
     }
 
     pub fn charge_question(account: &AccountKey, limit: u32) -> Result<(), QueryError> {
-        if limit == 0 {
-            return Ok(());
-        }
-        let mut map = table()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let usage = map.entry(account.clone()).or_default();
-        roll_window(usage, super::current_time_ms());
-        if usage.questions >= limit {
-            return Err(err_limit(account, "max_questions", limit));
-        }
-        usage.questions = usage.questions.saturating_add(1);
-        Ok(())
+        charge_statement(account, limit, 0)
     }
 
     pub fn charge_update(account: &AccountKey, limit: u32) -> Result<(), QueryError> {
-        if limit == 0 {
+        charge_statement(account, 0, limit)
+    }
+
+    /// Charge the question first, even when the subsequent update is rejected.
+    pub fn charge_statement(
+        account: &AccountKey,
+        questions: u32,
+        updates: u32,
+    ) -> Result<(), QueryError> {
+        if questions == 0 && updates == 0 {
             return Ok(());
         }
         let mut map = table()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let usage = map.entry(account.clone()).or_default();
+        let usage = if let Some(usage) = map.get_mut(account) {
+            usage
+        } else {
+            map.entry(account.clone()).or_default()
+        };
         roll_window(usage, super::current_time_ms());
-        if usage.updates >= limit {
-            return Err(err_limit(account, "max_updates", limit));
+        if questions != 0 {
+            if usage.questions >= questions {
+                return Err(err_limit(account, "max_questions", questions));
+            }
+            usage.questions += 1;
         }
-        usage.updates = usage.updates.saturating_add(1);
+        if updates != 0 {
+            if usage.updates >= updates {
+                return Err(err_limit(account, "max_updates", updates));
+            }
+            usage.updates += 1;
+        }
         Ok(())
     }
 
@@ -483,6 +540,7 @@ mod resource_limits {
     }
 }
 
+pub(crate) use resource_limits::charge_statement;
 pub use resource_limits::{
     charge_new_connection, charge_question, charge_reauthenticated_connection, charge_update,
     clear as clear_user_resources, flush_all as flush_user_resources, release_connection,
@@ -819,26 +877,27 @@ pub fn verify_cached_caching_sha2(
     if token.len() != 32 {
         return false;
     }
-    let Ok(cache) = auth_cache().lock() else {
-        return false;
-    };
-    cache.get(account).is_some_and(|digests| {
-        digests
+    // A cache entry holds at most two digests. Release the mutex before
+    // hashing, preserving the original any-match rule for retained records.
+    let Some(digests) = auth_cache().lock().ok().and_then(|cache| {
+        let mut matching = cache
+            .get(account)?
             .iter()
             .filter(|entry| entry.authentication_string == authentication_string)
-            .any(|entry| {
-                let stage2 = &entry.digest;
-                let mut sha = Sha256::new();
-                sha.update(stage2);
-                sha.update(seed);
-                let scramble_digest = sha.finalize();
-                let stage1: Vec<u8> = token
-                    .iter()
-                    .zip(scramble_digest.iter())
-                    .map(|(left, right)| left ^ right)
-                    .collect();
-                constant_time_eq(Sha256::digest(stage1).as_slice(), stage2)
-            })
+            .map(|entry| entry.digest);
+        Some([matching.next(), matching.next()])
+    }) else {
+        return false;
+    };
+    digests.into_iter().flatten().any(|stage2| {
+        let mut sha = Sha256::new();
+        sha.update(stage2);
+        sha.update(seed);
+        let mut stage1 = sha.finalize();
+        for (byte, challenge) in stage1.iter_mut().zip(token) {
+            *byte ^= challenge;
+        }
+        constant_time_eq(Sha256::digest(stage1).as_slice(), &stage2)
     })
 }
 
@@ -851,9 +910,12 @@ pub(crate) fn auth_cache_complete_for(
     username: &str,
     peer_host: &str,
 ) -> bool {
-    let Some(account) = catalog.match_account(username, peer_host) else {
-        return false;
-    };
+    catalog
+        .match_account(username, peer_host)
+        .is_some_and(auth_cache_complete_for_account)
+}
+
+pub(crate) fn auth_cache_complete_for_account(account: &UserAccount) -> bool {
     let Ok(cache) = auth_cache().lock() else {
         return false;
     };
@@ -926,6 +988,15 @@ impl AccountKey {
             "'{}'@'{}'",
             self.user.replace('\'', "''"),
             self.host.replace('\'', "''")
+        )
+    }
+
+    /// SQL replay literals follow the session mode, unlike display labels.
+    pub(crate) fn sql_literal(&self) -> String {
+        format!(
+            "'{}'@'{}'",
+            super::show::sql_quote(&self.user),
+            super::show::sql_quote(&self.host)
         )
     }
 
@@ -1974,6 +2045,26 @@ impl AuthCatalog {
         GrantIter { mode }
     }
 
+    /// Without the optional index, scan the catalog once for the whole set.
+    pub(crate) fn grants_for_principals<'a>(
+        &'a self,
+        principals: &'a BTreeSet<AccountKey>,
+    ) -> impl Iterator<Item = &'a GrantEntry> + 'a {
+        let indexed = self.indexes.indexed && self.indexes.grant_revision == self.grants.revision();
+        indexed
+            .then_some(principals)
+            .into_iter()
+            .flat_map(|keys| keys.iter().flat_map(|p| self.grants_for(p)))
+            .chain(
+                (!indexed && !principals.is_empty())
+                    .then_some(&self.grants)
+                    .into_iter()
+                    .flat_map(move |rows| {
+                        rows.iter().filter(move |g| principals.contains(&g.grantee))
+                    }),
+            )
+    }
+
     pub(crate) fn model_grant_ids(&self) -> impl Iterator<Item = u64> + '_ {
         let indexed = self.indexes.indexed && self.indexes.grant_revision == self.grants.revision();
         indexed
@@ -2281,26 +2372,14 @@ impl AuthCatalog {
     /// as roles in this catalog. MySQL silently ignores mandatory-role names
     /// that don't resolve to a real role.
     pub fn mandatory_role_keys(&self) -> BTreeSet<AccountKey> {
-        // The usual empty setting must not serialize all role checks on a
-        // process-wide mutex. The setter publishes this flag under its lock.
-        let empty = STATEMENT_POLICY
-            .with(|slot| {
-                slot.borrow()
-                    .as_ref()
-                    .map(|p| p.mandatory_roles.as_deref().is_none_or(str::is_empty))
-            })
-            .unwrap_or_else(|| MANDATORY_ROLES_EMPTY.load(Ordering::Acquire));
-        if empty {
+        let Some(roles) = current_mandatory_roles() else {
             return BTreeSet::new();
-        }
-        parse_mandatory_roles(&mandatory_roles_raw())
-            .into_iter()
-            .filter(|key| {
-                self.accounts
-                    .get(&account_id(key))
-                    .map(|_| true)
-                    .unwrap_or(false)
-            })
+        };
+        roles
+            .keys
+            .iter()
+            .filter(|key| self.accounts.contains_key(&account_id(key)))
+            .cloned()
             .collect()
     }
 
@@ -2369,6 +2448,14 @@ impl AuthCatalog {
     /// must use this intersection before expanding inherited roles.
     pub fn effective_roles(&self, ctx: &AuthorizationContext) -> BTreeSet<AccountKey> {
         role_cache::with_roles(self, ctx, Clone::clone)
+    }
+
+    pub(crate) fn with_effective_roles<R>(
+        &self,
+        ctx: &AuthorizationContext,
+        f: impl FnOnce(&BTreeSet<AccountKey>) -> R,
+    ) -> R {
+        role_cache::with_roles(self, ctx, f)
     }
 
     fn compute_effective_roles(&self, ctx: &AuthorizationContext) -> BTreeSet<AccountKey> {
@@ -4588,6 +4675,22 @@ mod tests {
             auth.refresh_runtime_indexes(Some(&before));
             let mut scan = auth.clone();
             scan.indexes = empty_auth_indexes();
+            let subset = roles.iter().step_by(3).cloned().collect::<BTreeSet<_>>();
+            let collect = |catalog: &AuthCatalog| {
+                catalog
+                    .grants_for_principals(&subset)
+                    .map(|grant| grant.grantee.clone())
+                    .collect::<BTreeSet<_>>()
+            };
+            assert_eq!(collect(&auth), collect(&scan));
+            assert_eq!(
+                collect(&scan).len(),
+                scan.grants
+                    .iter()
+                    .filter(|grant| subset.contains(&grant.grantee))
+                    .count()
+            );
+            assert_eq!(scan.grants_for_principals(&BTreeSet::new()).count(), 0);
             for object in [0, 7, 23, 255, 257] {
                 for privilege in [Privilege::Select, Privilege::Delete] {
                     let req = RequiredPrivilege {

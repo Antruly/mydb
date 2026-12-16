@@ -2055,6 +2055,16 @@ impl Database {
     where
         F: FnOnce(&mut crate::engine::auth::AuthCatalog) -> Result<(), QueryError>,
     {
+        self.mutate_auth_catalog_if_changed(|auth| f(auth).map(|()| true))
+    }
+
+    /// A fully skipped CREATE still has transactional and binlog semantics.
+    /// Only the caller that proves no account was created can opt out of
+    /// publishing a new authorization generation. FLUSH always publishes.
+    pub(crate) fn mutate_auth_catalog_if_changed<F>(&self, f: F) -> Result<(), QueryError>
+    where
+        F: FnOnce(&mut crate::engine::auth::AuthCatalog) -> Result<bool, QueryError>,
+    {
         use crate::engine::auth::stats;
         let _mdl = self.lock_auth_catalog_write_mdl()?;
         let waiting = stats::WRITER_WAIT.time();
@@ -2088,7 +2098,12 @@ impl Database {
         candidate.role_edges.begin_mutation();
         candidate.default_roles.begin_mutation();
         candidate.restrictions.begin_mutation();
-        f(&mut candidate)?;
+        if !f(&mut candidate)? {
+            crate::engine::cancel::check_cancelled()?;
+            drop(validating);
+            let _commit = stats::DD_COMMIT.time();
+            return self.commit_auth_catalog_delta(&snapshot, &snapshot);
+        }
         let mut retired = std::collections::BTreeSet::new();
         for change in snapshot.accounts.diff(&candidate.accounts) {
             if let imbl::ordmap::DiffItem::Remove(_, account) = change {
