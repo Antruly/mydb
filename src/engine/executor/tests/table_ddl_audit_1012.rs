@@ -18,39 +18,47 @@ fn rows(engine: &StorageQueryEngine, sql: &str) -> Vec<Vec<Value>> {
 }
 
 #[test]
-fn table_ddl_audit_invalid_instant_does_not_commit() {
+fn table_ddl_audit_instant_execution_commits_but_preview_does_not() {
     let dir = fixture();
     let engine = open_test_engine(dir.path());
     engine
         .execute("CREATE TABLE t(id INT PRIMARY KEY)")
         .unwrap();
     let mut session = SessionContext::default();
-    for lock in ["NONE", "SHARED", "EXCLUSIVE"] {
-        engine.execute_with_session(&mut session, "BEGIN").unwrap();
-        engine
-            .execute_with_session(&mut session, "INSERT INTO t VALUES(1)")
-            .unwrap();
-        assert_eq!(
+    // A preview and a syntax error must both preserve the transaction.
+    // MySQL 8.0.46 performs the actual LOCK check after implicit commit.
+    for (id, lock) in ["NONE", "SHARED", "EXCLUSIVE"].iter().enumerate() {
+        let alter = format!("ALTER TABLE t ADD b INT, ALGORITHM=INSTANT, LOCK={lock}");
+        for (sql, code, committed) in [
+            (format!("EXPLAIN {alter}"), 1221, false),
+            ("ALTER TABLE t ADD COLUMN".into(), 1064, false),
+            (alter, 1221, true),
+        ] {
+            engine.execute_with_session(&mut session, "BEGIN").unwrap();
             engine
-                .execute_with_session(
-                    &mut session,
-                    &format!("ALTER TABLE t ADD b INT, ALGORITHM=INSTANT, LOCK={lock}")
-                )
-                .unwrap_err()
-                .code(),
-            1221
-        );
-        engine
-            .execute_with_session(&mut session, "ROLLBACK")
-            .unwrap();
-        assert_eq!(
-            rows(&engine, "SELECT COUNT(*) FROM t"),
-            vec![vec![Value::Int(0)]]
-        );
+                .execute_with_session(&mut session, &format!("INSERT INTO t VALUES({id})"))
+                .unwrap();
+            assert_eq!(
+                engine
+                    .execute_with_session(&mut session, &sql)
+                    .unwrap_err()
+                    .code(),
+                code,
+                "{sql}"
+            );
+            engine
+                .execute_with_session(&mut session, "ROLLBACK")
+                .unwrap();
+            assert_eq!(
+                rows(&engine, "SELECT COUNT(*) FROM t"),
+                vec![vec![Value::Int(id as i64 + i64::from(committed))]],
+                "{sql}"
+            );
+        }
     }
     engine.execute_with_session(&mut session, "BEGIN").unwrap();
     engine
-        .execute_with_session(&mut session, "INSERT INTO t VALUES(1)")
+        .execute_with_session(&mut session, "INSERT INTO t VALUES(3)")
         .unwrap();
     engine
         .execute_with_session(&mut session, "ALTER TABLE t ADD b INT")
@@ -59,8 +67,8 @@ fn table_ddl_audit_invalid_instant_does_not_commit() {
         .execute_with_session(&mut session, "ROLLBACK")
         .unwrap();
     assert_eq!(
-        rows(&engine, "SELECT COUNT(*) FROM t"),
-        vec![vec![Value::Int(1)]]
+        rows(&engine, "SELECT COUNT(*),COUNT(b) FROM t"),
+        vec![vec![Value::Int(4), Value::Int(0)]]
     );
 }
 

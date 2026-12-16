@@ -340,6 +340,11 @@ impl BatchOperator for StorageBatchStream {
             ) else {
                 return Ok(None);
             };
+            if let Some(io) = crate::storage::current_shared_operator_buffer_stats() {
+                io.zone
+                    .dispatched_pages
+                    .fetch_add(task.pages(), std::sync::atomic::Ordering::Relaxed);
+            }
             if self.table.schema.is_partitioned()
                 && self.visited_storage_ids.insert(task.storage_id)
             {
@@ -801,24 +806,38 @@ impl BatchOperator for FilteredStorageBatchStream {
         if let Some(probe) =
             super::super::plan::runtime_filter_zone_probe(&self.db, self.txn, &self.table, &filter)
         {
-            #[cfg(test)]
-            let before = self
-                .tasks
-                .iter()
-                .map(|task| task.page_hi - task.page_lo)
-                .sum::<u64>();
-            // Tasks normally arrive grouped by heap. Retain only one charged
-            // range set even if work stealing has interleaved partitions.
+            use crate::engine::executor::select::parallel::ScanTask;
+            let before = self.tasks.iter().map(|task| task.pages()).sum::<u64>();
+            // This operator advertises unordered output. Group interleaved
+            // leaves so there is one probe and one leased range set per heap.
+            let tasks = self.tasks.make_contiguous();
+            if !tasks.is_sorted_by_key(|t| t.storage_id) {
+                tasks.sort_unstable_by_key(|t| (t.storage_id, t.page_lo));
+            }
             let mut current = None;
             let mut ranges = None;
+            let mut split = std::collections::VecDeque::new();
+            let mut charge = mem_budget::ScopedCharge::new(0);
+            let capacity = self.tasks.len().saturating_add(1024);
+            let bytes = capacity.saturating_mul(std::mem::size_of::<ScanTask>());
+            // A denied or overfull replacement leaves the in-place envelopes
+            // intact, including all earlier tasks and untrusted leaves.
+            let mut precise = before > self.tasks.len() as u64 + 2
+                && charge.add_within(bytes, charge.remaining().min(1024 * 1024))
+                && split.try_reserve_exact(capacity).is_ok();
+            let mut fragmented = false;
             self.tasks.retain_mut(|task| {
                 if current != Some(task.storage_id) {
                     current = Some(task.storage_id);
                     ranges = self
                         .db
-                        .zone_map_ranges_for_probe(self.txn, &probe, task.storage_id);
+                        .dynamic_zone_ranges(self.txn, &probe, task.storage_id);
                 }
                 let Some(ranges) = &ranges else {
+                    precise &= split.len() < capacity;
+                    if precise {
+                        split.push_back(*task);
+                    }
                     return true;
                 };
                 let first = ranges.partition_point(|(_, hi)| *hi <= task.page_lo);
@@ -826,11 +845,30 @@ impl BatchOperator for FilteredStorageBatchStream {
                 if first >= end {
                     return false;
                 }
-                // Enclose surviving zones without growing the bounded task list.
                 task.page_lo = task.page_lo.max(ranges[first].0);
                 task.page_hi = task.page_hi.min(ranges[end - 1].1);
-                task.page_lo < task.page_hi
+                precise &= end - first <= capacity - split.len();
+                if precise {
+                    fragmented |= end - first > 1;
+                    for &(lo, hi) in &ranges[first..end] {
+                        split.push_back(ScanTask {
+                            page_lo: lo.max(task.page_lo),
+                            page_hi: hi.min(task.page_hi),
+                            ..*task
+                        });
+                    }
+                }
+                true
             });
+            if precise && fragmented {
+                self.tasks = split;
+                self._task_charge = Some(Arc::new(charge));
+            }
+            self.db.record_dynamic_zone_tasks(
+                before,
+                self.tasks.iter().map(|t| t.pages()).sum(),
+                self.tasks.len(),
+            );
             #[cfg(test)]
             if self
                 .tasks
@@ -855,6 +893,11 @@ impl BatchOperator for FilteredStorageBatchStream {
             ) else {
                 return Ok(None);
             };
+            if let Some(io) = crate::storage::current_shared_operator_buffer_stats() {
+                io.zone
+                    .dispatched_pages
+                    .fetch_add(task.pages(), std::sync::atomic::Ordering::Relaxed);
+            }
             if self.table.schema.is_partitioned()
                 && self.visited_storage_ids.insert(task.storage_id)
             {

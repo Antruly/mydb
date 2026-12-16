@@ -199,6 +199,9 @@ fn begin_statement_diagnostics(db: &Database, session: &mut SessionContext, sql:
     // Model that common ingestion boundary before parsing so DDL, DML,
     // prepared execution and expressions share the diagnostic.
     warn_statement_digest_charset_conversion(sql);
+    if session.emit_quoted_literal_parse_warnings {
+        crate::engine::expr::warn_raw_quoted_literals(sql);
+    }
     // SELECT reads the previous diagnostic counters, then replaces the
     // diagnostics area at completion like other non-diagnostic statements.
     preserve_warnings
@@ -8039,14 +8042,11 @@ impl StorageQueryEngine {
                     metadata = counter.finish_wait_metadata(metadata);
                 }
                 let (total, sequential) = counter.as_ref().map_or((0, 0), |counter| counter.take());
-                metadata.work.merge(
-                    &counter
-                        .as_ref()
-                        .map_or_else(Default::default, |counter| counter.take_work()),
-                );
-                if let Some(counter) = &counter {
-                    counter.record_prepared_work(&metadata.work);
-                }
+                let work = counter.as_ref().map_or_else(Default::default, |counter| {
+                    let work = counter.take_work();
+                    counter.record_prepared_work(&work);
+                    work
+                });
                 metadata.rows_examined = total;
                 metadata.sequential_rows_examined = sequential;
                 let result = match error {
@@ -8065,6 +8065,7 @@ impl StorageQueryEngine {
                         &sql,
                         started.elapsed(),
                         metadata,
+                        work,
                         &result,
                     )
                 };
@@ -8086,14 +8087,9 @@ impl StorageQueryEngine {
         mut metadata: QueryLogMetadata,
         result: &Result<QueryResponse, QueryError>,
     ) {
-        // P1-D3: drain the per-thread rows-examined counter populated
-        // by storage scan helpers. Done before record_statement so
-        // performance_schema digest accounting can also use the real
-        // value going forward (it currently ignores it but the field
-        // is now plumbed end-to-end).
-        metadata
-            .work
-            .merge(&crate::engine::perf_events::take_statement_work());
+        // Operator counters only exist at completion. Keep the full sample
+        // out of the metadata passed by value during planning and execution.
+        let work = crate::engine::perf_events::take_statement_work();
         metadata.rows_examined = crate::engine::perf_events::take_rows_examined();
         metadata.sequential_rows_examined = crate::engine::perf_events::take_scan_rows_examined();
         metadata = crate::engine::perf_events::observed_lock_wait_metadata(metadata);
@@ -8106,6 +8102,7 @@ impl StorageQueryEngine {
             sql,
             elapsed,
             metadata,
+            work,
             result,
         );
     }
@@ -8126,6 +8123,7 @@ impl StorageQueryEngine {
         metadata
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_query_completion(
         sql_log: &SqlLogService,
         log_config: &QueryLogConfig,
@@ -8133,9 +8131,10 @@ impl StorageQueryEngine {
         sql: &str,
         elapsed: Duration,
         metadata: QueryLogMetadata,
+        work: crate::engine::perf_events::StatementWork,
         result: &Result<QueryResponse, QueryError>,
     ) {
-        crate::engine::status_counters::record_operator_work(session, &metadata.work);
+        crate::engine::status_counters::record_operator_work(session, &work);
         let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
         let sql = sql.trim();
         // Fold statement totals once: InnoDB reads include index access,
@@ -8155,7 +8154,7 @@ impl StorageQueryEngine {
             return;
         }
 
-        crate::engine::perf_events::record_statement(session, sql, elapsed, metadata, result);
+        crate::engine::perf_events::record_statement(session, sql, elapsed, metadata, work, result);
 
         if let Err(err) = result {
             crate::engine::perf_errors::record_raised(session, err);

@@ -615,6 +615,136 @@ pub(crate) fn is_link(metadata: &std::fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
+/// Release a session-private name before deleting the old generation.
+/// Windows can keep a successfully deleted name pending until the last
+/// shared reader closes. Stale scratch files are swept at database open.
+pub(crate) fn retire_temporary_file(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    let retired = {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = path.with_file_name(format!(
+            ".retired-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::rename(path, &name) {
+            Ok(()) => name,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    };
+    #[cfg(not(windows))]
+    let retired = path;
+    match std::fs::remove_file(retired) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// An open destination can block rename even with FILE_SHARE_DELETE.
+/// Detect existing readers before publishing a durable intent. This is
+/// advisory only, so the actual rename must still handle a racing opener.
+#[cfg(windows)]
+pub(crate) fn check_replaceable(path: &Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::DELETE;
+    match std::fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(0)
+        .open(path)
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Retry only the namespace switch, never the transaction that staged it.
+/// A short reader may race the preflight. Keep the delay bounded because
+/// publication can own the binlog commit gate.
+pub(crate) fn publish_staged(staging: &Path, path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    for ms in [1, 2, 4] {
+        match std::fs::rename(staging, path) {
+            Err(err) if matches!(err.raw_os_error(), Some(5 | 32)) => {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            result => return result,
+        }
+    }
+    std::fs::rename(staging, path)
+}
+
+/// Publish a fully flushed vector manifest. The caller still owns the parent
+/// directory barrier. No unlink/rename gap is safe for a required snapshot.
+pub(crate) fn publish_vector_manifest(staging: &Path, path: &Path) -> io::Result<()> {
+    let result = publish_staged(staging, path);
+    #[cfg(windows)]
+    if result.as_ref().is_err_and(|e| e.raw_os_error() == Some(5)) {
+        return replace_shared_manifest(staging, path);
+    }
+    result
+}
+
+/// Older NTFS implementations can reject a rename over a live reader even
+/// with FILE_SHARE_DELETE. Use a single transactional move only in this case.
+/// Unsupported volumes must report failure and keep the old manifest.
+#[cfg(windows)]
+fn replace_shared_manifest(staging: &Path, path: &Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CommitTransaction, CreateTransaction, MoveFileTransactedW, RollbackTransaction, DELETE,
+        MOVEFILE_REPLACE_EXISTING,
+    };
+
+    // Check ordinary delete sharing before entering the transaction. A
+    // DELETE handle itself conflicts with a transactional rename, so it
+    // must be closed before the move.
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_file() || is_link(&metadata) || metadata.permissions().readonly() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    drop(std::fs::OpenOptions::new().access_mode(DELETE).open(path)?);
+    let from = wide_path(staging)?;
+    let to = wide_path(path)?;
+    // SAFETY: no caller-owned buffers or callbacks. Bound the lifetime of
+    // this metadata-only transaction; the handle is owned until completion.
+    let raw = unsafe { CreateTransaction(null_mut(), null_mut(), 0, 0, 0, 1000, null()) };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreateTransaction returned a unique, valid kernel handle.
+    let transaction = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let handle = transaction.as_raw_handle();
+    // SAFETY: both paths are NUL terminated and live across the synchronous
+    // call. Do not opt into a cross-volume copy or a non-atomic fallback.
+    if unsafe {
+        MoveFileTransactedW(
+            from.as_ptr(),
+            to.as_ptr(),
+            None,
+            null(),
+            MOVEFILE_REPLACE_EXISTING,
+            handle,
+        )
+    } == 0
+    {
+        let error = io::Error::last_os_error();
+        // SAFETY: the transaction is still owned here and has not committed.
+        unsafe { RollbackTransaction(handle) };
+        return Err(error);
+    }
+    // SAFETY: commit is synchronous and the handle remains live.
+    if unsafe { CommitTransaction(handle) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -667,6 +797,36 @@ mod tests {
             std::fs::hard_link(&path, temp.path().join("alias")).unwrap();
             assert_eq!(link_count(&path).unwrap(), 2);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shared_manifest_replacement_preserves_readers_and_respects_delete_denial() {
+        use std::io::Read;
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let root = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        let live = root.path().join("1.vmanifest");
+        let tmp = live.with_extension("vmanifest.tmp");
+        std::fs::write(&live, b"old").unwrap();
+        std::fs::write(&tmp, b"next").unwrap();
+        let deny = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&live)
+            .unwrap();
+        assert!(publish_vector_manifest(&tmp, &live).is_err());
+        assert_eq!(std::fs::read(&live).unwrap(), b"old");
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"next");
+        drop(deny);
+        let mut reader = File::open(&live).unwrap();
+        publish_vector_manifest(&tmp, &live).unwrap();
+        sync_path(root.path()).unwrap();
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"old");
+        assert_eq!(std::fs::read(&live).unwrap(), b"next");
+        assert!(!tmp.exists());
     }
 
     #[cfg(windows)]

@@ -101,6 +101,20 @@ static ZONE_MAP_CACHE_HITS: crate::util::striped_counter::StripedCounter =
     crate::util::striped_counter::StripedCounter::new();
 static ZONE_MAP_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 static ZONE_MAP_ZONES_SKIPPED: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static ZONE_AUXILIARY_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+struct ZoneAuxiliaryScope(bool);
+impl Drop for ZoneAuxiliaryScope {
+    fn drop(&mut self) {
+        ZONE_AUXILIARY_PROBE.set(self.0);
+    }
+}
+
+static ZONE_MAP_AUX_CHECKS: AtomicU64 = AtomicU64::new(0);
+static ZONE_MAP_AUX_REJECTIONS: AtomicU64 = AtomicU64::new(0);
+static ZONE_MAP_PLAN_CHECKS: AtomicU64 = AtomicU64::new(0);
+static ZONE_MAP_PLAN_REJECTIONS: AtomicU64 = AtomicU64::new(0);
 static ZONE_MAP_MEMBERSHIP_CHECKS: AtomicU64 = AtomicU64::new(0);
 static ZONE_MAP_MEMBERSHIP_REJECTIONS: AtomicU64 = AtomicU64::new(0);
 static ZONE_MAP_MEMBERSHIP_SATURATIONS: AtomicU64 = AtomicU64::new(0);
@@ -118,6 +132,11 @@ static ZONE_MAP_MAINTENANCE_LAG_MS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static ZONE_MAP_DECODE_FAILURES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static ZONE_MAP_RUNTIME_CANDIDATE_NS: AtomicU64 = AtomicU64::new(0);
+static ZONE_DYNAMIC_INPUT: AtomicU64 = AtomicU64::new(0);
+static ZONE_DYNAMIC_OUTPUT: AtomicU64 = AtomicU64::new(0);
+static ZONE_DYNAMIC_TASKS: AtomicU64 = AtomicU64::new(0);
+static ZONE_DYNAMIC_NS: AtomicU64 = AtomicU64::new(0);
+static ZONE_DYNAMIC_CANDIDATES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static ZONE_MAP_RUNTIME_TASKS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static ZONE_MAP_RUNTIME_PAGES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static ZONE_MAP_RUNTIME_PAGES_SKIPPED: AtomicU64 = AtomicU64::new(0);
@@ -169,6 +188,14 @@ fn zone_map_maintenance_quiet_ms() -> u64 {
     return ZONE_MAP_TEST_MAINTENANCE_QUIET_MS.load(Ordering::Relaxed);
     #[cfg(not(test))]
     return ZONE_MAP_QUIET_MS.load(Ordering::Relaxed);
+}
+
+fn zone_map_maintenance_lag_ms(now: u64, last_mutation: u64) -> u64 {
+    // Zero is the sentinel on new or reopened handles, not a Unix timestamp.
+    if last_mutation == 0 {
+        return 0;
+    }
+    now.saturating_sub(last_mutation)
 }
 
 fn zone_map_maintenance_window(zone_pages: u32) -> u64 {
@@ -289,6 +316,9 @@ pub(crate) struct ZoneMapCostEstimate {
     /// Large maps are sampled, so this is not necessarily the total number
     /// of zones in the table.
     pub zones_examined: u64,
+    /// Full execution work extrapolated per heap, independent of sample cost.
+    pub execution_zones: u64,
+    pub execution_metadata_bytes: u64,
     /// Logical summary record bytes inspected by the bounded sample.
     pub metadata_read_bytes: u64,
     /// Estimated cold physical pages needed by the sampled predicate.
@@ -469,22 +499,39 @@ pub(crate) const ZONE_SAMPLE_CAP: u64 = 4096;
 /// Sample contiguous groups to observe real range boundaries. A separate
 /// deterministic offset in each stratum breaks resonance with periodic data.
 /// IDs are ordered and unique, so the same borrowed-page reader can batch them.
+#[cfg(test)]
 fn zone_sample_ids(total: u64) -> impl Iterator<Item = u64> {
-    const WIDTH: u64 = 4;
-    const GROUPS: u64 = ZONE_SAMPLE_CAP / WIDTH;
-    let boundary = move |n: u64| (total / GROUPS) * n + (total % GROUPS) * n / GROUPS;
-    (0..total.min(ZONE_SAMPLE_CAP).div_ceil(WIDTH)).flat_map(move |i| {
-        if total <= ZONE_SAMPLE_CAP {
-            return i * WIDTH..((i + 1) * WIDTH).min(total);
+    zone_sample_ids_with_cap(total, ZONE_SAMPLE_CAP, 0)
+}
+
+fn zone_heap_sample_cap(heaps: usize) -> Option<u64> {
+    let groups = ZONE_SAMPLE_CAP / 4 / heaps.max(1) as u64;
+    (groups != 0).then_some(groups * 4)
+}
+
+fn zone_sample_ids_with_cap(total: u64, cap: u64, storage_id: u64) -> impl Iterator<Item = u64> {
+    // Scattered four-zone reads cost more than a full walk near the cap.
+    // Coalesce dense strata, but keep short windows for sparse sampling.
+    // Scale boundaries by sample position so even a short final window
+    // fits its stratum. Different heaps need independent offsets.
+    let width = if total <= cap * 2 { 32 } else { 4 };
+    let boundary = move |n: u64| (total / cap) * n + (total % cap) * n / cap;
+    (0..total.min(cap).div_ceil(width)).flat_map(move |i| {
+        let pos = i * width;
+        let end = (pos + width).min(cap);
+        if total <= cap {
+            return pos..end.min(total);
         }
-        let first = boundary(i);
-        let choices = boundary(i + 1) - first - WIDTH + 1;
+        let first = boundary(pos);
+        let len = end - pos;
+        let choices = boundary(end) - first - len + 1;
         // SplitMix64 finalizer. No process seed or query-specific state.
-        let mut hash = i.wrapping_add(0x9e3779b97f4a7c15);
+        let mut hash =
+            i.wrapping_add(0x9e3779b97f4a7c15u64.wrapping_mul(storage_id.wrapping_add(1)));
         hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
         hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d049bb133111eb);
         let start = first + ((hash ^ (hash >> 31)) % choices);
-        start..start + WIDTH
+        start..start + len
     })
 }
 
@@ -1201,10 +1248,7 @@ fn zone_membership_hash(value: &ZoneScalar) -> u64 {
             {
                 hash.write_decimal_compact(magnitude, scale);
             } else {
-                // Unparseable metadata is never produced by the current
-                // writers, but keep a deterministic domain-separated key for
-                // defensive decoding. Predicate compilation will retain the
-                // zone when scalar comparison is incompatible.
+                // Canonical DECIMAL magnitudes beyond i128.
                 hash.write(&[4]);
                 hash.write(canonical.as_bytes());
             }
@@ -2849,6 +2893,7 @@ enum WorkerScalar {
     Float32(u32),
     Float64(u64),
     DecimalCompact { mag: i128, scale: u8 },
+    DecimalWide(String),
     Temporal(i64),
     Bytes { prefix: Vec<u8>, truncated: bool },
     TextWeight { weight: Vec<u8>, truncated: bool },
@@ -2857,6 +2902,7 @@ enum WorkerScalar {
 impl WorkerScalar {
     fn owned_bytes(&self) -> usize {
         match self {
+            Self::DecimalWide(text) => text.capacity(),
             Self::Bytes { prefix, .. } => prefix.capacity(),
             Self::TextWeight { weight, .. } => weight.capacity(),
             _ => 0,
@@ -2881,6 +2927,7 @@ impl WorkerScalar {
                     crate::util::decimal::canonical_decimal_str(&formatted).unwrap_or(formatted),
                 )
             }
+            WorkerScalar::DecimalWide(text) => ZoneScalar::Decimal(text),
             WorkerScalar::Temporal(v) => ZoneScalar::Temporal(v),
             WorkerScalar::Bytes { prefix, truncated } => ZoneScalar::Binary { prefix, truncated },
             WorkerScalar::TextWeight { weight, truncated } => {
@@ -2935,6 +2982,11 @@ fn zone_membership_hash_worker(value: &WorkerScalar) -> u64 {
         }
         WorkerScalar::DecimalCompact { mag, scale } => {
             hash.write_decimal_compact(*mag, *scale);
+        }
+        WorkerScalar::DecimalWide(text) => {
+            // Only canonical magnitudes that do not fit i128 use this arm.
+            hash.write(&[4]);
+            hash.write(text.as_bytes());
         }
         WorkerScalar::Temporal(value) => {
             hash.write(&[5]);
@@ -3030,15 +3082,9 @@ fn compare_value_to_worker(
             Value::DecimalCompact(mag, scale),
             WorkerScalar::DecimalCompact { mag: sm, scale: ss },
         ) if *scale == *ss => Ok(Some((*mag as i128).cmp(sm))),
-        (
-            Decimal { .. },
-            Value::DecimalCompact(mag, scale),
-            WorkerScalar::DecimalCompact { .. },
-        ) => {
-            // Same column should imply same scale; if the row carries a
-            // different scale we fall back to unknown to stay conservative.
-            let _ = (mag, scale);
-            Ok(None)
+        (Decimal { .. }, _, WorkerScalar::DecimalCompact { .. } | WorkerScalar::DecimalWide(_)) => {
+            Ok(zone_scalar_physical(column, value)
+                .and_then(|scalar| scalar.compare(&stored.clone().into_zone_scalar())))
         }
         (Date, Value::Date(v), WorkerScalar::Temporal(m)) => Ok(Some((*v as i64).cmp(m))),
         (Year, Value::Year(v), WorkerScalar::Temporal(m)) => Ok(Some((*v as i64).cmp(m))),
@@ -3136,16 +3182,19 @@ fn worker_scalar_from_value(
             mag: *mag as i128,
             scale: *scale,
         }),
-        (Decimal { .. }, Value::Decimal(s)) => {
-            // Rare slow path: parse the canonical decimal string into
-            // (magnitude, scale) so the running form stays compact.
-            let canonical = crate::util::decimal::canonical_decimal_str(s)?;
-            let (parsed_mag, parsed_scale) =
-                crate::util::decimal::parse_exact_decimal_str(&canonical)?;
-            Some(WorkerScalar::DecimalCompact {
-                mag: parsed_mag,
-                scale: parsed_scale,
-            })
+        (Decimal { .. }, Value::Decimal128(mag, scale)) => Some(WorkerScalar::DecimalCompact {
+            mag: *mag,
+            scale: *scale,
+        }),
+        (Decimal { .. }, Value::Decimal(_) | Value::DecimalWide(_)) => {
+            let canonical =
+                crate::util::decimal::canonical_decimal_str(&value.to_display_string())?;
+            Some(
+                match crate::util::decimal::parse_exact_decimal_str(&canonical) {
+                    Some((mag, scale)) => WorkerScalar::DecimalCompact { mag, scale },
+                    None => WorkerScalar::DecimalWide(canonical),
+                },
+            )
         }
         (Date, Value::Date(v)) => Some(WorkerScalar::Temporal(*v as i64)),
         (Time { .. }, Value::Time(v))
@@ -3196,16 +3245,7 @@ impl ZoneMapWorkerBatch {
         if !table.zone_map_enabled() {
             return Self::default();
         }
-        let relevant = |column: &&ColumnSchema| {
-            !matches!(
-                column.data_type,
-                DataTypeKind::Text { .. }
-                    | DataTypeKind::Blob { .. }
-                    | DataTypeKind::Json
-                    | DataTypeKind::Geometry { .. }
-                    | DataTypeKind::Vector { .. }
-            )
-        };
+        let relevant = |column: &&ColumnSchema| zone_bounds_column(column);
         let count = table.columns.iter().filter(relevant).count();
         if count == 0 {
             return Self::default();
@@ -3441,6 +3481,7 @@ impl ZoneMapWorkerColumn {
             Value::String(text) => text_peak(text),
             Value::SmallString(bytes) => std::str::from_utf8(bytes.as_slice()).map_or(0, text_peak),
             Value::Bytes(bytes) => bytes.len().min(ZONE_STRING_PREFIX_CHARS).saturating_mul(3),
+            Value::Decimal128(..) | Value::DecimalWide(_) => 1024,
             Value::Decimal(text) if text.len() <= 256 => {
                 text.len().saturating_mul(4).saturating_add(64)
             }
@@ -3879,7 +3920,7 @@ mod zone_map_worker_budget_tests {
     #[test]
     fn zone_map_unimplemented_collations_decline_without_pruning_or_allocation() {
         let info = crate::charset::collations().iter()
-            .find(|info| info.name == "utf8mb4_0900_as_cs").unwrap();
+            .find(|info| info.name == "utf8mb4_de_pb_0900_as_cs").unwrap();
         assert!(crate::charset::resolve_collation(info.name).is_err());
         assert!(!info.is_compiled);
         let mut scratch = Vec::new();
@@ -4105,6 +4146,43 @@ struct HotZoneWatch {
     entries: [Option<(u64, u64)>; 64],
 }
 
+#[derive(Default)]
+struct ZoneMaintenanceQueue {
+    ids: BTreeSet<(u64, u64)>,
+    lease: ZoneScratchLease,
+    overflow: bool,
+}
+
+impl ZoneMaintenanceQueue {
+    fn has_table(&self, id: u64) -> bool {
+        self.ids.range((id, 0)..=(id, u64::MAX)).next().is_some()
+    }
+
+    fn push(&mut self, table: u64, storage: u64) {
+        if self.overflow {
+            return;
+        }
+        let n = self.ids.len();
+        if n >= 4096
+            || self
+                .lease
+                .reserve_unreported(
+                    zone_tree_bytes::<(u64, u64), ()>(n + 1).saturating_sub(zone_tree_bytes::<
+                        (u64, u64),
+                        (),
+                    >(
+                        n
+                    )),
+                )
+                .is_err()
+        {
+            self.overflow = true;
+            return;
+        }
+        self.ids.insert((table, storage));
+    }
+}
+
 impl HotZoneWatch {
     fn new() -> Self {
         Self {
@@ -4126,7 +4204,12 @@ impl HotZoneWatch {
             return true;
         }
         if let Some((_, first)) = self.entries.iter().flatten().find(|(id, _)| *id == zone) {
-            return now.saturating_sub(*first) >= ZONE_MAP_HOT_ZONE_MAX_WAIT_MS;
+            if now.saturating_sub(*first) >= ZONE_MAP_HOT_ZONE_MAX_WAIT_MS {
+                // Even a racing publication must give the next hot zone a slot.
+                self.remove(zone);
+                return true;
+            }
+            return false;
         }
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.is_none()) {
             *entry = Some((zone, now));
@@ -4181,6 +4264,9 @@ pub(crate) struct ZoneMap {
     maintenance_retry_ms: AtomicU64,
     file_generation: AtomicU64,
     last_error: Mutex<Option<String>>,
+    error_epoch: AtomicU64,
+    error_history: Mutex<Option<String>>,
+    error_time: AtomicU64,
     rebuild_error: Mutex<Option<String>>,
     dirty: AtomicBool,
     rebuild_state: AtomicU8,
@@ -4258,6 +4344,9 @@ impl ZoneMap {
             maintenance_retry_ms: AtomicU64::new(0),
             file_generation: AtomicU64::new(1),
             last_error: Mutex::new(None),
+            error_epoch: AtomicU64::new(0),
+            error_history: Mutex::new(None),
+            error_time: AtomicU64::new(0),
             rebuild_error: Mutex::new(None),
             dirty: AtomicBool::new(false),
             rebuild_state: AtomicU8::new(0),
@@ -5097,10 +5186,19 @@ impl ZoneMap {
                 let membership_key =
                     zone_map_page::summary::key(column, zone_map_page::Kind::Membership, id);
                 let before = entries.lease.bytes();
-                entries
-                    .lease
-                    .reserve(256 + ZONE_MEMBERSHIP_MAX_BLOOM_WORDS * 8 * 6)?;
                 let merged = self.store.get(membership_key, |bytes| {
+                    // A withdrawn column can still have an older record.
+                    // Check it before deciding that no mutation is needed.
+                    if source.membership.is_none() {
+                        if bytes.is_none() {
+                            return Ok(None);
+                        }
+                        entries.lease.reserve(256)?;
+                    } else {
+                        entries
+                            .lease
+                            .reserve(256 + ZONE_MEMBERSHIP_MAX_BLOOM_WORDS * 8 * 6)?;
+                    }
                     zone_map_page::summary::merge_membership_record_foreground(
                         bytes,
                         &membership_base,
@@ -5446,7 +5544,7 @@ impl ZoneMap {
             .ok()
             .and_then(|path| path.as_ref().map(|path| path.as_os_str().len()))
             .unwrap_or(0);
-        for slot in [&self.last_error, &self.rebuild_error] {
+        for slot in [&self.last_error, &self.rebuild_error, &self.error_history] {
             bytes += slot
                 .lock()
                 .ok()
@@ -5520,7 +5618,33 @@ impl ZoneMap {
         self.sync_derived_charge_to(self.estimated_base_memory_bytes())
     }
 
+    fn record_rebuild_error(&self, err: &QueryError) {
+        *self.rebuild_error.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(err.message().to_string());
+        self.error_time.store(now_unix_ms(), Ordering::Release);
+        *self.error_history.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(err.message().to_string());
+        self.sync_derived_charge();
+    }
+
+    fn acknowledge_repair(&self, epoch: u64) {
+        if !self.trusted_base.load(Ordering::Acquire) || self.retired.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut slot) = self.last_error.lock() {
+            if self.error_epoch.load(Ordering::Acquire) == epoch {
+                *slot = None;
+            }
+        }
+        *self.rebuild_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.maintenance_retry_ms.store(0, Ordering::Release);
+    }
+
     fn record_write_error(&self, err: &QueryError) {
+        self.error_time.store(now_unix_ms(), Ordering::Release);
+        *self.error_history.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(err.message().to_string());
+        self.error_epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut slot) = self.last_error.lock() {
             *slot = Some(err.message().to_string());
         }
@@ -5531,9 +5655,6 @@ impl ZoneMap {
     fn write_to_file(&self, _lsn: u64) -> Result<(), QueryError> {
         self.store.flush()?;
         self.dirty.store(false, Ordering::Release);
-        if let Ok(mut slot) = self.last_error.lock() {
-            *slot = None;
-        }
         Ok(())
     }
 
@@ -6081,6 +6202,13 @@ impl WorkerColumnState {
                         scale: right_scale,
                     },
                 ) if left_scale == right_scale => Some(left.cmp(right)),
+                (
+                    WorkerScalar::DecimalCompact { .. } | WorkerScalar::DecimalWide(_),
+                    WorkerScalar::DecimalCompact { .. } | WorkerScalar::DecimalWide(_),
+                ) => incoming
+                    .clone()
+                    .into_zone_scalar()
+                    .compare(&stored.clone().into_zone_scalar()),
                 (WorkerScalar::Temporal(left), WorkerScalar::Temporal(right)) => {
                     Some(left.cmp(right))
                 }
@@ -6389,6 +6517,7 @@ impl WorkerColumnState {
                 self.mark_unknown();
                 return;
             }
+            Value::Decimal128(..) | Value::DecimalWide(_) => 1024,
             Value::Decimal(text) => text.len().saturating_mul(4).saturating_add(64),
             _ => 0,
         };
@@ -6785,14 +6914,7 @@ fn merge_column_summary_into(target: &mut ZoneColumnSummary, incoming: ZoneColum
 fn zone_map_relevant_columns(table: &TableSchema) -> Vec<(usize, u32)> {
     let mut out = Vec::with_capacity(table.columns.len());
     for (idx, column) in table.columns.iter().enumerate() {
-        if matches!(
-            column.data_type,
-            DataTypeKind::Text { .. }
-                | DataTypeKind::Blob { .. }
-                | DataTypeKind::Json
-                | DataTypeKind::Geometry { .. }
-                | DataTypeKind::Vector { .. }
-        ) {
+        if !zone_bounds_column(column) {
             continue;
         }
         out.push((idx, column.column_id));
@@ -6800,8 +6922,22 @@ fn zone_map_relevant_columns(table: &TableSchema) -> Vec<(usize, u32)> {
     out
 }
 
+// Physical offsets and stable ids survive INSTANT DROP. Never renumber
+// the remaining projection or feed a tombstone to a new summary.
+fn zone_bounds_column(column: &ColumnSchema) -> bool {
+    column.state != ColumnState::Dropped
+        && !matches!(
+            column.data_type,
+            DataTypeKind::Text { .. }
+                | DataTypeKind::Blob { .. }
+                | DataTypeKind::Json
+                | DataTypeKind::Geometry { .. }
+                | DataTypeKind::Vector { .. }
+        )
+}
+
 fn zone_map_membership_candidate_ndv(table: &TableSchema, column: &ColumnSchema) -> Option<u64> {
-    if table.index_on_column_prefix(&column.name).is_some() {
+    if !zone_bounds_column(column) || table.index_on_column_prefix(&column.name).is_some() {
         return None;
     }
     let ndv = table
@@ -7254,6 +7390,10 @@ fn zone_scalar_physical(column: &ColumnSchema, value: &Value) -> Option<ZoneScal
                 &crate::util::decimal::format_decimal_parts(*mag as i128, *scale),
             )?,
         )),
+        (Decimal { .. }, Value::Decimal128(..) | Value::DecimalWide(_)) => {
+            crate::util::decimal::canonical_decimal_str(&value.to_display_string())
+                .map(ZoneScalar::Decimal)
+        }
         (Decimal { .. }, Value::Decimal(s)) => {
             crate::util::decimal::canonical_decimal_str(s).map(ZoneScalar::Decimal)
         }
@@ -7330,10 +7470,7 @@ fn expr_column<'a>(table: &'a TableSchema, expr: &Expr) -> Option<&'a ColumnSche
         Expr::CompoundIdentifier(parts) => parts.last()?.as_str(),
         _ => return None,
     };
-    table
-        .columns
-        .iter()
-        .find(|column| column.name.eq_ignore_ascii_case(name))
+    table.live_column(name)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7474,6 +7611,21 @@ fn equality_may_match_with(
     else {
         return true;
     };
+    record_membership_result(may_match)
+}
+
+fn record_membership_result(may_match: bool) -> bool {
+    if zone_map_page::costing() {
+        ZONE_MAP_PLAN_CHECKS.fetch_add(1, Ordering::Relaxed);
+        if !may_match {
+            ZONE_MAP_PLAN_REJECTIONS.fetch_add(1, Ordering::Relaxed);
+        }
+    } else if ZONE_AUXILIARY_PROBE.get() {
+        ZONE_MAP_AUX_CHECKS.fetch_add(1, Ordering::Relaxed);
+        if !may_match {
+            ZONE_MAP_AUX_REJECTIONS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     ZONE_MAP_MEMBERSHIP_CHECKS.fetch_add(1, Ordering::Relaxed);
     if !may_match {
         ZONE_MAP_MEMBERSHIP_REJECTIONS.fetch_add(1, Ordering::Relaxed);
@@ -7633,6 +7785,34 @@ enum ZonePredicateProgram {
     },
 }
 
+fn zone_integer(value: &ZoneScalar) -> Option<i128> {
+    match value {
+        ZoneScalar::Signed(n) => Some(i128::from(*n)),
+        ZoneScalar::Unsigned(n) => Some(i128::from(*n)),
+        _ => None,
+    }
+}
+
+fn zone_integer_cover(summary: &ZoneColumnSummary, sorted: &[ZoneScalar]) -> Option<bool> {
+    if summary.state != ZoneMapState::Ready || summary.truncated {
+        return None;
+    }
+    let lo = zone_integer(summary.min.as_ref()?)?;
+    let hi = zone_integer(summary.max.as_ref()?)?;
+    if hi < lo || hi - lo >= sorted.len() as i128 {
+        return Some(false);
+    }
+    let first = sorted.partition_point(|v| zone_integer(v).is_some_and(|n| n < lo));
+    // Sorted distinct integers can cover this width only with no gap.
+    Some(
+        sorted.get(first).and_then(zone_integer) == Some(lo)
+            && sorted
+                .get(first + (hi - lo) as usize)
+                .and_then(zone_integer)
+                == Some(hi),
+    )
+}
+
 impl ZonePredicateProgram {
     fn collect_columns(&self, ids: &mut BTreeSet<u32>) {
         match self {
@@ -7688,6 +7868,23 @@ impl ZonePredicateProgram {
         }
     }
 
+    // Only called after the exact same leaf requested a membership probe
+    // during the bounds pass. In a list, each value still needs its domain check.
+    fn after_bounds(
+        &self,
+        summary: &ZoneColumnSummary,
+        mut probe: impl FnMut(u64) -> Option<bool>,
+    ) -> bool {
+        if let Self::Compare {
+            membership_hash: Some(hash),
+            ..
+        } = self
+        {
+            return probe(*hash).map_or(true, record_membership_result);
+        }
+        self.column_may_match(summary, probe)
+    }
+
     fn column_may_match(
         &self,
         summary: &ZoneColumnSummary,
@@ -7720,11 +7917,12 @@ impl ZonePredicateProgram {
                 comparison_may_match(summary, BinaryOp::GtEq, low)
                     && comparison_may_match(summary, BinaryOp::LtEq, high)
             }
-            // Exclude only if a complete singleton envelope proves equality
-            // with a list element. A membership hit alone is insufficient.
-            Self::NotInList { values, .. } => values
-                .iter()
-                .all(|value| comparison_may_match(summary, BinaryOp::NotEq, value)),
+            Self::NotInList { values, .. } => match zone_integer_cover(summary, values) {
+                Some(covered) => !covered,
+                None => values
+                    .iter()
+                    .all(|value| comparison_may_match(summary, BinaryOp::NotEq, value)),
+            },
             Self::InList {
                 values,
                 membership_hashes,
@@ -7840,7 +8038,10 @@ fn compile_zone_member_comparison(
     } else {
         ZonePredicateProgram::InList {
             column_id: column.column_id,
-            membership_hashes: vec![None; values.len()],
+            membership_hashes: values
+                .iter()
+                .map(|v| Some(zone_membership_hash(v)))
+                .collect(),
             values,
         }
     })
@@ -7908,7 +8109,99 @@ fn zone_bound_value(
 }
 
 fn compile_zone_predicate(table: &TableSchema, expr: &Expr) -> Option<ZonePredicateProgram> {
-    crate::engine::api::try_silent_conversion(|| compile_zone_node(table, expr))
+    let (prefix, complete) = compile_zone_prefix(table, expr);
+    if complete {
+        prefix
+    } else {
+        zone_prefix_may_not_be_false(prefix?)
+    }
+}
+
+// WHERE rejects both FALSE and UNKNOWN, but only FALSE short-circuits
+// evaluation of a following AND residual. Keep every possibly NULL input.
+// Never and IN can hide NULL constants that were folded at binding time.
+fn zone_prefix_may_not_be_false(node: ZonePredicateProgram) -> Option<ZonePredicateProgram> {
+    use ZonePredicateProgram::*;
+    match node {
+        Never | InList { .. } => None,
+        IsNull { .. }
+        | NullSafeNull { .. }
+        | Compare {
+            op: crate::parser::BinaryOp::NullSafeEq,
+            ..
+        } => Some(node),
+        And(a, b) => match (
+            zone_prefix_may_not_be_false(*a),
+            zone_prefix_may_not_be_false(*b),
+        ) {
+            (Some(a), Some(b)) => Some(And(Box::new(a), Box::new(b))),
+            (a, b) => a.or(b),
+        },
+        Or(a, b) => Some(Or(
+            Box::new(zone_prefix_may_not_be_false(*a)?),
+            Box::new(zone_prefix_may_not_be_false(*b)?),
+        )),
+        Compare { column_id, .. }
+        | Between { column_id, .. }
+        | LikePrefix { column_id, .. }
+        | NotInList { column_id, .. } => Some(Or(
+            Box::new(node),
+            Box::new(IsNull {
+                column_id,
+                negated: false,
+            }),
+        )),
+    }
+}
+
+// An opaque residual can throw, warn or have side effects. A later conjunct
+// must not suppress it, even when it is buried inside a nested AND or OR.
+// Return whether the whole subtree was compiled, separately from the proof.
+fn compile_zone_prefix(table: &TableSchema, expr: &Expr) -> (Option<ZonePredicateProgram>, bool) {
+    use crate::parser::BinaryOp;
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => {
+            let (prefix, complete) = compile_zone_prefix(table, left);
+            let Some(a) = prefix else {
+                return (None, false);
+            };
+            if !complete {
+                return (Some(a), false);
+            }
+            match compile_zone_prefix(table, right) {
+                (Some(b), full) => (
+                    Some(ZonePredicateProgram::And(Box::new(a), Box::new(b))),
+                    full,
+                ),
+                _ => (Some(a), false),
+            }
+        }
+        Expr::Binary {
+            left,
+            op: BinaryOp::Or,
+            right,
+        } => {
+            let (Some(a), true) = compile_zone_prefix(table, left) else {
+                return (None, false);
+            };
+            let (Some(b), true) = compile_zone_prefix(table, right) else {
+                return (None, false);
+            };
+            (
+                Some(ZonePredicateProgram::Or(Box::new(a), Box::new(b))),
+                true,
+            )
+        }
+        _ => {
+            let node = crate::engine::api::try_silent_conversion(|| compile_zone_node(table, expr));
+            let full = node.is_some();
+            (node, full)
+        }
+    }
 }
 
 fn compile_zone_node(table: &TableSchema, expr: &Expr) -> Option<ZonePredicateProgram> {
@@ -7922,28 +8215,6 @@ fn compile_zone_node(table: &TableSchema, expr: &Expr) -> Option<ZonePredicatePr
         {
             compile_zone_member_comparison(table, name, args)
         }
-        Expr::Binary {
-            left,
-            op: BinaryOp::And,
-            right,
-        } => match (
-            compile_zone_predicate(table, left),
-            compile_zone_predicate(table, right),
-        ) {
-            (Some(left), Some(right)) => {
-                Some(ZonePredicateProgram::And(Box::new(left), Box::new(right)))
-            }
-            (Some(program), None) | (None, Some(program)) => Some(program),
-            (None, None) => None,
-        },
-        Expr::Binary {
-            left,
-            op: BinaryOp::Or,
-            right,
-        } => Some(ZonePredicateProgram::Or(
-            Box::new(compile_zone_predicate(table, left)?),
-            Box::new(compile_zone_predicate(table, right)?),
-        )),
         Expr::Binary { left, op, right }
             if matches!(
                 op,
@@ -8031,27 +8302,44 @@ fn compile_zone_node(table: &TableSchema, expr: &Expr) -> Option<ZonePredicatePr
                     ZonePredicateProgram::Never
                 });
             }
+
+            // Inequality exclusion requires exact equality, so do not
+            // round a constant into the stored column domain (e.g. a
+            // DOUBLE literal into FLOAT). Unsupported coercions retain
+            // the ordinary scan and SQL evaluator.
+            let query = if op == BinaryOp::NotEq
+                && !matches!(
+                    column.data_type,
+                    DataTypeKind::Float { .. } | DataTypeKind::Double { .. }
+                ) {
+                zone_scalar_physical(column, &value)?
+            } else {
+                zone_query_scalar(column, &value)?
+            };
+            let membership_hash = if matches!(op, BinaryOp::Eq | BinaryOp::NullSafeEq) {
+                if matches!(query, ZoneScalar::Binary { .. }) {
+                    binary_membership_hash(column, &value)
+                } else {
+                    Some(zone_membership_hash(&query))
+                }
+            } else {
+                None
+            };
             Some(ZonePredicateProgram::Compare {
                 column_id: column.column_id,
                 op,
-                membership_hash: binary_membership_hash(column, &value),
-                // Inequality exclusion requires exact equality, so do not
-                // round a constant into the stored column domain (e.g. a
-                // DOUBLE literal into FLOAT). Unsupported coercions retain
-                // the ordinary scan and SQL evaluator.
-                query: if op == BinaryOp::NotEq
-                    && !matches!(
-                        column.data_type,
-                        DataTypeKind::Float { .. } | DataTypeKind::Double { .. }
-                    ) {
-                    zone_scalar_physical(column, &value)?
-                } else {
-                    zone_query_scalar(column, &value)?
-                },
+                query,
+                membership_hash,
             })
         }
         Expr::IsNull(inner) | Expr::IsNotNull(inner) => {
             let column = expr_column(table, inner)?;
+            // A non-nullable LOB needs no payload fetch or persistent proof.
+            // Nullable LOBs lack a maintained null summary.
+            if !zone_bounds_column(column) {
+                return (!column.nullable && matches!(expr, Expr::IsNull(_)))
+                    .then_some(ZonePredicateProgram::Never);
+            }
             Some(ZonePredicateProgram::IsNull {
                 column_id: column.column_id,
                 negated: matches!(expr, Expr::IsNotNull(_)),
@@ -8149,6 +8437,14 @@ fn compile_zone_node(table: &TableSchema, expr: &Expr) -> Option<ZonePredicatePr
             if !zone_comparison_compatible(table, column, &operands) {
                 return None;
             }
+            let mut dedup_charge = ZoneScratchLease::default();
+            let dedup = !*negated
+                && list.len() > 8
+                && dedup_charge
+                    .reserve_unreported(list.len().saturating_mul(320))
+                    .is_ok();
+            let mut seen =
+                std::collections::HashSet::with_capacity(if dedup { list.len() } else { 0 });
             let mut values = Vec::with_capacity(list.len());
             let mut membership_hashes = Vec::with_capacity(if *negated { 0 } else { list.len() });
             for item in list {
@@ -8165,12 +8461,21 @@ fn compile_zone_node(table: &TableSchema, expr: &Expr) -> Option<ZonePredicatePr
                     } else {
                         Some(zone_membership_hash(&scalar))
                     };
+                    // Keep the complete binary fingerprint in the identity.
+                    // A hash collision alone never removes a distinct bound.
+                    if dedup && !seen.insert((scalar.clone(), hash)) {
+                        continue;
+                    }
                     membership_hashes.push(hash);
                     values.push(scalar);
                 }
             }
             let column_id = column.column_id;
             Some(if *negated {
+                if column.data_type.is_integer() {
+                    values.sort_unstable_by_key(zone_integer);
+                    values.dedup_by_key(|v| zone_integer(v));
+                }
                 ZonePredicateProgram::NotInList { column_id, values }
             } else if values.is_empty() {
                 ZonePredicateProgram::Never
@@ -8856,12 +9161,29 @@ impl Database {
         Ok(map)
     }
 
-    /// Current mutation epoch of a non-partitioned table's Zone Map, or
-    /// `None` when the table has no usable map. Plans priced from pruning
-    /// compare it with the epoch captured at planning time.
+    /// Aggregate mutation epoch for a table with resident Zone Maps.
+    /// Plans priced from pruning compare it with the planning epoch.
     pub(crate) fn zone_map_mutation_epoch(&self, table: &TableSchema) -> Option<u64> {
-        if !self.zone_map_enabled() || table.is_partitioned() {
+        if !self.zone_map_enabled() {
             return None;
+        }
+        if let Some(info) = &table.partitioning {
+            let heaps = info.partitions.iter().try_fold(0usize, |n, part| {
+                n.checked_add(part.subpartitions.len().max(1))
+            })?;
+            if heaps > 256 {
+                return None;
+            }
+            // Cache validation must not open cold leaves. Eviction or a
+            // backwards epoch invalidates the dependency conservatively.
+            let maps = self.zone_maps.read().ok()?;
+            return table.storage_ids().into_iter().try_fold(0u64, |sum, id| {
+                let map = maps.get(&id)?;
+                if map.retired.load(Ordering::Acquire) || !map.matches_bound_table_schema(table) {
+                    return None;
+                }
+                sum.checked_add(map.mutation_epoch.load(Ordering::Acquire))
+            });
         }
         self.zone_map_for(table.id, table)
             .map(|map| map.mutation_epoch.load(Ordering::Acquire))
@@ -9209,14 +9531,7 @@ impl Database {
                     cols.iter()
                         .filter_map(|&idx| {
                             table.columns.get(idx).and_then(|column| {
-                                if matches!(
-                                    column.data_type,
-                                    DataTypeKind::Text { .. }
-                                        | DataTypeKind::Blob { .. }
-                                        | DataTypeKind::Json
-                                        | DataTypeKind::Geometry { .. }
-                                        | DataTypeKind::Vector { .. }
-                                ) {
+                                if !zone_bounds_column(column) {
                                     None
                                 } else {
                                     Some((idx, column.column_id))
@@ -9485,6 +9800,58 @@ impl Database {
         })
     }
 
+    // Dynamic candidates are intersected with an existing task list.
+    // Counting them as scheduled pages would charge the heap a second time.
+    pub(crate) fn dynamic_zone_ranges(
+        &self,
+        txn: TxnView,
+        probe: &ZoneMapProbe<'_>,
+        storage_id: u64,
+    ) -> Option<ZoneMapRanges> {
+        if txn.dirty_read {
+            return None;
+        }
+        let started = Instant::now();
+        let ranges = self
+            .zone_map_probe_ranges(probe, storage_id, false)
+            .ranges();
+        let elapsed = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        ZONE_DYNAMIC_NS.fetch_add(elapsed, Ordering::Relaxed);
+        if let Some(io) = current_shared_operator_buffer_stats() {
+            io.zone.candidate_ns.fetch_add(elapsed, Ordering::Relaxed);
+            if let Some(ranges) = &ranges {
+                io.zone.dynamic_candidate_pages.fetch_add(
+                    ranges.iter().map(|(lo, hi)| hi - lo).sum(),
+                    Ordering::Relaxed,
+                );
+            }
+        }
+        if let Some(ranges) = &ranges {
+            ZONE_DYNAMIC_CANDIDATES.fetch_add(
+                ranges.iter().map(|(lo, hi)| hi - lo).sum(),
+                Ordering::Relaxed,
+            );
+        }
+        ranges
+    }
+
+    pub(crate) fn record_dynamic_zone_tasks(&self, before: u64, after: u64, tasks: usize) {
+        if let Some(io) = current_shared_operator_buffer_stats() {
+            io.zone
+                .dynamic_input_pages
+                .fetch_add(before, Ordering::Relaxed);
+            io.zone
+                .dynamic_output_pages
+                .fetch_add(after, Ordering::Relaxed);
+            io.zone
+                .dynamic_output_tasks
+                .fetch_add(tasks as u64, Ordering::Relaxed);
+        }
+        ZONE_DYNAMIC_INPUT.fetch_add(before, Ordering::Relaxed);
+        ZONE_DYNAMIC_OUTPUT.fetch_add(after, Ordering::Relaxed);
+        ZONE_DYNAMIC_TASKS.fetch_add(tasks as u64, Ordering::Relaxed);
+    }
+
     pub(crate) fn zone_map_ranges_for_probe(
         &self,
         txn: TxnView,
@@ -9519,6 +9886,7 @@ impl Database {
         let Some(_zone_operation) = self.zone_map_operation() else {
             return ZoneMapCandidateResult::Fallback(ZoneMapFallbackReason::Unsupported);
         };
+        let _auxiliary = (!force).then(|| ZoneAuxiliaryScope(ZONE_AUXILIARY_PROBE.replace(true)));
         let runtime_started = force.then(std::time::Instant::now);
         let table = probe.table;
         if probe.storage_ids.binary_search(&storage_id).is_err() {
@@ -9719,6 +10087,7 @@ impl Database {
         let _operation = self.zone_map_operation()?;
         let table = probe.table;
         let mut zones_examined = 0u64;
+        let cap = zone_heap_sample_cap(probe.storage_ids.len())?;
         let mut min_surviving_pages = 0u64;
         let mut total_pages = 0u64;
         let mut saw_trusted_map = false;
@@ -9732,8 +10101,8 @@ impl Database {
             }
             saw_trusted_map = true;
             let zone_pages = map.zone_pages as u64;
-            zones_examined =
-                zones_examined.saturating_add(zone_map_sample_geometry(page_count, zone_pages).2);
+            zones_examined = zones_examined
+                .saturating_add(zone_map_sample_geometry(page_count, zone_pages).2.min(cap));
             min_surviving_pages = min_surviving_pages
                 .saturating_add(zone_map_min_sampled_surviving_pages(page_count, zone_pages));
         }
@@ -9756,6 +10125,11 @@ impl Database {
         let mut surviving_pages = 0u64;
         let mut total_ranges = 0usize;
         let mut zones_examined = 0u64;
+        let mut execution_zones = 0u64;
+        let mut execution_metadata_bytes = 0u64;
+        // Share a fixed budget of four-zone windows across physical heaps.
+        // For more heaps than windows skip optional costing altogether.
+        let cap = zone_heap_sample_cap(probe.storage_ids.len())?;
         let mut metadata_read_bytes = 0u64;
         let mut metadata_cache_misses = 0u64;
         let mut storage_objects = 0u64;
@@ -9770,6 +10144,7 @@ impl Database {
                 storage_id,
                 &probe.program,
                 page_count,
+                cap,
             ) else {
                 exact = false;
                 // A missing/untrusted partition is conservatively costed as
@@ -9782,6 +10157,9 @@ impl Database {
             exact &= estimate.exact;
             surviving_pages = surviving_pages.saturating_add(estimate.surviving_pages);
             total_ranges = total_ranges.saturating_add(estimate.ranges);
+            execution_zones = execution_zones.saturating_add(estimate.execution_zones);
+            execution_metadata_bytes =
+                execution_metadata_bytes.saturating_add(estimate.execution_metadata_bytes);
             zones_examined = zones_examined.saturating_add(estimate.zones_examined);
             metadata_read_bytes = metadata_read_bytes.saturating_add(estimate.metadata_read_bytes);
             metadata_cache_misses =
@@ -9791,6 +10169,8 @@ impl Database {
             surviving_pages,
             total_pages,
             ranges: total_ranges,
+            execution_zones,
+            execution_metadata_bytes,
             zones_examined,
             metadata_read_bytes,
             metadata_cache_misses,
@@ -9805,6 +10185,7 @@ impl Database {
         storage_id: u64,
         program: &ZonePredicateProgram,
         page_count: u64,
+        cap: u64,
     ) -> Option<ZoneMapCostEstimate> {
         let map = self.zone_map_for(storage_id, table)?;
         let _data = map.data_gate.read().ok()?;
@@ -9820,14 +10201,17 @@ impl Database {
                 total_pages: 0,
                 ranges: 0,
                 zones_examined: 0,
+                execution_zones: 0,
+                execution_metadata_bytes: 0,
                 metadata_read_bytes: 0,
                 metadata_cache_misses: 0,
                 storage_objects: 1,
                 exact: true,
             });
         }
-        let (total_zones, step, expected_samples) =
-            zone_map_sample_geometry(page_count, map.zone_pages as u64);
+        let total_zones = page_count.div_ceil(u64::from(map.zone_pages));
+        let expected_samples = total_zones.min(cap);
+        let step = total_zones.div_ceil(expected_samples);
         // Observe only pages actually visited by the bounded sample. This
         // avoids scanning the buffer pool and naturally distinguishes warm,
         // cold and repeatedly evicted pages without a per-page tracking set.
@@ -9840,7 +10224,7 @@ impl Database {
         let mut exact_pages = 0u64;
         let mut runs = ZoneRuns::default();
         map.visit_matches(
-            zone_sample_ids(total_zones),
+            zone_sample_ids_with_cap(total_zones, cap, storage_id),
             program,
             safe_read_scn,
             None,
@@ -9883,6 +10267,10 @@ impl Database {
             total_pages: page_count,
             ranges,
             zones_examined: sampled,
+            execution_zones: total_zones,
+            execution_metadata_bytes: (u128::from(metadata_read_bytes) * u128::from(total_zones))
+                .div_ceil(u128::from(sampled))
+                .min(u128::from(u64::MAX)) as u64,
             metadata_read_bytes,
             metadata_cache_misses,
             storage_objects: 1,
@@ -9947,10 +10335,10 @@ impl Database {
             };
             let mut columns_lease = ZoneScratchLease::default();
             let candidate_columns = || {
-                table
-                    .columns
-                    .iter()
-                    .filter(|col| zone_name_candidate(&col.name, column_filter))
+                table.columns.iter().filter(|col| {
+                    col.state != ColumnState::Dropped
+                        && zone_name_candidate(&col.name, column_filter)
+                })
             };
             let count = candidate_columns().count();
             columns_lease.reserve(
@@ -9993,6 +10381,8 @@ impl Database {
                 let total_zones = page_count.div_ceil(u64::from(map.zone_pages));
                 let layout = map.cached_membership_columns();
                 let feedback = map.feedback_snapshot();
+                let (oldest, visible) = self.snapshot_visibility_horizon();
+                let safe_scn = oldest.unwrap_or(visible).min(visible);
                 let first = zone_filter.unwrap_or(0);
                 let end =
                     zone_filter.map_or(total_zones, |id| id.saturating_add(1).min(total_zones));
@@ -10075,6 +10465,35 @@ impl Database {
                                 cached_membership_layout(&layout, column.column_id).is_some(),
                             )),
                             Value::UInt(u64::from(feedback.get(column.column_id).scans)),
+                            Value::String(
+                                if !zone_bounds_column(column) {
+                                    "UNSUPPORTED_TYPE"
+                                } else if !map.trusted_base.load(Ordering::Acquire) {
+                                    "UNTRUSTED"
+                                } else if zone.rebuild_scn > safe_scn {
+                                    "WAIT_SNAPSHOT"
+                                } else if summary.order_unsupported {
+                                    "UNSUPPORTED_ORDER"
+                                } else if !zone.columns.contains_key(&column.column_id) {
+                                    "MISSING"
+                                } else if summary.state == ZoneMapState::Unknown {
+                                    "UNKNOWN"
+                                } else if summary.state == ZoneMapState::Empty {
+                                    "EMPTY"
+                                } else if saturated {
+                                    "MEMBERSHIP_SATURATED"
+                                } else if summary.has_non_null
+                                    && summary.membership.is_none()
+                                    && cached_membership_layout(&layout, column.column_id).is_some()
+                                {
+                                    "MEMBERSHIP_MISSING"
+                                } else if summary.truncated {
+                                    "PREFIX"
+                                } else {
+                                    "READY"
+                                }
+                                .into(),
+                            ),
                         ])? {
                             return Ok(());
                         }
@@ -10142,6 +10561,11 @@ impl Database {
                     residency = Some(self.buffer_pool.zone_file_residency()?);
                 }
                 let snapshot = map.storage_snapshot_with_residency(residency.as_ref().unwrap());
+                let mut job = *map.repair.lock();
+                if job.state != ZoneRepairState::Idle && !job.current(&map) {
+                    job.state = ZoneRepairState::Stale;
+                }
+                let [cache_bytes, hits, misses, evictions] = map.store.record_cache_stats();
                 let file_bytes = snapshot.file_bytes;
                 let live_bytes = snapshot.live_bytes;
                 let last_error = map
@@ -10198,6 +10622,33 @@ impl Database {
                     Value::UInt(map.rebuild_finished_ms.load(Ordering::Acquire)),
                     Value::UInt(snapshot.charged_bytes),
                     Value::UInt(ZONE_MAP_MEMORY_FALLBACKS.load(Ordering::Relaxed)),
+                    Value::String(job.state.name().into()),
+                    Value::UInt(job.first),
+                    Value::UInt(job.end),
+                    Value::UInt(job.next),
+                    Value::UInt(job.replaced),
+                    Value::UInt(cache_bytes),
+                    Value::UInt(hits),
+                    Value::UInt(misses),
+                    Value::UInt(evictions),
+                    Value::UInt(map.maintenance_cursor.load(Ordering::Acquire)),
+                    Value::UInt(map.maintenance_retry_ms.load(Ordering::Acquire)),
+                    Value::UInt(u64::from(map.zone_pages)),
+                    Value::UInt(self.heap_page_count_for_storage(storage_id)?),
+                    map.error_history
+                        .lock()
+                        .ok()
+                        .and_then(|v| v.clone())
+                        .map(Value::String)
+                        .unwrap_or(Value::Null),
+                    Value::String(job.reason().into()),
+                    Value::UInt(job.next.saturating_sub(job.first)),
+                    Value::UInt(
+                        job.next
+                            .saturating_sub(job.first)
+                            .saturating_sub(job.replaced),
+                    ),
+                    Value::UInt(map.error_time.load(Ordering::Acquire)),
                 ]);
             }
         }
@@ -10658,6 +11109,7 @@ impl Database {
             return Ok(false);
         };
         self.rebuild_zone_map_incremental(table, storage_id, &map, should_cancel)
+            .inspect_err(|err| map.record_rebuild_error(err))
     }
 
     /// Explicit full rebuild, streamed through bounded batches. Cancellation
@@ -10685,6 +11137,7 @@ impl Database {
         let mut layout_lease = ZoneScratchLease::default();
         layout_lease.reserve(table.columns.len().saturating_mul(256))?;
         let membership = map.rebuild_membership_layout(table);
+        let error_epoch = map.error_epoch.load(Ordering::Acquire);
         // Missing records in a freshly reset tree mean Unknown. Publishing
         // that conservative base avoids a table-sized set of explicit Unknown
         // records and lets each successfully rebuilt range survive cancellation.
@@ -10695,7 +11148,17 @@ impl Database {
                     "zone map lock poisoned",
                 )
             })?;
-            map.reset_unknown()?;
+            // Preserve trusted bounds while refreshing an unchanged layout.
+            // Publishing a new layout still needs a conservative reset.
+            if !map.trusted_base.load(Ordering::Acquire)
+                || !map.store.trusted()
+                || map.cached_membership_columns().as_ref() != membership.as_ref()
+            {
+                map.reset_unknown()?;
+            } else {
+                // A full refresh still invalidates an earlier repair cursor.
+                map.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
+            }
             *map.membership_columns
                 .write()
                 .map_err(|_| ZoneMap::access_error("zone-map membership lock poisoned"))? =
@@ -10832,6 +11295,7 @@ impl Database {
             {
                 map.store.set_missing_is_empty(true)?;
                 map.missing_is_empty.store(true, Ordering::Release);
+                map.acknowledge_repair(error_epoch);
             }
         }
         map.rebuild_state.store(2, Ordering::Release);
@@ -11472,47 +11936,80 @@ impl Database {
                         .saturating_sub(zone_tree_bytes::<u64, ()>(eligible.len())),
                 )?;
                 eligible.insert(id);
-                // Selection needs membership presence only. Validate the
-                // borrowed record without expanding compressed bitmaps.
-                let zone = map
-                    .read_zone_inner(id, Some(&required_columns), false)
-                    .inspect_err(|err| map.note_store_failure(err, true))?;
-                if let Some(zone) = zone {
-                    for &column in &membership_columns {
-                        let Some(summary) = zone.value.columns.get(&column) else {
-                            continue;
-                        };
-                        if summary.state != ZoneMapState::Ready || !summary.has_non_null {
-                            continue;
-                        }
-                        let present = map
-                            .store
-                            .get(
-                                zone_map_page::summary::key(
-                                    column,
-                                    zone_map_page::Kind::Membership,
-                                    id,
-                                ),
-                                |bytes| {
-                                    bytes
-                                        .map(zone_map_page::summary::membership_present)
-                                        .transpose()
-                                        .map(|p| p.unwrap_or(false))
-                                },
-                            )
-                            .inspect_err(|err| map.note_store_failure(err, true))?;
-                        if !present {
-                            missing_membership |= 1u64 << (id - first);
-                            break;
-                        }
-                    }
+            }
+        }
+        // Window width is capped at 64. Read columns in on-disk key order,
+        // with no bitmap materialization and only one column latched at once.
+        use zone_map_page::{summary, Kind};
+        let visit = |column,
+                     kind,
+                     callback: &mut dyn FnMut(
+            zone_map_page::Key,
+            &[u8],
+        ) -> Result<bool, QueryError>| {
+            let _gate = map
+                .data_gate
+                .read()
+                .map_err(|_| ZoneMap::access_error("zone map lock poisoned"))?;
+            map.store
+                .visit_range(
+                    summary::key(column, kind, first),
+                    summary::key(column, kind, end),
+                    callback,
+                )
+                .inspect_err(|err| map.note_store_failure(err, true))
+        };
+        if !eligible.is_empty() {
+            visit(0, Kind::ZoneMeta, &mut |key, bytes| {
+                if eligible.contains(&key.zone) {
                     sampled_lease.reserve(
                         zone_tree_bytes::<u64, ChargedZoneSummary>(sampled.len() + 1)
                             .saturating_sub(zone_tree_bytes::<u64, ChargedZoneSummary>(
                                 sampled.len(),
                             )),
                     )?;
-                    sampled.insert(id, zone);
+                    let mut value = summary::decode_meta(bytes)?;
+                    map.apply_runtime_counts(key.zone, &mut value)?;
+                    sampled.insert(
+                        key.zone,
+                        ChargedZoneSummary {
+                            value,
+                            lease: ZoneScratchLease::default(),
+                        },
+                    );
+                }
+                Ok(true)
+            })?;
+            for &column in &required_columns {
+                if should_stop() {
+                    return Ok(false);
+                }
+                let mut needed = 0u64;
+                let selected = membership_columns.contains(&column);
+                visit(column, Kind::Bounds, &mut |key, bytes| {
+                    if let Some(zone) = sampled.get_mut(&key.zone) {
+                        let before = zone.lease.bytes();
+                        let growth = zone.column_growth(column);
+                        zone.lease
+                            .reserve(growth.saturating_add(bytes.len() * 8 + 512))?;
+                        let bounds = summary::decode_bounds(bytes)?;
+                        if selected && bounds.state == ZoneMapState::Ready && bounds.has_non_null {
+                            needed |= 1u64 << (key.zone - first);
+                        }
+                        zone.value.columns.insert(column, bounds);
+                        zone.finish_column(column, (before, 0, growth));
+                    }
+                    Ok(true)
+                })?;
+                if needed != 0 {
+                    visit(column, Kind::Membership, &mut |key, bytes| {
+                        let bit = 1u64 << (key.zone - first);
+                        if needed & bit != 0 && summary::membership_present(bytes)? {
+                            needed &= !bit;
+                        }
+                        Ok(needed != 0)
+                    })?;
+                    missing_membership |= needed;
                 }
             }
         }
@@ -11542,7 +12039,7 @@ impl Database {
             false
         } else {
             ZONE_MAP_MAINTENANCE_LAG_MS.store(
-                now_ms.saturating_sub(map.last_mutation_ms.load(Ordering::Acquire)),
+                zone_map_maintenance_lag_ms(now_ms, map.last_mutation_ms.load(Ordering::Acquire)),
                 Ordering::Relaxed,
             );
             let result = self.rebuild_zone_map_for_storage_zones(
@@ -11616,12 +12113,21 @@ impl Database {
         let mut first_error = None;
         let started = Instant::now();
 
+        // A full pass starts every round. Subsequent turns only revisit
+        // unfinished leaves. Overflow falls back to the fair full walk.
+        let mut pending = None;
         for _ in 0..ZONE_MAP_MAINTENANCE_PASSES_PER_ROUND {
             let mut more = false;
             if should_cancel() {
                 break;
             }
-            match self.maintain_zone_maps_pass(&should_cancel, &mut more) {
+            let mut next = ZoneMaintenanceQueue::default();
+            match self.maintain_zone_maps_pass(
+                &should_cancel,
+                &mut more,
+                pending.as_ref(),
+                &mut next,
+            ) {
                 Ok(count) => rebuilt += count,
                 Err(err) => {
                     if first_error.is_none() {
@@ -11629,6 +12135,7 @@ impl Database {
                     }
                 }
             }
+            pending = (!next.overflow).then_some(next);
             // Yield only between complete fair passes; aborting an in-flight
             // rebuild at a wall deadline can starve a wide zone forever.
             if started.elapsed() >= time_budget || !more {
@@ -11649,13 +12156,20 @@ impl Database {
     where
         F: Fn() -> bool + Sync,
     {
-        self.maintain_zone_maps_pass(should_cancel, &mut false)
+        self.maintain_zone_maps_pass(
+            should_cancel,
+            &mut false,
+            None,
+            &mut ZoneMaintenanceQueue::default(),
+        )
     }
 
     fn maintain_zone_maps_pass<F>(
         &self,
         should_cancel: F,
         more: &mut bool,
+        pending: Option<&ZoneMaintenanceQueue>,
+        next: &mut ZoneMaintenanceQueue,
     ) -> Result<u64, QueryError>
     where
         F: Fn() -> bool + Sync,
@@ -11693,7 +12207,9 @@ impl Database {
             .tables
             .values()
             .filter(|table| {
-                table.database != crate::recyclebin::DATABASE && table.zone_map_enabled()
+                table.database != crate::recyclebin::DATABASE
+                    && table.zone_map_enabled()
+                    && pending.is_none_or(|q| q.has_table(table.id))
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -11715,6 +12231,9 @@ impl Database {
                 }
             };
             for storage_id in table.storage_ids() {
+                if pending.is_some_and(|q| !q.ids.contains(&(table.id, storage_id))) {
+                    continue;
+                }
                 if should_stop() {
                     return Ok(rebuilt);
                 }
@@ -11737,6 +12256,7 @@ impl Database {
                     || !map.missing_is_empty.load(Ordering::Acquire)
                 {
                     *more = true;
+                    next.push(table.id, storage_id);
                 }
                 match outcome {
                     Ok(true) => {
@@ -11746,9 +12266,7 @@ impl Database {
                     }
                     Ok(false) => {}
                     Err(err) => {
-                        *map.rebuild_error.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(err.message().to_string());
-                        map.record_write_error(&err);
+                        map.record_rebuild_error(&err);
                         map.rebuild_state.store(3, Ordering::Release);
                         map.rebuild_finished_ms
                             .store(now_unix_ms(), Ordering::Release);
@@ -11818,6 +12336,58 @@ impl Database {
             (
                 "zone_map_zones_skipped",
                 ZONE_MAP_ZONES_SKIPPED.load(Ordering::Relaxed).to_string(),
+            ),
+            (
+                "zone_map_dynamic_input_pages",
+                ZONE_DYNAMIC_INPUT.load(Ordering::Relaxed).to_string(),
+            ),
+            (
+                "zone_map_dynamic_output_pages",
+                ZONE_DYNAMIC_OUTPUT.load(Ordering::Relaxed).to_string(),
+            ),
+            (
+                "zone_map_dynamic_output_tasks",
+                ZONE_DYNAMIC_TASKS.load(Ordering::Relaxed).to_string(),
+            ),
+            (
+                "zone_map_dynamic_candidate_ns",
+                ZONE_DYNAMIC_NS.load(Ordering::Relaxed).to_string(),
+            ),
+            (
+                "zone_map_dynamic_candidate_pages",
+                ZONE_DYNAMIC_CANDIDATES.load(Ordering::Relaxed).to_string(),
+            ),
+            (
+                "zone_map_plan_membership_checks",
+                ZONE_MAP_PLAN_CHECKS.load(Ordering::Relaxed).to_string(),
+            ),
+            (
+                "zone_map_plan_membership_rejections",
+                ZONE_MAP_PLAN_REJECTIONS.load(Ordering::Relaxed).to_string(),
+            ),
+            (
+                "zone_map_aux_membership_checks",
+                ZONE_MAP_AUX_CHECKS.load(Ordering::Relaxed).to_string(),
+            ),
+            (
+                "zone_map_aux_membership_rejections",
+                ZONE_MAP_AUX_REJECTIONS.load(Ordering::Relaxed).to_string(),
+            ),
+            (
+                "zone_map_execution_membership_checks",
+                ZONE_MAP_MEMBERSHIP_CHECKS
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(ZONE_MAP_PLAN_CHECKS.load(Ordering::Relaxed))
+                    .saturating_sub(ZONE_MAP_AUX_CHECKS.load(Ordering::Relaxed))
+                    .to_string(),
+            ),
+            (
+                "zone_map_execution_membership_rejections",
+                ZONE_MAP_MEMBERSHIP_REJECTIONS
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(ZONE_MAP_PLAN_REJECTIONS.load(Ordering::Relaxed))
+                    .saturating_sub(ZONE_MAP_AUX_REJECTIONS.load(Ordering::Relaxed))
+                    .to_string(),
             ),
             (
                 "zone_map_membership_checks",
@@ -11907,6 +12477,32 @@ impl Database {
 mod zone_map_tests {
     use super::*;
     use crate::parser::BinaryOp;
+
+    #[test]
+    fn zone_map_global_sample_cap_is_shared() {
+        for heaps in [1, 64, 256, 1024] {
+            let cap = zone_heap_sample_cap(heaps).unwrap();
+            for n in [4095, 4096, 4097, 65536] {
+                let ids = zone_sample_ids_with_cap(n, cap, 95).collect::<Vec<_>>();
+                assert!(ids.len() * heaps <= 4096 && ids.len() as u64 == cap.min(n));
+                assert!(ids.is_sorted() && ids.last().is_some_and(|v| *v < n));
+                assert!(ids.windows(2).all(|p| p[0] < p[1]));
+            }
+        }
+        assert!(zone_heap_sample_cap(1025).is_none());
+        for cap in (4..=128).step_by(4) {
+            for n in [cap + 1, cap + 19, cap * 2, cap * 2 + 1, u64::MAX] {
+                let ids = zone_sample_ids_with_cap(n, cap, u64::MAX).collect::<Vec<_>>();
+                assert_eq!(ids.len() as u64, cap);
+                assert!(ids.windows(2).all(|p| p[0] < p[1]) && ids[ids.len() - 1] < n);
+                if n <= 2 * cap {
+                    let gaps = ids.windows(2).filter(|p| p[0] + 1 != p[1]).count();
+                    assert!((gaps as u64) < cap.div_ceil(32));
+                }
+            }
+        }
+        assert!(!zone_sample_ids_with_cap(90, 64, 1).eq(zone_sample_ids_with_cap(90, 64, 2)));
+    }
 
     #[test]
     fn zone_map_review_stratified_sample_density_and_fragmentation() {
@@ -12792,6 +13388,14 @@ mod zone_map_tests {
     }
 
     #[test]
+    fn zone_map_maintenance_lag_handles_unknown_or_future_times() {
+        let now = 1_797_339_908_411;
+        assert_eq!(zone_map_maintenance_lag_ms(now, 0), 0);
+        assert_eq!(zone_map_maintenance_lag_ms(now, now + 1), 0);
+        assert_eq!(zone_map_maintenance_lag_ms(now, now - 7), 7);
+    }
+
+    #[test]
     fn maintenance_window_has_physical_byte_budget() {
         for pages in [1, 4, 16, 64, 256, 1024] {
             let zones = zone_map_maintenance_window(pages);
@@ -12813,6 +13417,20 @@ mod zone_map_tests {
         assert!(!watch.eligible(64, ZONE_MAP_HOT_ZONE_MAX_WAIT_MS, false));
         assert!(watch.eligible(64, ZONE_MAP_HOT_ZONE_MAX_WAIT_MS + 1, true));
         assert_eq!(watch.entries.iter().flatten().count(), 63);
+    }
+
+    #[test]
+    fn zone_map_hot_watch_rotates_over_256_busy_zones() {
+        let mut watch = HotZoneWatch::new();
+        let mut seen = BTreeSet::new();
+        for cycle in 0..10 {
+            for id in 0..256 {
+                if watch.eligible(id, cycle * ZONE_MAP_HOT_ZONE_MAX_WAIT_MS, false) {
+                    seen.insert(id);
+                }
+            }
+        }
+        assert_eq!(seen.len(), 256);
     }
 
     #[test]
@@ -15132,6 +15750,33 @@ mod zone_map_tests {
     }
 
     #[test]
+    fn zone_map_error_acknowledgment_preserves_racing_failure_and_history() {
+        let map = paged_test_map(1, 64, 7);
+        map.trusted_base.store(true, Ordering::Release);
+        map.record_write_error(&ZoneMap::access_error("old"));
+        let epoch = map.error_epoch.load(Ordering::Acquire);
+        map.record_write_error(&ZoneMap::access_error("new"));
+        map.acknowledge_repair(epoch);
+        assert!(map
+            .last_error
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .contains("new"));
+        map.acknowledge_repair(map.error_epoch.load(Ordering::Acquire));
+        assert!(map.last_error.lock().unwrap().is_none());
+        assert!(map
+            .error_history
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .contains("new"));
+        assert!(map.error_time.load(Ordering::Acquire) > 0);
+    }
+
+    #[test]
     fn zone_rebuild_error_survives_successful_sidecar_write() {
         let map = paged_test_map(1, 64, 7);
 
@@ -15250,7 +15895,8 @@ mod zone_map_tests {
         .join()
         .is_err());
         assert!(db.maintain_zone_maps().is_err());
-        assert!(broken.last_error.lock().unwrap().is_some());
+        assert!(broken.rebuild_error.lock().unwrap().is_some());
+        assert!(broken.last_error.lock().unwrap().is_none());
         assert!(broken.maintenance_retry_ms.load(Ordering::Acquire) > now_unix_ms());
         assert_ne!(
             healthy.snapshot_for_tests()[&0].state,
@@ -15869,24 +16515,21 @@ mod zone_map_tests {
         // 32 KiB workspace and invalidate that comparison.
         map.pool.shutdown_flusher();
         let mut delta = paged_delta(10);
-        let column = delta
-            .zones
-            .get_mut(&0)
-            .unwrap()
-            .columns
-            .get_mut(&7)
-            .unwrap();
-        *column = ZoneColumnSummary::default();
-        column.merge_value(ZoneScalar::Text {
-            weight: vec![b'a'; 2048],
-            truncated: true,
-        });
+        // Two full-width text endpoints per column retain at least 4 KiB
+        // without constructing a prefix longer than the writer can emit.
+        let columns = (7..39).collect::<BTreeSet<_>>();
+        for &id in &columns {
+            let mut column = ZoneColumnSummary::default();
+            column.merge_value(ZoneScalar::Text {
+                weight: vec![b'a'; ZONE_TEXT_PREFIX_BYTES],
+                truncated: true,
+            });
+            delta.zones.get_mut(&0).unwrap().columns.insert(id, column);
+        }
         map.merge(&delta).unwrap();
         let before = controlled_memory_snapshot().2[1];
-        let owned = map
-            .read_zone(0, Some(&BTreeSet::from([7])))
-            .unwrap()
-            .unwrap();
+        let owned = map.read_zone(0, Some(&columns)).unwrap().unwrap();
+        assert_eq!(owned.columns.len(), columns.len());
         let held = owned.lease.bytes();
         assert!(held >= 4096);
         assert_eq!(

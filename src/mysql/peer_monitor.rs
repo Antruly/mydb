@@ -239,7 +239,24 @@ impl PeerCloseMonitor {
         loop {
             match self.stream.ready(tokio::io::Interest::READABLE).await {
                 Ok(ready) if ready.is_error() => return true,
-                Ok(ready) if ready.is_read_closed() => return false,
+                Ok(ready) if ready.is_read_closed() => {
+                    // AFD reports both FIN and RST as read-closed. Only a
+                    // reset also closes the write side. Tokio masks out that
+                    // bit for READABLE, so inspect both sides once on close.
+                    // Waiting on WRITABLE in the main loop would spin.
+                    #[cfg(windows)]
+                    {
+                        use tokio::io::Interest;
+                        let both = Interest::READABLE | Interest::WRITABLE | Interest::ERROR;
+                        return self
+                            .stream
+                            .ready(both)
+                            .await
+                            .map_or(true, |state| state.is_write_closed() || state.is_error());
+                    }
+                    #[cfg(not(windows))]
+                    return false;
+                }
                 Err(_) => return true,
                 _ => {}
             }
@@ -282,6 +299,29 @@ mod tests {
         let mut bytes = Vec::new();
         server.read_to_end(&mut bytes).await.unwrap();
         assert_eq!(bytes, b"queued command");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reset_cancels_while_the_session_reactor_is_busy() {
+        let (client, server) = pair().await;
+        let registry = crate::engine::session_registry::SessionRegistry::new();
+        let session = registry.register(1, "root".into(), "localhost".into(), "test".into());
+        let _watch = PeerDisconnectWatch::new(&server, Arc::clone(&session)).unwrap();
+        client.set_zero_linger().unwrap();
+        drop(client);
+        // Deliberately do not yield. Synchronous query execution cannot
+        // depend on the session reactor polling the disconnect observer.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !session
+            .kill_flag()
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reset was not observed"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[tokio::test]
@@ -392,16 +432,18 @@ mod tests {
             .unwrap();
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[tokio::test]
     async fn reset_is_observed_without_consuming_input() {
         let (client, server) = pair().await;
         let monitor = PeerCloseMonitor::new(&server).unwrap();
         client.set_zero_linger().unwrap();
         drop(client);
-        tokio::time::timeout(Duration::from_secs(2), monitor.closed())
-            .await
-            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), monitor.closed())
+                .await
+                .unwrap()
+        );
     }
 
     #[cfg(target_os = "linux")]

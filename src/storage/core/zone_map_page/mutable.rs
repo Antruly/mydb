@@ -57,8 +57,14 @@ pub(in crate::storage::core) struct Store {
 const RECORD_CACHE_SHARDS: usize = 32;
 /// Bytes one shard may retain before it is emptied; bounds a store to 8 MiB.
 const RECORD_CACHE_SHARD_BYTES: usize = 256 * 1024;
-/// Map slot, key and `Arc` header overhead charged per cached record.
-const RECORD_CACHE_ENTRY_OVERHEAD: usize = 64;
+
+/// Keep the payload charged even if a writer evicts the key during a read.
+/// Bucket storage belongs to the shard and has a separate lifetime.
+#[derive(Debug)]
+struct CachedRecord {
+    bytes: Vec<u8>,
+    charge: ControlledMemoryCharge,
+}
 
 /// Bounded read cache of summary records (including proven absence),
 /// charged to the unified memory governor; a denied charge simply skips
@@ -73,9 +79,13 @@ struct RecordCache {
 
 #[derive(Default)]
 struct RecordShard {
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    backing: usize,
     generation: u64,
     bytes: usize,
-    entries: crate::util::fast_hash::AhHashMap<Key, Option<Arc<[u8]>>>,
+    entries: crate::util::fast_hash::AhHashMap<Key, Option<Arc<CachedRecord>>>,
     charge: Option<ControlledMemoryCharge>,
 }
 
@@ -98,23 +108,36 @@ impl RecordCache {
     }
 
     /// The cached record, or the shard generation to present to `insert`.
-    fn lookup(&self, key: Key) -> Result<Option<Arc<[u8]>>, u64> {
-        let shard = self.shard(key).lock();
-        shard.entries.get(&key).cloned().ok_or(shard.generation)
+    fn lookup(&self, key: Key) -> Result<Option<Arc<CachedRecord>>, u64> {
+        let mut shard = self.shard(key).lock();
+        let result = shard.entries.get(&key).cloned().ok_or(shard.generation);
+        if result.is_ok() {
+            shard.hits += 1;
+        } else {
+            shard.misses += 1;
+        }
+        result
     }
 
-    fn insert(&self, key: Key, generation: u64, value: Option<&[u8]>) {
-        let size = value.map_or(0, <[u8]>::len) + RECORD_CACHE_ENTRY_OVERHEAD;
+    fn insert(&self, key: Key, generation: u64, value: Option<Vec<u8>>) {
+        let payload = value.as_ref().map_or(0, |v| {
+            v.capacity() + std::mem::size_of::<CachedRecord>() + 32
+        });
         let mut shard = self.shard(key).lock();
         if shard.generation != generation || shard.entries.contains_key(&key) {
             return;
         }
-        if shard.bytes + size > RECORD_CACHE_SHARD_BYTES {
+        // Keep the table charged after individual removals. At a growth
+        // boundary reserve the new buckets before releasing the old ones.
+        let mut growth = shard.growth();
+        if shard.bytes + payload + growth > RECORD_CACHE_SHARD_BYTES {
             shard.clear();
-            if size > RECORD_CACHE_SHARD_BYTES {
+            growth = shard.growth();
+            if payload + growth > RECORD_CACHE_SHARD_BYTES {
                 return;
             }
         }
+        let size = payload + growth;
         let charged = match shard.charge.as_mut() {
             Some(charge) => charge.try_grow_optional(size),
             None => {
@@ -129,18 +152,27 @@ impl RecordCache {
             return;
         }
         shard.bytes += size;
-        shard.entries.insert(key, value.map(Arc::from));
+        let cached = value.map(|bytes| {
+            Arc::new(CachedRecord {
+                bytes,
+                charge: shard.charge.as_mut().unwrap().split(payload),
+            })
+        });
+        shard.entries.insert(key, cached);
+        if growth != 0 {
+            let old = std::mem::replace(&mut shard.backing, growth);
+            shard.bytes -= old;
+            if let Some(charge) = shard.charge.as_mut() {
+                charge.shrink(old);
+            }
+        }
     }
 
     fn forget(&self, key: Key) {
         let mut shard = self.shard(key).lock();
         shard.generation = shard.generation.wrapping_add(1);
-        if let Some(value) = shard.entries.remove(&key) {
-            let size = value.map_or(0, |value| value.len()) + RECORD_CACHE_ENTRY_OVERHEAD;
-            shard.bytes -= size;
-            if let Some(charge) = shard.charge.as_mut() {
-                charge.shrink(size);
-            }
+        if let Some(Some(value)) = shard.entries.remove(&key) {
+            shard.bytes -= value.charge.bytes();
         }
     }
 
@@ -152,7 +184,20 @@ impl RecordCache {
 }
 
 impl RecordShard {
+    fn growth(&self) -> usize {
+        if self.entries.len() < self.entries.capacity() {
+            return 0;
+        }
+        // Conservative allowance for load factor, control bytes and alignment.
+        (self.entries.len() + 1).next_power_of_two().max(4)
+            * 2
+            * (std::mem::size_of::<(Key, Option<Arc<CachedRecord>>)>() + 8)
+            + 64
+    }
+
     fn clear(&mut self) {
+        self.evictions += self.entries.len() as u64;
+        self.backing = 0;
         self.generation = self.generation.wrapping_add(1);
         self.entries = Default::default();
         self.bytes = 0;
@@ -176,6 +221,22 @@ impl Drop for ForgetOnDrop<'_> {
 }
 
 impl Store {
+    pub fn record_cache_stats(&self) -> [u64; 4] {
+        let mut totals = [0u64; 4];
+        for shard in self.records.shards.iter() {
+            let shard = shard.lock();
+            for (sum, n) in totals.iter_mut().zip([
+                shard.bytes as u64,
+                shard.hits,
+                shard.misses,
+                shard.evictions,
+            ]) {
+                *sum = sum.saturating_add(n);
+            }
+        }
+        totals
+    }
+
     pub fn open_existing(file: PageFile, schema: u64, zone_pages: u32) -> Result<Self, QueryError> {
         let (root, ready) = Root::load(&file, schema, zone_pages)?;
         if ready {
@@ -354,15 +415,16 @@ impl Store {
         let guard = self.state.read();
         let root = guard.ok_or_else(|| corrupt("untrusted mutable summary root"))?;
         let generation = match self.records.lookup(key) {
-            Ok(cached) => return f(cached.as_deref()),
+            Ok(cached) => return f(cached.as_ref().map(|record| record.bytes.as_slice())),
             Err(generation) => generation,
         };
         let bytes = root.get(&self.file, key, |bytes| Ok(bytes.map(<[u8]>::to_vec)))?;
-        self.records.insert(key, generation, bytes.as_deref());
-        f(bytes.as_deref())
+        let result = f(bytes.as_deref())?;
+        // Transfer the read buffer after validation, without copying it.
+        self.records.insert(key, generation, bytes);
+        Ok(result)
     }
 
-    #[cfg(test)]
     pub fn visit_range(
         &self,
         start: Key,
@@ -1681,6 +1743,29 @@ mod tests {
     }
 
     #[test]
+    fn zone_map_record_cache_retains_backing_charge_until_clear() {
+        let cache = RecordCache::default();
+        let key = key(1);
+        let version = cache.lookup(key).unwrap_err();
+        cache.insert(key, version, Some(vec![1; 64]));
+        let held = cache.lookup(key).unwrap().unwrap();
+        let original = cache.shard(key).lock().bytes;
+        assert!(held.charge.bytes() >= 64);
+        cache.forget(key);
+        {
+            let shard = cache.shard(key).lock();
+            assert!(shard.entries.is_empty() && shard.entries.capacity() > 0);
+            assert!(shard.bytes >= shard.backing && shard.backing > 0);
+            assert_eq!(original, shard.bytes + held.charge.bytes());
+            assert_eq!(shard.charge.as_ref().unwrap().bytes(), shard.bytes);
+        }
+        cache.clear();
+        assert_eq!(cache.shard(key).lock().bytes, 0);
+        assert_eq!(Arc::strong_count(&held), 1);
+        assert!(held.charge.bytes() >= held.bytes.capacity());
+    }
+
+    #[test]
     fn zone_map_record_cache_follows_every_replacement() {
         let (_dir, store, _log) = batch_fixture();
         let bounds = |max| {
@@ -1723,12 +1808,16 @@ mod tests {
         // A writer replaces the record between the reader's generation
         // sample and its insert: the stale read must not be installed.
         cache.forget(key(3));
-        cache.insert(key(3), generation, Some(b"stale"));
+        cache.insert(key(3), generation, Some(b"stale".to_vec()));
         assert!(cache.lookup(key(3)).is_err());
         let generation = cache.lookup(key(3)).unwrap_err();
-        cache.insert(key(3), generation, Some(b"fresh"));
+        cache.insert(key(3), generation, Some(b"fresh".to_vec()));
         assert_eq!(
-            cache.lookup(key(3)).unwrap().as_deref(),
+            cache
+                .lookup(key(3))
+                .unwrap()
+                .as_ref()
+                .map(|r| r.bytes.as_slice()),
             Some(&b"fresh"[..])
         );
     }

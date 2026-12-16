@@ -19,6 +19,10 @@ Modifies table structure, constraints, indexes, partitions, and table options.
                               | 'FOREIGN KEY' <identifier>
                               | 'CHECK' <identifier> )
                    | 'RENAME' [ 'TO' | 'AS' ] <qualified-name>
+                   | 'CONVERT TO CHARACTER SET' <charset> [ 'COLLATE' <collation> ]
+                   | 'FORCE'
+                   | 'ALGORITHM' [ '=' ] ( 'DEFAULT' | 'INSTANT' | 'INPLACE' | 'COPY' )
+                   | 'LOCK' [ '=' ] ( 'DEFAULT' | 'NONE' | 'SHARED' | 'EXCLUSIVE' )
                    | <partition-action>
                    | <table-option>
 ```
@@ -43,6 +47,7 @@ Modifies table structure, constraints, indexes, partitions, and table options.
 - EXCHANGE can be composed with other actions and repeated with multiple standalone tables. All participating row streams are captured and replayed at a common snapshot; new generations, names, FK references, trigger ownership and counters share one commit. WITH VALIDATION checks the partition at the exchange stage; WITHOUT VALIDATION preserves the selected partition attachment until a later repartition/rebuild.
 - Physical COPY can rename FK columns and tables while updating dependent definitions in the same dictionary transaction. Existing FK type compatibility and partition/FK restrictions still apply; incompatible standalone EXCHANGE definitions remain errors.
 - An unqualified `RENAME TO` destination inherits the source table's schema, including for temporary tables. Permissions and metadata locks use that same destination.
+- A VARCHAR or VARBINARY column used by a functional index can widen without a rebuild when its charset, collation, nullability and generated definition stay unchanged, its row encoding is compatible, and recompilation preserves every functional key's declared type, collation and nullability. Other dependent type changes return 3855; drop and recreate the affected functional indexes around such conversions.
 - CREATE, LIKE, ALTER and RENAME enforce the same 64-character identifier and 1017-live-column limits; dropped column tombstones do not count toward the live-column limit.
 - A supported compound plan publishes the candidate definition in one dictionary transaction.
 - Persistent ALTER checks explicit ALGORITHM and LOCK requests against the selected plan.
@@ -68,6 +73,12 @@ Column add/modify/change accepts FIRST or AFTER column where valid. Index action
 
 INSTANT applies to eligible metadata changes. See [DDL compatibility](../../mysql80-compatibility.md#table-ddl) for online column and partition forms.
 
+## Session temporary tables
+
+Temporary ALTER and CREATE INDEX accept the default or exclusive lock. A request for COPY on an ALTER that would only change metadata or build an index fails with 1846. Use FORCE for a physical rebuild. FORCE and CONVERT TO CHARACTER SET use the temporary copy path, including the session storage limit, memory accounting and uniqueness checks. A conversion that merges two unique keys fails with 1062 and retains the previous rows and collation.
+
+DROP PRIMARY KEY retains NOT NULL on former key columns. An AUTO_INCREMENT column still needs a supporting key. A standalone RENAME COLUMN updates dependent definitions without copying table files. ENGINE=InnoDB records the supported engine alias. Temporary foreign keys and partition operations remain unsupported.
+
 ## Previewing an ALTER
 
 `EXPLAIN [FORMAT=TRADITIONAL] ALTER TABLE ...` reports a capability plan without
@@ -76,23 +87,34 @@ read lock on the persistent source. The result includes the plan family,
 algorithm, requested lock, build MDL, row estimate, recorded heap page count,
 schema version and action summary. Row and page statistics may be stale or
 unknown. Prepare and publish may require stronger locks than the build.
-EXPLAIN ANALYZE and TREE/JSON output are unsupported for ALTER.
+
+`EXPLAIN FORMAT=JSON ALTER TABLE ...` returns one column named `EXPLAIN`.
+It adds a plan reason, build and publication locks, current and added indexes,
+the source leaf count and the number of source leaves selected by the action.
+An unresolved target count is `null`. A publication lock of `plan_dependent`
+means that execution chooses the final lock. For a whole-table COPY, the
+recorded heap size provides a rough estimate of bytes to copy. This excludes
+indexes, overflow data, changes in row width and replay logs. Missing estimates
+and temporary space requirements are `null`. No probe reads table rows.
+EXPLAIN ANALYZE and TREE output are unsupported for ALTER.
 
 For [vector index rebuilds](../../vector-indexes.md#rebuilding-a-vector-index),
 the preview checks the index and partition target and reports INDEX_BUILD,
 INPLACE and EXCLUSIVE build MDL.
 
-The preview does not scan existing data, reserve storage or guarantee that all
+The preview checks explicit lock and algorithm combinations, ORDER BY column names, GLOBAL scope and duplicate ADD COLUMN names in compound partition changes. The preview does not scan existing data, reserve storage or guarantee that all
 dependencies and data will validate. Execution checks the current schema again.
 
 ```sql
 EXPLAIN ALTER TABLE orders ADD INDEX ix_created(created_at), LOCK=NONE;
+EXPLAIN FORMAT=JSON ALTER TABLE orders FORCE;
 ```
 
 ## Column and constraint changes
 
 - A row-dependent ADD default is evaluated at its position in the action list. A subsequent SET or DROP DEFAULT affects future inserts. Repeated column conversions respect intermediate type checks.
 - Temporary tables can add generated columns and columns with row-dependent defaults through a rewrite. Temporary MODIFY and CHANGE require COPY capability. Pure default, comment and visibility changes use a private definition without copying table files.
+- Temporary rewrites build a second, private table in bounded batches and check sorted unique keys before switching to it. Both generations count toward session storage limits during the build. Single-action FORCE, MODIFY, CHANGE and character set conversion can use the original table for rollback. Compound changes also retain a statement snapshot.
 - Cross-schema moves check CHECK names in the destination. Table-qualified CHECK expressions follow renames. RENAME KEY and RENAME INDEX are equivalent.
 - Unique validation inside a multi-index build uses the same partial membership rules with NONE, SHARED and EXCLUSIVE locks.
 

@@ -191,10 +191,19 @@ pub(crate) fn split_global_index_key(
     mut stored: IndexKey,
     key_parts: usize,
 ) -> Result<(IndexKey, GlobalIndexMemberId), QueryError> {
+    let member = global_index_key_member(&stored, key_parts)?;
+    stored.0.pop();
+    Ok((stored, member))
+}
+
+pub(crate) fn global_index_key_member(
+    stored: &IndexKey,
+    key_parts: usize,
+) -> Result<GlobalIndexMemberId, QueryError> {
     if stored.0.len() == key_parts + 1 {
-        if let Some(KeyPart::UInt(member)) = stored.0.pop() {
-            if member != 0 {
-                return Ok((stored, GlobalIndexMemberId(member)));
+        if let Some(KeyPart::UInt(member)) = stored.0.last() {
+            if *member != 0 {
+                return Ok(GlobalIndexMemberId(*member));
             }
         }
     }

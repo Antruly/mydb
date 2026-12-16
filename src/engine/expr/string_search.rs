@@ -18,26 +18,22 @@ impl Default for Key {
 pub(crate) struct SearchBuffer {
     collation: u16,
     primary: bool,
-    needle: Vec<u8>,
+    search: crate::charset::SubstringSearch,
     ascii: [Key; 128],
     unicode: [Key; 64],
     character: Vec<u8>,
     weights: Vec<u8>,
-    boundaries: Vec<usize>,
 }
 impl SearchBuffer {
     pub(crate) fn new(collation: u16, needle: &str) -> Self {
-        let mut key = Vec::new();
-        crate::charset::collation_search_key_by_id_into(collation, needle, &mut key);
         Self {
             collation,
             primary: false,
-            needle: key,
+            search: crate::charset::SubstringSearch::new(collation, needle),
             ascii: std::array::from_fn(|_| Key::default()),
             unicode: std::array::from_fn(|_| Key::default()),
             character: Vec::new(),
             weights: Vec::new(),
-            boundaries: Vec::new(),
         }
     }
     pub(crate) fn for_primary_weights() -> Self {
@@ -102,54 +98,8 @@ impl SearchBuffer {
         }
         &self.weights
     }
-    pub(crate) fn find(&mut self, haystack: &str, needle: &str, start: i64) -> usize {
-        if start <= 0 {
-            return 0;
-        }
-        let first = start as usize - 1;
-        if needle.is_empty() {
-            return super::empty_search_position(haystack, first, self.collation);
-        }
-        let count = haystack.chars().count();
-        if first >= count {
-            return 0;
-        }
-        if self.collation == crate::charset::default_collation_info().id
-            && haystack.is_ascii()
-            && needle.is_ascii()
-            && !crate::charset::has_uca_ascii_ignorables(haystack)
-            && !crate::charset::has_uca_ascii_ignorables(needle)
-        {
-            return super::find_position_default(haystack, needle, start);
-        }
-        self.weights.clear();
-        self.boundaries.clear();
-        self.boundaries.push(0);
-        let early_ascii = needle.is_ascii() && needle.len() <= 8;
-        let mut ascii_prefix = true;
-        for ch in haystack.chars() {
-            ascii_prefix &= ch.is_ascii();
-            self.append_character(ch);
-            self.boundaries.push(self.weights.len());
-            // A complete prefix match is globally earliest: every earlier
-            // start has an earlier weight offset and cannot require a later
-            // end than this match. Ignorable and expanded weights retain the
-            // original boundary test. A miss continues the same linear build.
-            if self.boundaries.len() == 17
-                || early_ascii && ascii_prefix && self.boundaries.len() == 9
-            {
-                let found = super::match_collation_search_keys(
-                    &self.weights,
-                    &self.boundaries,
-                    &self.needle,
-                    first,
-                );
-                if found != 0 {
-                    return found;
-                }
-            }
-        }
-        super::match_collation_search_keys(&self.weights, &self.boundaries, &self.needle, first)
+    pub(crate) fn find(&mut self, haystack: &str, _needle: &str, start: i64) -> usize {
+        self.search.find(haystack, start)
     }
 }
 
@@ -183,7 +133,7 @@ mod tests {
         }
     }
     #[test]
-    fn prefix_search_agrees_with_full_scalar_weights_on_boundaries_and_long_misses() {
+    fn cached_search_agrees_with_scalar_search_on_boundaries_and_long_misses() {
         let texts = [
             "a".repeat(15) + "ß" + &"a".repeat(100),
             "\u{301}".repeat(40) + "aßaeⅧviii",

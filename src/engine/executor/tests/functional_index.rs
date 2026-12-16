@@ -635,7 +635,7 @@ fn like_prefix_drives_functional_index_range() {
 }
 
 #[test]
-fn modify_column_blocked_by_functional_index_dependency() {
+fn modify_column_conversion_blocked_by_functional_index_dependency() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open_test_engine(dir.path());
     engine
@@ -645,9 +645,88 @@ fn modify_column_blocked_by_functional_index_dependency() {
         )
         .unwrap();
     let err = engine
-        .execute("ALTER TABLE u MODIFY COLUMN email VARCHAR(128)")
+        .execute("ALTER TABLE u MODIFY COLUMN email INT")
         .unwrap_err();
     assert_eq!(err.code(), 3855, "expected 3855, got {err:?}");
+}
+
+#[test]
+fn functional_index_variable_width_widening_preserves_keys_and_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = memory_test_storage_config();
+    config.durability = crate::storage::DurabilityMode::Relaxed;
+    let open = || {
+        StorageQueryEngine::open_with_storage_config_without_background_workers(
+            dir.path(),
+            config.clone(),
+        )
+        .unwrap()
+    };
+    {
+        let engine = open();
+        engine.execute("CREATE TABLE widening(id INT PRIMARY KEY, email VARCHAR(8) COLLATE utf8mb4_unicode_ci, raw VARBINARY(4), UNIQUE KEY uq ((LOWER(email))), KEY hx ((HEX(raw))), KEY label ((CASE WHEN email='Dataset' THEN CONCAT('card_',id) ELSE CONCAT(LOWER(email),'_',id) END)))").unwrap();
+        engine
+            .execute(
+                "INSERT INTO widening VALUES(1,'Alice',X'00FF'),(2,NULL,NULL),(3,'Résumé',X'1234')",
+            )
+            .unwrap();
+        engine
+            .execute("ALTER TABLE widening MODIFY email VARCHAR(32)")
+            .unwrap();
+        engine
+            .execute("ALTER TABLE widening CHANGE raw raw VARBINARY(16)")
+            .unwrap();
+        engine
+            .execute("INSERT INTO widening VALUES(4,'A longer name 😀',X'00FF000102030405')")
+            .unwrap();
+        assert_eq!(
+            engine
+                .execute("INSERT INTO widening VALUES(5,'résumé',NULL)")
+                .unwrap_err()
+                .code(),
+            1062
+        );
+        let mut session = SessionContext::default();
+        super::support::execute_materialized(&engine, &mut session, "BEGIN").unwrap();
+        super::support::execute_materialized(
+            &engine,
+            &mut session,
+            "UPDATE widening SET email='rolled back long value',raw=X'9988776655' WHERE id=1",
+        )
+        .unwrap();
+        super::support::execute_materialized(&engine, &mut session, "ROLLBACK").unwrap();
+        engine.db_for_tests().checkpoint().unwrap();
+    }
+    for _ in 0..2 {
+        let engine = open();
+        for (index, predicate, expected) in [
+            ("uq", "LOWER(email)='alice'", "1"),
+            ("uq", "LOWER(email)='a longer name 😀'", "4"),
+            ("uq", "LOWER(email) IS NULL", "2"),
+            ("hx", "HEX(raw)='00FF000102030405'", "4"),
+            ("label", "(CASE WHEN email='Dataset' THEN CONCAT('card_',id) ELSE CONCAT(LOWER(email),'_',id) END)='alice_1'", "1"),
+        ] {
+            let indexed = rows_to_strings(exec_set(&engine, &format!("SELECT id FROM widening FORCE INDEX({index}) WHERE {predicate}")));
+            let scan = rows_to_strings(exec_set(&engine, &format!("SELECT id FROM widening IGNORE INDEX(uq,hx,label) WHERE {predicate}")));
+            assert_eq!(indexed, scan, "{index}: {predicate}");
+            assert_eq!(indexed, vec![vec![expected.to_string()]]);
+        }
+        assert_eq!(
+            engine
+                .execute("ALTER TABLE widening MODIFY email VARCHAR(4)")
+                .unwrap_err()
+                .code(),
+            3855
+        );
+        assert_eq!(
+            engine
+                .execute("ALTER TABLE widening MODIFY email VARCHAR(64) CHARACTER SET latin1")
+                .unwrap_err()
+                .code(),
+            3855
+        );
+        engine.db_for_tests().checkpoint().unwrap();
+    }
 }
 
 #[test]

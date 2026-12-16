@@ -294,6 +294,28 @@ fn replaces_index_scope(
             .map_or(target_global, |old| old.is_global() != target_global)
     })
 }
+
+/// Bind the session namespace before committing. ON COMMIT DROP must never
+/// redirect this DDL to a persistent table that used to be shadowed.
+fn commit_table_ddl(
+    db: &Arc<Database>,
+    session: &mut SessionContext,
+    name: &str,
+) -> Result<Option<String>, QueryError> {
+    let temporary = session.resolve_temp_table_name(name);
+    implicit_commit_for_ddl(db, session)?;
+    if temporary.is_some() && session.resolve_temp_table_name(name) != temporary {
+        return Err(error(
+            crate::error::catalog::ER_NO_SUCH_TABLE,
+            format!(
+                "Table '{}' doesn't exist",
+                qualify_persistent_table_name(session, name)
+            ),
+        ));
+    }
+    Ok(temporary)
+}
+
 fn temporary_alter_algorithm(
     db: &Database,
     key: &str,
@@ -325,13 +347,9 @@ fn temporary_alter_algorithm(
             AlterAction::DropColumn(name) if db.alter_drop_column_rebuilds_index(key, name)? => {
                 AlterAlgorithm::Inplace
             }
-            AlterAction::Rebuild
-            | AlterAction::RebuildVectorIndex { .. }
-            | AlterAction::ConvertToCharset { .. }
-            | AlterAction::DropPrimaryKey
+            AlterAction::RebuildVectorIndex { .. }
             | AlterAction::AddForeignKey(_)
             | AlterAction::DropForeignKey { .. }
-            | AlterAction::SetTableOptions { .. }
             | AlterAction::SetStorageProperties { .. } => {
                 return Err(error(
                     crate::error::catalog::ER_NOT_SUPPORTED_YET,
@@ -346,6 +364,12 @@ fn temporary_alter_algorithm(
         if alter_algorithm_rank(work) > alter_algorithm_rank(required) {
             required = work;
         }
+    }
+    if stmt.algorithm == AlterAlgorithm::Copy && required != AlterAlgorithm::Copy {
+        return Err(error(
+            crate::error::catalog::ER_ALTER_OPERATION_NOT_SUPPORTED_REASON,
+            "ALGORITHM=COPY requires a physical rewrite on a TEMPORARY table",
+        ));
     }
     validate_alter_algorithm_for_required(stmt.algorithm, required)?;
     Ok(required)
@@ -1654,56 +1678,95 @@ fn ctas_data_type_from_kind(
 ///
 /// Nullability comes from the bound result descriptor and join shape, never
 /// from the presence or absence of NULL values in this execution.
+fn ctas_origin(
+    db: &Database,
+    session: &SessionContext,
+    col: &crate::types::Column,
+) -> Option<Arc<TableSchema>> {
+    let src = &col.source;
+    if src.org_name.is_empty() || src.org_table.is_empty() {
+        return None;
+    }
+    let name = if src.schema.is_empty() {
+        src.org_table.clone()
+    } else {
+        format!("{}.{}", src.schema, src.org_table)
+    };
+    db.table(&qualify_table_name(session, &name)).ok()
+}
+
+fn ctas_column_with_defaults<'a>(
+    db: &Arc<Database>,
+    session: &SessionContext,
+    origins: &mut HashMap<(&'a str, &'a str), Option<Arc<TableSchema>>>,
+    col: &'a crate::types::Column,
+    source_nullable: bool,
+) -> Result<crate::parser::ColumnDef, QueryError> {
+    let src = &col.source;
+    if !src.org_name.is_empty() && !src.org_table.is_empty() {
+        let table = origins
+            .entry((&src.schema, &src.org_table))
+            .or_insert_with(|| ctas_origin(db, session, col));
+        if let Some(column) = table.as_ref().and_then(|t| t.live_column(&src.org_name)) {
+            let mut definition = ctas_source_definition(col, column, source_nullable);
+            definition.default = if column.auto_increment {
+                Some(crate::parser::Expr::Literal(crate::parser::Literal::Int(0)))
+            } else if let Some(expr) = &column.default_expr {
+                Some(Expr::Function {
+                    name: crate::parser::DEFAULT_EXPR_SENTINEL.into(),
+                    args: vec![crate::parser::parse_catalog_expr(expr).map_err(|err| {
+                        error(crate::error::catalog::ER_INVALID_DEFAULT, err.to_string())
+                    })?],
+                    distinct: false,
+                })
+            } else {
+                column.default.clone().map(crate::parser::Expr::BoundValue)
+            };
+            return Ok(definition);
+        }
+    }
+    Ok(type_derived_ctas_column(col, source_nullable))
+}
+
+// Views consume the result type only. Defaults belong to materialized tables.
 fn ctas_column_def(
     db: &Arc<Database>,
     session: &SessionContext,
     col: &crate::types::Column,
     source_nullable: bool,
 ) -> crate::parser::ColumnDef {
-    let src = &col.source;
-    if !src.org_name.is_empty() && !src.org_table.is_empty() {
-        let src_name = if src.schema.is_empty() {
-            src.org_table.clone()
-        } else {
-            format!("{}.{}", src.schema, src.org_table)
-        };
-        let qualified = qualify_table_name(session, &src_name);
-        if let Ok(table) = db.table(&qualified) {
-            if let Some((_, column)) = table
-                .columns
-                .iter()
-                .enumerate()
-                .find(|(_, c)| c.name.eq_ignore_ascii_case(&src.org_name))
-            {
-                return crate::parser::ColumnDef {
-                    name: col.name.clone(),
-                    data_type: ctas_data_type_from_kind(&column.data_type),
-                    unsigned: column.unsigned,
-                    zerofill: column.zerofill,
-                    display_width: column.display_width,
-                    invisible: false,
-                    // The query can null-extend a catalog NOT NULL column.
-                    nullable: column.nullable || source_nullable,
-                    primary_key: false,
-                    unique: false,
-                    auto_increment: false,
-                    default: if column.auto_increment {
-                        Some(crate::parser::Expr::Literal(crate::parser::Literal::Int(0)))
-                    } else if let Some(expr) = &column.default_expr {
-                        crate::parser::parse_catalog_expr(expr).ok()
-                    } else {
-                        column.default.clone().map(crate::parser::Expr::BoundValue)
-                    },
-                    on_update: None,
-                    checks: Vec::new(),
-                    generated: None,
-                    charset: column.charset.clone(),
-                    collation: column.collation.clone(),
-                };
-            }
+    if let Some(table) = ctas_origin(db, session, col) {
+        if let Some(column) = table.live_column(&col.source.org_name) {
+            return ctas_source_definition(col, column, source_nullable);
         }
     }
     type_derived_ctas_column(col, source_nullable)
+}
+
+fn ctas_source_definition(
+    col: &crate::types::Column,
+    column: &crate::storage::ColumnSchema,
+    source_nullable: bool,
+) -> crate::parser::ColumnDef {
+    crate::parser::ColumnDef {
+        name: col.name.clone(),
+        data_type: ctas_data_type_from_kind(&column.data_type),
+        unsigned: column.unsigned,
+        zerofill: column.zerofill,
+        display_width: column.display_width,
+        invisible: false,
+        // The query can null-extend a catalog NOT NULL column.
+        nullable: column.nullable || source_nullable,
+        primary_key: false,
+        unique: false,
+        auto_increment: false,
+        default: None,
+        on_update: None,
+        checks: Vec::new(),
+        generated: None,
+        charset: column.charset.clone(),
+        collation: column.collation.clone(),
+    }
 }
 
 /// Type-derived fallback used for expression / derived columns and when the
@@ -1948,12 +2011,7 @@ fn validate_ctas_numeric_comparison_constants<'q>(
             }) {
                 continue;
             }
-            let Some(column) = source
-                .table
-                .columns
-                .iter()
-                .find(|candidate| candidate.name.eq_ignore_ascii_case(column))
-            else {
+            let Some(column) = source.table.live_column(column) else {
                 continue;
             };
             if !is_numeric_type(&column.data_type) || found.is_some() {
@@ -2156,10 +2214,12 @@ fn execute_create_table_as_select(
     query: crate::parser::QueryExpr,
     registry: &SessionRegistry,
 ) -> Result<QueryResponse, QueryError> {
-    for index in &target.indexes {
-        index.scope.require_local()?;
-    }
+    // Persistent CTAS uses the ordinary partitioned CREATE path and its
+    // global member map before the first row is loaded.
     if target.temporary {
+        for index in &target.indexes {
+            index.scope.require_local()?;
+        }
         let user_transaction = session.explicit_txn || !session.autocommit;
         let result = execute_temp_ddl_in_transaction(db, session, |db, session| {
             // Nested source statements must neither commit the temporary load
@@ -2201,6 +2261,7 @@ fn execute_create_table_as_select(
     let qualified = qualify_persistent_table_name(session, &target.name);
     if db.relation_name_exists(&qualified) || is_reserved_system_table_name(&qualified) {
         if target.if_not_exists {
+            validate_skipped_ctas_sources(db, session, &query)?;
             crate::engine::api::push_statement_warning(
                 crate::error::ConditionLevel::Note,
                 crate::error::catalog::ER_TABLE_EXISTS_ERROR,
@@ -2610,18 +2671,20 @@ fn prepare_ctas_source(
         }
     };
     let enum_source_columns = ctas_enum_source_columns(columns);
+    let mut origins = HashMap::new();
     let inferred_columns = columns
         .iter()
         .enumerate()
         .map(|(idx, col)| {
-            let mut column = ctas_column_def(
+            let mut column = ctas_column_with_defaults(
                 db,
                 session,
+                &mut origins,
                 col,
                 ctas_column_is_outer_nullable(col, &outer_nullable)
                     || static_nullable.get(idx).copied().unwrap_or(false)
                     || col.source.flags & crate::mysql::protocol::NOT_NULL_FLAG == 0,
-            );
+            )?;
             if group_concat_outputs.get(idx).copied().unwrap_or(false) {
                 let max_len =
                     super::select::aggregate::group_concat_max_len().min(u32::MAX as usize) as u32;
@@ -2642,9 +2705,9 @@ fn prepare_ctas_source(
                 column.charset = Some(charset.clone());
                 column.collation = Some(collation.clone());
             }
-            column
+            Ok(column)
         })
-        .collect();
+        .collect::<Result<_, QueryError>>()?;
     Ok(CtasSource {
         response,
         inferred_columns,
@@ -2980,6 +3043,7 @@ fn execute_create_temp_table_as_select(
     let (visible_key, visible_name) = visible_table_key_and_name(session, &name);
     if session.temp_tables.contains_key(&visible_key) {
         if target.if_not_exists {
+            validate_skipped_ctas_sources(db, session, &query)?;
             crate::engine::api::push_statement_warning(
                 crate::error::ConditionLevel::Note,
                 crate::error::catalog::ER_TABLE_EXISTS_ERROR,
@@ -3040,6 +3104,36 @@ fn execute_create_temp_table_as_select(
     Ok(QueryResponse::OkAffected { affected_rows })
 }
 
+// The skipped CTAS path resolves relation names only. In particular it must
+// never execute a projection, a stored function or a table scan.
+fn validate_skipped_ctas_sources(
+    db: &Database,
+    session: &SessionContext,
+    query: &crate::parser::QueryExpr,
+) -> Result<(), QueryError> {
+    for usage in collect_statement_table_uses(query) {
+        let name = qualify_table_name(session, &usage.table);
+        if !is_reserved_system_table_name(&name)
+            && db
+                .view_definition(&session.current_database, &usage.table)
+                .is_none()
+        {
+            db.table(&name)?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_like_source(
+    db: &Database,
+    session: &SessionContext,
+    source: &str,
+) -> Result<Arc<TableSchema>, QueryError> {
+    let name = qualify_table_name(session, source);
+    ensure_base_table(db, &name)?;
+    db.table(&name)
+}
+
 fn execute_create_table_like(
     db: &Arc<Database>,
     session: &mut SessionContext,
@@ -3061,7 +3155,8 @@ fn execute_create_table_like(
             )
         });
     }
-    implicit_commit_for_ddl(db, session)?;
+    commit_table_ddl(db, session, source)?;
+    let source_table = resolve_like_source(db, session, source)?;
     let qualified = qualify_persistent_table_name(session, name);
     if db.relation_name_exists(&qualified) || is_reserved_system_table_name(&qualified) {
         if if_not_exists {
@@ -3078,27 +3173,12 @@ fn execute_create_table_like(
         ));
     }
 
-    let source_qualified = qualify_table_name(session, source);
-    let source_table = match db.table(&source_qualified) {
-        Ok(table) => table,
-        Err(err) => {
-            if db
-                .view_definition(&session.current_database, source)
-                .is_some()
-            {
-                return Err(error(
-                    crate::error::catalog::ER_WRONG_OBJECT,
-                    format!("'{source_qualified}' is not BASE TABLE"),
-                ));
-            }
-            return Err(err);
-        }
-    };
     db.create_table_like(&qualified, source_table.as_ref())?;
     emit_copied_numeric_deprecations(
         source_table
             .columns
             .iter()
+            .filter(|column| column.state != crate::storage::schema::ColumnState::Dropped)
             .flat_map(copied_numeric_deprecations_for_schema),
     );
     Ok(QueryResponse::Ok)
@@ -3112,6 +3192,7 @@ fn execute_create_temp_table_like(
     source: &str,
     on_commit: TempTableOnCommit,
 ) -> Result<QueryResponse, QueryError> {
+    let source_table = resolve_like_source(db, session, source)?;
     let (visible_key, visible_name) = visible_table_key_and_name(session, name);
     if session.temp_tables.contains_key(&visible_key) {
         if if_not_exists {
@@ -3127,21 +3208,6 @@ fn execute_create_temp_table_like(
             format!("Table '{name}' already exists"),
         ));
     }
-    let source_qualified = qualify_table_name(session, source);
-    let source_table = db.table(&source_qualified).map_err(|err| {
-        if db
-            .view_definition(&session.current_database, source)
-            .is_some()
-            && !session.has_temp_table(source)
-        {
-            error(
-                crate::error::catalog::ER_WRONG_OBJECT,
-                format!("'{source_qualified}' is not BASE TABLE"),
-            )
-        } else {
-            err
-        }
-    })?;
     let internal_key = db.create_temp_table_like(
         &visible_name,
         session.connection_id,
@@ -3159,6 +3225,7 @@ fn execute_create_temp_table_like(
         source_table
             .columns
             .iter()
+            .filter(|column| column.state != crate::storage::schema::ColumnState::Dropped)
             .flat_map(copied_numeric_deprecations_for_schema),
     );
     Ok(QueryResponse::Ok)
@@ -3185,34 +3252,46 @@ fn ensure_base_table(db: &Database, name: &str) -> Result<(), QueryError> {
     Ok(())
 }
 
-fn allocate_index_name(
-    db: &Database,
-    table_name: &str,
-    name: Option<String>,
-    columns: &[String],
-) -> Result<String, QueryError> {
-    Ok(match name {
-        Some(name) => name,
-        None => {
-            let table = db.table(table_name)?;
-            let base = columns
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "functional_index".to_string());
-            let mut name = base.clone();
-            let mut suffix = 2;
-            while name.eq_ignore_ascii_case("PRIMARY")
-                || table
-                    .indexes
-                    .iter()
-                    .any(|index| index.name.eq_ignore_ascii_case(&name))
-            {
-                name = format!("{base}_{suffix}");
-                suffix += 1;
+fn name_alter_indexes(table: &TableSchema, actions: &mut [AlterAction]) {
+    if !actions
+        .iter()
+        .any(|a| matches!(a, AlterAction::AddIndex(i) if i.name.is_none()))
+    {
+        return;
+    }
+    let mut reserved: HashSet<_> = table
+        .indexes
+        .iter()
+        .map(|i| i.name.to_ascii_lowercase())
+        .collect();
+    for action in actions.iter() {
+        if let AlterAction::AddIndex(i) = action {
+            if let Some(name) = &i.name {
+                reserved.insert(name.to_ascii_lowercase());
             }
-            name
         }
-    })
+    }
+    for action in actions {
+        if let AlterAction::AddIndex(i) = action {
+            if i.name.is_none() {
+                let base = i
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .find(|(pos, _)| !i.key_expressions.get(*pos).is_some_and(Option::is_some))
+                    .map(|(_, name)| {
+                        table
+                            .live_column(name)
+                            .map_or(name.as_str(), |column| column.name.as_str())
+                    })
+                    .unwrap_or("functional_index");
+                i.name = Some(crate::storage::naming::automatic_index_name(
+                    base,
+                    &mut reserved,
+                ));
+            }
+        }
+    }
 }
 
 fn create_index_schema_from_parts(
@@ -3236,7 +3315,12 @@ fn create_index_schema_from_parts(
     predicate: Option<String>,
 ) -> Result<IndexSchema, QueryError> {
     ensure_base_table(db, table_name)?;
-    let name = allocate_index_name(db, table_name, name, &columns)?;
+    let name = name.ok_or_else(|| {
+        error(
+            crate::error::catalog::ER_WRONG_NAME_FOR_INDEX,
+            "Missing index name",
+        )
+    })?;
     let column_directions: Vec<crate::storage::IndexColumnDirection> = column_descending
         .iter()
         .map(|desc| {
@@ -3282,10 +3366,10 @@ fn create_index_schema_from_parts(
         .flatten()
         .any(|expr| expr.multi_valued)
     {
-        if unique || primary {
+        if primary {
             return Err(error(
                 crate::error::catalog::ER_NOT_SUPPORTED_YET,
-                "UNIQUE or PRIMARY multi-valued indexes are not supported",
+                "PRIMARY multi-valued indexes are not supported",
             ));
         }
         if !index_type.eq_ignore_ascii_case("BTREE") {
@@ -3436,14 +3520,6 @@ fn execute_temp_alter_table(
     session: &mut SessionContext,
     stmt: AlterTable,
 ) -> Result<QueryResponse, QueryError> {
-    Database::validate_alter_identifiers(&stmt.actions)?;
-    if !stmt.partition_actions.is_empty() {
-        return Err(error(
-            crate::error::catalog::ER_NOT_SUPPORTED_YET,
-            "ALTER TABLE partition operations on TEMPORARY tables are not supported",
-        ));
-    }
-    validate_alter_lock(stmt.lock)?;
     let old_visible_key = session.temp_visible_key(&stmt.table);
     let temp = session
         .temp_tables
@@ -3455,6 +3531,7 @@ fn execute_temp_alter_table(
                 format!("table '{}' does not exist", stmt.table),
             )
         })?;
+    temporary_alter_algorithm(db, &temp.internal_key, &stmt)?;
     if matches!(stmt.actions.as_slice(), [AlterAction::RenameTable { .. }]) {
         let AlterAction::RenameTable { new_name } = stmt.actions.into_iter().next().unwrap() else {
             unreachable!("matched above");
@@ -3481,11 +3558,22 @@ fn execute_temp_alter_table(
         return Ok(QueryResponse::Ok);
     }
 
-    temporary_alter_algorithm(db, &temp.internal_key, &stmt)?;
+    let mut stmt = stmt;
+    name_alter_indexes(db.table(&temp.internal_key)?.as_ref(), &mut stmt.actions);
+    if let [AlterAction::RenameColumn { old_name, new_name }] = stmt.actions.as_slice() {
+        db.rename_temp_column(&temp.internal_key, old_name, new_name)?;
+        return Ok(QueryResponse::Ok);
+    }
+    for action in &stmt.actions {
+        if let AlterAction::SetTableOptions { generic, .. } = action {
+            warn_metadata_only_options(generic);
+        }
+    }
     if stmt.actions.iter().all(|a| {
         matches!(
             a,
-            AlterAction::SetColumnDefault { .. }
+            AlterAction::SetTableOptions { .. }
+                | AlterAction::SetColumnDefault { .. }
                 | AlterAction::SetColumnComment { .. }
                 | AlterAction::SetColumnVisibility { .. }
                 | AlterAction::AlterIndexVisibility { .. }
@@ -3495,12 +3583,41 @@ fn execute_temp_alter_table(
         db.alter_temp_metadata(&temp.internal_key, &stmt.actions)?;
         return Ok(QueryResponse::Ok);
     }
-    let snapshot = db.snapshot_temp_table(&temp.internal_key)?;
+    // A single COPY has its own private destination and atomic switch.
+    // Compound statements still need rollback across individual actions.
+    let private_copy = matches!(
+        stmt.actions.as_slice(),
+        [AlterAction::Rebuild
+            | AlterAction::ConvertToCharset { .. }
+            | AlterAction::ModifyColumn(_)
+            | AlterAction::ChangeColumn { .. }]
+    );
+    let snapshot = (!private_copy)
+        .then(|| db.snapshot_temp_table(&temp.internal_key))
+        .transpose()?;
     let check_drop_visibility = stmt.actions.len() == 1;
     let mut pending_temp_rename = None;
     let result = (|| -> Result<(), QueryError> {
         for action in stmt.actions {
             match action {
+                AlterAction::SetTableOptions { .. } => {
+                    db.alter_temp_metadata(&temp.internal_key, &[action])?;
+                }
+                AlterAction::Rebuild | AlterAction::ConvertToCharset { .. } => {
+                    let conversion = match &action {
+                        AlterAction::ConvertToCharset { charset, collation } => {
+                            Some((charset.as_str(), collation.as_deref()))
+                        }
+                        _ => None,
+                    };
+                    for warning in db.rebuild_temp_table(
+                        &temp.internal_key,
+                        conversion,
+                        session.is_strict_sql_mode(),
+                    )? {
+                        crate::engine::api::push_sql_warning(warning);
+                    }
+                }
                 AlterAction::RenameTable { new_name } => {
                     let new_name = qualify_alter_rename_target(session, &stmt.table, &new_name);
                     let new_key = session.temp_visible_key(&new_name);
@@ -3547,8 +3664,12 @@ fn execute_temp_alter_table(
                         .name
                         .as_deref()
                         .is_some_and(|name| name.eq_ignore_ascii_case("PRIMARY"));
-                    let name =
-                        allocate_index_name(db, &temp.internal_key, index.name, &index.columns)?;
+                    let name = index.name.ok_or_else(|| {
+                        error(
+                            crate::error::catalog::ER_WRONG_NAME_FOR_INDEX,
+                            "Missing index name",
+                        )
+                    })?;
                     let index_schema = create_index_schema_from_parts(
                         db,
                         &temp.internal_key,
@@ -3570,6 +3691,9 @@ fn execute_temp_alter_table(
                         index.predicate,
                     )?;
                     db.add_temp_index(&temp.internal_key, index_schema)?;
+                }
+                AlterAction::DropPrimaryKey => {
+                    db.drop_temp_primary_key(&temp.internal_key)?;
                 }
                 AlterAction::DropIndex(index_name) => {
                     db.drop_temp_index(&temp.internal_key, &index_name)?;
@@ -3693,7 +3817,9 @@ fn execute_temp_alter_table(
     })();
     match result {
         Ok(()) => {
-            db.discard_temp_table_snapshot(snapshot)?;
+            if let Some(snapshot) = snapshot {
+                db.discard_temp_table_snapshot(snapshot)?;
+            }
             if let Some(new_key) = pending_temp_rename {
                 session.temp_tables.remove(&old_visible_key);
                 session.add_temp_table(new_key, temp.internal_key.clone(), temp.on_commit);
@@ -3701,7 +3827,9 @@ fn execute_temp_alter_table(
             Ok(QueryResponse::Ok)
         }
         Err(err) => {
-            db.restore_temp_table_snapshot(snapshot)?;
+            if let Some(snapshot) = snapshot {
+                db.restore_temp_table_snapshot(snapshot)?;
+            }
             Err(err)
         }
     }
@@ -8798,19 +8926,17 @@ pub(super) fn execute_qualified_statement(
             analyze,
         } => {
             if let Statement::AlterTable(stmt) = target.as_ref() {
-                if analyze
-                    || matches!(
-                        format,
-                        Some(
-                            crate::parser::ExplainFormat::Tree | crate::parser::ExplainFormat::Json
-                        )
-                    )
-                {
+                if analyze || matches!(format, Some(crate::parser::ExplainFormat::Tree)) {
                     return Err(crate::mysql::errors::unsupported(
-                        "EXPLAIN ALTER TABLE accepts only the tabular format",
+                        "EXPLAIN ALTER TABLE accepts TRADITIONAL or JSON without ANALYZE",
                     ));
                 }
-                return alter_plan::explain_alter_table(db, session, stmt);
+                return alter_plan::explain_alter_table(
+                    db,
+                    session,
+                    stmt,
+                    matches!(format, Some(crate::parser::ExplainFormat::Json)),
+                );
             }
             // NOTE(explain-mysql80-compat A1/A2): MySQL 8.0 renders
             // `EXPLAIN ANALYZE` only as TREE and rejects explicit
@@ -9153,7 +9279,15 @@ fn execute_qualified_command(
             } else {
                 (default_charset.as_deref(), default_collation.as_deref())
             };
+            let existed = if_not_exists && db.database_exists(&name);
             db.create_database_with_options(&name, if_not_exists, charset, collation)?;
+            if existed && session.sysvars.sql_notes {
+                crate::engine::api::push_statement_warning(
+                    crate::error::ConditionLevel::Note,
+                    crate::error::catalog::ER_DB_CREATE_EXISTS,
+                    format!("Can't create database '{name}'; database exists"),
+                );
+            }
             Ok(QueryResponse::OkAffected { affected_rows: 1 })
         }
         Statement::AlterDatabase {
@@ -9393,36 +9527,8 @@ fn execute_qualified_command(
             Ok(QueryResponse::Ok)
         }
         Statement::AlterTable(stmt) => {
-            for action in &stmt.actions {
-                if let AlterAction::Noop {
-                    order_column: Some(column),
-                    ..
-                } = action
-                {
-                    db.table(&qualify_table_name(session, &stmt.table))?
-                        .column_index(column)?;
-                }
-            }
+            let temporary = commit_table_ddl(db, session, &stmt.table)?.is_some();
             let replacement_name = replacement_index_name(&stmt);
-            for action in &stmt.partition_actions {
-                if let crate::parser::partition::PartitionAction::ExchangePartition {
-                    table, ..
-                } = action
-                {
-                    let (database, _) =
-                        crate::storage::split_table_name(&session.current_database, &stmt.table);
-                    let (database, name) = crate::storage::split_table_name(&database, table);
-                    if session
-                        .resolve_temp_table_name(&crate::storage::table_key(&database, &name))
-                        .is_some()
-                    {
-                        return Err(error(
-                            crate::error::catalog::ER_PARTITION_EXCHANGE_TEMP_TABLE,
-                            "EXCHANGE cannot target a TEMPORARY table",
-                        ));
-                    }
-                }
-            }
             let adds_global = stmt.actions.iter().any(|action| {
                 matches!(action, AlterAction::AddIndex(index) if index.scope == crate::parser::IndexScope::Global)
             });
@@ -9450,28 +9556,11 @@ fn execute_qualified_command(
                     "GLOBAL index creation requires an index-only ALTER TABLE",
                 ));
             }
-            // MySQL 8.0 permits only LOCK=DEFAULT with an explicitly
-            // requested INSTANT algorithm. A non-default LOCK is not an
-            // additional promise to validate action-by-action; the pair is
-            // intrinsically invalid and must fail with ER_WRONG_USAGE before
-            // any catalog mutation.
-            if stmt.algorithm == AlterAlgorithm::Instant && stmt.lock != AlterLock::Default {
-                return Err(error(
-                    crate::error::catalog::ER_WRONG_USAGE,
-                    "Incorrect usage of ALGORITHM=INSTANT and LOCK=NONE/SHARED/EXCLUSIVE",
-                ));
-            }
-            if is_session_temp_table_ref(session, &stmt.table) {
-                // ALTER TABLE on a temporary table is still an implicit-commit
-                // statement in MySQL; only CREATE/DROP TEMPORARY receive the
-                // no-implicit-commit exception.
-                if adds_global {
-                    crate::parser::IndexScope::Global.require_local()?;
-                }
-                implicit_commit_for_ddl(db, session)?;
+            if temporary {
+                let source = db.table(&qualify_table_name(session, &stmt.table))?;
+                alter_plan::validate_alter_shape(session, &source, &stmt, true)?;
                 return execute_temp_alter_table(db, session, stmt);
             }
-            implicit_commit_for_ddl(db, session)?;
             let index_build_options = index_build_options_from_hints(&stmt.query_hints);
             let explicit_parallel_hint = has_explicit_parallel_hint(&stmt.query_hints);
             let has_add_index = stmt
@@ -9517,6 +9606,7 @@ fn execute_qualified_command(
             // Otherwise a cold metadata-only ALTER can persist zero columns.
             ensure_base_table(db, &table_name)?;
             let _alter_source = db.table(&table_name)?;
+            alter_plan::validate_alter_shape(session, &_alter_source, &stmt, false)?;
             let replaces_scope =
                 replaces_index_scope(&stmt, &_alter_source, replacement_name.as_deref());
             let safe_partition_change = Database::compound_generation_supported(&stmt)
@@ -9593,39 +9683,7 @@ fn execute_qualified_command(
             }
             let _ddl_definition = db.pin_ddl_table(&table_name)?;
             let mut stmt = stmt;
-            let mut used_names: HashSet<String> = _alter_source
-                .indexes
-                .iter()
-                .map(|i| i.name.to_ascii_lowercase())
-                .collect();
-            for action in &stmt.actions {
-                if let AlterAction::AddIndex(index) = action {
-                    if let Some(name) = &index.name {
-                        used_names.insert(name.to_ascii_lowercase());
-                    }
-                }
-            }
-            for action in &mut stmt.actions {
-                if let AlterAction::AddIndex(index) = action {
-                    if index.name.is_none() {
-                        let base = index
-                            .columns
-                            .first()
-                            .cloned()
-                            .unwrap_or_else(|| "functional_index".to_string());
-                        let mut name = base.clone();
-                        let mut suffix = 2;
-                        while name.eq_ignore_ascii_case("PRIMARY")
-                            || used_names.contains(&name.to_ascii_lowercase())
-                        {
-                            name = format!("{base}_{suffix}");
-                            suffix += 1;
-                        }
-                        used_names.insert(name.to_ascii_lowercase());
-                        index.name = Some(name);
-                    }
-                }
-            }
+            name_alter_indexes(&_alter_source, &mut stmt.actions);
             if Database::compound_generation_supported(&stmt) {
                 Database::validate_alter_identifiers(&stmt.actions)?;
                 validate_alter_algorithm_for_required(stmt.algorithm, AlterAlgorithm::Copy)?;
@@ -9779,7 +9837,6 @@ fn execute_qualified_command(
                 .read_compatible_metadata
                 .then(|| db.pin_read_compatible_ddl_definition(&_alter_source))
                 .transpose()?;
-            let online_type_copy = alter_plan.online_copy;
             let constraint_only = alter_plan.constraints;
 
             // Shared and exclusive builds use the same private targets as
@@ -9800,14 +9857,6 @@ fn execute_qualified_command(
                     .actions
                     .iter()
                     .all(|a| matches!(a, AlterAction::AddIndex(_)));
-            if stmt.lock == AlterLock::None && !online_type_copy && (!all_add_index || stmt.actions.iter().any(|a| matches!(
-                a, AlterAction::AddIndex(i) if !i.index_type.eq_ignore_ascii_case("BTREE")
-            ))) && stmt.actions.iter().any(|a| matches!(
-                a, AlterAction::AddIndex(i) if i.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("PRIMARY"))
-            )) {
-                return Err(error(crate::error::catalog::ER_ALTER_OPERATION_NOT_SUPPORTED_REASON,
-                    "LOCK=NONE for ADD PRIMARY KEY requires an index-only ALTER"));
-            }
             let physical_copy_requested =
                 has_copy_required_action || stmt.algorithm == AlterAlgorithm::Copy;
             let mut fused_physical_copy = false;
@@ -9920,7 +9969,12 @@ fn execute_qualified_command(
                         .name
                         .as_deref()
                         .is_some_and(|name| name.eq_ignore_ascii_case("PRIMARY"));
-                    let name = allocate_index_name(db, &table_name, index.name, &index.columns)?;
+                    let name = index.name.ok_or_else(|| {
+                        error(
+                            crate::error::catalog::ER_WRONG_NAME_FOR_INDEX,
+                            "Missing index name",
+                        )
+                    })?;
                     let column_directions = index
                         .column_descending
                         .iter()
@@ -10098,12 +10152,12 @@ fn execute_qualified_command(
                                     .name
                                     .as_deref()
                                     .is_some_and(|name| name.eq_ignore_ascii_case("PRIMARY"));
-                                let name = allocate_index_name(
-                                    db,
-                                    &table_name,
-                                    index.name,
-                                    &index.columns,
-                                )?;
+                                let name = index.name.ok_or_else(|| {
+                                    error(
+                                        crate::error::catalog::ER_WRONG_NAME_FOR_INDEX,
+                                        "Missing index name",
+                                    )
+                                })?;
                                 let column_directions = index
                                     .column_descending
                                     .iter()
@@ -10580,8 +10634,7 @@ fn execute_qualified_command(
             Ok(QueryResponse::Ok)
         }
         Statement::TruncateTable { name } => {
-            if let Some(internal_key) = session.resolve_temp_table_name(&name) {
-                implicit_commit_for_ddl(db, session)?;
+            if let Some(internal_key) = commit_table_ddl(db, session, &name)? {
                 db.truncate_temp_table(&internal_key)?;
                 return Ok(QueryResponse::Ok);
             }
@@ -10602,7 +10655,6 @@ fn execute_qualified_command(
                 return Ok(QueryResponse::Ok);
             }
             if crate::engine::sys_schema::is_sys_config(&schema, &table) {
-                implicit_commit_for_ddl(db, session)?;
                 crate::engine::sys_schema::truncate_sys_config(db)?;
                 return Ok(QueryResponse::Ok);
             }
@@ -10612,11 +10664,11 @@ fn execute_qualified_command(
                     format!("cannot TRUNCATE system table '{name}'"),
                 ));
             }
-            implicit_commit_for_ddl(db, session)?;
             db.truncate_table(&qualify_persistent_table_name(session, &name))?;
             Ok(QueryResponse::Ok)
         }
         Statement::CreateIndex(stmt) => {
+            let temporary = commit_table_ddl(db, session, &stmt.table)?.is_some();
             if !matches!(
                 stmt.algorithm,
                 AlterAlgorithm::Default | AlterAlgorithm::Inplace
@@ -10634,12 +10686,11 @@ fn execute_qualified_command(
                     "LOCK=NONE/SHARED requires a BTREE, FULLTEXT, SPATIAL, HNSW or IVF index",
                 ));
             }
-            if is_session_temp_table_ref(session, &stmt.table) {
+            if temporary {
+                validate_alter_lock(stmt.lock)?;
                 stmt.scope.require_local()?;
-                implicit_commit_for_ddl(db, session)?;
                 return execute_create_temp_index(db, session, stmt);
             }
-            implicit_commit_for_ddl(db, session)?;
             ensure_base_table(db, &qualify_persistent_table_name(session, &stmt.table))?;
             let CreateIndex {
                 scope,
@@ -10727,8 +10778,7 @@ fn execute_qualified_command(
             Ok(QueryResponse::Ok)
         }
         Statement::DropIndex { name, table } => {
-            if let Some(internal_key) = session.resolve_temp_table_name(&table) {
-                implicit_commit_for_ddl(db, session)?;
+            if let Some(internal_key) = commit_table_ddl(db, session, &table)? {
                 let snapshot = db.snapshot_temp_table(&internal_key)?;
                 match db.drop_temp_index(&internal_key, &name) {
                     Ok(()) => {
@@ -10741,7 +10791,6 @@ fn execute_qualified_command(
                     }
                 }
             }
-            implicit_commit_for_ddl(db, session)?;
             ensure_base_table(db, &qualify_persistent_table_name(session, &table))?;
             db.drop_sql_index(
                 &qualify_persistent_table_name(session, &table),
@@ -11669,7 +11718,7 @@ fn execute_qualified_command(
             Ok(QueryResponse::Ok)
         }
         Statement::FlushTables {
-            tables,
+            tables: _,
             with_read_lock,
             for_export,
         } => {
@@ -11689,18 +11738,8 @@ fn execute_qualified_command(
                      backup snapshot instead",
                 ));
             }
-            // Validate each named table exists before issuing the flush —
-            // matches MySQL which raises 1146 ER_NO_SUCH_TABLE on unknown
-            // names. The bare form (no list) flushes everything dirty.
-            if !tables.is_empty() {
-                for tbl in &tables {
-                    let (db_name, table_name) =
-                        crate::storage::split_table_name(&session.current_database, tbl);
-                    if db.view_definition(&db_name, &table_name).is_none() {
-                        db.table_in_database(&db_name, &table_name)?;
-                    }
-                }
-            }
+            // MySQL permits names absent from the table cache/catalog. Our
+            // dirty-page flush is global for both named and unnamed forms.
             db.flush_dirty_data()?;
             crate::engine::status_counters::record_flush_tables();
             Ok(QueryResponse::Ok)

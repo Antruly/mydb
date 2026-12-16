@@ -3,6 +3,31 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::schema::{Catalog, DatabaseSchema, CATALOG_VERSION, DEFAULT_DATABASE};
 
+pub(crate) const MYSQL_MAX_IDENTIFIER_CHARS: usize = 64;
+
+/// Reserve explicit names first. MySQL leaves an extra character of headroom
+/// when appending a numeric suffix. Never truncate a user-supplied identifier.
+pub(crate) fn automatic_index_name(
+    base: &str,
+    reserved: &mut std::collections::HashSet<String>,
+) -> String {
+    if !base.eq_ignore_ascii_case("PRIMARY") && reserved.insert(base.to_ascii_lowercase()) {
+        return base.to_owned();
+    }
+    for n in 2usize.. {
+        let suffix = format!("_{n}");
+        let mut name: String = base
+            .chars()
+            .take(MYSQL_MAX_IDENTIFIER_CHARS - 1 - suffix.len())
+            .collect();
+        name.push_str(&suffix);
+        if reserved.insert(name.to_ascii_lowercase()) {
+            return name;
+        }
+    }
+    unreachable!("index count is bounded")
+}
+
 pub fn normalize_name(name: &str) -> String {
     if name.bytes().all(|b| !b.is_ascii_uppercase()) {
         name.to_string()

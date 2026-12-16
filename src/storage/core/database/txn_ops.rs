@@ -4524,6 +4524,8 @@ impl Database {
     }
 
     fn checkpoint_locked(&self, sharp: bool, trigger: u8) -> Result<(), QueryError> {
+        #[cfg(windows)]
+        self.retry_closed_temp_files();
         let started = Instant::now();
         let wal_bytes_before = self.log_state_atomics.wal_bytes();
         let mut snapshot_us = 0_u64;

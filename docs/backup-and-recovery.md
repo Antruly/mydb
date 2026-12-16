@@ -72,6 +72,8 @@ The source directory, repository, and recovery target must not overlap or be nes
 
 The repository filesystem must support the file locking, durable synchronization, and atomic publication operations used by the program. Linux publication requires kernel and filesystem support for `renameat2(RENAME_NOREPLACE)`; the glibc version alone does not establish support. Unsupported operations fail explicitly rather than falling back to overwriting an existing target. See [hardware and OS requirements](hardware-and-os-requirements.md) for other platform requirements and the Windows verification scope.
 
+An enabled WAL archive binds the repository address and UUID together. If the repository disappears or its identity changes, a full backup to the bound address fails. Restore access to the original repository before retrying. You can still create a standalone full backup at a different address with a distinct repository UUID.
+
 ### 2.3 Capacity and Online Impact
 
 Reserve separate space for source WAL retention, full bases, backup sealing, recovery workspaces, and query temporary files. A full backup performs a checkpoint, file copying, image recovery, index preparation, and verification. Its final size and duration depend on the data and indexes; no fixed size multiplier or throughput can be promised.
@@ -195,6 +197,8 @@ performs a recovery rehearsal. `restore --dry-run` verifies the selected
 dependencies without installing an image. With an explicit base and a fixed
 target, `restore --resume` validates cached chunks and downloads any missing or
 damaged chunks.
+
+Local recovery also accepts a readable, read-only repository. Recovery writes to a private copy in the destination workspace. The installed image remains read-only unless you select `--writable`.
 
 A job completes after its catalog commit is confirmed. Network and service
 errors are reported in the existing job and archive status fields. The source
@@ -551,7 +555,7 @@ wodenbase-backup init --repository /tmp/mydb/repository \
   --wal-encoding ADAPTIVE_LZ4
 ```
 
-WAL encoding supports `NONE` and `ADAPTIVE_LZ4`, with adaptive LZ4 as the default. AES-256-GCM encryption is optional. Encoding, key ID, and key binding are fixed at initialization and cannot subsequently be changed in place.
+WAL encoding supports `NONE` and `ADAPTIVE_LZ4`, with adaptive LZ4 as the default. AES-256-GCM encryption is optional. A WAL key ID must contain 1 to 128 ASCII letters, digits, hyphens or underscores. The name `plain` is reserved in all letter cases. Encoding, key ID, and key binding are fixed at initialization and cannot subsequently be changed in place.
 
 ### 9.2 Configure Encrypted Archiving
 
@@ -629,6 +633,8 @@ wodenbase-backup restore --repository /tmp/mydb/imported \
 
 The import target must not exist or must be empty; merging into an existing repository is unsupported. Import checks the bundle and dependencies in a private workspace before publication. Truncation, trailing data, conflicting paths, and objects exceeding limits are rejected. For encrypted repositories, add the corresponding `--key-file` to export, import, verification, and WAL recovery commands. Bundles do not contain keys.
 
+The export spool limit includes the final 32-byte digest. Import preserves the repository UUID. To start archiving to an imported copy, close the original stream, explicitly enable archiving at the new address and take a new full backup. The new stream has its own receipts. A full backup to a different address with the active UUID is rejected while the original stream is enabled.
+
 Bundle checksums establish content integrity, not the authenticity of the producer; accept bundles only from trusted sources.
 
 ## 11. Retention Windows and History Pruning
@@ -673,7 +679,7 @@ Status is returned as `Name` / `Value` rows. Focus on the following fields:
 | `Lifecycle` | Lifecycle states such as `UNCONFIGURED`, `WAITING_BASE`, `PREPARING_BASE`, `ACTIVE`, `DRAINING`, `CLOSED`, or `BROKEN` |
 | `Health` | `OK`, `WAITING_FOR_COMMAND` in manual mode, and `BROKEN`, `WAL_PRESSURE`, `ERROR`, `RETRYING`, or `CLOSED_PENDING_REPOSITORY` |
 | `Latest_Base`, `Latest_Base_LSN`, `Latest_Base_Time` | Latest base and its end position |
-| `QUERY_READY` / `CONTINUATION_READY` | Base readiness flags in the current control state; these do not replace integrity verification |
+| `QUERY_READY` / `CONTINUATION_READY` | The first flag indicates a recorded base. The second requires a base and a current stream in `ACTIVE` or `DRAINING`. Both describe control state, independently of integrity verification. |
 | `Stream_ID`, `Source_ID`, `Repository_ID` | Identify the source, repository, and stream being monitored |
 | `Repository_URI` | Bound repository address; use this exact target when stopping a broken archive, including an explicit `DISCARD_PENDING=TRUE` stop when the repository is unavailable |
 | `Source_LSN` / `Durable_Archived_LSN` | Current source log position and durably archived position |
@@ -696,6 +702,8 @@ ALTER WB BACKUP TO 'file:///tmp/mydb/repository'
 ```
 
 The budget counts actual WAL frame bytes. Under pressure, new business writes fail, while reads, archiving, policy administration, and rollback retain a management path. The system neither silently discards WAL nor automatically disables protection. Writes are also subject to filesystem space admission; increasing the WAL budget does not replace adding real capacity.
+
+Under disk space protection, `SHOW WB BACKUP STATUS`, `SHOW WB BACKUP JOBS`, and `SHOW WB BACKUPS FROM` remain available for diagnosis. Backup commands that change state still require write admission.
 
 Deferred redo for already accepted changes, commit decisions, and physical rollback compensation retain an emergency append path. They still count toward pending WAL and require physical disk space, so the budget is an admission threshold rather than a hard byte ceiling for in-flight transactions. A failed initial base whose repository is unavailable retains its recovery pin; the coordinator retries reconciliation after repository availability returns, including in manual archive mode.
 
@@ -739,9 +747,13 @@ wodenbase-backup verify --repository /tmp/mydb/repository --record
 wodenbase-backup diagnostics --repository /tmp/mydb/repository
 ```
 
-`--dry-run` pins the catalog generation/digest and reports the source/timeline/stream, base, requested and actual target, prepared XA, WAL dependency summary, validation level, and lower bound on space. It creates neither the target nor missing parent directories. It reads and verifies base digests and required WAL, which may incur substantial I/O. When the space upper bound is unknown, it reports a null value with an explanation; the lower bound is not a promise of the capacity needed to finish recovery. Actual recovery pins its own catalog again.
+`--dry-run` pins a catalog generation and verifies the selected baseline and WAL without creating the destination or missing parent directories. The report includes the source, timeline, stream, base, requested and actual target, validation level and WAL dependencies. `prepared_xa` counts unresolved XA branches at the selected recovery point, including changes after the baseline.
 
-`recoverability` validates only metadata by default and lists recoverable intervals based on retained bases and continuous WAL; it does not prove payload integrity. `--verify` validates base and WAL payloads. Closure or abandonment records include the last confirmed position. `verify --record` explicitly saves the latest verification result; add `--recover-check --work-dir /tmp/mydb/drill` to save an independent rehearsal result. `diagnostics` shows each result's catalog, errors, and a stale flag relative to the current catalog. An old success record does not validate newly published objects.
+For a time target, preflight, restore and export use the earliest confirmed WAL range or time fence that covers the requested instant. They validate complete ranges in the required prefix, including the final range if the target falls inside it. Later ranges are still checked by repository-wide `verify`.
+
+The `minimum_work_bytes` estimate includes the image, a second baseline copy for remote or resumable restores, the range plan and index, two copies of accepted WAL and an eight-byte length per frame. Include `--resume` in preflight if you plan to use it for recovery. Preflight rejects a known spool limit overrun. Free space is sampled separately. Undo, recovery and index rebuilding can require more space, so the upper bound is unknown. Each restore pins its own catalog again.
+
+`recoverability` validates only metadata by default and lists recoverable intervals based on retained bases and continuous WAL; it does not prove payload integrity. `--verify` validates base and WAL payloads. Closure or abandonment records include the last confirmed position. `verify --record` explicitly saves the latest verification result; add `--recover-check --work-dir /tmp/mydb/drill` to save an independent rehearsal result. `diagnostics` shows each result's catalog, errors, and a stale flag relative to the current catalog. The rehearsal uses the catalog and target selected at the start of verification. Its recorded scope includes the chosen base and stream, restored LSN, source time and dependency digest. The stale flag compares catalogs only. An idle time fence can advance without a new local catalog generation.
 
 `SHOW WB BACKUP JOBS` lists the most recent jobs first, adding creation/start/end times, failure classification, per-phase durations, actual target repository ID, completed file count, and bytes remaining in the current copy phase. Phases that cannot be estimated report NULL, and existing field order is preserved. Automatic archiving also runs through a bounded job queue. `SHOW WB BACKUP STATUS` distinguishes BROKEN, resource pressure, error retries, waiting for manual action, and closed states, and reports source time lag, consecutive errors, resource settings, and process-lifetime I/O counters. These count logical operations in that process, not all kernel physical I/O; child processes are counted separately. The full manifest's `capture_stats` records both freezes and their subphases, bytes successfully read stably, file counts, and sealing resource settings.
 
@@ -756,7 +768,7 @@ wodenbase-backup checkpoint --repository /tmp/mydb/repository --gc
 
 `inspect-operation` checks the ownership journal with its digest and the OS lock. `--apply` cleans only private workspaces with proven ownership and no active holder; it neither skips object validation nor deletes arbitrary unknown files. Other kinds include `repository-init`, `control-init`, `import-work`, `export-work`, `range-work`, `generation-pins`, `wal-pins`, and `catalog-checkpoint`. `confirm` fully verifies an installed image or repository and reconfirms synchronization; it does not advance archive ACKs for the source. `gc` cleans committed deletion intents and leftover artifacts with proven ownership, without implicitly setting a retention window. `checkpoint --gc` compacts the cold catalog chain into history packs backed by digest proofs and removes packed loose files under an exclusive GC lease. Old source receipts must still pass membership proofs for their original generation/digest. Automatic checkpoints run every 1024 generations.
 
-After repairing missing or corrupt objects, explicitly reapply the original MANUAL/CONTINUOUS policy on a BROKEN source. Before restarting protection, the system checks source/timeline, ancestry of old receipts, and all live dependencies; protection is not restored while objects remain corrupt. Increasing the WAL budget alone does not constitute a repair. Abandoning the tail first persists a source-side closure intent. An offline repository may show `CLOSED_PENDING_REPOSITORY`; repository closure is recorded only after reconciliation. An abandoned position is never reported as backed up.
+After repairing missing or corrupt objects, explicitly reapply the original MANUAL/CONTINUOUS policy on a BROKEN source. Before restarting protection, the system checks source/timeline, ancestry of old receipts, and all live dependencies; protection is not restored while objects remain corrupt. Increasing the WAL budget alone does not constitute a repair. Abandoning the tail first persists a source-side closure intent. An offline repository may show `CLOSED_PENDING_REPOSITORY`; repository closure is recorded only after reconciliation. The source must confirm the pending closure in the original repository before it can enable a new stream or switch repositories. An abandoned position is never reported as backed up.
 
 `gc` authenticates catalog reachability before deleting unreferenced objects. It does not require live payloads to pass data verification; damaged reachable objects remain protected and must still be diagnosed with `verify`. `prune` continues to verify retained recovery payloads before changing retention.
 

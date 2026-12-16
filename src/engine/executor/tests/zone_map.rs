@@ -3221,6 +3221,14 @@ fn zone_map_review_independent_range_repair_and_control() {
         ["PAUSED", "1", "4", "2", "1", "0"]
     );
     assert_eq!(command("STATUS"), ["PAUSED", "1", "4", "2", "1", "0"]);
+    let status = review_rows(&engine, "SELECT repair_state,repair_stop_reason,repair_first_zone,repair_end_zone,repair_next_zone,repair_replaced FROM information_schema.wb_zone_map_storage WHERE table_name='zm_fix'");
+    assert_eq!(
+        status[0]
+            .iter()
+            .map(Value::to_display_string)
+            .collect::<Vec<_>>(),
+        ["PAUSED", "LIMIT", "1", "4", "2", "1"]
+    );
     let partial = zones();
     for (index, row) in partial.iter().enumerate() {
         if index == 1 {
@@ -3407,4 +3415,218 @@ fn zone_map_review_runtime_domains_do_not_cross_partition_boundaries() {
     engine.execute("SET GLOBAL wb_zone_map_enabled=ON").unwrap();
     assert!(db.zone_map_ranges_for_probe(txn, &probe, ids[1]).is_none());
     assert_eq!(review_rows(&engine, sql)[0][0].to_display_string(), "3");
+}
+
+#[test]
+fn zone_map_live_diagnostics_and_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE dropped(id INT,v INT)",
+        "INSERT INTO dropped VALUES(1,42)",
+        "ALTER TABLE dropped DROP COLUMN v, ALGORITHM=INSTANT",
+        "ALTER TABLE dropped ADD COLUMN v INT DEFAULT 7, ALGORITHM=INSTANT",
+        "INSERT INTO dropped VALUES(2,9)",
+        "ANALYZE TABLE dropped",
+        "REPAIR ZONE MAP dropped",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let observed = review_rows(&engine, "SELECT min_value,max_value FROM information_schema.wb_zone_maps WHERE table_name='dropped' AND column_name='v'");
+    assert_eq!(observed.len(), 1, "{observed:?}");
+    assert_eq!(observed[0][0].to_display_string(), "7");
+    assert_eq!(observed[0][1].to_display_string(), "9");
+}
+
+#[test]
+fn zone_map_residual_evaluation_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE met(id INT,a INT)",
+        "INSERT INTO met VALUES(1,1),(2,9),(NULL,1)",
+        "ANALYZE TABLE met",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    for pred in [
+        "JSON_EXTRACT(CONCAT(a,'X'),'$.x')=1 AND id=10",
+        "EXP(a*1000)>1 AND id=10",
+        "id=10 AND EXP(a*1000)>1",
+        "id=NULL AND EXP(a*1000)>1",
+        "id IN (10,NULL) AND EXP(a*1000)>1",
+        "(id=1 AND EXP(a*1000)>1) AND id=10",
+        "(EXP(a*1000)>1 AND id=10) OR id=20",
+    ] {
+        for hint in ["NO_ZONE_MAP(met)", "ZONE_MAP(met)", ""] {
+            let sql = format!("SELECT /*+ NO_PARALLEL {hint} */ id FROM met WHERE {pred}");
+            assert!(
+                engine.execute(&sql).and_then(|r| r.materialize()).is_err(),
+                "{sql}"
+            );
+        }
+    }
+}
+
+#[test]
+fn zone_map_wide_exact_decimal_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let big = "123456789012345678901234567890123456789012345.12345";
+    engine
+        .execute("CREATE TABLE wide(id INT,d DECIMAL(65,5),a DECIMAL(38,5)) ZONE_SIZE=64K")
+        .unwrap();
+    engine.execute(&format!("INSERT INTO wide VALUES(1,{big},1234567890123456789012345.12345),(2,1.2,1.2),(3,-{big},NULL)")).unwrap();
+    for sql in [
+        "ANALYZE TABLE wide",
+        "REPAIR ZONE MAP wide",
+        "UPDATE wide SET d=7.25 WHERE id=2",
+    ] {
+        engine.execute(sql).unwrap();
+        let states = review_rows(&engine,"SELECT state FROM information_schema.wb_zone_maps WHERE table_name='wide' AND column_name IN ('a','d')");
+        assert_eq!(states.len(), 2);
+        assert!(
+            states.iter().all(|r| r[0].to_display_string() == "Ready"),
+            "{states:?}"
+        );
+        for pred in [
+            format!("d={big}"),
+            format!("d<=-{big}"),
+            "d IN (7.25,1.2)".into(),
+            "a=1234567890123456789012345.12345".into(),
+        ] {
+            let select = |hint| {
+                review_rows(&engine,&format!("SELECT /*+ NO_PARALLEL {hint}(wide) */ id FROM wide WHERE {pred} ORDER BY id"))
+            };
+            assert_eq!(select("ZONE_MAP"), select("NO_ZONE_MAP"), "{pred}");
+        }
+    }
+}
+
+#[test]
+fn zone_map_discrete_not_in_complete_cover() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in ["CREATE TABLE gaps(a INT,b BIGINT UNSIGNED)", "INSERT INTO gaps VALUES(10,18446744073709551614),(11,NULL),(12,18446744073709551615),(NULL,NULL)", "ANALYZE TABLE gaps"] {
+        engine.execute(sql).unwrap();
+    }
+    for pred in [
+        "a NOT IN (12,10,11,11,20)",
+        "b NOT IN (18446744073709551615,18446744073709551614)",
+    ] {
+        let sql = format!("SELECT /*+ ZONE_MAP(gaps) NO_PARALLEL */ a FROM gaps WHERE {pred}");
+        let plan =
+            review_rows(&engine, &format!("EXPLAIN FORMAT=TREE {sql}"))[0][0].to_display_string();
+        assert!(plan.contains("pages=0/"), "{plan}");
+        assert!(review_rows(&engine, &sql).is_empty());
+    }
+    assert_eq!(
+        review_rows(
+            &engine,
+            "SELECT /*+ ZONE_MAP(gaps) */ a FROM gaps WHERE a NOT IN (10,12)"
+        )
+        .len(),
+        1
+    );
+}
+
+#[test]
+fn zone_map_composite_and_null_safe_build_projection() {
+    use crate::engine::executor::select::{bloom::BloomFilter, plan::runtime_filter_zone_ranges};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE zpair(a INT,b INT,pad VARCHAR(700)) ZONE_SIZE=64K",
+        // Parallel INSERT ... SELECT can write chunks out of order. Place the
+        // two probe keys in separate statements on opposite sides of the bulk load.
+        "INSERT INTO zpair VALUES(NULL,1,REPEAT('X',600))",
+        "INSERT INTO zpair SELECT n,n,REPEAT('X',600) FROM generate_series(2,1998) AS g(n)",
+        "INSERT INTO zpair VALUES(1999,1999,REPEAT('X',600)),(2000,2000,REPEAT('X',600))",
+        "ANALYZE TABLE zpair",
+        "CREATE TABLE zbuild(a INT,b INT)",
+        "INSERT INTO zbuild VALUES(NULL,1),(1000,1000),(1999,1999),(1998,1997)",
+        "ANALYZE TABLE zbuild",
+    ] {
+        e.execute(sql).unwrap();
+    }
+    let db = e.db_for_tests();
+    let schema = db.table("test.zpair").unwrap();
+    let pages = db.heap_page_count_for_storage(schema.id).unwrap();
+    let table = crate::planner::PlanTable::new(schema.id, schema, None);
+    let txn = crate::storage::TxnView::read_only(
+        db.visible_scn(),
+        crate::storage::IsolationLevel::ReadCommitted,
+    );
+    let mut bloom = BloomFilter::new(2);
+    let rows = [
+        [Value::Null, Value::Int(1)],
+        [Value::Int(1999), Value::Int(1999)],
+    ];
+    bloom.retain_zone_values(2, 2, |r, c| Some(rows[r][c].clone()));
+    let domain = crate::planner::RuntimeFilter::BloomKey {
+        keys: vec![Expr::Identifier("a".into()), Expr::Identifier("b".into())],
+        null_safe: vec![true, false],
+        filter: Arc::new(bloom),
+        rejected: None,
+    };
+    let ranges = runtime_filter_zone_ranges(db, txn, &table, &domain).unwrap();
+    assert_eq!(ranges.len(), 2, "{ranges:?}");
+    assert_eq!(ranges[0].0, 0);
+    assert!(ranges.iter().map(|(l, h)| h - l).sum::<u64>() < pages);
+    let sql="SELECT /*+ NO_PARALLEL */ f.b FROM zpair f JOIN zbuild d ON f.a <=> d.a AND f.b=d.b ORDER BY f.b";
+    let actual = review_rows(&e, sql);
+    assert_eq!(
+        actual,
+        vec![
+            vec![Value::Int(1)],
+            vec![Value::Int(1000)],
+            vec![Value::Int(1999)]
+        ]
+    );
+    assert_eq!(
+        actual,
+        review_rows(
+            &e,
+            &sql.replace("NO_PARALLEL", "NO_PARALLEL NO_ZONE_MAP(f)")
+        )
+    );
+}
+
+#[test]
+fn zone_map_diagnostics_separate_costs_and_unsupported_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE zmetrics(id INT, payload TEXT NOT NULL, other BLOB)",
+        "INSERT INTO zmetrics VALUES(1,'a',NULL),(9,'b','abc')",
+        "ANALYZE TABLE zmetrics",
+    ] {
+        e.execute(sql).unwrap();
+    }
+    let metric = |name: &str| {
+        review_rows(&e,&format!("SELECT metric_value FROM information_schema.wb_engine_status WHERE metric_name='zone_map_{name}_membership_checks'"))[0][0].to_display_string().parse::<u64>().unwrap()
+    };
+    let sql = "SELECT /*+ NO_PARALLEL ZONE_MAP(zmetrics) */ id FROM zmetrics WHERE id=5";
+    let start = metric("execution");
+    let plan = metric("plan");
+    review_rows(&e, &format!("EXPLAIN FORMAT=TREE {sql}"));
+    assert!(metric("plan") > plan);
+    assert_eq!(metric("execution"), start);
+    assert!(review_rows(&e, sql).is_empty());
+    assert!(metric("execution") > start);
+    assert_eq!(review_rows(&e,"SELECT coverage_reason FROM information_schema.wb_zone_maps WHERE table_name='zmetrics' AND column_name='payload'")[0][0].to_display_string(),"UNSUPPORTED_TYPE");
+    assert!(review_rows(
+        &e,
+        "SELECT /*+ ZONE_MAP(zmetrics) */ id FROM zmetrics WHERE payload IS NULL"
+    )
+    .is_empty());
+    assert_eq!(
+        review_rows(
+            &e,
+            "SELECT /*+ ZONE_MAP(zmetrics) */ id FROM zmetrics WHERE other IS NULL"
+        )
+        .len(),
+        1
+    );
 }

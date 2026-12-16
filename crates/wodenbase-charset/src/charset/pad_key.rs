@@ -14,6 +14,9 @@ pub(super) fn mode(info: &CollationInfo) -> Option<PadKeyMode> {
     if !info.is_compiled || !info.pad_space {
         return None;
     }
+    if info.name.ends_with("_unicode_520_ci") {
+        return Some(PadKeyMode::Wide(0x020a));
+    }
     if info.binary || info.native_charset.is_some() || info.charset == "ascii" {
         return Some(PadKeyMode::Byte);
     }
@@ -353,6 +356,10 @@ fn write_wide(value: &str, pad: u16, out: &mut Vec<u8>) {
     if pad == 32 {
         for ch in value.chars() {
             emit(legacy_general::primary(ch));
+        }
+    } else if pad == 0x020a {
+        for ch in value.chars() {
+            uca52::scalar(ch, &mut emit);
         }
     } else {
         for ch in value.chars() {

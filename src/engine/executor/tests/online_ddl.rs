@@ -3104,7 +3104,7 @@ fn wb_ddl_jobs_view_retains_terminal_index_history_when_idle() {
     };
     assert_eq!(
         rs.columns.len(),
-        17,
+        21,
         "wb_ddl_jobs includes identity, progress, cancellation, and capture/publication telemetry"
     );
     assert_eq!(
@@ -3118,7 +3118,11 @@ fn wb_ddl_jobs_view_retains_terminal_index_history_when_idle() {
             "CAPTURE_PEAK_BYTES",
             "CUTOVER_RETRIES",
             "PREPARE_US",
-            "PUBLISH_US"
+            "PUBLISH_US",
+            "CAPTURE_SPILL_BYTES",
+            "REPLAY_US",
+            "BARRIER_WAIT_US",
+            "CATCH_UP_PASSES"
         ]
     );
     assert_eq!(rs.rows.len(), 1);

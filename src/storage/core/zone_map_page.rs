@@ -1316,3 +1316,7 @@ mod tests {
             .is_err());
     }
 }
+
+pub(super) fn costing() -> bool {
+    COST_PROBE.with(|probe| probe.get().is_some())
+}

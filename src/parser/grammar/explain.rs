@@ -252,8 +252,8 @@ fn parse_extension(sql: &str, allow_target: bool) -> Result<Option<Statement>, P
         if !matches!(&target, Statement::AlterTable(_)) {
             return Ok(None);
         }
-        if analyze || matches!(format, Some(ExplainFormat::Tree | ExplainFormat::Json)) {
-            return Err(cursor.expected("EXPLAIN [FORMAT=TRADITIONAL] ALTER TABLE"));
+        if analyze || matches!(format, Some(ExplainFormat::Tree)) {
+            return Err(cursor.expected("EXPLAIN [FORMAT=TRADITIONAL|JSON] ALTER TABLE"));
         }
     }
     Ok(Some(Statement::Explain {

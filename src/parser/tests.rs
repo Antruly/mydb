@@ -7691,3 +7691,64 @@ fn audit_p0p1_fields_options_accept_all_orders_and_reject_duplicates() {
         }
     }
 }
+#[test]
+fn flush_local_tables_uses_maintenance_statement() {
+    for modifier in ["LOCAL", "NO_WRITE_TO_BINLOG"] {
+        for tail in [
+            "TABLES",
+            "TABLES t, `db`.`Other`",
+            "TABLES WITH READ LOCK",
+            "TABLES t FOR EXPORT",
+            "TABLES t WITH READ LOCK",
+        ] {
+            let expected = parse_statement(&format!("FLUSH {tail}")).unwrap();
+            assert_eq!(
+                parse_statement(&format!("FLUSH {modifier} {tail}")).unwrap(),
+                expected
+            );
+            assert_eq!(
+                parse_statement(&format!(
+                    "/* client */ FLUSH /* option */ {modifier}\n {tail};"
+                ))
+                .unwrap(),
+                expected
+            );
+        }
+    }
+}
+#[test]
+fn alter_table_rename_optional_to_keeps_other_actions() {
+    for (plain, explicit) in [
+        (
+            "ALTER TABLE old RENAME new",
+            "ALTER TABLE old RENAME TO new",
+        ),
+        (
+            "ALTER TABLE `db`.`old` RENAME `db`.`sandboxes`",
+            "ALTER TABLE `db`.`old` RENAME TO `db`.`sandboxes`",
+        ),
+        (
+            "ALTER TABLE old ADD COLUMN x DECIMAL(10,2), RENAME `新表`",
+            "ALTER TABLE old ADD COLUMN x DECIMAL(10,2), RENAME TO `新表`",
+        ),
+        (
+            "ALTER /* client */ TABLE old RENAME /* target */ new",
+            "ALTER TABLE old RENAME TO new",
+        ),
+    ] {
+        assert_eq!(
+            parse_statement(plain).unwrap(),
+            parse_statement(explicit).unwrap(),
+            "{plain}"
+        );
+    }
+    for sql in [
+        "ALTER TABLE old RENAME AS new",
+        "ALTER TABLE old RENAME COLUMN x TO y",
+        "ALTER TABLE old ADD COLUMN `RENAME` INT",
+        "ALTER TABLE old ADD COLUMN x VARCHAR(20) DEFAULT 'RENAME new'",
+    ] {
+        parse_statement(sql).unwrap();
+    }
+    assert!(parse_statement("ALTER TABLE old RENAME").is_err());
+}

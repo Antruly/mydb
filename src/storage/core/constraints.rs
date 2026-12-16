@@ -4689,7 +4689,7 @@ fn validate_columns(columns: &[String], table_columns: &[ColumnSchema]) -> Resul
     for column in columns {
         if !table_columns
             .iter()
-            .any(|existing| normalize_name(&existing.name) == normalize_name(column))
+            .any(|existing| existing.matches_live_name(column))
         {
             return Err(error(
                 crate::error::catalog::ER_KEY_COLUMN_DOES_NOT_EXITS,
@@ -4842,7 +4842,7 @@ fn validate_index_key_parts(
         };
         let Some(column) = table_columns
             .iter()
-            .find(|existing| normalize_name(&existing.name) == normalize_name(column_name))
+            .find(|existing| existing.matches_live_name(column_name))
         else {
             return Err(error(
                 crate::error::catalog::ER_KEY_COLUMN_DOES_NOT_EXITS,
@@ -4885,7 +4885,7 @@ fn validate_index_key_parts(
         for name in columns {
             let column = table_columns
                 .iter()
-                .find(|c| c.name.eq_ignore_ascii_case(name))
+                .find(|c| c.matches_live_name(name))
                 .ok_or_else(|| {
                     error(
                         crate::error::catalog::ER_BAD_FT_COLUMN,
@@ -4926,7 +4926,7 @@ fn validate_index_key_parts(
         }
         let Some(column) = table_columns
             .iter()
-            .find(|existing| normalize_name(&existing.name) == normalize_name(column_name))
+            .find(|existing| existing.matches_live_name(column_name))
         else {
             continue; // existence already rejected by validate_columns
         };
@@ -4975,7 +4975,7 @@ fn enforce_key_columns_not_null(
     for column in columns {
         let Some(schema) = table_columns
             .iter_mut()
-            .find(|existing| normalize_name(&existing.name) == normalize_name(column))
+            .find(|existing| existing.matches_live_name(column))
         else {
             return Err(error(
                 crate::error::catalog::ER_KEY_COLUMN_DOES_NOT_EXITS,
@@ -5000,7 +5000,7 @@ fn validate_spatial_columns_not_null(
     for column in columns {
         let Some(schema) = table_columns
             .iter()
-            .find(|existing| normalize_name(&existing.name) == normalize_name(column))
+            .find(|existing| existing.matches_live_name(column))
         else {
             return Err(error(
                 crate::error::catalog::ER_KEY_COLUMN_DOES_NOT_EXITS,
@@ -5054,24 +5054,24 @@ fn validate_existing_unique_index_values(
     // Functional indexes need the expression evaluator's full-row context;
     // retain the authoritative generic path for them. Plain indexes can scan
     // only their key columns and avoid materialising every wide heap row.
-    if index.has_expression_parts() {
+    if index.has_expression_parts() || index.predicate.is_some() {
+        use crate::engine::executor::mem_budget::{ControlledMemoryCategory, ControlledMemoryCharge};
+        let mut charge = ControlledMemoryCharge::try_new(ControlledMemoryCategory::DdlCopy, 0)?;
         let mut seen = crate::util::fast_hash::ah_hash_set();
-        for row in db.scan_rows(&table.qualified_name(), txn)? {
-            if !table.index_contains_row(index, &row.values)? { continue; }
-            let key = table.index_key(index, &row.values)?;
-            if key.0.iter().any(|part| matches!(part, KeyPart::Null)) {
-                if index.primary {
-                    return Err(error(
-                        crate::error::catalog::ER_INVALID_USE_OF_NULL,
-                        "invalid use of NULL value for primary key",
-                    ));
+        db.scan_rows_ordered_streaming(&table.qualified_name(), txn, |values| {
+            crate::engine::cancel::check_cancelled()?;
+            for key in table.constraint_keys(index, values, true)? {
+                if index.primary && key.contains_null() {
+                    return Err(error(crate::error::catalog::ER_INVALID_USE_OF_NULL,
+                        "invalid use of NULL value for primary key"));
                 }
-                continue;
+                charge.try_grow(key.heap_capacity_bytes().saturating_add(2 * std::mem::size_of::<IndexKey>()))?;
+                if !seen.insert(key.clone()) {
+                    return Err(duplicate_entry_error(table, index, &key));
+                }
             }
-            if !seen.insert(key.clone()) {
-                return Err(duplicate_entry_error(table, index, &key));
-            }
-        }
+            Ok(())
+        })?;
         return Ok(());
     }
     let column_indexes = index

@@ -153,7 +153,8 @@ results or affected-row counts with MySQL:
 - The server rejects `DROP TABLE ... ON`, `DROP TABLE ... PURGE` and `DROP TEMPORARY INDEX` before removing objects. Use [DROP TABLE](statement/ddl/drop-table.md), [DROP INDEX](statement/ddl/drop-index.md) and the [recycle bin](recycle-bin.md) controls.
 - Keep LIKE separate from AS SELECT, table options and partition clauses. When a persistent LIKE target uses a session temporary source, the binlog carries the resolved CREATE definition.
 - Explicit CTAS columns must have distinct names. The merged definition requires at least one visible column. Declare foreign keys using table-level FOREIGN KEY clauses. Column-level REFERENCES is rejected.
-- Use [EXPLAIN ALTER TABLE](statement/ddl/alter-table.md#previewing-an-alter) to check the planned algorithm and metadata lock. The preview does not run data validation.
+- Use [EXPLAIN ALTER TABLE](statement/ddl/alter-table.md#previewing-an-alter) to check the planned algorithm and metadata lock. FORMAT=JSON adds source leaf counts, lock details and recorded heap size estimates. The preview does not run data validation.
+- Persistent partitioned CTAS supports GLOBAL indexes. [Unique B-tree indexes](statement/ddl/create-index.md) can enforce a scalar key with INCLUDE payload or the distinct array keys contributed by each row.
 
 #### Supported table DDL
 
@@ -206,7 +207,7 @@ results or affected-row counts with MySQL:
 - **`RENAME TABLE`**: ✅ cross-database renames supported; an existing source renamed to the same normalized name returns 1050, and a missing source returns 1146. Multiple pairs remain atomic.
 - **DDL recovery** uses the data dictionary and WAL, with operation-specific journals for CTAS, COPY, and partition reorganization. Persistent RENAME TABLE and RENAME INDEX update catalog names while stable IDs preserve physical paths. TRUNCATE publishes a fresh empty physical identity. DROP and TRUNCATE can retain the old data in the [recycle bin](recycle-bin.md) or retire it for cleanup after publication.
 - **Temporary table DDL**: CREATE/DROP TEMPORARY do not implicitly commit, but the object operations are not rollbackable (ROLLBACK
-  warnings 1751/1752); ALTER/CREATE INDEX/TRUNCATE do implicitly commit.
+  warnings 1751/1752). ALTER, CREATE INDEX, DROP INDEX and TRUNCATE implicitly commit. Execution errors such as an unsupported build algorithm can therefore leave earlier DML committed. If this commit drops a temporary target via ON COMMIT DROP, the statement fails with 1146 and leaves a same-name permanent table untouched. See [temporary ALTER](statement/ddl/alter-table.md#session-temporary-tables).
 - **Temporary table scope**: session-private and taking precedence over same-name persistent tables, supporting LIKE/CTAS, generated columns, CHECK,
   B-tree/functional indexes, transactional DML, and SAVEPOINTs; temporary-table FKs and partitioning are explicitly rejected.
   By default each session is limited to 1024 tables, 1 GiB allocated heap/LOB/index space, and 64 MiB undo,
@@ -324,7 +325,7 @@ for syntax and operational limits.
 - **Non-recursive CTE views**: multiple references share the materialized result; recursive CTE views still fail explicitly with 1235.
 - **Locking reads**: simple updatable views, mergeable INNER/LEFT/RIGHT JOIN views, and their supported joins with base tables support real row locks and NOWAIT/SKIP LOCKED; supported NATURAL and USING joins preserve separate lock targets. Window queries lock contributing inputs before ranking. Lateral sources and unsupported grouped or derived shapes are rejected. Lock clauses inside a view definition fail explicitly with 1235 at CREATE/ALTER instead of being silently ignored.
 - **Dependency revalidation**: ALTER/REPLACE VIEW propagates invalidation and rebinds dependent views; DROP DATABASE invalidates cross-database dependencies; missing dependencies report 1356.
-- **Normalized definition echo**: `SHOW CREATE VIEW` / `IS.views.VIEW_DEFINITION` echo the normalized definition (identifier backquoting, `db.tbl` qualification, `*` expansion, adding `AS alias`); constructs that cannot round-trip (subqueries/windows/CTE/MATCH/GROUP_CONCAT) conservatively fall back to the original text.
+- **Normalized definition echo**: `SHOW CREATE VIEW` / `IS.views.VIEW_DEFINITION` echo the normalized definition (identifier backquoting, `db.tbl` qualification, `*` expansion, adding `AS alias`); supported forms include left-associated joins, aggregate aliases, ordered GROUP_CONCAT, common ranking and aggregate windows with ROWS or RANGE frames, simple derived tables, scalar and IN/EXISTS subqueries, a single inlined CTE and two-arm set operations. Unsupported shapes such as multiple named windows and MATCH retain their original SQL. See [dump interoperability](#view-dependencies-in-mydumper-dumps) for checksum limits.
 - **Column types frozen at CREATE**: expression column types and nullability are determined when the view is created.
 - **Join-view DML**: single-base-table UPDATE over INNER/CROSS JOIN views with direct column projections is supported, including NATURAL/USING joins, preserving the join and WHERE conditions; duplicate matches modify each target row only once; cross-base-table assignments report 1393 and DELETE/REPLACE report 1395. Single-base-table INSERT with an explicit column list remains supported. Outer joins, computed columns, extra outer joins, CHECK OPTION/RETURNING on join views, and nested views over join views remain explicitly restricted. NATURAL/USING join-view INSERT remains restricted.
 - **View definition and dependency behavior**: TRIM special syntax round-trips through normalization; wildcard metadata follows logical column order and excludes dropped/INVISIBLE columns; recreated column names resolve to their current types and character metadata; multi-object DROP VIEW deletes in a single catalog transaction after unified validation; dependent views are revalidated after function rebuilds; source views of INSERT…SELECT go through expansion and privilege validation; CHECK OPTION on non-updatable views reports 1368.
@@ -356,10 +357,13 @@ for syntax and operational limits.
 | GEOMETRY family | ◑ | SRID+WKB, common functions, and spatial indexes work; see GIS boundaries |
 | VECTOR(n) | ➕ | MySQL 8.0.46 Community Server has no equivalent type |
 
-The UCA 9.0 collations implemented for SQL use are `utf8mb4_0900_ai_ci` and `utf8mb4_0900_bin`. Other registered `utf8mb4_*0900*` variants, including accent-sensitive and locale-tailored variants, return error 1235 when selected by name or handshake ID and are not marked compiled in collation metadata. They do not silently fall back to approximate Unicode comparisons.
+The UCA 9.0 collations implemented for SQL use are `utf8mb4_0900_ai_ci`, base `utf8mb4_0900_as_cs` (primary/accent/case levels), and `utf8mb4_0900_bin`. Other registered `utf8mb4_*0900*` variants, including locale-tailored variants, return error 1235 when selected by name or handshake ID and are not marked compiled in collation metadata. They do not silently fall back to approximate Unicode comparisons.
 
-UCA 5.2 (`*_unicode_520_ci`), unimplemented locale-tailored legacy UCA
-variants and `latin1_general_cs` are also rejected with 1235 instead of using approximate weights. Use an
+Base UCA 5.2 (`*_unicode_520_ci`) collations use Unicode 5.2 primary weights,
+MySQL's eight-element expansion limit, supplementary and implicit weights,
+and PAD SPACE semantics, including comparisons, indexes and `WEIGHT_STRING`.
+Unimplemented locale-tailored legacy UCA variants and `latin1_general_cs`
+are rejected with 1235 instead of using approximate weights. Use an
 implemented Unicode collation or an explicitly selected binary collation
 such as `gbk_bin` when only byte ordering is required. A conversion or
 introducer that selects an unimplemented default collation is also rejected;
@@ -378,18 +382,27 @@ alias for the native wodenbase engine.
 
 ### Expressions and Operators
 
+`LOCATE` / `INSTR` / `POSITION` use the haystack's collation and compare
+windows with the needle's encoded byte length, following MySQL 8.0.46.
+Consequently `LOCATE('a','á') = 0`, `LOCATE('á','á') = 1` under the default
+AI/CI collation, and `LOCATE('ss','ß') = 1` because both operands occupy two
+UTF-8 bytes. Equality, LIKE and full-text term keys retain their own contracts.
+
 - ➕ The parser also accepts standalone `OFFSET`, optional derived-table aliases,
   `VALUES` rows without `ROW`, leading empty statements, and plural `EXTRACT`
   units. These forms have defined semantics and are retained as extensions.
 - Derived output names may repeat. Positional results and unambiguous
   projections remain usable; referencing an ambiguous derived column returns
   error 1052 instead of rejecting the whole derived table with 1060.
-- Invalid client-encoded text literals return an encoding error instead of
-  silently becoming binary values or dropping invalid bytes. Use `_binary`
-  literals or hex literals for raw octets. Inert comments do not require valid
+- Quoted literals preserve raw client-charset octets for binary destinations;
+  invalid text units produce warning 1300, and strict text-column assignment
+  rejects invalid data. Invalid identifiers and explicit invalid hexadecimal
+  charset introducers remain errors. Inert comments do not require valid
   client-charset encoding. NUL in a line comment is a syntax error.
-  PyMySQL text-protocol callers should enable `binary_prefix=True` when binding
-  `bytes` or `bytearray` parameters so the driver emits `_binary` literals.
+  PyMySQL and mysqlclient defaults can store arbitrary BLOB bytes. Setting
+  `binary_prefix=True` makes the binary intent explicit and avoids treating
+  those bytes as a text literal. SQLAlchemy also accepts this optional setting
+  as `?charset=utf8mb4&binary_prefix=true` in its MySQL connection URL.
 - `CAST`/typed `CONVERT` reject column-only target types such as `TEXT`,
   `VARCHAR`, `VARBINARY`, and `BLOB`; use `SIGNED`, `CHAR`, or `BINARY` as
   appropriate. `INT`, `INTEGER`, and `BIGINT` remain native aliases of the
@@ -724,6 +737,36 @@ Query hints (`/*+ ... */` and table-level `USE/FORCE/IGNORE INDEX`) are covered 
 - ❌ PG-style `SET TIME ZONE` is rejected with a hint toward the MySQL spelling.
 - `init_connect` supports a dynamic GLOBAL string, startup configuration, and persistence; new logins run multiple SQL statements in order under the user's privileges and discard result sets, while administrators (`CONNECTION_ADMIN` / `SUPER`) and password-expired accounts are skipped. On failure the first command returns 1184, after which the connection is closed and uncommitted transactions cleaned up; RESET_CONNECTION/CHANGE_USER do not rerun it. SQL capabilities reuse the ordinary executor — see [startup configuration](configuration.md).
 - ❌ `lower_case_table_names` is fixed read-only at `1`; `0` / `2` are not supported.
+  For portable Prisma migrations to Linux MySQL mode 0, use explicit lowercase
+  physical names (for example, `@@map("item")`) from the initial migration.
+  For mixed-case models without `@@map`, generate **all** migrations with
+  `prisma migrate dev` on an isolated case-sensitive MySQL development database
+  and use a matching shadow database. Run `prisma migrate deploy` with those
+  same files on both systems. Keep names unique after case folding and check
+  that each ALTER and foreign key uses the original spelling. Introspection
+  on wodenbase reports lowercase physical names. Do not mix generators with
+  different naming policies in one history.
+
+  With Prisma 6.19, another option is to generate reviewed SQL from schema
+  files. Use the current schema for the initial migration and retain its exact
+  version for the next diff. Save each SQL output as a separate migration,
+  then use `prisma migrate deploy` on both databases.
+
+  ```bash
+  npx prisma migrate diff --from-empty --to-schema-datamodel initial.prisma --script
+  npx prisma migrate diff --from-schema-datamodel initial.prisma --to-schema-datamodel schema.prisma --script
+  ```
+
+  Schema diffs do not inspect live databases for drift or include objects
+  absent from the Prisma schema. Review the generated SQL and test replay.
+  A migration naming `item` cannot target a distinct case-sensitive `Item` table.
+  Existing histories can add a separate name-normalization migration, ordered
+  before the unapplied additive migration: `RENAME TABLE Item TO tmp_item,
+  tmp_item TO item` works with both naming policies. Keep applied migration
+  contents/checksums unchanged and update the Prisma mapping. If the failed
+  migration changed no schema, mark only that failed migration rolled back
+  before retrying deployment. Verify shadow replay, foreign keys and retained
+  data; the server does not rewrite migration history.
 - Unknown variables return 1193 by default (an explicit `WB_SYSVAR_UNKNOWN=warn` enables the compatibility warning mode); `SET STATEMENT FOR` is supported.
 
 ### Privilege Gating
@@ -1205,13 +1248,14 @@ wodenbase ships **two fully independent** replication stacks, distinguished in t
 **◑ Row-based replica receiver.** The receiver is a core capability included in every build.
 
 - **IO / SQL threads physically separated**: the IO thread pulls the source binlog into the relay log, and the SQL thread tails the relay and applies per transaction; `START|STOP REPLICA [IO_THREAD|SQL_THREAD]` start/stop them independently.
-- `CHANGE REPLICATION SOURCE TO` / `RESET REPLICA`; file/position, GTID auto-positioning, filtering, `SOURCE_DELAY`, `SOURCE_CONNECT_RETRY`, TLS/mTLS, and `START REPLICA UNTIL` genuinely work. `SOURCE_RETRY_COUNT` bounds reconnects. The negotiated heartbeat respects relay sync and receive deadlines. TLS version/ciphersuite options are advisory and emit warnings.
+- `CHANGE REPLICATION SOURCE TO` / `RESET REPLICA`; file/position, GTID auto-positioning, filtering, `SOURCE_DELAY`, `SOURCE_CONNECT_RETRY`, TLS/mTLS, and `START REPLICA UNTIL` genuinely work. `SOURCE_RETRY_COUNT` bounds reconnects. New channels default to 60 seconds between reconnects. The negotiated heartbeat respects relay sync and receive deadlines. TLS version/ciphersuite options are advisory and emit warnings.
 - Receiver semi-sync is opt-in via `rpl_semi_sync_replica_enabled` (legacy alias `rpl_semi_sync_slave_enabled`). It takes effect on new IO connections, and the receiver acknowledges only durable relay transaction boundaries.
 - A wodenbase instance accepts one active channel per upstream source.
 - `SHOW REPLICA STATUS` aligned to 60 columns + separated IO/SQL thread states + real error backfill + `SHOW RELAYLOG EVENTS`.
 - The connection requires the source to use `binlog_format=ROW` / `binlog_row_image=FULL`, otherwise 1235.
   **The receiver supports `PARTIAL_JSON`**: JSON_DIFF is applied to the full before-image before writing;
   a missing full image or mismatched target type fails explicitly. This does not mean MINIMAL/NOBLOB is received.
+- Both serial and parallel appliers support [transaction retries](statement/replication/start-replica.md#transaction-retries) for row-apply deadlocks and lock wait timeouts. The global `replica_transaction_retries` defaults to 10.
 - ◑ The default single applier can share durability barriers. With `WB_REPL_APPLY_WORKERS` above 1, independent GTID row transactions can execute concurrently with source-ordered commits and rollback of failed successors. The coordinator uses primary and unique key dependencies. `replica_parallel_workers` is read-only and `replica_parallel_type` has no scheduling effect. See [resource configuration](configuration-resources.md).
 - The receiver supports compressed transaction payloads and negotiates zlib, zstd or uncompressed connections separately. Semi-sync reception requires `uncompressed` to be allowed.
 - Restoring an exact wodenbase full base with a valid GTID baseline can seed the executed history for `SOURCE_AUTO_POSITION=1`. Later PITR targets have no automatic baseline.
@@ -1263,6 +1307,48 @@ well as exposed virtual `mysql` tables. Privilege-table read locks block authori
 catalog mutations until unlock. Full-database export does not imply support for
 restoring raw system privilege-table DDL/DML: use account/role DDL and GRANT/REVOKE
 for those catalogs; unsupported direct catalog writes remain explicit errors.
+
+#### View dependencies in mydumper dumps
+
+For new exports, pass `--table-engine-for-view-dependency=InnoDB` to
+**mydumper**. The engine is written into the dump before myloader runs.
+wodenbase rejects `ENGINE=MEMORY` with error 1286 because its persistent
+tables cannot provide MEMORY's volatile-row semantics.
+
+For a completed flat SQL dump with uncompressed view files from mydumper
+1.0.19, prepare a separate copy before loading it into an empty target:
+
+```bash
+python3 scripts/prepare_mydumper_views.py /path/to/dump /path/to/new-copy
+myloader --directory=/path/to/new-copy --checksum=fail
+```
+
+Supply the target connection settings separately. Use a trusted, immutable
+source and allow space for a full copy. The script requires backtick metadata,
+matching view DDL files and the generated integer-only placeholder format.
+It changes only the engine in those placeholders. It preserves the source,
+data, real table engines, view SQL and all recorded checksums. If the layout
+is unsupported, take a new export with the option above. A failed import can
+leave objects behind. Retry in a fresh empty database.
+
+Common view definitions qualify bound source columns with their schema/table
+or alias, matching MySQL presentation. Complex view shapes that use the original
+SQL fallback can still have different definition text/checksums even when
+the restored view executes correctly. In particular, the stored query uses
+the same cross-product representation for a comma list and a conditionless
+`CROSS JOIN`. The printer uses the flat comma-list presentation. For strict
+view checksums, use an explicit `JOIN` with the same operands and predicates.
+When a projection alias shadows a column in a window's ORDER BY, qualify the
+source column with its table name. Simple nonrecursive chains of CTEs may
+also be expressed as nested derived tables. Check equivalence before changing
+a view, especially when it has multiple references or volatile expressions.
+Keep strict checksum verification enabled.
+
+SHOW CREATE VIEW and information_schema
+re-render common definitions from the stored semantic query, including views
+created by earlier binaries, without rewriting the catalog or reparsing SQL.
+Invalid views with missing dependencies retain their saved canonical fallback
+when rebinding cannot resolve the source. Verify restored definitions and row data alongside the tool's checksum diagnostics.
 
 - **Multiple statements per packet**: a single `COM_QUERY` under `CLIENT_MULTI_STATEMENTS` can mix session state, DDL, and DML; autocommit DML each forms its own GTID/XID, explicit transactions are aggregated and published once, and DDL writes an independent QUERY_EVENT at implicit-commit boundaries; the first error stops processing and subsequent statements are not logged.
 - **Semisynchronous transport**: semi-sync binlog dumps require an uncompressed connection. A compressed semi-sync dump returns error 1235 before sending events; it never silently degrades ACK handling. Ordinary compressed SQL and asynchronous binlog dumps remain supported.
@@ -1487,7 +1573,7 @@ degenerate into no-ops.
 
 ## 14. Version and Runtime
 
-- **Product version** `1.1.0`. The MySQL handshake and SQL version string use the `8.0.46` compatibility baseline followed by the product version and build date.
+- **Product version** `1.1.1`. The MySQL handshake and SQL version string use the `8.0.46` compatibility baseline followed by the product version and build date.
 - **Default port**: 8738; **pre-created database**: `test` (`DATABASE()` is NULL when the connection specifies no database, and unqualified table names report 1046); **default data directory**: `./data`.
 - **Default account**: `'root'@'localhost'` / `root` (bootstrap only; changeable via `WB_ROOT_PASSWORD`);
   the local TCP loopback matches localhost, and no remote root account is created by default.
@@ -1580,6 +1666,7 @@ The following expression differences are retained:
 - An UPDATE target table may also appear in a scalar subquery; non-correlated scalar subqueries in reports materialize before writes, avoiding the extra derived-table rewrites demanded by MySQL's 1093 restriction.
 - `PI()` returns the double-precision value `3.141592653589793` and is not truncated to six decimals to match the display form.
 - Native `ROLLUP(...)`, `CUBE(...)`, and `GROUPING SETS (...)` retain each explicit empty grouping set on empty input: `COUNT(*)` is zero and `SUM` is NULL. MySQL-compatible `GROUP BY ... WITH ROLLUP` returns no rows on empty input, matching MySQL 8.0. Constant expressions in window `PARTITION BY` and `ORDER BY` are accepted as values, without MySQL's ordinal restriction.
+- In each query block, a bare `ORDER BY` name prefers a matching SELECT output, including a column projected by `a.*`. For example, `SELECT a.* FROM a JOIN b ON a.id = b.id ORDER BY id` sorts by `a.id` even inside a derived table. Names within sort expressions such as `ORDER BY id + 0` prefer the input columns, so this expression needs a qualifier when both inputs expose `id`.
 - `ANY`/`ALL` subqueries may contain `ORDER BY` and `LIMIT`; these clauses are evaluated inside the subquery before the quantified comparison.
 - `ENUM`/`SET` `MIN`/`MAX` use string ordering consistently across indexed and unindexed execution. They do not reproduce MySQL's plan-dependent ordinal shortcut. SET/string equality also keeps string comparison semantics across access paths; it does not reorder a comparison string such as `b,a` into the stored canonical `a,b`.
 - Wide exact decimal multiplication retains intermediate digits before rounding the result to at most 30 fractional digits. Some large products therefore differ from MySQL's less precise intermediate arithmetic.

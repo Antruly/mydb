@@ -35,6 +35,8 @@ impl ZoneRepairState {
 #[derive(Clone, Copy, Default)]
 struct ZoneRepairProgress {
     state: ZoneRepairState,
+    error_epoch: u64,
+    user_pause: bool,
     first: u64,
     end: u64,
     next: u64,
@@ -45,6 +47,19 @@ struct ZoneRepairProgress {
 }
 
 impl ZoneRepairProgress {
+    fn reason(&self) -> &'static str {
+        use ZoneRepairState::*;
+        match self.state {
+            Pausing | Cancelling | Cancelled => "USER",
+            Paused if self.user_pause => "USER",
+            Paused => "LIMIT",
+            Stale => "IDENTITY_CHANGED",
+            Partial => "DEFERRED",
+            Failed => "ERROR",
+            _ => "NONE",
+        }
+    }
+
     fn current(&self, map: &ZoneMap) -> bool {
         !map.retired.load(Ordering::Acquire)
             && self.epoch == map.invalidation_epoch.load(Ordering::Acquire)
@@ -95,6 +110,9 @@ impl ZoneMap {
                 ))
             }
         };
+        if job.state == Pausing {
+            job.user_pause = true;
+        }
         Ok(job.row(self.storage_id))
     }
 
@@ -195,6 +213,8 @@ impl Database {
             }
             map.ensure_repair_base()?;
             *map.repair.lock() = ZoneRepairProgress {
+                error_epoch: map.error_epoch.load(Ordering::Acquire),
+                user_pause: false,
                 state: Running,
                 first,
                 next: first,
@@ -215,6 +235,7 @@ impl Database {
                 return Err(zone_repair_usage("stale repair cursor, start a new range"));
             }
             job.state = Running;
+            job.user_pause = false;
             job.next
                 .saturating_add(limit.unwrap_or(u64::MAX))
                 .min(job.end)
@@ -232,6 +253,12 @@ impl Database {
         let mut job = map.repair.lock();
         if result.is_err() {
             job.state = if job.current(&map) { Failed } else { Stale };
+        } else if check_coverage
+            && job.state == Complete
+            && job.current(&map)
+            && map.missing_is_empty.load(Ordering::Acquire)
+        {
+            map.acknowledge_repair(job.error_epoch);
         }
         map.rebuild_state.store(
             match job.state {
@@ -243,7 +270,11 @@ impl Database {
         );
         map.rebuild_finished_ms
             .store(now_unix_ms(), Ordering::Release);
-        result.map(|()| job.row(storage_id))
+        let row = job.row(storage_id);
+        drop(job);
+        result
+            .inspect_err(|err| map.record_rebuild_error(err))
+            .map(|()| row)
     }
 
     fn run_zone_repair(

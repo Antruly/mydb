@@ -250,6 +250,7 @@ impl Repository {
             key_fingerprint: key.as_ref().map(|k| sha256_hex(&k.bytes)),
             wal_encoding: encoding.into(),
         };
+        Self::validate_header(&header, FORMAT)?;
         atomic_write_new(&root.join("catalog/CURRENT"), &json(&Position::default())?)?;
         atomic_write_new(&root.join("repository.json"), &json(&header)?)?;
         operation.install()?;
@@ -363,6 +364,18 @@ impl Repository {
         source: &Path,
         initialize: bool,
     ) -> Result<Self, QueryError> {
+        Self::open_for_source(address, source, initialize, None)
+    }
+
+    // An enabled target is identified by both its address and its UUID.
+    // Check this before replaying any remote intent or creating staging files.
+    pub(super) fn open_for_source(
+        address: &Address,
+        source: &Path,
+        initialize: bool,
+        binding: Option<(&Address, &str)>,
+    ) -> Result<Self, QueryError> {
+        let initialize = initialize && !binding.is_some_and(|(bound, _)| bound == address);
         let mut repo = match address {
             Address::Local(path) if initialize && !path.join("repository.json").exists() => {
                 Self::init(path, None, None)?
@@ -370,6 +383,16 @@ impl Repository {
             Address::Object(location) => Remote::open(location, None, None, None, initialize)?,
             _ => Self::open_at(address, None)?,
         };
+        if let Some((bound, id)) = binding {
+            if bound == address && repo.header.id != id {
+                return Err(backup_err("active repository UUID changed"));
+            }
+            if bound != address && repo.header.id == id {
+                return Err(backup_err(
+                    "active repository UUID is bound to another address",
+                ));
+            }
+        }
         if let Some(remote) = &mut repo.remote {
             remote.set_source(source);
             remote.recover_intent()?;

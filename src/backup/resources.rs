@@ -286,6 +286,25 @@ pub(super) fn seal_grants(maximum: usize) -> Result<Vec<BulkPermit>, QueryError>
 pub(super) fn copy_file(source: &Path, destination: &Path, length: u64) -> Result<(), QueryError> {
     if limits()?.bandwidth_bytes_per_sec == 0 {
         fs::copy(source, destination).map_err(|e| io_err("copy image file", e))?;
+        // fs::copy preserves read-only media permissions. Recovery needs to
+        // update only the private image, including its copied WAL segments.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(destination, fs::Permissions::from_mode(0o600))
+                .map_err(|e| io_err("set private image permissions", e))?;
+        }
+        #[cfg(windows)]
+        {
+            let mut permissions = fs::metadata(destination)
+                .map_err(|e| io_err("inspect private image permissions", e))?
+                .permissions();
+            if permissions.readonly() {
+                permissions.set_readonly(false);
+                fs::set_permissions(destination, permissions)
+                    .map_err(|e| io_err("set private image permissions", e))?;
+            }
+        }
         return Ok(());
     }
     let _memory =

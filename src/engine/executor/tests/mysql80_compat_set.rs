@@ -384,6 +384,55 @@ fn sql_log_bin_is_registered_and_round_trips() {
 }
 
 #[test]
+fn replica_transaction_retries_global_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let read = "SELECT @@global.replica_transaction_retries";
+    assert_eq!(as_i64(&select_one(&engine, &mut session, read)), 10);
+    exec(
+        &engine,
+        &mut session,
+        "SET GLOBAL replica_transaction_retries = 0",
+    )
+    .unwrap();
+    assert_eq!(
+        as_i64(&select_one(
+            &engine,
+            &mut session,
+            "SELECT @@global.slave_transaction_retries"
+        )),
+        0
+    );
+    exec(
+        &engine,
+        &mut session,
+        "SET GLOBAL slave_transaction_retries = 3",
+    )
+    .unwrap();
+    assert_eq!(as_i64(&select_one(&engine, &mut session, read)), 3);
+    assert!(exec(
+        &engine,
+        &mut session,
+        "SET SESSION replica_transaction_retries = 1"
+    )
+    .is_err());
+    assert!(exec(
+        &engine,
+        &mut session,
+        "SET GLOBAL replica_transaction_retries = 'invalid'"
+    )
+    .is_err());
+    exec(
+        &engine,
+        &mut session,
+        "SET GLOBAL replica_transaction_retries = DEFAULT",
+    )
+    .unwrap();
+    assert_eq!(as_i64(&select_one(&engine, &mut session, read)), 10);
+}
+
+#[test]
 fn slave_exec_mode_is_registered_and_round_trips() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open_test_engine(dir.path());

@@ -191,7 +191,7 @@ impl Batch {
         end: u64,
         bytes: u64,
         memory: &mut ControlledMemoryCharge,
-    ) -> Result<(), QueryError> {
+    ) -> Result<(), ApplyFailure> {
         let policy = &runner.runtime.flush_policy;
         if self.width == 0 {
             self.width = policy
@@ -221,7 +221,7 @@ impl Batch {
         Ok(())
     }
 
-    fn serial(tasks: Vec<Task>, runner: &ChannelRunner, path: &Path) -> Result<(), QueryError> {
+    fn serial(tasks: Vec<Task>, runner: &ChannelRunner, path: &Path) -> Result<(), ApplyFailure> {
         for mut task in tasks {
             if runner.sql_should_stop() {
                 break;
@@ -242,7 +242,11 @@ impl Batch {
         Ok(())
     }
 
-    pub(super) fn flush(&mut self, runner: &ChannelRunner, path: &Path) -> Result<(), QueryError> {
+    pub(super) fn flush(
+        &mut self,
+        runner: &ChannelRunner,
+        path: &Path,
+    ) -> Result<(), ApplyFailure> {
         if self.tasks.is_empty() {
             return Ok(());
         }
@@ -291,7 +295,8 @@ impl Batch {
                 })
                 .collect(),
             "replica parallel apply",
-        )?;
+        )
+        .map_err(ApplyFailure::before_commit)?;
         let mut schemas = HashMap::new();
         for (database, table) in names {
             let name = crate::storage::table_key(&database, &table);
@@ -348,10 +353,15 @@ impl Batch {
         let _lease = gate.read_arc();
         let mut claims = Vec::with_capacity(count);
         for t in &tasks {
-            claims.push(GtidClaim::acquire(
-                &runner.data_dir,
-                t.boundary.gtid.as_deref(),
-            )?);
+            let Ok(claim) = GtidClaim::acquire(&runner.data_dir, t.boundary.gtid.as_deref()) else {
+                // Attribute contention to its actual transaction, not the
+                // first task in the wave.
+                drop(claims);
+                drop(_lease);
+                drop(locks);
+                return Self::serial(tasks, runner, path);
+            };
+            claims.push(claim);
         }
         for t in &tasks {
             if runner.already_executed(t.boundary.gtid.as_deref().unwrap())? {
@@ -370,7 +380,7 @@ impl Batch {
     }
 }
 
-type Outcome = Result<Option<PendingRelayCommit>, QueryError>;
+type Outcome = Result<Option<PendingRelayCommit>, ApplyFailure>;
 struct Worker {
     send: Option<std::sync::mpsc::SyncSender<(Task, Arc<Turn>)>>,
     result: std::sync::mpsc::Receiver<Outcome>,
@@ -425,29 +435,22 @@ impl Pool {
                             task.boundary.gtid.as_deref(),
                             source_ts,
                         );
-                        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let origin = task.boundary.gtid.clone();
-                            crate::binlog::with_apply_origin(origin.as_deref(), || {
-                                task.run(&runner, index, &turn)
-                            })
-                        }))
-                        .unwrap_or_else(|_| {
-                            Err(crate::error::catalog::ER_GET_ERRNO
-                                .error("replica worker panicked"))
-                        });
-                        if let Err(error) = &out {
-                            runner.update_status(|status| {
-                                status.workers.update(|workers| {
-                                    let worker = &mut workers[index + 1];
-                                    worker.error = Some(ChannelRunner::worker_error_sample(
-                                        &ChannelRunner::thread_error(error),
-                                    ));
-                                    worker.applying.clear();
-                                    worker.started_us = 0;
-                                    worker.source_commit_secs = 0;
+                        let mut out =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let origin = task.boundary.gtid.clone();
+                                crate::binlog::with_apply_origin(origin.as_deref(), || {
+                                    task.run(&runner, index, &turn)
                                 })
+                            }))
+                            .unwrap_or_else(|_| {
+                                Err(crate::error::catalog::ER_GET_ERRNO
+                                    .error("replica worker panicked")
+                                    .into())
                             });
-                        } else if matches!(out, Ok(None)) {
+                        if let Err(failure) = &mut out {
+                            failure.worker = Some(index + 1);
+                        }
+                        if !matches!(out, Ok(Some(_))) {
                             runner.update_status(|status| {
                                 status.workers.update(|workers| {
                                     workers[index + 1].applying.clear();
@@ -490,7 +493,7 @@ impl Pool {
         runner: &ChannelRunner,
         path: &Path,
         tasks: Vec<Task>,
-    ) -> Result<(), QueryError> {
+    ) -> Result<(), ApplyFailure> {
         let order = Arc::new(Turn::default());
         let mut sent = 0;
         let mut failure = None;
@@ -502,7 +505,7 @@ impl Pool {
                 .send((task, order.clone()))
                 .is_err()
             {
-                failure = Some(relay_lock_error());
+                failure = Some(ApplyFailure::from(relay_lock_error()));
                 break;
             }
             sent += 1;
@@ -516,11 +519,18 @@ impl Pool {
                 Ok(Ok(Some(item))) => pending.push(item),
                 Ok(Ok(None)) => {}
                 Ok(Err(e)) => {
-                    failure.get_or_insert(e);
+                    // A failed rollback or worker panic must prevent a retry
+                    // even when an earlier worker hit a temporary error.
+                    if failure
+                        .as_ref()
+                        .is_none_or(|first| first.before_commit && !e.before_commit)
+                    {
+                        failure = Some(e);
+                    }
                 }
                 Err(_) => {
                     order.finish(index, false);
-                    failure.get_or_insert_with(relay_lock_error);
+                    failure = Some(relay_lock_error().into());
                 }
             }
         }
@@ -580,11 +590,15 @@ impl Task {
             let _receipt = runner.row_receipt_guard(&self.boundary)?;
             write_current_row_receipt(db, txn)?;
             Ok(true)
-        })?;
-        if !ready {
-            return Ok(None);
-        }
+        });
         rollback.1 = None;
+        match ready {
+            Ok(true) => {}
+            other => {
+                db.rollback_txn(txn.txn_id)?;
+                return other.map(|_| None).map_err(ApplyFailure::before_commit);
+            }
+        }
         let mut commit = db.commit_txn_deferred(txn.txn_id)?;
         // A local rotation may wait for its predecessor. Publish this
         // transaction before allowing its successor to reserve a position.

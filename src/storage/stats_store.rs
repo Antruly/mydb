@@ -44,9 +44,7 @@ fn bytes(row: &[Value], p: usize) -> Result<&[u8], QueryError> {
 }
 fn col_id(table: &TableSchema, name: &str) -> Result<u32, QueryError> {
     table
-        .columns
-        .iter()
-        .find(|c| c.name.eq_ignore_ascii_case(name))
+        .live_column(name)
         .map(|c| c.column_id)
         .ok_or_else(corrupt)
 }

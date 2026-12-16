@@ -3479,6 +3479,9 @@ pub(crate) fn like_prefix_successor_for_collation(
     if info.id == crate::charset::UTF8MB4_0900_AI_CI_ID {
         return crate::charset::uca9_prefix_successor(prefix).map(Value::String);
     }
+    if info.id == crate::charset::UTF8MB4_0900_AS_CS_ID {
+        return None;
+    }
     let mut weight = Vec::new();
     crate::charset::collation_search_key_by_id_into(info.id, prefix, &mut weight);
     let legacy = matches!(info.name, "utf8mb4_general_ci" | "utf8mb3_general_ci");
@@ -4148,9 +4151,8 @@ pub(crate) fn match_like_pattern_default(value: &str, pattern: &str, escape: Opt
 ///
 /// Fast paths (unchanged from the legacy default path):
 /// * `info.binary` → byte-exact match via [`match_like_pattern`].
-/// * `info.case_sensitive && !info.binary` → byte-exact (ASCII fold is
-///   a no-op; MySQL's `*_cs` collations agree with byte equality on
-///   the char-level equality LIKE demands).
+/// * Legacy case-sensitive rules use the byte matcher. Base UCA 9 AS/CS
+///   uses character weights, preserving canonical single-scalar equivalences.
 /// * `!info.case_sensitive && !info.binary` (CI) with no ESCAPE and
 ///   pure ASCII on both sides → fold to lowercase in thread-local
 ///   scratch and reuse the byte-plan matcher.
@@ -4166,6 +4168,11 @@ pub(crate) fn match_like_pattern_with_info(
     info: &crate::charset::CollationInfo,
 ) -> bool {
     let escape = escape.filter(|&c| pattern.contains(c));
+    if info.id == crate::charset::UTF8MB4_0900_AS_CS_ID {
+        let value: Vec<char> = value.chars().collect();
+        let pattern: Vec<char> = pattern.chars().collect();
+        return like_match_chars_with_info(&value, &pattern, escape, info);
+    }
     if info.binary || info.case_sensitive {
         return match_like_pattern(value, pattern, escape);
     }
@@ -6395,7 +6402,7 @@ pub(crate) fn validate_native_function_arity(name: &str, args: &[Expr]) -> Resul
         | "CURRENT_TIME" | "UTC_TIMESTAMP" | "UTC_TIME" | "SYSDATE" => {
             expect_arg_range(name, args, 0, 1)
         }
-        "CONVERT_USING" => expect_arg_range(name, args, 2, 3),
+        "CONVERT_USING" => expect_arg_range(name, args, 2, 5),
         "JSON_OBJECT" if args.len() % 2 != 0 => Err(error(
             crate::error::catalog::ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
             format!("Incorrect parameter count in the call to native function '{name}'"),
@@ -7735,7 +7742,7 @@ fn eval_function_inner(
             }
         }
         "CONVERT_USING" => {
-            if !matches!(args.len(), 2 | 3) {
+            if !matches!(args.len(), 2..=5) {
                 return Err(error(
                     crate::error::catalog::ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
                     format!("Incorrect parameter count in the call to native function '{name}'"),
@@ -7749,6 +7756,27 @@ fn eval_function_inner(
                 return Ok(Value::Null);
             }
             let introducer = matches!(args.get(2), Some(Expr::Literal(Literal::Bool(true))));
+            // The protocol decoder preserves invalid quoted-string octets.
+            // Explicit hexadecimal introducers retain their strict validation.
+            if introducer && args.len() >= 4 {
+                let bytes = value_bytes(&value);
+                let target =
+                    crate::charset::resolve_collation(&string_value(&eval_arg(&args[3])?))?;
+                if target.charset != charset.name {
+                    let prefix = crate::charset::decode_bytes_prefix(charset.name, &bytes)?;
+                    let encoded =
+                        crate::charset::encode_string_with_replacement(target.charset, &prefix)?;
+                    return crate::charset::decode_bytes(target.charset, &encoded)
+                        .map(Value::String);
+                }
+                return match crate::charset::decode_literal_bytes(charset.name, &bytes) {
+                    Ok(text) => Ok(Value::String(text)),
+                    // Literal diagnostics are emitted before expression
+                    // pruning, including unselected branches and empty scans.
+                    Err(_) => Ok(Value::Bytes(bytes)),
+                };
+            }
+
             // `CONVERT(_latin1 X'E9' USING utf8mb4)`: the operand keeps its
             // introducer's raw octets, which belong to the introducer charset,
             // not to the conversion target.
@@ -10560,6 +10588,11 @@ where
                     expr_collation(&args[0], empty_expr_schema()).map(|collation| collation.charset)
                 });
             let value = eval_one(name, args, eval_arg)?;
+            if contains_raw_quoted_literal(&args[0]) && !statically_binary {
+                if let Some(info) = static_charset {
+                    return Ok(Value::String(info.to_owned()));
+                }
+            }
             if let Some(info) = prepared_parameter_collation(&args[0]) {
                 return Ok(Value::String(info.charset.to_owned()));
             }
@@ -10603,6 +10636,11 @@ where
                 .and_then(|collation| crate::charset::resolve_collation_id(collation.collation_id))
                 .map(|collation| collation.name);
             let value = eval_one(name, args, eval_arg)?;
+            if contains_raw_quoted_literal(&args[0]) && !statically_binary {
+                if let Some(info) = static_collation {
+                    return Ok(Value::String(info.to_owned()));
+                }
+            }
             if let Some(info) = prepared_parameter_collation(&args[0]) {
                 return Ok(Value::String(info.name.to_owned()));
             }
@@ -13847,53 +13885,6 @@ pub(crate) fn mysql_right(input: &str, len: usize) -> String {
     input[cut..].to_owned()
 }
 
-/// Collation-aware variant of [`find_position`], used when no operand
-/// is a binary string: per-character equality follows the default
-/// collation (case + accent folding), mirroring `=` and LIKE. ASCII
-/// inputs fold to lowercase in thread-local scratch and reuse the byte
-/// search; mixed inputs scan char windows with `like_chars_equal`.
-pub(crate) fn find_position_default(haystack: &str, needle: &str, start: i64) -> usize {
-    if !crate::charset::default_collation_is_ci() {
-        return find_position(haystack, needle, start);
-    }
-    if start <= 0 {
-        return 0;
-    }
-    if needle.is_empty() {
-        return start as usize;
-    }
-    let folded = LIKE_FOLD_SCRATCH.with(|cell| {
-        let (hbuf, nbuf) = &mut *cell.borrow_mut();
-        if !ascii_fold_lower(haystack, hbuf) || !ascii_fold_lower(needle, nbuf) {
-            return None;
-        }
-        // ASCII in, ASCII out — the unwraps can't fire; char positions
-        // equal byte positions so the byte search result carries over.
-        let h = std::str::from_utf8(hbuf).unwrap();
-        let n = std::str::from_utf8(nbuf).unwrap();
-        Some(find_position(h, n, start))
-    });
-    if let Some(pos) = folded {
-        return pos;
-    }
-    let h: Vec<char> = haystack.chars().collect();
-    let n: Vec<char> = needle.chars().collect();
-    let start_idx = start as usize - 1;
-    if start_idx >= h.len() || n.len() > h.len() - start_idx {
-        return 0;
-    }
-    for i in start_idx..=(h.len() - n.len()) {
-        if h[i..i + n.len()]
-            .iter()
-            .zip(n.iter())
-            .all(|(&a, &b)| crate::charset::like_chars_equal(a, b))
-        {
-            return i + 1;
-        }
-    }
-    0
-}
-
 /// MySQL `UPPER`/`LOWER` semantics: 1:1 per-character case mapping —
 /// `UPPER('ß')` stays `'ß'` and `LOWER('İ')` is plain `'i'`, never the
 /// multi-char expansions Rust's full case mapping produces (ß→SS,
@@ -14249,9 +14240,8 @@ pub(crate) fn eval_space_core(n: i64) -> Result<Value, QueryError> {
 /// caller distinguishes an explicitly binary operand from a raw hex literal
 /// that is converted into the haystack's text charset. Direct value-only
 /// callers retain the conservative rule that `Value::Bytes` means binary.
-/// Text search compares collation weights at original character boundaries,
-/// supporting UCA expansions (`ß` = `ss`, `Ⅷ` = `viii`) without returning an
-/// offset in the middle of an expanded weight.
+/// Text search compares equal encoded-byte-width windows under the haystack's
+/// collation, including MySQL's truncated final-character behavior.
 pub(crate) fn eval_locate_values(needle: &Value, haystack: &Value, start: i64) -> Value {
     let binary = STRING_SEARCH_BINARY
         .with(std::cell::Cell::get)
@@ -14281,95 +14271,8 @@ pub(crate) fn eval_locate_values(needle: &Value, haystack: &Value, start: i64) -
     Value::Int(find_position_collated(&haystack, &needle, start, collation_id) as i64)
 }
 
-/// MySQL returns the one-based encoded byte position for an empty
-/// search string. Other text searches return character positions.
-pub(crate) fn empty_search_position(haystack: &str, first: usize, collation_id: u16) -> usize {
-    let Some(offset) = haystack
-        .char_indices()
-        .map(|(i, _)| i)
-        .chain(std::iter::once(haystack.len()))
-        .nth(first)
-    else {
-        return 0;
-    };
-    let charset =
-        crate::charset::resolve_collation_id(collation_id).map_or("utf8mb4", |info| info.charset);
-    match charset {
-        "utf8mb4" | "utf8mb3" | "binary" => offset + 1,
-        _ => crate::charset::encode_string(charset, &haystack[..offset])
-            .map_or(0, |encoded| encoded.len() + 1),
-    }
-}
-
 fn find_position_collated(haystack: &str, needle: &str, start: i64, collation_id: u16) -> usize {
-    if start <= 0 {
-        return 0;
-    }
-    let start_index = start as usize - 1;
-    if needle.is_empty() {
-        return empty_search_position(haystack, start_index, collation_id);
-    }
-    let char_count = haystack.chars().count();
-    if start_index >= char_count {
-        return 0;
-    }
-    if collation_id == crate::charset::default_collation_info().id
-        && haystack.is_ascii()
-        && needle.is_ascii()
-        && !crate::charset::has_uca_ascii_ignorables(haystack)
-        && !crate::charset::has_uca_ascii_ignorables(needle)
-    {
-        return find_position_default(haystack, needle, start);
-    }
-
-    let mut needle_key = Vec::with_capacity(needle.len());
-    crate::charset::collation_search_key_by_id_into(collation_id, needle, &mut needle_key);
-    let mut haystack_key = Vec::with_capacity(haystack.len());
-    let mut boundaries = Vec::with_capacity(char_count + 1);
-    boundaries.push(0usize);
-    let mut char_key = Vec::new();
-    for ch in haystack.chars() {
-        let mut utf8 = [0u8; 4];
-        crate::charset::collation_search_key_by_id_into(
-            collation_id,
-            ch.encode_utf8(&mut utf8),
-            &mut char_key,
-        );
-        haystack_key.extend_from_slice(&char_key);
-        boundaries.push(haystack_key.len());
-    }
-
-    match_collation_search_keys(&haystack_key, &boundaries, &needle_key, start_index)
-}
-
-/// Match complete weight sequences only at original character boundaries.
-pub(crate) fn match_collation_search_keys(
-    haystack_key: &[u8],
-    boundaries: &[usize],
-    needle_key: &[u8],
-    start_index: usize,
-) -> usize {
-    if needle_key.is_empty() && start_index < boundaries.len().saturating_sub(1) {
-        return start_index + 1;
-    }
-    for char_index in start_index..boundaries.len().saturating_sub(1) {
-        let key_start = boundaries[char_index];
-        let Some(key_end) = key_start.checked_add(needle_key.len()) else {
-            return 0;
-        };
-        if key_end > haystack_key.len() {
-            break;
-        }
-        let first_end = boundaries.partition_point(|offset| *offset < key_end);
-        if first_end < boundaries.len()
-            && boundaries[first_end] == key_end
-            && first_end > char_index
-            && haystack_key[key_start..key_end] == *needle_key
-        {
-            return char_index + 1;
-        }
-    }
-    0
+    crate::charset::SubstringSearch::new(collation_id, needle).find(haystack, start)
 }
 
 /// Byte-oriented LOCATE. Returns the 1-based byte offset of `needle`
@@ -14440,6 +14343,13 @@ fn decode_introducer_operand(value: Value, operand: &Expr) -> Result<Value, Quer
         return Ok(value);
     }
     match args.as_slice() {
+        [_, Expr::Literal(Literal::String(source)), Expr::Literal(Literal::Bool(true)), _, ..]
+            if !source.eq_ignore_ascii_case("binary") =>
+        {
+            Ok(Value::String(crate::charset::decode_bytes_prefix(
+                source, bytes,
+            )?))
+        }
         [_, Expr::Literal(Literal::String(source)), Expr::Literal(Literal::Bool(true))]
             if !source.eq_ignore_ascii_case("binary") =>
         {
@@ -14475,6 +14385,88 @@ pub(crate) fn eval_ord_charset(value: Value, charset: &str) -> Result<Value, Que
             .iter()
             .fold(0i64, |n, byte| (n << 8) | i64::from(*byte)),
     ))
+}
+
+/// Publish lexical diagnostics once, before lazy expression evaluation. The
+/// protocol's byte-preserving literal form has a fixed, validated signature.
+/// Ordinary SQL stays on the substring-only fast path; candidates are tokenized
+/// so quoted text and comments can never manufacture a diagnostic.
+pub(crate) fn warn_raw_quoted_literals(sql: &str) {
+    if memchr::memmem::find(sql.as_bytes(), b"CONVERT_USING(X'").is_none() {
+        return;
+    }
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let Ok(tokens) = Tokenizer::new(&sqlparser::dialect::MySqlDialect {}, sql).tokenize() else {
+        return;
+    };
+    let tokens: Vec<_> = tokens
+        .into_iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .collect();
+    for (i, w) in tokens.windows(10).enumerate() {
+        let [Token::Word(name), Token::LParen, Token::HexStringLiteral(hex), Token::Comma, Token::SingleQuotedString(source), Token::Comma, Token::Word(introducer), Token::Comma, Token::SingleQuotedString(collation), _] =
+            w
+        else {
+            continue;
+        };
+        if !name.value.eq_ignore_ascii_case("CONVERT_USING")
+            || !introducer.value.eq_ignore_ascii_case("TRUE")
+        {
+            continue;
+        }
+        let prefix_len = match (&w[9], tokens.get(i + 10), tokens.get(i + 11)) {
+            (Token::RParen, _, _) => hex.len(),
+            (Token::Comma, Some(Token::Number(count, _)), Some(Token::RParen)) => {
+                let Some(len) = count
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_mul(2))
+                    .filter(|n| *n <= hex.len())
+                else {
+                    continue;
+                };
+                len
+            }
+            _ => continue,
+        };
+        let (Ok(source), Ok(target)) = (
+            crate::charset::resolve_charset(source),
+            crate::charset::resolve_collation(collation),
+        ) else {
+            continue;
+        };
+        if source.name != target.charset
+            || source.name == "binary"
+            || hex.len() % 2 != 0
+            || !hex.is_ascii()
+        {
+            continue;
+        }
+        let Ok(bytes) = (0..prefix_len)
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16))
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            continue;
+        };
+        if crate::charset::decode_literal_bytes(source.name, &bytes).is_err() {
+            crate::engine::api::push_statement_warning(
+                crate::error::ConditionLevel::Warning,
+                crate::error::catalog::ER_INVALID_CHARACTER_STRING,
+                format!(
+                    "Invalid {} character string: '{}'",
+                    source.name,
+                    &hex[..prefix_len.min(64)].to_ascii_uppercase()
+                ),
+            );
+        }
+    }
+}
+
+fn contains_raw_quoted_literal(expr: &Expr) -> bool {
+    crate::parser::visit::try_inspect_value_expr(expr, |node| {
+        if matches!(node, Expr::Function { name, args, .. } if name.eq_ignore_ascii_case("CONVERT_USING") && args.len() >= 4 && matches!(args.get(2), Some(Expr::Literal(Literal::Bool(true))))) { Err(()) } else { Ok(true) }
+    }).is_err()
 }
 
 fn convert_using_args(expr: &Expr) -> Option<(&Expr, &Expr, bool)> {
@@ -14739,31 +14731,6 @@ fn set_bitmask_of(target: &str, variants: &[Value], binary_collation: bool) -> u
         }
     }
     mask
-}
-
-pub(crate) fn find_position(haystack: &str, needle: &str, start: i64) -> usize {
-    if start <= 0 {
-        return 0;
-    }
-    if needle.is_empty() {
-        return start as usize;
-    }
-    let start_char_idx = (start as usize) - 1;
-    // Locate the byte offset where the search begins. Past end-of-string
-    // (including exactly at end) → no match.
-    let start_byte = if start_char_idx == 0 {
-        0
-    } else {
-        match haystack.char_indices().nth(start_char_idx) {
-            Some((byte_pos, _)) => byte_pos,
-            None => return 0,
-        }
-    };
-    let suffix = &haystack[start_byte..];
-    suffix
-        .find(needle)
-        .map(|byte_offset| start_char_idx + suffix[..byte_offset].chars().count() + 1)
-        .unwrap_or(0)
 }
 
 /// True when the argument is MySQL's zero date / zero datetime — either
@@ -18228,6 +18195,8 @@ fn mysql_weight_string(value: &str, collation: &str) -> Result<Vec<u8>, QueryErr
     let info = crate::charset::resolve_collation(collation)?;
     if !info.binary
         && info.name != "utf8mb4_0900_ai_ci"
+        && info.name != "utf8mb4_0900_as_cs"
+        && !info.name.ends_with("_unicode_520_ci")
         && (info.name.contains("_0900_")
             || info.name.contains("_unicode_")
             || info.name.ends_with("_unicode_ci"))
@@ -22284,6 +22253,14 @@ fn expr_collation_checked(
             });
         }
         if name.eq_ignore_ascii_case("CONVERT_USING") || name.eq_ignore_ascii_case("CHAR_USING") {
+            if let Some(Expr::Literal(Literal::String(collation))) = args.get(3) {
+                let info = crate::charset::resolve_collation(collation).ok()?;
+                return Some(ExprCollation {
+                    charset: info.charset,
+                    collation_id: info.id,
+                    coercibility: 4,
+                });
+            }
             let Expr::Literal(Literal::String(charset)) = args.get(1)? else {
                 return None;
             };
@@ -22966,6 +22943,16 @@ fn validate_constant_string_conversion(
         return Ok(());
     };
     if target_collation.charset == "binary" {
+        return Ok(());
+    }
+    if contains_raw_quoted_literal(source)
+        && !matches!(
+            expr_type_descriptor(source, table).class,
+            ExprTypeClass::BinaryString
+        )
+        && expr_collation_memo(source, table, memo)
+            .is_some_and(|info| info.charset == target_collation.charset)
+    {
         return Ok(());
     }
     let value = match eval_const(source) {

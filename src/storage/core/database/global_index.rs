@@ -400,7 +400,8 @@ impl Database {
         let stream = stream.map(|entry| {
             let entry = entry?;
             if index.unique {
-                let (key, _) = split_global_index_key(entry.key.clone(), key_parts)?;
+                let (mut key, _) = split_global_index_key(entry.key.clone(), key_parts)?;
+                key.0.truncate(index.columns.len());
                 if key.contains_null() {
                     if index.primary {
                         return Err(error(
@@ -565,18 +566,24 @@ impl Database {
         }
         const CLEANUP_ENTRIES: usize = 256;
         let entries = self.with_index_read(table.id, &index.name, |file| {
-            file.range_entries_chunk(None, None, progress.after.as_ref(), CLEANUP_ENTRIES)
+            file.scan_entries_chunk(None, None, progress.after.as_ref(), CLEANUP_ENTRIES, false)
         })?;
-        let Some(last) = entries.last().cloned() else {
-            progress.index_id = index.index_id.saturating_add(1);
-            progress.after = None;
-            return Ok(false);
-        };
+        // An unbounded physical scan returns a short batch only at EOF.
+        // Advance now to avoid a second descent and journal write per tree.
+        let last = if entries.len() == CLEANUP_ENTRIES { entries.last().cloned() } else { None };
         let key_parts = index.columns.len() + index.included_columns.len();
         let mut deletes = Vec::new();
+        // Most retirements involve one leaf. For large batches prefer a
+        // binary search on ordered IDs and avoid allocating per-entry keys.
+        let sorted = member_ids.len() > 8 && member_ids.is_sorted();
         for (key, row_id) in entries {
-            let (_, member) = split_global_index_key(key.clone(), key_parts)?;
-            if member_ids.contains(&member.0) && members.member(member).is_none() {
+            let member = crate::storage::global_index::global_index_key_member(&key, key_parts)?;
+            let retired = if sorted {
+                member_ids.binary_search(&member.0).is_ok()
+            } else {
+                member_ids.contains(&member.0)
+            };
+            if retired && members.member(member).is_none() {
                 deletes.push(IndexBatchEntry {
                     kind: WalIndexOpKind::Delete,
                     key,
@@ -590,7 +597,13 @@ impl Database {
             })?;
             self.log.lock().flush()?;
         }
-        progress.after = Some(last);
+        progress.after = last;
+        if progress.after.is_none() {
+            progress.index_id = index.index_id.saturating_add(1);
+            return Ok(!table.iter_public_indexes().any(|next| {
+                next.is_global() && next.index_id > index.index_id
+            }));
+        }
         Ok(false)
     }
 
@@ -609,7 +622,7 @@ impl Database {
                 continue;
             };
             if !row.header.is_deleted()
-                && table.stored_index_keys(index, &row.values)?.contains(key)
+                && table.stored_key_matches(index, &row.values, key)?
             {
                 return Ok(Some(crate::storage::DmlRowRef { storage_id, row_id }));
             }
@@ -715,7 +728,7 @@ impl Database {
         }
         if let [(row_ref, _, key)] = candidates.as_slice() {
             if let Some(row) = self.read_row_at(table, row_ref.storage_id, row_ref.row_id, txn)? {
-                if table.stored_index_keys(index, &row.values)?.contains(key) {
+                if table.stored_key_matches(index, &row.values, key)? {
                     return Ok(vec![crate::storage::DmlStoredRow {
                         row_ref: *row_ref,
                         values: row.values,

@@ -329,9 +329,6 @@ pub(super) fn convert_statement(sql: &str, stmt: SqlStatement) -> Result<Stateme
                     "INCLUDE columns are only supported on BTREE indexes",
                 ));
             }
-            if unique && !included_columns.is_empty() {
-                return unsupported("UNIQUE INDEX cannot declare INCLUDE columns");
-            }
             if name.0.len() != 1 {
                 return Err(parse_error_at_zero(
                     "index name must not be schema-qualified",
@@ -4121,12 +4118,6 @@ fn convert_column_parts(
         auto_increment = true;
         unique = true;
     }
-    if invisible && primary_key {
-        return Err(parse_error_with_spec_at_zero(
-            crate::error::catalog::ER_PK_INDEX_CANT_BE_INVISIBLE,
-            "A primary key index cannot be invisible",
-        ));
-    }
     if explicit_null
         && nullable
         && matches!(data_type, DataType::Timestamp { .. })
@@ -7144,9 +7135,30 @@ impl TableConversionError {
 fn convert_table_with_joins(
     table: &TableWithJoins,
 ) -> Result<(TableRef, Option<SubQuery>, bool, Vec<Join>), TableConversionError> {
-    let (base, derived, base_lateral) = convert_table_factor(&table.relation)?;
+    // MySQL wraps each left prefix of a join chain in parentheses in
+    // SHOW CREATE VIEW. This is already our left-associative order. Turning
+    // that prefix into SELECT * loses the owners of duplicate column names.
+    // Keep right operands and explicitly aliased groups scoped as before.
+    let mut prefix = table;
+    let mut suffixes = Vec::new();
+    while let TableFactor::NestedJoin {
+        table_with_joins,
+        alias: None,
+    } = &prefix.relation
+    {
+        if table_with_joins.joins.is_empty() {
+            break;
+        }
+        suffixes.push(&prefix.joins);
+        prefix = table_with_joins;
+    }
+    let (base, derived, base_lateral) = convert_table_factor(&prefix.relation)?;
     let mut joins = Vec::new();
-    for join in &table.joins {
+    for join in prefix
+        .joins
+        .iter()
+        .chain(suffixes.into_iter().rev().flatten())
+    {
         let (table, join_derived, lateral) = convert_table_factor(&join.relation)?;
         let (join_type, condition, using_columns, natural, straight) =
             convert_join_operator(&join.join_operator)?;
@@ -8559,13 +8571,15 @@ pub(super) fn accept_generic_table_option(
             }
             parsed
         }
-        "STATS_SAMPLE_PAGES" | "MAX_ROWS" | "MIN_ROWS" | "AVG_ROW_LENGTH" | "AUTOEXTEND_SIZE" => {
-            if key == "STATS_SAMPLE_PAGES" && upper_value == "DEFAULT" {
-                "DEFAULT".to_string()
-            } else {
-                uint_value()?
+        "STATS_SAMPLE_PAGES" if upper_value == "DEFAULT" => "DEFAULT".to_string(),
+        "STATS_SAMPLE_PAGES" => {
+            let parsed = uint_value()?;
+            if !parsed.parse::<u16>().is_ok_and(|pages| pages > 0) {
+                return Err("STATS_SAMPLE_PAGES must be between 1 and 65535".to_string());
             }
+            parsed
         }
+        "MAX_ROWS" | "MIN_ROWS" | "AVG_ROW_LENGTH" | "AUTOEXTEND_SIZE" => uint_value()?,
         "STATS_PERSISTENT" | "STATS_AUTO_RECALC" | "PACK_KEYS" | "CHECKSUM" | "TABLE_CHECKSUM"
         | "DELAY_KEY_WRITE" => enum_value(&["0", "1", "DEFAULT"])?,
         "INSERT_METHOD" => enum_value(&["NO", "FIRST", "LAST"])?,

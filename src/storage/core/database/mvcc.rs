@@ -952,9 +952,12 @@ impl Database {
         )
     }
 
-    fn observe_native_table_lock(&self,table_id:u64,op:usize)->crate::engine::perf_io::Observation {
-        let entry=self.catalog.try_object_name(table_id).and_then(|(schema,name)|crate::engine::perf_io::entry(crate::engine::perf_io::Key {identity:table_id,kind:3,schema,name,index:String::new()}));
-        crate::engine::perf_io::Observation::new(entry,op,1,0)
+    fn observe_native_table_lock(&self, table_id: u64, op: usize) -> crate::engine::perf_io::Observation {
+        let entry = crate::engine::perf_io::native(
+            self.visibility_cache_id, self.catalog_publication_epoch(), table_id, None,
+            || self.catalog.try_object_name(table_id),
+        );
+        crate::engine::perf_io::Observation::new(entry, op, 1, 0)
     }
 
     fn handle_table_lock_outcome(

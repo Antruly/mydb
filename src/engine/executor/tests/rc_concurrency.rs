@@ -348,6 +348,36 @@ fn rc_ftwrl_disconnect_and_multiple_owners() {
 }
 
 #[test]
+fn rc_ftwrl_local_modifiers_keep_real_writer_fence() {
+    for modifier in ["LOCAL", "NO_WRITE_TO_BINLOG"] {
+        let (_dir, e) = fixture();
+        let mut owner = session();
+        let mut writer = session();
+        sql(
+            &e,
+            &mut owner,
+            &format!("FLUSH {modifier} TABLES WITH READ LOCK"),
+        );
+        assert_eq!(
+            e.execute_with_session(&mut owner, "INSERT INTO t VALUES(3,3)")
+                .unwrap_err()
+                .code(),
+            1223
+        );
+        assert_eq!(
+            e.execute_with_session(&mut writer, "INSERT INTO t VALUES(3,3)")
+                .unwrap_err()
+                .code(),
+            1205
+        );
+        sql(&e, &mut owner, "SELECT * FROM t");
+        sql(&e, &mut owner, "UNLOCK TABLES");
+        sql(&e, &mut writer, "INSERT INTO t VALUES(3,3)");
+        assert!(e.db.metadata_lock_snapshot().is_empty());
+    }
+}
+
+#[test]
 fn rc_ftwrl_waits_for_write_transaction() {
     let (_dir, e) = fixture();
     let mut a = session();

@@ -34,6 +34,13 @@ engine initialization, and binary log initialization diagnostics. The default is
 The `engine_init` timing covers database initialization and is distinct from
 the total server startup time. This option does not control runtime query logs.
 
+On Unix, the single-use binlog recovery handoff checks file contents with
+streaming SHA-256 fingerprints as well as file metadata. Same-size writes
+within one filesystem timestamp tick cannot reuse stale validation. These
+checks use a fixed buffer and read retained binlog and WAL history during
+startup; their I/O grows with retained history. They do not change persistent
+formats or bypass the normal recovery checks when a file changes.
+
 Normal disk protection messages (reserve allocation/release and write resumption)
 are omitted. Low disk space that pauses ordinary writes and reserve allocation
 failures still produce diagnostics. Startup warnings and errors remain visible
@@ -499,6 +506,12 @@ startup warns explicitly and forbids `SET PERSIST`, `SET PERSIST_ONLY`, and
 original file first, then restart; modifying only the in-memory GLOBAL value
 remains possible. Persistence names uniformly use the canonical name, and RESET
 supports case and aliases.
+
+On Windows, an open reader can block replacement of a configuration file.
+If a sharing conflict prevents publication, close the reader and retry the
+statement. A rejected replacement preserves the old configuration across
+restart. If the server reports a recovery requirement, release the file and
+restart before checking the effective settings.
 
 `auto_increment_increment` and `auto_increment_offset` support GLOBAL/SESSION and
 persistence, with a range of 1..65535, and affect real auto-increment value

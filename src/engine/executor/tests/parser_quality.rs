@@ -366,8 +366,9 @@ fn quality_view_dependency_identity_uses_semantics_under_creation_mode() {
     )
     .unwrap();
     run(&engine, &mut session, "INSERT INTO q VALUES('bar')").unwrap();
-    let definition =
-        r#"CREATE VIEW mv AS SELECT CONCAT("foo") AS n,ROW_NUMBER() OVER() AS rn FROM q"#;
+    // Explicit NULL ordering still requires the original SQL fallback.
+    // Keep both textual identities equal to isolate the semantic cache key.
+    let definition = r#"CREATE VIEW mv AS SELECT CONCAT("foo") AS n,ROW_NUMBER() OVER(ORDER BY foo NULLS LAST) AS rn FROM q"#;
     run(&engine, &mut session, "SET sql_mode=''").unwrap();
     run(&engine, &mut session, definition).unwrap();
     let before = engine.database().view_definition("test", "mv").unwrap();
@@ -1510,4 +1511,45 @@ fn quality_join_using_quoted_dot_executes() {
         ),
         vec![vec![Value::Int(10), Value::Int(30)]]
     );
+}
+
+#[test]
+fn quality_view_window_replay_preserves_creation_mode() {
+    let (_dir, engine, mut session) = fixture();
+    run(
+        &engine,
+        &mut session,
+        "CREATE TABLE q(foo VARCHAR(3) NOT NULL)",
+    )
+    .unwrap();
+    run(&engine, &mut session, "INSERT INTO q VALUES('bar')").unwrap();
+    for (mode, expected, printed) in [
+        ("", "foo", "concat('foo')"),
+        ("ANSI_QUOTES", "bar", "concat(`test`.`q`.`foo`)"),
+    ] {
+        run(&engine, &mut session, &format!("SET sql_mode='{mode}'")).unwrap();
+        run(&engine,&mut session,r#"CREATE OR REPLACE VIEW mv AS SELECT CONCAT("foo") AS n,ROW_NUMBER() OVER() AS rn FROM q"#).unwrap();
+        run(&engine, &mut session, "SET sql_mode=''").unwrap();
+        let view = engine.database().view_definition("test", "mv").unwrap();
+        assert!(
+            view.definition_normalized.contains(printed),
+            "{}",
+            view.definition_normalized
+        );
+        run(
+            &engine,
+            &mut session,
+            &format!(
+                "CREATE OR REPLACE VIEW restored AS {}",
+                view.definition_normalized
+            ),
+        )
+        .unwrap();
+        for v in ["mv", "restored"] {
+            assert_eq!(
+                rows(&engine, &mut session, &format!("SELECT n FROM {v}")),
+                vec![vec![Value::String(expected.into())]]
+            );
+        }
+    }
 }

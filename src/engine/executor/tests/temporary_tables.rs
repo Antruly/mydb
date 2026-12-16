@@ -1853,3 +1853,120 @@ fn release1106_temporary_internal_database_name_is_reserved() {
         1102
     );
 }
+
+#[test]
+fn temporary_checkpoint_truncate_replaces_all_index_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_strict_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let mut sql = |s: &str| engine.execute_with_session(&mut session, s).unwrap();
+    sql("CREATE TEMPORARY TABLE tt(id INT PRIMARY KEY,a INT,KEY MixedKey(a))");
+    sql("INSERT INTO tt VALUES(1,11),(2,22)");
+    sql("ALTER SYSTEM CHECKPOINT");
+    sql("TRUNCATE TABLE tt");
+    sql("INSERT INTO tt VALUES(3,33)");
+    let expected = result_rows(sql(
+        "SELECT COUNT(*), SUM(id) FROM tt IGNORE INDEX(MixedKey,`PRIMARY`) WHERE id>0",
+    ));
+    assert_eq!(expected[0][0], Value::Int(1));
+    assert_eq!(expected[0][1].to_display_string(), "3");
+    assert_eq!(
+        result_rows(sql("SELECT COUNT(*), SUM(id) FROM tt")),
+        expected
+    );
+    assert_eq!(
+        result_rows(sql("SELECT id FROM tt FORCE INDEX(MixedKey) WHERE a=33")),
+        vec![vec![Value::Int(3)]]
+    );
+    assert!(result_rows(sql("SELECT id FROM tt FORCE INDEX(MixedKey) WHERE a=11")).is_empty());
+}
+
+#[test]
+fn temporary_ddl_reuses_names_with_old_readers() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_strict_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute_with_session(
+            &mut session,
+            "CREATE TEMPORARY TABLE tt(id INT PRIMARY KEY,a INT,KEY ix(a))",
+        )
+        .unwrap();
+    let key = session.resolve_temp_table_name("tt").unwrap();
+    let id = engine.db.table(&key).unwrap().id;
+    let index = crate::storage::naming::temp_indexes_dir(dir.path()).join(format!("{id}_ix.idx"));
+    let heap = crate::storage::naming::temp_tables_dir(dir.path()).join(format!("{id}.heap"));
+    let mut sql = |s: &str| engine.execute_with_session(&mut session, s).unwrap();
+    sql("INSERT INTO tt VALUES(1,11),(2,22)");
+    let _old_heap = std::fs::File::open(&heap).unwrap();
+    let _old_index = std::fs::File::open(&index).unwrap();
+    sql("ALTER TABLE tt MODIFY a BIGINT");
+    assert_eq!(
+        first_int(sql("SELECT id FROM tt FORCE INDEX(ix) WHERE a=22")),
+        2
+    );
+    // COPY replaces the physical generation while keeping the session name.
+    // Keep handles on both generations open across subsequent DDL.
+    let new_id = engine.db.table(&key).unwrap().id;
+    assert_ne!(new_id, id);
+    #[cfg(not(windows))]
+    assert!(!heap.exists() && !index.exists());
+    let index =
+        crate::storage::naming::temp_indexes_dir(dir.path()).join(format!("{new_id}_ix.idx"));
+    let _altered = std::fs::File::open(&index).unwrap();
+    sql("DROP INDEX ix ON tt");
+    sql("CREATE INDEX ix ON tt(a)");
+    assert_eq!(
+        first_int(sql("SELECT id FROM tt FORCE INDEX(ix) WHERE a=11")),
+        1
+    );
+    let _rebuilt = std::fs::File::open(&index).unwrap();
+    sql("TRUNCATE TABLE tt");
+    sql("INSERT INTO tt VALUES(3,33)");
+    assert_eq!(
+        first_int(sql("SELECT id FROM tt FORCE INDEX(ix) WHERE a=33")),
+        3
+    );
+    assert_eq!(first_int(sql("SELECT COUNT(*) FROM tt")), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn temporary_deny_delete_preserves_rows_until_retry() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_strict_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute_with_session(
+            &mut session,
+            "CREATE TEMPORARY TABLE tt(id INT PRIMARY KEY,a INT,KEY ix(a))",
+        )
+        .unwrap();
+    let key = session.resolve_temp_table_name("tt").unwrap();
+    let id = engine.db.table(&key).unwrap().id;
+    let index = crate::storage::naming::temp_indexes_dir(dir.path()).join(format!("{id}_ix.idx"));
+    let mut sql = |s: &str| engine.execute_with_session(&mut session, s);
+    sql("INSERT INTO tt VALUES(1,11),(2,22)").unwrap();
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(index)
+        .unwrap();
+    for ddl in [
+        "TRUNCATE TABLE tt",
+        "DROP INDEX ix ON tt",
+        "ALTER TABLE tt MODIFY a BIGINT",
+    ] {
+        assert!(sql(ddl).is_err());
+        assert_eq!(first_int(sql("SELECT COUNT(*) FROM tt").unwrap()), 2);
+        assert_eq!(
+            first_int(sql("SELECT id FROM tt FORCE INDEX(ix) WHERE a=22").unwrap()),
+            2
+        );
+    }
+    drop(reader);
+    sql("TRUNCATE TABLE tt").unwrap();
+    assert_eq!(first_int(sql("SELECT COUNT(*) FROM tt").unwrap()), 0);
+}

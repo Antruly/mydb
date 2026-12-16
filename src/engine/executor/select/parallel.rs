@@ -352,7 +352,7 @@ pub(super) fn scan_tasks(
     filter: Option<&Expr>,
     use_zone_map: bool,
 ) -> Result<ScanTasks, QueryError> {
-    let candidate_started = use_zone_map.then(std::time::Instant::now);
+    let mut fallback_ns = 0u64;
     let mut storage_ids = if table.schema.is_partitioned() {
         let mut planned = table
             .resolved_partition_storage_ids(filter)
@@ -378,6 +378,7 @@ pub(super) fn scan_tasks(
     let mut fallback_pages = 0u64;
     for storage_id in storage_ids {
         let page_count = db.heap_page_count_for_storage(storage_id)?;
+        let candidate_started = use_zone_map.then(std::time::Instant::now);
         let candidates = probe
             .as_ref()
             .and_then(|probe| db.zone_map_ranges_for_probe(txn, probe, storage_id));
@@ -395,6 +396,12 @@ pub(super) fn scan_tasks(
             // for this storage heap while retaining pruning on healthy heaps.
             Some(_) | None => {
                 if use_zone_map {
+                    if let Some(start) = candidate_started {
+                        fallback_ns =
+                            fallback_ns.saturating_add(
+                                start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                            );
+                    }
                     if probe.is_none() {
                         if let Some(io) = crate::storage::current_shared_operator_buffer_stats() {
                             io.zone.fallbacks.fetch_add(1, AtomicOrdering::Relaxed);
@@ -421,15 +428,12 @@ pub(super) fn scan_tasks(
         }
     }
     // Sorted storage ids and ordered ranges already give physical order.
-    if let Some(started) = candidate_started.filter(|_| fallback_tasks > 0) {
+    if fallback_tasks > 0 {
         // Successful candidate calls publish their exact ranges/pages through
         // the storage counters.  Only publish work here for heaps that fell
         // back, otherwise EXPLAIN ANALYZE double-counts the single immutable
         // artifact as both a storage candidate and a scheduler task set.
-        ZONE_MAP_CANDIDATE_BUILD_NS.fetch_add(
-            started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-            AtomicOrdering::Relaxed,
-        );
+        ZONE_MAP_CANDIDATE_BUILD_NS.fetch_add(fallback_ns, AtomicOrdering::Relaxed);
         if let Some(io) = crate::storage::current_shared_operator_buffer_stats() {
             io.zone
                 .tasks

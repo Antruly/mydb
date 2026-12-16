@@ -5014,9 +5014,13 @@ pub(super) fn apply_inline_index_includes(
         let included = records
             .get(seq)
             .ok_or_else(|| parse_error_at_zero("internal error: dangling INCLUDE sentinel"))?;
-        if index.unique {
+        if index
+            .name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case("PRIMARY"))
+        {
             return Err(parse_error_at_zero(
-                "UNIQUE INDEX cannot declare INCLUDE columns",
+                "PRIMARY KEY cannot declare INCLUDE columns",
             ));
         }
         if !index.index_type.eq_ignore_ascii_case("BTREE") {

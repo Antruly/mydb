@@ -207,3 +207,59 @@ fn sys_setup_procedures_match_substrings_without_changing_timed() {
     assert_eq!(after[0][0], Value::String("YES".to_string()));
     assert_eq!(after[0][1], before);
 }
+
+#[test]
+fn system_file_publication_failure_preserves_old_image_after_recovery() {
+    for checkpoint in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let system = dir.path().join("system");
+        let config = system.join("sys_config.json");
+        let persisted = system.join("mysqld-auto.cnf");
+        let engine = open_strict_test_engine(dir.path());
+        engine
+            .execute("INSERT INTO sys.sys_config(variable,value) VALUES('publication','old')")
+            .unwrap();
+        engine.execute("SET PERSIST connect_timeout=121").unwrap();
+        engine.database().checkpoint().unwrap();
+        let old = std::fs::read(&config).unwrap();
+        let settings = std::fs::read(&persisted).unwrap();
+
+        // Fail after the namespace switch, with a durable WAL before-image.
+        crate::platform::fs::inject_path_sync_error_for_test(&system, 5);
+        engine
+            .execute("UPDATE sys.sys_config SET value='new' WHERE variable='publication'")
+            .unwrap_err();
+        assert_eq!(std::fs::read(&config).unwrap(), old);
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT value FROM sys.sys_config WHERE variable='publication'"
+            )[0][0]
+                .to_display_string(),
+            "old"
+        );
+        crate::platform::fs::inject_path_sync_error_for_test(&system, 5);
+        engine
+            .execute("SET PERSIST connect_timeout=137")
+            .unwrap_err();
+        assert_eq!(std::fs::read(&persisted).unwrap(), settings);
+        // Staging must fail before any committed redo can be generated.
+        let blocked = persisted.with_extension("cnf.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        engine.execute("RESET PERSIST connect_timeout").unwrap_err();
+        std::fs::remove_dir(blocked).unwrap();
+        if checkpoint {
+            engine.database().checkpoint().unwrap();
+        }
+        drop(engine);
+        let reopened = open_strict_test_engine(dir.path());
+        assert_eq!(std::fs::read(&config).unwrap(), old);
+        assert_eq!(std::fs::read(&persisted).unwrap(), settings);
+        reopened.execute("SET PERSIST connect_timeout=143").unwrap();
+        reopened
+            .execute("UPDATE sys.sys_config SET value='retry' WHERE variable='publication'")
+            .unwrap();
+        assert_ne!(std::fs::read(&config).unwrap(), old);
+        assert_ne!(std::fs::read(&persisted).unwrap(), settings);
+    }
+}

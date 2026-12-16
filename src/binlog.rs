@@ -4179,6 +4179,22 @@ impl BinlogSourceManager {
         self.rotate_with_policy(false)
     }
 
+    #[cfg(windows)]
+    fn check_publication_target(&self, path: &Path) -> Result<(), QueryError> {
+        crate::platform::fs::check_replaceable(path).map_err(|err| {
+            crate::error::catalog::ER_ERROR_ON_WRITE.error(format!(
+                "Cannot replace binlog file '{}': {err}. Close any readers and retry",
+                path.display()
+            ))
+        })
+    }
+
+    #[cfg(windows)]
+    fn check_history_targets(&self) -> Result<(), QueryError> {
+        self.check_publication_target(&self.index_path)?;
+        self.check_publication_target(&self.manifest_path)
+    }
+
     fn rotate_with_policy(&self, durable_cleanup: bool) -> Result<(), QueryError> {
         self.flush_all_staged_writes()?;
         // The caller holds COMMIT_GATE, so no new order can be allocated.
@@ -4198,6 +4214,10 @@ impl BinlogSourceManager {
             self.commit_order.fail(message.clone());
             return Err(crate::error::catalog::ER_GET_ERRNO.error(message));
         }
+        // No ROTATE event or staged history exists yet. An existing reader
+        // can reject this operation without poisoning unrelated commits.
+        #[cfg(windows)]
+        self.check_history_targets()?;
         if let Err(err) = self.rotate_locked(&mut state, durable_cleanup) {
             self.halt_history(&err);
             return Err(err);
@@ -4261,7 +4281,6 @@ impl BinlogSourceManager {
             return Err(crate::error::catalog::ER_GET_ERRNO
                 .error("RESET MASTER would overwrite an unindexed file"));
         }
-        self.reset_generation.fetch_add(1, Ordering::Release);
         // RESET reuses the .000001 name with a new inode. Close the cached
         // descriptor before unlinking any old files.
         let binlog_failed = self.group_sync.state.lock().fatal_error.is_some();
@@ -4274,6 +4293,17 @@ impl BinlogSourceManager {
             }
         }
         self.group_sync.state.lock().writer = None;
+        // The cached writer must close before probing the current log.
+        // Once reset-pending is durable, completion is mandatory.
+        #[cfg(windows)]
+        {
+            self.check_history_targets()?;
+            self.check_publication_target(&self.dir.join("reset-cutoff"))?;
+            for file in &state.files {
+                self.check_publication_target(&self.dir.join(&file.name))?;
+            }
+        }
+        self.reset_generation.fetch_add(1, Ordering::Release);
         let intent = history::ResetIntent::new(&self.config, &state, cutoff);
         let (first, bootstrap) = intent
             .write(&self.dir, "reset-pending")
@@ -5503,10 +5533,10 @@ thread_local! {
     static APPLY_ORIGIN: Cell<Option<ApplyOrigin>> = const {Cell::new(None)};
 }
 
-pub(crate) fn with_apply_origin<T>(
+pub(crate) fn with_apply_origin<T, E: From<QueryError>>(
     gtid: Option<&str>,
-    apply: impl FnOnce() -> Result<T, QueryError>,
-) -> Result<T, QueryError> {
+    apply: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
     if !enabled() {
         return apply();
     }
@@ -7694,7 +7724,7 @@ fn install_cleanup_rotation_manifest(
     staging: &Path,
     manifest: &Path,
 ) -> Result<(), QueryError> {
-    fs::rename(staging, manifest).map_err(io_error)?;
+    crate::platform::fs::publish_staged(staging, manifest).map_err(io_error)?;
     crate::platform::fs::sync_path(dir).map_err(io_error)
 }
 
@@ -10538,6 +10568,34 @@ mod tests {
         for info in &logs {
             assert!(state.file_first.contains_key(&info.name));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shared_history_readers_reject_before_rotation_or_reset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager =
+            BinlogSourceManager::open(tmp.path().to_path_buf(), test_config(tmp.path())).unwrap();
+        let generation = manager.reset_generation.load(Ordering::Acquire);
+        let held = File::open(&manager.manifest_path).unwrap();
+        assert!(manager.rotate().is_err());
+        manager.check_history().unwrap();
+        assert!(!cleanup_rotation_manifest(&manager.manifest_path).exists());
+        drop(held);
+        manager.rotate().unwrap();
+        let logs = manager.binary_logs().unwrap();
+        let reader = File::open(manager.dir.join(&logs[0].name)).unwrap();
+        assert!(manager
+            .reset_master(|| test_reset_wal_boundary(&manager))
+            .is_err());
+        assert_eq!(manager.reset_generation.load(Ordering::Acquire), generation);
+        assert!(!manager.dir.join("reset-pending").exists());
+        manager.check_history().unwrap();
+        drop(reader);
+        manager
+            .reset_master(|| test_reset_wal_boundary(&manager))
+            .unwrap();
+        assert_eq!(manager.binary_logs().unwrap().len(), 1);
     }
 
     #[test]

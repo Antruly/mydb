@@ -62,7 +62,7 @@ from an object repository also reports these counters for its sealed base:
 | `Latest_Base_LSN` | Latest baseline source end LSN (E). |
 | `Latest_Base_Time` | Latest baseline source end time (T), Unix microseconds. |
 | `QUERY_READY` | Boolean: a sealed baseline is available for direct query. |
-| `CONTINUATION_READY` | Boolean: a baseline exists for WAL continuation. |
+| `CONTINUATION_READY` | True when a baseline exists and the current stream is `ACTIVE` or `DRAINING`. An older base can remain queryable while a new stream waits for its first base. |
 | `Recoverable_From_LSN` | Baseline end LSN. |
 | `Recoverable_Through_LSN` | Maximum confirmed archive/baseline coverage boundary. |
 | `Next_Retry_Unix_Ms` | Next automatic retry time, Unix milliseconds. |

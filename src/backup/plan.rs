@@ -29,6 +29,18 @@ impl PinnedCatalog {
 struct Coverage {
     lsn: u64,
     time: u64,
+    time_bound: Option<u64>,
+}
+impl Coverage {
+    // Retain only the earliest sufficient proof from the pinned catalog.
+    // The selected prefix still has to pass full frame and continuity checks.
+    fn observe(&mut self, target: Target, lsn: u64, time: u64) {
+        self.lsn = self.lsn.max(lsn);
+        self.time = self.time.max(time);
+        if matches!(target, Target::Time(t) if time >= t) {
+            self.time_bound = Some(self.time_bound.map_or(lsn, |old| old.min(lsn)));
+        }
+    }
 }
 
 pub(super) struct Selection {
@@ -96,8 +108,7 @@ impl Selection {
                 }
                 Publication::Range { range } if !deleted_ranges.contains(&range.id) => {
                     let cover = coverage.entry(range.stream_id).or_default();
-                    cover.lsn = cover.lsn.max(range.last_lsn);
-                    cover.time = cover.time.max(range.covered_time);
+                    cover.observe(target, range.last_lsn, range.covered_time);
                 }
                 Publication::Fence {
                     stream_id,
@@ -105,8 +116,7 @@ impl Selection {
                     time,
                 } => {
                     let cover = coverage.entry(stream_id).or_default();
-                    cover.lsn = cover.lsn.max(lsn);
-                    cover.time = cover.time.max(time);
+                    cover.observe(target, lsn, time);
                 }
                 _ => {}
             }
@@ -130,7 +140,7 @@ impl Selection {
                 if fence.lsn > cover.lsn {
                     return Err(backup_err("time fence exceeds committed WAL coverage"));
                 }
-                cover.time = cover.time.max(fence.time);
+                cover.observe(target, fence.lsn, fence.time);
             }
         }
         let branch = base
@@ -154,7 +164,10 @@ impl Selection {
                 if time > covered.time {
                     return Err(backup_err("requested time exceeds source time fence"));
                 }
-                covered.lsn
+                covered
+                    .time_bound
+                    .filter(|lsn| *lsn >= base.source_end_lsn)
+                    .ok_or_else(|| backup_err("missing WAL proof for requested time"))?
             }
         };
         if fixed_lsn > base.source_end_lsn && base.stream_id.is_none() {
@@ -174,6 +187,19 @@ impl Selection {
             covered_time,
             exact_base,
         })
+    }
+    pub(super) fn work_bytes(&self, plan: &Spool, cached: bool) -> Result<(u64, u64), QueryError> {
+        let base = self.image.manifest.files.iter().try_fold(0u64, |n, file| {
+            n.checked_add(file.len)
+                .ok_or_else(|| backup_err("restore size overflow"))
+        })?;
+        let metadata = plan.storage_bytes()?;
+        let fixed = base
+            .checked_mul(if cached { 2 } else { 1 })
+            .and_then(|bytes| bytes.checked_add(metadata))
+            .ok_or_else(|| backup_err("restore size overflow"))?;
+        super::resources::check_spool(fixed)?;
+        Ok((base, fixed))
     }
     pub fn ranges(
         &self,
@@ -217,12 +243,12 @@ impl Selection {
         repo: &Repository,
         plan: &mut Spool,
         target: Target,
-        mut accept: impl FnMut(&[u8]) -> Result<(), QueryError>,
+        mut accept: impl FnMut(&crate::wal::ReplicationFrame, &[u8]) -> Result<(), QueryError>,
     ) -> Result<ResolvedTarget, QueryError> {
         let base = &self.base;
         let fixed_lsn = self.fixed_lsn;
-        let mut frames = 0;
-        let mut raw_bytes = 0;
+        let mut frames = 0u64;
+        let mut raw_bytes = 0u64;
         let mut end = base.source_end_lsn;
         let mut time = base.source_end_time;
         let mut prefix_end = base.source_end_lsn;
@@ -259,16 +285,20 @@ impl Selection {
                 {
                     end = frame.header.lsn;
                     time = frame.header.source_time_us;
-                    accept(raw)?;
-                    frames += 1;
-                    raw_bytes += raw.len() as u64;
+                    accept(frame, raw)?;
+                    frames = frames
+                        .checked_add(1)
+                        .ok_or_else(|| backup_err("restore frame count overflow"))?;
+                    raw_bytes = raw_bytes
+                        .checked_add(raw.len() as u64)
+                        .ok_or_else(|| backup_err("restore WAL size overflow"))?;
                 } else if matches!(target, Target::Time(_)) {
                     reached_time = true;
                 }
                 Ok(())
             })
         })?;
-        if !matches!(target, Target::Time(_)) && end != fixed_lsn {
+        if !reached_time && end != fixed_lsn {
             return Err(backup_err(format!(
                 "target LSN {} is not covered by actual WAL records; reached {}",
                 fixed_lsn, end
@@ -327,6 +357,7 @@ pub(super) fn preflight(
         target,
         destination,
         key,
+        false,
     )
 }
 
@@ -337,6 +368,7 @@ pub(super) fn preflight_at(
     target: Target,
     destination: &Path,
     key: Option<&Path>,
+    resume: bool,
 ) -> Result<PreflightReport, QueryError> {
     let mut pin = PinnedCatalog::open_at(repository, key)?;
     let destination = resolved_destination(destination)?;
@@ -356,16 +388,44 @@ pub(super) fn preflight_at(
     pin.repo.base(&selection.base.id)?;
     let mut ranges = selection.ranges(&pin.repo, &pin.position, &scratch.0)?;
     let dependency_ranges = ranges.len();
-    let resolved = selection.resolve(&pin.repo, &mut ranges, target, |_| Ok(()))?;
-    let base_bytes = selection
-        .image
-        .manifest
-        .files
-        .iter()
-        .try_fold(0u64, |n, f| {
-            n.checked_add(f.len)
-                .ok_or_else(|| backup_err("base size overflow"))
-        })?;
+    let (base_bytes, fixed_bytes) =
+        selection.work_bytes(&ranges, resume || pin.repo.remote.is_some())?;
+    // Follow only accepted records, just as recovery does. All logical
+    // payloads in one physical transaction batch have the same transaction ID.
+    let mut prepared = BTreeSet::new();
+    let mut memory = ControlledMemoryCharge::try_new(ControlledMemoryCategory::SystemMetadata, 0)?;
+    const ENTRY_BYTES: usize = 64;
+    if let Some(seal) = &selection.image.seal {
+        for branch in &seal.visibility_state.prepared {
+            memory.try_grow(ENTRY_BYTES)?;
+            prepared.insert(branch.txn_id);
+        }
+    }
+    let resolved = selection.resolve(&pin.repo, &mut ranges, target, |frame, _| {
+        use crate::wal::WalPayload;
+        let id = frame.header.txn_id;
+        let payloads = match &frame.payload {
+            WalPayload::TxnBatch { records } => records.as_slice(),
+            payload => std::slice::from_ref(payload),
+        };
+        for payload in payloads {
+            match payload {
+                WalPayload::PrepareTxn { .. } if !prepared.contains(&id) => {
+                    memory.try_grow(ENTRY_BYTES)?;
+                    prepared.insert(id);
+                }
+                WalPayload::CommitTxn { .. } | WalPayload::AbortTxn | WalPayload::EndTxn => {
+                    if prepared.remove(&id) {
+                        memory.shrink(ENTRY_BYTES);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    })?;
+    let minimum_work_bytes =
+        super::restore::admit_work(fixed_bytes, resolved.raw_bytes, resolved.frames)?;
     let mut parent = destination.as_path();
     while !parent.is_dir() {
         parent = parent
@@ -373,14 +433,36 @@ pub(super) fn preflight_at(
             .ok_or_else(|| backup_err("no destination ancestor"))?;
     }
     Ok(PreflightReport {
-        repository_id:pin.repo.header.id.clone(),catalog:pin.position.clone(),source_id:selection.base.source_id.clone(),timeline_id:selection.base.timeline_id.clone(),stream_id:selection.base.stream_id.clone(),base_id:selection.base.id.clone(),base_end_lsn:selection.base.source_end_lsn,
-        requested_target:format!("{target:?}"),actual_source_lsn:resolved.end,actual_source_record_time:resolved.record_time,
-        confirmed_time_fence:match target { Target::Time(t)=>t,Target::Latest=>selection.covered_time,_=>resolved.record_time },
-        prepared_xa:selection.image.seal.as_ref().map_or(0,|s|s.visibility_state.prepared.len()),
-        base_bytes,dependency_ranges,dependency_digest:ranges.digest(),wal_frames:resolved.frames,wal_bytes:resolved.raw_bytes,
-        minimum_work_bytes:base_bytes.saturating_mul(if pin.repo.remote.is_some() { 2 } else { 1 }).saturating_add(resolved.raw_bytes),maximum_work_bytes:None,
-        available_bytes:crate::engine::executor::spill_quota::available_bytes(parent),validation:"BASE_SHA256_AND_WAL_AUTH_CRC".into(),
-        wal_key_id:pin.repo.header.wal_key_id.clone(),baseline_encrypted:false,exact_base:selection.exact_base,
-        warnings:vec!["Recovery, undo and index rebuilding can grow beyond the minimum space estimate; free space is not a reservation.".into()],
+        repository_id: pin.repo.header.id.clone(),
+        catalog: pin.position.clone(),
+        source_id: selection.base.source_id.clone(),
+        timeline_id: selection.base.timeline_id.clone(),
+        stream_id: selection.base.stream_id.clone(),
+        base_id: selection.base.id.clone(),
+        base_end_lsn: selection.base.source_end_lsn,
+        requested_target: format!("{target:?}"),
+        actual_source_lsn: resolved.end,
+        actual_source_record_time: resolved.record_time,
+        confirmed_time_fence: match target {
+            Target::Time(t) => t,
+            Target::Latest => selection.covered_time,
+            _ => resolved.record_time,
+        },
+        prepared_xa: prepared.len(),
+        base_bytes,
+        dependency_ranges,
+        dependency_digest: ranges.digest(),
+        wal_frames: resolved.frames,
+        wal_bytes: resolved.raw_bytes,
+        minimum_work_bytes,
+        maximum_work_bytes: None,
+        available_bytes: crate::engine::executor::spill_quota::available_bytes(parent),
+        validation: "BASE_SHA256_AND_WAL_AUTH_CRC".into(),
+        wal_key_id: pin.repo.header.wal_key_id.clone(),
+        baseline_encrypted: false,
+        exact_base: selection.exact_base,
+        warnings: vec![
+            "Recovery, undo and index rebuilding can grow beyond the minimum space estimate; free space is not a reservation.".into(),
+        ],
     })
 }

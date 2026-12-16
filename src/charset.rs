@@ -11,8 +11,8 @@ pub use wodenbase_charset::{
     default_string_key, default_string_key_into, encode_string_lossy_cow_info, legacy_case_char,
     like_chars_equal, like_chars_equal_for_info, normalize_charset_name, normalize_collation_name,
     resolve_collation_id, resolve_result_charset, weight_string, with_collation_key_by_id,
-    with_default_string_key, CharsetInfo, CollationInfo, BINARY_COLLATION_ID, CHARSETS,
-    DEFAULT_CHARSET, DEFAULT_COLLATION, UTF8MB4_0900_AI_CI_ID,
+    with_default_string_key, CharsetInfo, CollationInfo, SubstringSearch, BINARY_COLLATION_ID,
+    CHARSETS, DEFAULT_CHARSET, DEFAULT_COLLATION, UTF8MB4_0900_AI_CI_ID, UTF8MB4_0900_AS_CS_ID,
 };
 
 pub(crate) use wodenbase_charset::{

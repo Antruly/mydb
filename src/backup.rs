@@ -708,6 +708,18 @@ fn push_source_file(
     }
     // Switch the entire set before opening another source descriptor. Mutable
     // sources retain owned hard links; immutable trees retain inode proofs.
+    // A long-lived reader blocks replacement on Windows Server 2016.
+    // Use the normal generation pins for mutable system files even when
+    // the descriptor budget would allow retaining every source handle.
+    #[cfg(windows)]
+    if out.live
+        && matches!(
+            relative.as_str(),
+            "system/sys_config.json" | "system/mysqld-auto.cnf"
+        )
+    {
+        out.threshold = out.threshold.min(out.files.len());
+    }
     if out.files.len() == out.threshold {
         if out.live {
             out.owner = Some(Arc::new(DirectoryOperation::new(
@@ -1376,12 +1388,8 @@ fn resolve_key(
     let Some(key_id) = key_id else {
         return Ok(None);
     };
-    if key_id.eq_ignore_ascii_case("plain")
-        || key_id.is_empty()
-        || !key_id
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
-    {
+    validate_id(key_id)?;
+    if key_id.eq_ignore_ascii_case("plain") {
         return Err(backup_err(
             "backup encryption key id may contain only ASCII letters, digits, '-' and '_' and may not be 'plain'",
         ));

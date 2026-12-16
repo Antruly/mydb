@@ -28,10 +28,21 @@ impl<'a> CopyPublicationGuard<'a> {
         })
     }
     fn retain_file(&mut self, path: &Path) -> Result<(), QueryError> {
-        if self.files.contains_key(path) {
+        // Manifests have their own staged file and directory barriers. They
+        // never contain deferred page writes. Pinning one through catch-up
+        // blocks a concurrent checkpoint from replacing it on Windows.
+        if path.extension().is_some_and(|ext| ext == "vmanifest")
+            || self.files.contains_key(path)
+        {
             return Ok(());
         }
-        match File::open(path) {
+        // Obtain flush rights before publication. Once the name is retired
+        // a delete-pending Windows handle can no longer be reopened for write.
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        options.write(true);
+        match options.open(path) {
             Ok(file) => {
                 self.charge.try_grow(512 + path.as_os_str().len())?;
                 self.files.insert(path.to_owned(), file);
@@ -75,7 +86,9 @@ impl<'a> CopyPublicationGuard<'a> {
                 .sync_file(file.try_clone().map_err(io_err)?, path)
                 .map_err(io_err)?;
             #[cfg(not(target_os = "macos"))]
-            crate::platform::fs::sync_file_at(file, path).map_err(io_err)?;
+            crate::platform::fs::sync_file_at(file, path).map_err(|err| {
+                io_err(err).map_message(|message| format!("sync {}: {message}", path.display()))
+            })?;
         }
         #[cfg(target_os = "macos")]
         batch.finish().map_err(io_err)?;

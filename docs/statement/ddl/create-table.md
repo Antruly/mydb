@@ -26,6 +26,8 @@ Creates a persistent table or a session temporary table, defining columns, const
 
 - Supports primary keys, unique keys, CHECK, foreign keys, generated columns, invisible columns, column/table character sets, and the implemented forms of B-tree, FULLTEXT, SPATIAL, vector, and multi-valued indexes.
 - Table-level primary, unique, and ordinary BTREE indexes can place `GLOBAL` or `LOCAL` immediately after the key columns. `GLOBAL` requires a persistent partitioned table and enforces uniqueness across all leaves. A global primary or unique key can omit the partitioning columns. [Index scope and maintenance](create-index.md#behavior-and-limitations)
+- An invisible column may be part of a primary key when another column remains visible. The primary index itself must be visible. An explicit reference still reads the column and writes still enforce the key.
+- Unnamed keys use the first ordinary key column or `functional_index` for expression-only keys. Generated names avoid explicit names and PRIMARY. Collision suffixes start at `_2` and fit within the identifier limit, including for multibyte names.
 - An inline INDEX/KEY or UNIQUE definition can end with `WHERE <expr>` to create a [partial index](../../partial-indexes.md). Predicates use deterministic local expressions; a primary key cannot be partial, and foreign keys need complete supporting indexes.
 - Table options and partitions are accepted only within the documented syntax and limitations. `ENGINE=InnoDB` and `ENGINE=wodenbase` select the same native engine; `ENGINE=MyISAM` is converted to it with warning 1235 (see below). Unknown engines return 1286. Named TABLESPACE options are unsupported and return 1235. Accepted metadata-only options such as ROW_FORMAT are persisted and diagnosed; see [compatibility](../../mysql80-compatibility.md#table-ddl).
 - TEMPORARY tables belong to the session and take precedence over persistent tables of the same name; ON COMMIT behavior applies only to supported temporary table forms.
@@ -77,6 +79,8 @@ An accepted metadata option must not be interpreted as a new physical layout, en
 ## Privileges, Transactions, and Dependencies
 
 Persistent CREATE needs CREATE; temporary CREATE needs CREATE TEMPORARY TABLES in the schema. Declared foreign keys also need REFERENCES on their referenced tables. Permanent table DDL implicitly commits. Successful temporary-table DDL has its own transaction boundary but is not undone by a later user ROLLBACK.
+
+Table-level `STATS_SAMPLE_PAGES` accepts `DEFAULT` or 1 through 65535. Table-level `KEY_BLOCK_SIZE` accepts 0, 1, 2, 4, 8 or 16. Both options preserve compatibility metadata and leave the physical page size and sampling policy unchanged.
 
 Identifiers are limited to 64 characters and tables to 1017 live columns. Duplicate objects return 1050; IF NOT EXISTS preserves the existing object and emits a Note, without validating that it matches the requested shape. Temporary tables shadow persistent names in ordinary object resolution. The session temporary table default is ON COMMIT PRESERVE ROWS; DELETE ROWS and DROP are explicit lifecycle requests.
 

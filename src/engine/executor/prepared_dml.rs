@@ -1378,6 +1378,7 @@ fn compile_point_write(
         return None;
     };
     if !index.unique
+        || index.expanded_unique()
         || !super::indexes::index_access_template_covers_all_conjuncts(
             table, index, selection, &key,
         )
@@ -1415,6 +1416,7 @@ fn locking_point_shape<'a>(
     };
     if !exact
         || !(index.unique || index.primary)
+        || index.expanded_unique()
         || !super::indexes::index_access_template_covers_all_conjuncts(
             table, index, selection, &key,
         )

@@ -3062,6 +3062,8 @@ pub struct SessionContext {
     /// setter so per-value temporal coercion on the INSERT hot path
     /// reads a plain bitmask instead of re-splitting the mode string.
     pub temporal_sql_mode_bits: u16,
+    // A binary prepared execution reuses literals parsed at PREPARE time.
+    pub(crate) emit_quoted_literal_parse_warnings: bool,
     pub character_set_client: String,
     pub character_set_connection: String,
     pub character_set_results: Option<String>,
@@ -3984,6 +3986,7 @@ impl SessionContext {
             group_concat_max_len: 1024,
             sql_mode,
             temporal_sql_mode_bits,
+            emit_quoted_literal_parse_warnings: true,
             character_set_client: crate::charset::DEFAULT_CHARSET.to_string(),
             character_set_connection: crate::charset::DEFAULT_CHARSET.to_string(),
             character_set_results: Some(crate::charset::DEFAULT_CHARSET.to_string()),

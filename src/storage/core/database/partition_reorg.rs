@@ -1786,7 +1786,9 @@ impl Database {
                 // A rename may have committed between lookup and admission.
                 if self
                     .table_by_id(journal.table_id)
-                    .is_none_or(|now| now.database != table.database || now.name != table.name)
+                    .is_none_or(|now| now.database != table.database || now.name != table.name
+                        || now.schema_version != table.schema_version
+                        || now.active_generation != table.active_generation)
                 {
                     continue;
                 }

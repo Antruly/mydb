@@ -670,3 +670,38 @@ fn monitoring_user_summary_counts_clients_and_normalizes_retired_hosts() {
         );
     }
 }
+
+#[test]
+fn monitoring_native_index_tracks_rename_and_reused_names() {
+    let dir = fixture();
+    let engine = open_test_engine_with_buffer_pool_pages(dir.path(), 64);
+    let mut session = SessionContext::default();
+    for (ddl, name, value) in [
+        (
+            "CREATE TABLE origin_idx(id INT PRIMARY KEY)",
+            "origin_idx",
+            1,
+        ),
+        ("RENAME TABLE origin_idx TO target_idx", "target_idx", 2),
+        (
+            "CREATE TABLE origin_idx(id INT PRIMARY KEY)",
+            "origin_idx",
+            3,
+        ),
+    ] {
+        engine.execute_with_session(&mut session, ddl).unwrap();
+        engine
+            .execute_with_session(&mut session, &format!("INSERT INTO {name} VALUES({value})"))
+            .unwrap();
+        let found = rows(
+            &engine,
+            &mut session,
+            &format!("SELECT id FROM {name} WHERE id={value}"),
+        );
+        assert_eq!(found.len(), 1);
+        let observed = rows(&engine, &mut session, &format!(
+            "SELECT COUNT_FETCH FROM performance_schema.table_io_waits_summary_by_index_usage WHERE OBJECT_SCHEMA='test' AND OBJECT_NAME='{name}' AND INDEX_NAME='PRIMARY' AND COUNT_FETCH>0"
+        ));
+        assert_eq!(observed.len(), 1, "{name}");
+    }
+}

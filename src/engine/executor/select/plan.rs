@@ -2086,6 +2086,12 @@ pub(super) fn record_zone_operator(
         key,
         super::analyze_stats::ZoneMapRuntimeStats {
             evidence: super::analyze_stats::ZoneEvidence {
+                dynamic_input_pages: stats.dynamic_input_pages.load(Relaxed),
+                dynamic_output_pages: stats.dynamic_output_pages.load(Relaxed),
+                dynamic_output_tasks: stats.dynamic_output_tasks.load(Relaxed),
+                dynamic_candidate_pages: stats.dynamic_candidate_pages.load(Relaxed),
+                dispatched_pages: stats.dispatched_pages.load(Relaxed),
+
                 bounds_rejects: stats.bounds_rejects.load(Relaxed),
                 null_rejects: stats.null_rejects.load(Relaxed),
                 member_rejects: stats.member_rejects.load(Relaxed),

@@ -1452,3 +1452,41 @@ fn series_exact_extreme_coefficients_emit_the_last_value_once() {
         });
     }
 }
+
+#[test]
+fn ordered_range_joins_match_row_execution() {
+    use crate::engine::executor::vec::config::{with_vec_mode, VecMode};
+
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    for series in ["-12,12", "12,-12,-1"] {
+        for predicate in [
+            "b.y > a.x",
+            "a.x >= b.y",
+            "a.x > b.y",
+            "b.y >= a.x",
+            "b.y < a.x AND b.y*b.y + 3*a.x > a.x*a.x",
+            "a.x < b.y OR a.x*b.y = 4",
+            "b.y > a.x AND (b.y - a.x) * (b.y + a.x) <= 12",
+        ] {
+            let sql = format!("SELECT a.x,b.y FROM generate_series(-8,8) a(x) JOIN generate_series({series}) b(y) ON {predicate} ORDER BY a.x,b.y");
+            let expected = with_vec_mode(VecMode::Off, || rows(&engine, &sql));
+            let actual = with_vec_mode(VecMode::On, || rows(&engine, &sql));
+            assert_eq!(actual, expected, "{sql}");
+        }
+    }
+    engine.execute("CREATE TABLE pair_rhs (v BIGINT)").unwrap();
+    for values in [
+        "(1),(1),(3),(8)",
+        "(3),(1),(8),(1)",
+        "(NULL),(1),(2),(NULL)",
+    ] {
+        engine.execute("DELETE FROM pair_rhs").unwrap();
+        engine
+            .execute(&format!("INSERT INTO pair_rhs VALUES {values}"))
+            .unwrap();
+        let sql = "SELECT a.x,b.v FROM generate_series(0,4) a(x) JOIN pair_rhs b ON b.v >= a.x AND a.x+b.v > 2 ORDER BY a.x,b.v";
+        let expected = with_vec_mode(VecMode::Off, || rows(&engine, sql));
+        assert_eq!(with_vec_mode(VecMode::On, || rows(&engine, sql)), expected);
+    }
+}
