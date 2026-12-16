@@ -442,3 +442,222 @@ fn order_by_alias_not_treated_as_hidden_column() {
         ],
     );
 }
+
+fn setup_gb_demo(engine: &StorageQueryEngine) {
+    engine
+        .execute(
+            "CREATE TABLE gb_demo ( \
+                 id INT PRIMARY KEY, \
+                 serial_number VARCHAR(10), \
+                 test_line_number VARCHAR(10), \
+                 create_time DATETIME)",
+        )
+        .unwrap();
+    engine
+        .execute(
+            "INSERT INTO gb_demo VALUES \
+                 (1,'S1','line-1','2026-12-01 10:00:00'), \
+                 (2,'S1','line-2','2026-12-16 10:00:00'), \
+                 (3,'S2','line-3','2026-12-10 10:00:00')",
+        )
+        .unwrap();
+}
+
+fn execute_with_sql_mode(
+    engine: &StorageQueryEngine,
+    mode: VecMode,
+    sql_mode: &str,
+    sql: &str,
+) -> Vec<Vec<Value>> {
+    with_vec_mode(mode, || {
+        let mut session = SessionContext::default();
+        engine
+            .execute_with_session(
+                &mut session,
+                &format!("SET SESSION sql_mode='{sql_mode}'"),
+            )
+            .unwrap();
+        rows_of(
+            engine
+                .execute_with_session(&mut session, sql)
+                .unwrap_or_else(|err| panic!("{sql}: {err:?}")),
+        )
+    })
+}
+
+/// Issue #362: a grouped outer query ignores a derived table's ORDER BY when
+/// choosing the hidden-first-value representative, matching MySQL 8.0.46.
+/// The inner ORDER BY must not override the permissive GROUP BY's first row.
+#[test]
+fn derived_order_by_ignored_for_grouped_outer_hidden_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    setup_gb_demo(&engine);
+    let sql_mode = "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION";
+    let sql = "SELECT id, serial_number, test_line_number \
+               FROM (SELECT * FROM gb_demo ORDER BY create_time DESC) a \
+               GROUP BY serial_number \
+               ORDER BY serial_number";
+    let expected = vec![
+        vec![
+            Value::Int(1),
+            Value::String("S1".into()),
+            Value::String("line-1".into()),
+        ],
+        vec![
+            Value::Int(3),
+            Value::String("S2".into()),
+            Value::String("line-3".into()),
+        ],
+    ];
+    for (label, mode) in [("row", VecMode::Off), ("vec", VecMode::On)] {
+        assert_eq!(
+            execute_with_sql_mode(&engine, mode, sql_mode, sql),
+            expected,
+            "{label} execution"
+        );
+    }
+
+    // Without the inner ORDER BY, both engines already choose the same row.
+    let baseline = "SELECT id, serial_number, test_line_number \
+                    FROM (SELECT * FROM gb_demo) a \
+                    GROUP BY serial_number \
+                    ORDER BY serial_number";
+    for (label, mode) in [("row", VecMode::Off), ("vec", VecMode::On)] {
+        assert_eq!(
+            execute_with_sql_mode(&engine, mode, sql_mode, baseline),
+            expected,
+            "{label} baseline execution"
+        );
+    }
+
+    // ONLY_FULL_GROUP_BY continues to reject the non-grouped columns.
+    let error = with_vec_mode(VecMode::Off, || {
+        let mut session = SessionContext::default();
+        engine
+            .execute_with_session(
+                &mut session,
+                "SET SESSION sql_mode='ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'",
+            )
+            .unwrap();
+        engine
+            .execute_with_session(&mut session, sql)
+            .unwrap_err()
+    });
+    assert_eq!(error.code(), 1055, "{error:?}");
+}
+
+/// A derived table's ORDER BY remains meaningful when LIMIT/OFFSET chooses
+/// which rows cross the derived boundary, even under a grouped outer query.
+#[test]
+fn derived_order_by_with_limit_keeps_order_before_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    setup_gb_demo(&engine);
+    let sql_mode = "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION";
+    let cases = [
+        (
+            "SELECT id, serial_number, test_line_number \
+             FROM (SELECT * FROM gb_demo ORDER BY create_time DESC LIMIT 1) a \
+             GROUP BY serial_number ORDER BY serial_number",
+            vec![vec![
+                Value::Int(2),
+                Value::String("S1".into()),
+                Value::String("line-2".into()),
+            ]],
+        ),
+        (
+            "SELECT id, serial_number, test_line_number \
+             FROM (SELECT * FROM gb_demo ORDER BY create_time ASC LIMIT 1 OFFSET 0) a \
+             GROUP BY serial_number ORDER BY serial_number",
+            vec![vec![
+                Value::Int(1),
+                Value::String("S1".into()),
+                Value::String("line-1".into()),
+            ]],
+        ),
+        (
+            "SELECT id, serial_number, test_line_number \
+             FROM (SELECT * FROM gb_demo ORDER BY create_time DESC LIMIT 1 OFFSET 1) a \
+             GROUP BY serial_number ORDER BY serial_number",
+            vec![vec![
+                Value::Int(3),
+                Value::String("S2".into()),
+                Value::String("line-3".into()),
+            ]],
+        ),
+    ];
+    for (sql, expected) in cases {
+        for (label, mode) in [("row", VecMode::Off), ("vec", VecMode::On)] {
+            assert_eq!(
+                execute_with_sql_mode(&engine, mode, sql_mode, sql),
+                expected,
+                "{label} execution: {sql}"
+            );
+        }
+    }
+}
+
+/// A non-grouped outer query over one derived table keeps the derived ORDER BY
+/// as its output order, and an explicit outer ORDER BY still overrides it.
+#[test]
+fn derived_order_by_still_propagates_to_non_grouped_outer() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    setup_gb_demo(&engine);
+    let sql_mode = "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION";
+    let propagated = vec![
+        vec![
+            Value::Int(2),
+            Value::String("S1".into()),
+            Value::String("line-2".into()),
+        ],
+        vec![
+            Value::Int(3),
+            Value::String("S2".into()),
+            Value::String("line-3".into()),
+        ],
+        vec![
+            Value::Int(1),
+            Value::String("S1".into()),
+            Value::String("line-1".into()),
+        ],
+    ];
+    let sql = "SELECT id, serial_number, test_line_number \
+               FROM (SELECT * FROM gb_demo ORDER BY create_time DESC) a";
+    for (label, mode) in [("row", VecMode::Off), ("vec", VecMode::On)] {
+        assert_eq!(
+            execute_with_sql_mode(&engine, mode, sql_mode, sql),
+            propagated,
+            "{label} outer propagation"
+        );
+    }
+
+    let explicit = "SELECT id, serial_number, test_line_number \
+                    FROM (SELECT * FROM gb_demo ORDER BY create_time DESC) a \
+                    ORDER BY id";
+    let ordered = vec![
+        vec![
+            Value::Int(1),
+            Value::String("S1".into()),
+            Value::String("line-1".into()),
+        ],
+        vec![
+            Value::Int(2),
+            Value::String("S1".into()),
+            Value::String("line-2".into()),
+        ],
+        vec![
+            Value::Int(3),
+            Value::String("S2".into()),
+            Value::String("line-3".into()),
+        ],
+    ];
+    for (label, mode) in [("row", VecMode::Off), ("vec", VecMode::On)] {
+        assert_eq!(
+            execute_with_sql_mode(&engine, mode, sql_mode, explicit),
+            ordered,
+            "{label} outer ORDER BY"
+        );
+    }
+}

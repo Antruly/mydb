@@ -26418,6 +26418,54 @@ pub(crate) fn select_has_aggregate(db: &Database, select: &Select) -> bool {
     found
 }
 
+/// MySQL 8 derived-table ORDER BY semantics for a grouped/aggregated consumer.
+///
+/// A derived table's ORDER BY is not guaranteed to determine consumer row
+/// order. When the consuming query block groups or aggregates rows (explicit
+/// GROUP BY/GROUPING SETS or an aggregate call), MySQL ignores that inner
+/// ORDER BY: no ordering is propagated into the grouping input, so a loose
+/// GROUP BY's representative (or hidden-first-value) selection must not be
+/// steered by the derived sort. The one exception is an inner LIMIT/OFFSET,
+/// where the ORDER BY chooses which rows survive the derived boundary and is
+/// therefore semantically meaningful.
+///
+/// Non-grouped consumers keep the inner ORDER BY so a single derived table's
+/// ordering can still propagate to an outer query without its own ORDER BY.
+pub(crate) fn drop_ignored_derived_order_by(db: &Database, select: &mut Select) {
+    let outer_groups_or_aggregates = !select.group_by.is_empty()
+        || !select.grouping_sets.is_empty()
+        || select.group_by_modifier != GroupByModifier::None
+        || select_has_aggregate(db, select);
+    if !outer_groups_or_aggregates {
+        return;
+    }
+    if let Some(derived) = select.derived.as_mut() {
+        drop_query_output_order_by(derived);
+    }
+    for join in &mut select.joins {
+        if let Some(derived) = join.derived.as_mut() {
+            drop_query_output_order_by(derived);
+        }
+    }
+}
+
+fn drop_query_output_order_by(query: &mut SubQuery) {
+    match query {
+        SubQuery::Select(select) => {
+            if select.limit.is_none() && select.offset.is_none() {
+                select.order_by.clear();
+            }
+        }
+        SubQuery::SetOp(set) => {
+            if set.limit.is_none() && set.offset.is_none() {
+                set.order_by.clear();
+            }
+        }
+        SubQuery::WithCte(with) => drop_query_output_order_by(&mut with.body),
+        SubQuery::Rrf(_) => {}
+    }
+}
+
 pub(crate) fn collect_aggregate_calls_scoped(db: &Database, select: &Select) -> Vec<Expr> {
     let mut calls = collect_aggregate_calls(select);
     let had_calls = !calls.is_empty();

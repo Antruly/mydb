@@ -2352,6 +2352,9 @@ fn materialize_non_recursive(
     // otherwise miss the rule and spool the complete UNION input.
     super::qualification::qualify_statement_tables(db, session, &mut physical_statement)?;
     pushdown_inline_derived_predicates(db, &mut physical_statement);
+    if let crate::parser::QueryExpr::Select(select) = &mut physical_statement {
+        crate::planner::drop_ignored_derived_order_by(db, select);
+    }
     if let Some(result) =
         streaming_aggregate::try_materialize(db, session, &physical_statement, cte)?
     {
@@ -2583,6 +2586,7 @@ fn materialize_inline_derived_sources<'q>(
 
     match statement {
         crate::parser::QueryMut::Select(select) => {
+            crate::planner::drop_ignored_derived_order_by(db, select);
             // The batch-first CTE lowerer detaches derived inputs before the
             // window dispatcher sees them. Carry the same local ranking bound
             // used by execute_derived_select through this materialization

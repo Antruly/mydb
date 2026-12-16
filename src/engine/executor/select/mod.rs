@@ -3507,6 +3507,10 @@ pub(super) fn prepare_select_for_planning(
         fold_select_constants(&mut flattened);
         *stmt = flattened;
     }
+    // A grouped/aggregated query block ignores a derived table's internal
+    // ORDER BY unless the derived table also has LIMIT/OFFSET. Apply the rule
+    // after validation so invalid inner ORDER BY names are still diagnosed.
+    planner::drop_ignored_derived_order_by(db, stmt);
     Ok(())
 }
 
