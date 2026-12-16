@@ -472,10 +472,7 @@ fn execute_with_sql_mode(
     with_vec_mode(mode, || {
         let mut session = SessionContext::default();
         engine
-            .execute_with_session(
-                &mut session,
-                &format!("SET SESSION sql_mode='{sql_mode}'"),
-            )
+            .execute_with_session(&mut session, &format!("SET SESSION sql_mode='{sql_mode}'"))
             .unwrap();
         rows_of(
             engine
@@ -540,9 +537,7 @@ fn derived_order_by_ignored_for_grouped_outer_hidden_columns() {
                 "SET SESSION sql_mode='ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'",
             )
             .unwrap();
-        engine
-            .execute_with_session(&mut session, sql)
-            .unwrap_err()
+        engine.execute_with_session(&mut session, sql).unwrap_err()
     });
     assert_eq!(error.code(), 1055, "{error:?}");
 }
