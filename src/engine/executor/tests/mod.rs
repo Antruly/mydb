@@ -438,6 +438,7 @@ mod index_range_fetch_optimization;
 mod inlj_probe_bloom;
 mod insert;
 mod insert_select_review;
+mod join_contract;
 mod join_derived_bridge;
 mod join_projection_fused;
 mod join_stream;

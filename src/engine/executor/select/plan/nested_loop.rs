@@ -293,6 +293,9 @@ pub(super) fn execute_nested_loop_join_from_rows(
             let mut left_matched = false;
             for (right_index, right_row) in right_rows.iter().enumerate() {
                 pairs_compared = pairs_compared.saturating_add(1);
+                if pairs_compared % 1024 == 0 {
+                    crate::engine::cancel::check_cancelled()?;
+                }
                 let accepted = match condition {
                     None => true,
                     Some(condition) => match residual_pre.get(condition, left_row, right_row) {
@@ -352,6 +355,9 @@ pub(super) fn execute_nested_loop_join_from_rows(
         for left_row in left_rows {
             for (ri, right_row) in right_rows.iter().enumerate() {
                 pairs_compared += 1;
+                if pairs_compared % 1024 == 0 {
+                    crate::engine::cancel::check_cancelled()?;
+                }
                 if let Some(cond) = condition {
                     match residual_pre.get(cond, left_row, right_row) {
                         Some(pre) => {
@@ -391,6 +397,9 @@ pub(super) fn execute_nested_loop_join_from_rows(
         let mut matched = false;
         for right_row in right_rows {
             pairs_compared += 1;
+            if pairs_compared % 1024 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
             if let Some(cond) = condition {
                 match residual_pre.get(cond, left_row, right_row) {
                     Some(pre) => {

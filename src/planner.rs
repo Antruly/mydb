@@ -20544,10 +20544,10 @@ pub(crate) fn choose_join_with_hints(
             )
         });
 
-    let hj_candidate = if matches!(
-        join_hint,
-        JoinHintPref::NoHash | JoinHintPref::ForceNl | JoinHintPref::ForceIndexNlj
-    ) {
+    // An inapplicable index hint must not exclude a valid hash alternative.
+    let hj_candidate = if matches!(join_hint, JoinHintPref::NoHash | JoinHintPref::ForceNl)
+        || (matches!(join_hint, JoinHintPref::ForceIndexNlj) && inlj_data.is_some())
+    {
         None
     } else if matches!(
         join_type,
@@ -23237,6 +23237,17 @@ fn equality_between_index_part_and_left_plan(
             | crate::storage::ParamTarget::CollatedCharString { .. }
             | crate::storage::ParamTarget::Bytes
     ) && !matches!(outer_type, ExprTypeKind::String { .. } | ExprTypeKind::Null)
+    {
+        return None;
+    }
+    // A scaled DECIMAL converted by the index codec may round twice
+    // (mantissa -> f64, then division). SQL promotes the entire operand.
+    // A residual cannot recover a missing key, so keep this on a comparison
+    // path until the lookup can prove it covers the SQL domain.
+    if matches!(
+        target,
+        crate::storage::ParamTarget::Float32 | crate::storage::ParamTarget::Float64
+    ) && matches!(outer_type, ExprTypeKind::Decimal { .. })
     {
         return None;
     }

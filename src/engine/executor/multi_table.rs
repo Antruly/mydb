@@ -808,6 +808,102 @@ fn current_joined_for_target(
     Ok(found)
 }
 
+/// An optional statement-local lookup over already visible rows. Sorting by
+/// the original ordinal within a key preserves first-match UPDATE semantics.
+/// Only a direct integral equality can skip ON evaluations without hiding a
+/// conversion, warning or side effect.
+struct EqualityCandidates {
+    probe: usize,
+    entries: Vec<(i128, usize)>,
+    _charge: super::mem_budget::ScopedCharge,
+}
+
+impl EqualityCandidates {
+    fn integer(value: &Value) -> Option<i128> {
+        match value {
+            Value::Int(n) => Some(*n as i128),
+            Value::UInt(n) => Some(*n as i128),
+            _ => None,
+        }
+    }
+    fn build(
+        ctx: &MultiContext,
+        depth: usize,
+        condition: Option<&BoundMultiExpr>,
+    ) -> Result<Option<Self>, QueryError> {
+        let Some(Expr::Binary {
+            left,
+            op: crate::parser::BinaryOp::Eq,
+            right,
+        }) = condition.map(|c| &c.expression)
+        else {
+            return Ok(None);
+        };
+        let p = &ctx.participants[depth];
+        if depth == 0
+            || p.rows.is_empty()
+            || p.cte.is_some()
+            || p.rows.len().saturating_mul(ctx.participants[0].rows.len()) < 4096
+        {
+            return Ok(None);
+        }
+        let slot = |expr: &Expr| {
+            let Expr::Identifier(name) = expr else {
+                return None;
+            };
+            let i = ctx.expression_schema.find_column_index(name)?;
+            let (participant, col) = ctx.participant_for_combined(i);
+            let part = &ctx.participants[participant];
+            (part.cte.is_none() && part.schema.columns.get(col)?.data_type.is_integer())
+                .then_some(i)
+        };
+        let (Some(a), Some(b)) = (slot(left), slot(right)) else {
+            return Ok(None);
+        };
+        let (probe, build) = (a.min(b), a.max(b));
+        if probe >= p.base || build < p.base || build >= p.base + p.width {
+            return Ok(None);
+        }
+        let mut charge = super::mem_budget::ScopedCharge::new(0);
+        let cap = charge.remaining().min(16 * 1024 * 1024);
+        let bytes = p
+            .rows
+            .len()
+            .saturating_mul(std::mem::size_of::<(i128, usize)>());
+        if !charge.add_within(bytes, cap) {
+            return Ok(None);
+        }
+        let mut entries = Vec::with_capacity(p.rows.len());
+        for (index, row) in p.rows.iter().enumerate() {
+            if index % 1024 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
+            let value = &row.values[build - p.base];
+            if let Some(key) = Self::integer(value) {
+                entries.push((key, index))
+            } else if !matches!(value, Value::Null) {
+                return Ok(None);
+            }
+        }
+        entries.sort_unstable();
+        Ok(Some(Self {
+            probe,
+            entries,
+            _charge: charge,
+        }))
+    }
+    fn lookup(&self, combined: &[Value]) -> Option<&[(i128, usize)]> {
+        let value = &combined[self.probe];
+        if matches!(value, Value::Null) {
+            return Some(&[]);
+        }
+        let key = Self::integer(value)?;
+        let start = self.entries.partition_point(|e| e.0 < key);
+        let end = self.entries.partition_point(|e| e.0 <= key);
+        Some(&self.entries[start..end])
+    }
+}
+
 /// Walk the N-way nested-loop join. For every combined row that satisfies
 /// the per-join `ON` conditions and (optionally) `where_predicate`, calls
 /// `visit(combined_values, per_participant_row_indices)`. Supports
@@ -846,7 +942,11 @@ where
             },
         );
     }
+    let candidates = (0..n)
+        .map(|d| EqualityCandidates::build(ctx, d, join_conditions[d].as_ref()))
+        .collect::<Result<Vec<_>, _>>()?;
     enumerate_recursive(
+        &candidates,
         ctx,
         join_types,
         join_conditions,
@@ -859,6 +959,7 @@ where
 }
 
 fn enumerate_recursive<F>(
+    candidates: &[Option<EqualityCandidates>],
     ctx: &MultiContext,
     join_types: &[JoinType],
     join_conditions: &[Option<BoundMultiExpr>],
@@ -885,7 +986,13 @@ where
     let p = &ctx.participants[depth];
     let base = p.base;
     let mut matched_any = false;
-    for (idx, stored) in p.rows.iter().enumerate() {
+    let hits = candidates[depth].as_ref().and_then(|c| c.lookup(combined));
+    for pos in 0..hits.map_or(p.rows.len(), |h| h.len()) {
+        if pos % 1024 == 1023 {
+            crate::engine::cancel::check_cancelled()?;
+        }
+        let idx = hits.map_or(pos, |h| h[pos].1);
+        let stored = &p.rows[idx];
         indices[depth] = idx;
         for (i, v) in stored.values.iter().enumerate() {
             combined[base + i] = v.clone();
@@ -911,6 +1018,7 @@ where
         }
         matched_any = true;
         enumerate_recursive(
+            candidates,
             ctx,
             join_types,
             join_conditions,
@@ -932,6 +1040,7 @@ where
             combined[base + i] = Value::Null;
         }
         enumerate_recursive(
+            candidates,
             ctx,
             join_types,
             join_conditions,

@@ -223,6 +223,7 @@ pub(super) fn mirror_cloned_plan_stats(original: &PhysicalPlan, executed: &Physi
 /// - hash-partitioning to multiple worker threads for parallel execution when both sides reach parallelism_threshold
 #[allow(clippy::too_many_arguments)]
 pub(in crate::engine::executor::select) fn execute_hash_join(
+    stats_key: Option<crate::planner::PlanNodeId>,
     db: &Arc<Database>,
     txn: TxnView,
     left: &PhysicalPlan,
@@ -242,8 +243,10 @@ pub(in crate::engine::executor::select) fn execute_hash_join(
     if let Some(leaf_pairs) =
         partition_wise_hash_join_leaf_pairs(left, right, left_keys, right_keys)
     {
+        if let Some(key) = stats_key {
+            super::super::analyze_stats::add_join_leaf_pairs(key, leaf_pairs.len() as u64);
+        }
         let mut rows = Vec::new();
-        let mut projection_applied = output_projection.is_some();
         for (left_storage_id, right_storage_id) in leaf_pairs {
             let (mut leaf_rows, leaf_projection_applied) =
                 crate::engine::executor::partition_router::with_pruned_partitions(
@@ -264,11 +267,11 @@ pub(in crate::engine::executor::select) fn execute_hash_join(
                         )
                     },
                 )?;
-            projection_applied &= leaf_projection_applied;
+            // Leaves can choose different kernels under memory pressure.
+            if let (Some(projection), false) = (output_projection, leaf_projection_applied) {
+                project_joined_rows_in_place(&mut leaf_rows, projection);
+            }
             rows.append(&mut leaf_rows);
-        }
-        if let (Some(projection), false) = (output_projection, projection_applied) {
-            project_joined_rows_in_place(&mut rows, projection);
         }
         crate::engine::executor::select::join_stream::record_hash_join_materialized_out_rows(
             rows.len() as u64,
@@ -323,7 +326,10 @@ pub(in crate::engine::executor::select) fn partition_wise_hash_join_leaf_pairs(
     let right_table = &right_tables[0];
     let left_part = left_table.schema.partitioning.as_ref()?;
     let right_part = right_table.schema.partitioning.as_ref()?;
-    if left_part.method != right_part.method
+    // Routing is positional. Do not move a key across the parent/child
+    // boundary, even when both sides use the same set of columns.
+    if left_part.columns.len() != right_part.columns.len()
+        || left_part.method != right_part.method
         || left_part.key_algorithm != right_part.key_algorithm
         || left_part.partitions.len() != right_part.partitions.len()
         || left_part
@@ -369,7 +375,8 @@ pub(in crate::engine::executor::select) fn partition_wise_hash_join_leaf_pairs(
             .schema
             .columns
             .get(right_table.schema.column_index(right_column).ok()?)?;
-        if left_schema.data_type != right_schema.data_type
+        if left_schema.unsigned != right_schema.unsigned
+            || left_schema.data_type != right_schema.data_type
             || left_schema
                 .collation
                 .as_deref()
@@ -413,8 +420,7 @@ pub(super) fn simple_partition_columns(
             }
         }
     }
-    columns.sort_by_key(|column| column.to_ascii_lowercase());
-    columns.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+    // Order and repetitions are significant for both tuple bounds and KEY hashing.
     Some(columns)
 }
 
@@ -648,6 +654,7 @@ pub(super) fn execute_hash_join_inner(
     )? {
         return Ok((rows, false));
     }
+    let mut prebuilt = None;
     if let Some(rows) = try_execute_streaming_inner_hash_join(
         db,
         txn,
@@ -661,6 +668,7 @@ pub(super) fn execute_hash_join_inner(
         residual,
         &limits,
         output_projection,
+        &mut prebuilt,
     )? {
         // The projection is already fused into emit via StreamEmitSlot.
         if output_projection.is_some() {
@@ -669,9 +677,22 @@ pub(super) fn execute_hash_join_inner(
         return Ok((rows, output_projection.is_some()));
     }
 
-    let (build_rows, probe_rows) = materialize_hash_join_inputs(
-        db, txn, left, right, join_type, left_keys, right_keys, null_safe, build_side, &limits,
-    )?;
+    let (build_rows, probe_rows) = if let Some(rows) = prebuilt {
+        let (probe, build_keys, probe_keys) = match build_side {
+            BuildSide::Left => (right, left_keys, right_keys),
+            BuildSide::Right => (left, right_keys, left_keys),
+        };
+        let inject = !probe_unmatched_must_output(join_type, build_side)
+            && limits.inject_bloom_worthwhile(rows.len(), crate::planner::estimated_rows(probe));
+        let probes = execute_hash_join_probe(
+            db, txn, probe, &rows, build_keys, probe_keys, null_safe, inject,
+        )?;
+        (rows, probes)
+    } else {
+        materialize_hash_join_inputs(
+            db, txn, left, right, join_type, left_keys, right_keys, null_safe, build_side, &limits,
+        )?
+    };
 
     let rows = execute_hash_join_from_rows(
         db,
@@ -956,7 +977,7 @@ pub(super) fn materialize_hash_join_inputs(
     Ok((build_rows, probe_rows))
 }
 
-pub(super) fn execute_hash_join_from_rows(
+pub(in crate::engine::executor::select) fn execute_hash_join_from_rows(
     db: &Arc<Database>,
     txn: TxnView,
     left: &PhysicalPlan,
@@ -976,7 +997,7 @@ pub(super) fn execute_hash_join_from_rows(
         BuildSide::Left => (left, left_keys, right, right_keys, true),
     };
     let (build_key_plan, probe_key_plan) =
-        compile_hash_join_key_plans(build_plan, build_keys_arr, probe_plan, probe_keys_arr);
+        compile_hash_join_key_plans(build_plan, build_keys_arr, probe_plan, probe_keys_arr)?;
     let limits = hash_join_limits();
     // SEMI/ANTI projection positions are laid out over left fields and the emitted row is the probe row; the two coincide
     // only when probe == left (build = right). Defensive fallback: other shapes hand the projection
@@ -1173,33 +1194,85 @@ pub(super) fn compile_hash_join_key_plan(
     })
 }
 
-/// Compile both sides together so equal-key rows are encoded under one
-/// comparison collation.  Column/column operands have equal coercibility in
-/// MySQL; a binary collation wins a same-character-set tie.  The remaining
-/// same-character-set tie is kept deterministic on the build declaration,
-/// matching the legacy evaluator's first-column resolution while, critically,
-/// never allowing build and probe to hash under different collations.
+/// Resolve the comparison once per pair, including coercibility from
+/// explicit COLLATE. A non-column key has no direct offsets but still needs
+/// the very same comparison and source domains for partitioning and lookup.
+pub(in crate::engine::executor::select) fn compile_hash_key_pair(
+    build: &[ColMeta],
+    build_keys: &[Expr],
+    probe: &[ColMeta],
+    probe_keys: &[Expr],
+) -> Result<(Option<HashJoinKeyPlan>, Option<HashJoinKeyPlan>), QueryError> {
+    use crate::engine::expr_type::{infer_expr_type, ExprType, TypeContext};
+    fn bind(
+        fields: &[ColMeta],
+        keys: &[Expr],
+    ) -> (HashJoinKeyPlan, smallvec::SmallVec<[ExprType; 2]>) {
+        let lookup = FieldLookup::build(fields);
+        let resolve = |key: &Expr| {
+            let field = fields.get(resolve_hash_join_key_index(key, &lookup)?)?;
+            Some(ExprType::from_column_type(field.column_type, &field.source))
+        };
+        let mut types = smallvec::SmallVec::<[ExprType; 2]>::new();
+        let mut indices = smallvec::SmallVec::new();
+        for key in keys {
+            if let Some(idx) = resolve_hash_join_key_index(key, &lookup) {
+                indices.push(idx);
+                let field = &fields[idx];
+                types.push(ExprType::from_column_type(field.column_type, &field.source));
+            } else {
+                types.push(infer_expr_type(
+                    key,
+                    &TypeContext::context_free(&resolve, &|_| None),
+                ));
+            }
+        }
+        if indices.len() != keys.len() {
+            indices.clear();
+        }
+        (
+            HashJoinKeyPlan {
+                field_indices: indices,
+                source_collation_ids: types.iter().map(|t| t.collation_id).collect(),
+                collation_ids: smallvec::SmallVec::new(),
+            },
+            types,
+        )
+    }
+    let (mut build, bt) = bind(build, build_keys);
+    let (mut probe, pt) = bind(probe, probe_keys);
+    for (a, b) in bt.into_iter().zip(pt) {
+        let collation = hash_comparison_collation(a, b)?;
+        build.collation_ids.push(collation);
+        probe.collation_ids.push(collation);
+    }
+    Ok((Some(build), Some(probe)))
+}
+
+pub(in crate::engine::executor::select) fn hash_comparison_collation(
+    a: crate::engine::expr_type::ExprType,
+    b: crate::engine::expr_type::ExprType,
+) -> Result<Option<u16>, QueryError> {
+    if a.collation_id == b.collation_id {
+        return Ok(a.collation_id);
+    }
+    if a.coercibility == b.coercibility {
+        return common_hash_join_collation(a.collation_id, b.collation_id);
+    }
+    Ok(crate::engine::expr_type::checked_branch_types(a, b)?.collation_id)
+}
+
 pub(super) fn compile_hash_join_key_plans(
     build_plan: &PhysicalPlan,
     build_keys: &[Expr],
     probe_plan: &PhysicalPlan,
     probe_keys: &[Expr],
-) -> (Option<HashJoinKeyPlan>, Option<HashJoinKeyPlan>) {
-    let mut build = compile_hash_join_key_plan(build_plan, build_keys);
-    let mut probe = compile_hash_join_key_plan(probe_plan, probe_keys);
-    if let (Some(build), Some(probe)) = (&mut build, &mut probe) {
-        for i in 0..build.collation_ids.len().min(probe.collation_ids.len()) {
-            let Ok(common) =
-                common_hash_join_collation(build.collation_ids[i], probe.collation_ids[i])
-            else {
-                // The ordinary evaluator reports the illegal collation mix.
-                return (None, None);
-            };
-            build.collation_ids[i] = common;
-            probe.collation_ids[i] = common;
-        }
-    }
-    (build, probe)
+) -> Result<(Option<HashJoinKeyPlan>, Option<HashJoinKeyPlan>), QueryError> {
+    let mut build = Vec::new();
+    let mut probe = Vec::new();
+    collect_plan_fields(build_plan, &mut build);
+    collect_plan_fields(probe_plan, &mut probe);
+    compile_hash_key_pair(&build, build_keys, &probe, probe_keys)
 }
 
 /// Stable, schema-derived comparison collations used by EXPLAIN and plan
@@ -1211,7 +1284,11 @@ pub(in crate::engine::executor::select) fn hash_join_key_collation_names(
     right: &PhysicalPlan,
     right_keys: &[Expr],
 ) -> Vec<String> {
-    let (left_plan, right_plan) = compile_hash_join_key_plans(left, left_keys, right, right_keys);
+    let Ok((left_plan, right_plan)) =
+        compile_hash_join_key_plans(left, left_keys, right, right_keys)
+    else {
+        return Vec::new();
+    };
     match (left_plan, right_plan) {
         (Some(left_plan), Some(_)) => left_plan
             .collation_ids
@@ -1291,7 +1368,7 @@ pub(super) fn try_execute_streaming_semi_anti_neq_join(
     }
 
     let (build_key_plan, probe_key_plan) =
-        compile_hash_join_key_plans(build_plan, build_keys_arr, probe_plan, probe_keys_arr);
+        compile_hash_join_key_plans(build_plan, build_keys_arr, probe_plan, probe_keys_arr)?;
     let spec = HashJoinSpec {
         left_plan: left,
         right_plan: right,
@@ -3433,6 +3510,7 @@ pub(super) fn try_execute_streaming_inner_hash_join(
     residual: Option<&Expr>,
     limits: &HashJoinLimits,
     output_projection: Option<&[usize]>,
+    prebuilt: &mut Option<Vec<PlanRow>>,
 ) -> Result<Option<Vec<PlanRow>>, QueryError> {
     // --- Eligibility gates ---------------------------------------------------
     if hash_join_streaming_inner_disabled() {
@@ -3491,23 +3569,27 @@ pub(super) fn try_execute_streaming_inner_hash_join(
     // address into PlanRow.fields which mirrors the probe scan's
     // projection order, so they double as projected-value indices.
     let (build_key_plan, probe_key_plan) =
-        compile_hash_join_key_plans(build_plan, build_keys_arr, probe_plan, probe_keys_arr);
-    let probe_key_plan = match probe_key_plan {
-        Some(p) => p,
-        None => return Ok(None),
+        compile_hash_join_key_plans(build_plan, build_keys_arr, probe_plan, probe_keys_arr)?;
+    let Some(probe_key_plan) = probe_key_plan.filter(|p| !p.field_indices.is_empty()) else {
+        return Ok(None);
     };
     let probe_key_indices: smallvec::SmallVec<[usize; 2]> =
         probe_key_plan.field_indices.iter().copied().collect();
 
     // --- Materialise build side (unchanged from legacy path) -----------------
     let build_rows = execute_plan_rows(db, txn, build_plan)?;
+    // A late refusal transfers ownership to the ordinary materializer.
+    // Do not repeat reads, volatile projections or their diagnostics.
+    let mut decline = |rows| {
+        *prebuilt = Some(rows);
+        Ok(None)
+    };
     let build_bytes = estimate_rows_bytes(&build_rows);
     if build_rows.len() as u64 > limits.max_build_rows || build_bytes > limits.mem_limit_bytes {
         // Build is too big for in-memory hash join — defer to the
         // legacy path which knows how to spill via grace-hash.
-        return Ok(None);
+        return decline(build_rows);
     }
-    record_hash_join_build_rows(build_rows.len() as u64);
 
     // Bucket-table construction is deferred until after projection resolution (the A2 probe-side integer gate
     // must map probe_key_indices back to the table schema column types); see the
@@ -3526,7 +3608,7 @@ pub(super) fn try_execute_streaming_inner_hash_join(
         .iter()
         .any(|&i| i >= projection_owned.len())
     {
-        return Ok(None);
+        return decline(build_rows);
     }
 
     // Resolve which projection positions go into the joined `PlanRow`.
@@ -3588,7 +3670,7 @@ pub(super) fn try_execute_streaming_inner_hash_join(
                         record_hash_join_residual_precheck();
                         Some(pre)
                     }
-                    None => return Ok(None),
+                    None => return decline(build_rows),
                 }
             }
         }
@@ -3639,7 +3721,7 @@ pub(super) fn try_execute_streaming_inner_hash_join(
     });
     if probe_shape.filter.is_some() && compiled_filter.is_none() {
         // Filter exists but couldn't be compiled — keep legacy semantics.
-        return Ok(None);
+        return decline(build_rows);
     }
 
     // Precompute runtime bloom-key column indices against the projected
@@ -3657,9 +3739,10 @@ pub(super) fn try_execute_streaming_inner_hash_join(
         .zip(&precomputed_rfs)
         .any(|(_, p)| p.is_none())
     {
-        return Ok(None);
+        return decline(build_rows);
     }
 
+    record_hash_join_build_rows(build_rows.len() as u64);
     // --- Parallel probe scan -------------------------------------------------
     let requested_degree = probe_shape.degree.max(limits.parallelism).max(1);
     let (probe_tasks, worker_count) = crate::engine::executor::select::parallel::scan_morsels(
@@ -6203,7 +6286,7 @@ pub(super) fn compute_partition_ids(
 ) -> Result<Vec<u32>, QueryError> {
     let parallel_ok = workers > 1
         && rows.len() >= PARALLEL_SCATTER_MIN_ROWS
-        && key_plan.is_some()
+        && key_plan.is_some_and(|p| !p.field_indices.is_empty())
         && !hash_join_parallel_scatter_disabled();
     if !parallel_ok {
         let mut pids = Vec::with_capacity(rows.len());
@@ -6330,7 +6413,7 @@ pub(super) fn partition_for_row_with_plan(
     p: u64,
     row_idx: u64,
 ) -> Result<u64, QueryError> {
-    if let Some(plan) = key_plan {
+    if let Some(plan) = key_plan.filter(|p| !p.field_indices.is_empty()) {
         return partition_for_row_fast(plan, null_safe, row, p, row_idx);
     }
     let key = compute_join_key_with_plan(keys, null_safe, key_plan, row)?;
@@ -6424,8 +6507,9 @@ impl std::hash::Hasher for StableHasher {
 
 /// Evaluates all join keys of a row and returns the composite ValueKey; if any key is NULL with the matching null_safe=false bit,
 /// returns None (per SQL standard `=` it takes no part in matching). With null_safe=true, NULL enters the bucket and matches NULL.
-pub(super) fn compute_join_key(
+fn compute_join_key(
     keys: &[Expr],
+    plan: Option<&HashJoinKeyPlan>,
     null_safe: &[bool],
     row: &PlanRow,
 ) -> Result<Option<HashJoinKey>, QueryError> {
@@ -6437,7 +6521,11 @@ pub(super) fn compute_join_key(
         if is_null && !null_safe_bit {
             return Ok(None);
         }
-        out.push(ValueKey::from(&value));
+        out.push(ValueKey::from_with_source_collation(
+            &value,
+            plan.and_then(|p| p.collation_ids[i]),
+            plan.and_then(|p| p.source_collation_ids[i]),
+        )?);
     }
     Ok(Some(out))
 }
@@ -6449,8 +6537,8 @@ pub(in crate::engine::executor::select) fn compute_join_key_with_plan(
     row: &PlanRow,
 ) -> Result<Option<HashJoinKey>, QueryError> {
     match key_plan {
-        Some(plan) => compute_join_key_fast(plan, null_safe, row),
-        None => compute_join_key(keys, null_safe, row),
+        Some(plan) if !plan.field_indices.is_empty() => compute_join_key_fast(plan, null_safe, row),
+        _ => compute_join_key(keys, key_plan, null_safe, row),
     }
 }
 

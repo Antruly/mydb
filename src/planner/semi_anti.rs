@@ -1396,13 +1396,18 @@ pub(crate) fn expr_has_window_function(expr: &Expr) -> bool {
 /// would match on the shared underlying name and wrongly bail, forcing the
 /// correlated subquery to per-row eval (e.g. TPC-DS Q41's `item` self-join).
 fn outer_uses_table(outer: &Select, name: &str, alias: Option<&str>) -> bool {
-    let visible_name = alias.unwrap_or(name);
+    // Catalog binding may already have qualified an unaliased table.
+    // SQL names (including an explicitly quoted alias) live in the query block.
+    let visible_name = alias.unwrap_or_else(|| name.rsplit('.').next().unwrap_or(name));
     outer
         .from
         .iter()
         .chain(outer.joins.iter().map(|j| &j.table))
         .any(|t| {
-            let outer_visible = t.alias.as_deref().unwrap_or(&t.name);
+            let outer_visible = t
+                .alias
+                .as_deref()
+                .unwrap_or_else(|| t.name.rsplit('.').next().unwrap_or(&t.name));
             visible_name.eq_ignore_ascii_case(outer_visible)
         })
 }

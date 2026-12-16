@@ -3015,8 +3015,8 @@ pub enum JoinType {
     Right,
     /// `FULL [OUTER] JOIN` — emit matched rows plus unmatched rows from *both*
     /// sides (with the other side's columns NULL). Standard SQL (MySQL itself
-    /// lacks it); wodenbase routes it through the in-memory join path, which already
-    /// tracks unmatched rows on both sides.
+    /// lacks it). Both in-memory execution and Grace replay must track
+    /// unmatched rows on both sides.
     Full,
     Cross,
     /// Phase B #B1: Semi-join — emit each LEFT row at most once if at
