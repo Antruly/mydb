@@ -251,6 +251,14 @@ pub(crate) fn estimate_filter_rows(table: &TableSchema, expr: &Expr, total_rows:
     estimate_bound_filter_rows(table, expr, total_rows)
 }
 
+fn estimate_null_rows(table: &TableSchema, expr: &Expr, total_rows: f64) -> f64 {
+    expr_column_name(expr)
+        .and_then(|column| table.stats.columns.get(&normalize_expr_column(column)))
+        .map(|stats| stats.null_count as f64 * stats_scale(table, total_rows))
+        .unwrap_or_else(|| total_rows * 0.10)
+        .clamp(0.0, total_rows)
+}
+
 fn estimate_bound_filter_rows(table: &TableSchema, expr: &Expr, total_rows: f64) -> f64 {
     if total_rows <= 0.0 {
         return 0.0;
@@ -366,11 +374,17 @@ fn estimate_bound_filter_rows(table: &TableSchema, expr: &Expr, total_rows: f64)
                 default_filter_rows(total_rows)
             }
         }
-        Expr::IsNull(expr) => expr_column_name(expr)
-            .and_then(|column| table.stats.columns.get(&normalize_expr_column(column)))
-            .map(|stats| stats.null_count as f64 * stats_scale(table, total_rows))
-            .unwrap_or_else(|| total_rows * 0.10)
-            .clamp(0.0, total_rows),
+        Expr::IsNull(expr) => estimate_null_rows(table, expr, total_rows),
+        Expr::Function {
+            name,
+            args,
+            distinct: false,
+        } if name.eq_ignore_ascii_case("ISNULL")
+            && args.len() == 1
+            && expr_column_name(&args[0]).is_some() =>
+        {
+            estimate_null_rows(table, &args[0], total_rows)
+        }
         Expr::IsNotNull(expr) => expr_column_name(expr)
             .and_then(|column| table.stats.columns.get(&normalize_expr_column(column)))
             .map(|stats| {

@@ -39,6 +39,8 @@ use std::collections::{HashMap, HashSet};
 use crate::parser::{BinaryOp, Expr, JoinType, Select, SelectItem, SetOp, SubQuery};
 use crate::storage::Database;
 
+mod inputs;
+
 /// Apply derived-table predicate pushdown to `select` in place. Returns
 /// the number of conjuncts that were successfully pushed.
 pub fn pushdown_derived_predicates(select: &mut Select) -> usize {
@@ -227,7 +229,26 @@ fn repeatable_aggregate_filter(expr: &Expr) -> bool {
 /// and pushes that predicate into each UNION branch, where the existing
 /// `IndexInLookup` machinery can use the branch-local date index.
 pub fn pushdown_derived_predicates_with_db(db: &Database, select: &mut Select) -> usize {
+    if select.derived.is_none() && select.joins.iter().all(|join| join.derived.is_none()) {
+        return 0;
+    }
+    // Moving even a deterministic conjunct past an assignment or a volatile
+    // call can change how often that other expression runs.
+    if select
+        .selection
+        .iter()
+        .chain(
+            select
+                .joins
+                .iter()
+                .filter_map(|join| join.condition.as_ref()),
+        )
+        .any(crate::planner::expr_has_volatile_evaluation)
+    {
+        return 0;
+    }
     let mut pushed = pushdown_derived_predicates(select);
+    pushed += inputs::optimize(db, select);
     pushed += pushdown_union_all_derived_predicates(db, select);
     pushed
 }
@@ -265,11 +286,6 @@ struct UnionPushdownContext {
 }
 
 fn pushdown_union_all_derived_predicates(db: &Database, select: &mut Select) -> usize {
-    // Do not consult the rule gate unless a derived source exists. This keeps
-    // the common base-table path O(1) and free of process-environment locks.
-    if select.derived.is_none() && select.joins.iter().all(|join| join.derived.is_none()) {
-        return 0;
-    }
     if !union_derived_pushdown_enabled() {
         return 0;
     }

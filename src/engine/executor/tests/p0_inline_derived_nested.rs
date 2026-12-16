@@ -151,3 +151,82 @@ fn inline_derived_with_aggregate_renders_and_runs() {
     let tree = explain_tree(&setup, sql);
     assert!(!tree.is_empty());
 }
+
+#[test]
+fn derived_input_wildcard_preserves_outer_join_and_aggregate_dependencies() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE stock (id INT PRIMARY KEY, units INT, bucket INT, flag INT, memo TEXT, internal_id INT INVISIBLE)",
+        "CREATE TABLE tags (pid INT, label INT, description TEXT)",
+        "INSERT INTO stock(id, units, bucket, flag, memo) VALUES (1,3,1,1,'a'),(2,4,1,0,'b'),(3,5,2,1,'c'),(4,NULL,3,1,NULL)",
+        "INSERT INTO tags VALUES (1,8,'x'),(1,9,'y'),(2,10,'z'),(3,NULL,'w')",
+    ] {engine.execute(sql).unwrap();}
+    let rows = |sql: &str| {
+        let QueryResponse::ResultSet(rs) = engine.execute(sql).unwrap().materialize().unwrap()
+        else {
+            panic!("{sql}")
+        };
+        rs.rows
+    };
+    for (derived, oracle) in [
+        ("SELECT d.id, t.label FROM (SELECT s.* FROM stock s) d LEFT JOIN (SELECT * FROM tags) t ON d.id=t.pid WHERE d.flag=1 AND t.label IS NULL ORDER BY d.id",
+         "SELECT s.id,t.label FROM stock s LEFT JOIN tags t ON s.id=t.pid WHERE s.flag=1 AND t.label IS NULL ORDER BY s.id"),
+        ("SELECT d.bucket, SUM(d.units) FROM (SELECT * FROM stock) d JOIN (SELECT pid AS k,label,description FROM tags) t ON d.id=t.k WHERE t.label>7 GROUP BY d.bucket HAVING SUM(d.units)>0 ORDER BY d.bucket",
+         "SELECT bucket,SUM(units) FROM stock s JOIN tags t ON s.id=t.pid WHERE t.label>7 GROUP BY bucket HAVING SUM(units)>0 ORDER BY bucket"),
+        ("SELECT d.* FROM (SELECT * FROM stock) d WHERE d.flag=1 ORDER BY d.id",
+         "SELECT id,units,bucket,flag,memo FROM stock WHERE flag=1 ORDER BY id"),
+        ("SELECT d.units FROM (SELECT * FROM stock) d WHERE d.flag=1 ORDER BY d.bucket DESC",
+         "SELECT units FROM stock WHERE flag=1 ORDER BY bucket DESC"),
+        ("SELECT d.id FROM (SELECT * FROM stock) d WHERE EXISTS (SELECT 1 FROM tags t WHERE t.pid=d.id AND d.units<t.label) ORDER BY d.id",
+         "SELECT id FROM stock WHERE id IN (1,2) ORDER BY id"),
+    ] { assert_eq!(rows(derived),rows(oracle),"{derived}"); }
+    assert_eq!(
+        rows("SELECT d.bucket FROM (SELECT DISTINCT bucket,units FROM stock) d ORDER BY d.bucket")
+            .len(),
+        4
+    );
+    assert!(
+        rows("SELECT d.id FROM (SELECT * FROM stock ORDER BY id LIMIT 1) d WHERE d.flag=0")
+            .is_empty()
+    );
+    for sql in [
+        "SELECT d.internal_id FROM (SELECT * FROM stock) d",
+        "SELECT d.id FROM (SELECT id, missing FROM stock) d",
+        "SELECT d.id FROM (SELECT * FROM stock) d JOIN stock s ON s.id=d.id WHERE flag=1",
+    ] {
+        assert!(engine.execute(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn derived_input_preserves_volatile_filter_evaluation_order() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for sql in [
+        "CREATE TABLE seq (id INT PRIMARY KEY, spare INT)",
+        "INSERT INTO seq VALUES (1,10),(2,20),(3,30)",
+        "SET @seen=0",
+    ] {
+        engine.execute_with_session(&mut session, sql).unwrap();
+    }
+    // Filtering id first would increment @seen only twice and return id 3.
+    for (sql, expected) in [
+        (
+            "SELECT d.id FROM (SELECT * FROM seq) d WHERE (@seen:=@seen+1)=2 AND d.id>1",
+            2,
+        ),
+        ("SELECT CAST(@seen AS SIGNED)", 3),
+    ] {
+        let QueryResponse::ResultSet(rs) = engine
+            .execute_with_session(&mut session, sql)
+            .unwrap()
+            .materialize()
+            .unwrap()
+        else {
+            panic!("{sql}")
+        };
+        assert_eq!(rs.rows, vec![vec![Value::Int(expected)]], "{sql}");
+    }
+}
