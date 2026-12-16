@@ -310,6 +310,8 @@ where
             crate::mysql::shutdown::source_description()
         ));
 
+        #[cfg(windows)]
+        crate::windows_service::stopping();
         // Drain: give live connections a bounded window to finish and
         // release their slots (the SHUTDOWN-issuing connection self-closes
         // as soon as it has flushed its OK). Past the deadline, force the
@@ -339,6 +341,8 @@ where
             }
         }
 
+        #[cfg(windows)]
+        crate::windows_service::stopping();
         // Quiesce native WAL replication first. Its online applier and sender
         // tasks hold direct Database/WAL handles and must be joined before the
         // final checkpoint, not merely abandoned when the Tokio runtime drops.
@@ -346,6 +350,8 @@ where
             manager.shutdown_all().await;
         }
 
+        #[cfg(windows)]
+        crate::windows_service::stopping();
         // Thread joins and checkpoint I/O must not block the signal watcher,
         // including on a single-worker runtime. All writers must finish before
         // checkpointing or handing off to startup recovery.
