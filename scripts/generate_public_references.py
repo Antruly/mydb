@@ -104,6 +104,7 @@ See [interface stability](configuration.md#interface-stability).
             "SocketAddr": "IPv4:port or [IPv6]:port",
             "NonEmpty": "Nonempty string",
             "String": "String",
+            "SqlMode": "Comma-separated sql_mode flags",
         }
         bounded = re.fullmatch(r"(U64Range|BytesRange)\(([^,]+), ([^)]+)\)", kind)
         if bounded:

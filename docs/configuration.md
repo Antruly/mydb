@@ -458,8 +458,23 @@ handshake (3159); TLS connections remain usable.
 
 The default `sql_mode` is
 `ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION`.
-SET GLOBAL changes the inherited default for new sessions; use SET SESSION for
-the current connection. An explicitly empty mode enables non-strict behavior.
+It can also be set as the initial global mode in the startup option file, like
+MySQL 8's `my.cnf`:
+
+```ini
+[mysqld]
+sql_mode = STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION
+
+[wodenbase]
+sql_mode = STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION
+```
+
+The equivalent `--sql-mode=...` command-line argument or `WB_SQL_MODE`
+environment variable overrides the file value, following the normal precedence
+order. An empty value is accepted and selects the non-strict empty mode. The
+option-file/CLI value seeds the GLOBAL default inherited by new sessions before
+persisted variables are applied; existing sessions keep their own mode, and
+`SET GLOBAL` / `SET SESSION` / `SET PERSIST` continue to work at runtime.
 See [type conversion](data-types.md#12-type-conversion-and-sql_mode) before
 changing data validation. `schema_definition_cache` is read-only `0`: catalog
 descriptors are governed automatically. `optimizer_trace_features` reports the

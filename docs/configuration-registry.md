@@ -211,6 +211,7 @@ See [interface stability](configuration.md#interface-stability).
 | `slow_query_log` | `WB_SLOW_QUERY_LOG` | `ON/OFF` | — | Yes |
 | `slow_query_log_file` | `WB_SLOW_QUERY_LOG_FILE` | `Nonempty string` | — | Yes |
 | `slow_sql_ms` | `WB_SLOW_SQL_MS` | `Unsigned 64-bit integer` | — | Yes |
+| `sql_mode` | `WB_SQL_MODE` | `Comma-separated sql_mode flags` | — | Yes |
 | `ssl_ca` | `WB_SSL_CA` | `Nonempty string` | — | No |
 | `ssl_cert` | `WB_SSL_CERT` | `Nonempty string` | ssl_certificate | Yes |
 | `ssl_key` | `WB_SSL_KEY` | `Nonempty string` | — | Yes |

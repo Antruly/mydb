@@ -84,6 +84,7 @@ enum OptionKind {
     IpAddr,
     SocketAddr,
     String,
+    SqlMode,
     NonEmpty,
     Enum(&'static [&'static str]),
     Removed(&'static str),
@@ -330,6 +331,9 @@ static OPTION_SPECS: &[OptionSpec] = &[
         OptionKind::U64Range(1, 65536)
     ),
     spec!(cli, "init_connect", "WB_INIT_CONNECT", OptionKind::String),
+    // MySQL-compatible startup spelling: sql_mode / sql-mode in my.cnf,
+    // WB_SQL_MODE in the environment, or --sql-mode on the command line.
+    spec!(cli, "sql_mode", "WB_SQL_MODE", OptionKind::SqlMode),
     OptionSpec {
         name: "host",
         env: "WB_HOST",
@@ -1895,6 +1899,10 @@ fn validate_spec(spec: &OptionSpec, raw: &str) -> Result<String, String> {
             .map(|value| value.to_string())
             .map_err(|_| invalid("expected an IPv4:port or [IPv6]:port address")),
         OptionKind::String => Ok(raw.to_string()),
+        OptionKind::SqlMode => {
+            crate::engine::sysvar::builtin::query::normalize_startup_sql_mode(raw)
+                .map_err(|message| invalid(&message))
+        }
         OptionKind::NonEmpty if raw.is_empty() => Err(invalid("value must not be empty")),
         OptionKind::NonEmpty => Ok(raw.to_string()),
         OptionKind::Enum(values) => values
@@ -2438,6 +2446,45 @@ mod tests {
             assert_eq!(assignments[0].name, name);
             assert_eq!(assignments[0].value, SysVarValue::Bool(false));
         }
+    }
+
+    #[test]
+    fn sql_mode_startup_file_env_and_cli_precedence() {
+        let entries = parse(
+            b"[mysqld]\nsql-mode=STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION\n\
+              [wodenbase]\nsql_mode='ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES'\n",
+        )
+        .unwrap();
+        let mut env = BTreeMap::new();
+        let mut resolved = resolve_fixed_entries(&entries, &env).unwrap();
+        assert_eq!(
+            resolved["WB_SQL_MODE"],
+            "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES"
+        );
+        env.insert("WB_SQL_MODE".into(), "STRICT_TRANS_TABLES".into());
+        resolved = resolve_fixed_entries(&entries, &env).unwrap();
+        assert_eq!(resolved["WB_SQL_MODE"], "STRICT_TRANS_TABLES");
+        apply_cli(
+            &["--sql-mode=STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION".into()],
+            &mut resolved,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved["WB_SQL_MODE"],
+            "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"
+        );
+
+        let empty = parse(b"[wodenbase]\nsql_mode=\n").unwrap();
+        let resolved = resolve_fixed_entries(&empty, &BTreeMap::new()).unwrap();
+        assert_eq!(resolved["WB_SQL_MODE"], "");
+
+        let invalid = parse(b"[wodenbase]\nsql_mode=NOT_A_SQL_MODE\n").unwrap();
+        let err = resolve_fixed_entries(&invalid, &BTreeMap::new()).unwrap_err();
+        assert!(err.to_string().contains("sql_mode"), "{err}");
+
+        let unsupported = parse(b"[wodenbase]\nsql_mode=PAD_CHAR_TO_FULL_LENGTH\n").unwrap();
+        let err = resolve_fixed_entries(&unsupported, &BTreeMap::new()).unwrap_err();
+        assert!(err.to_string().contains("PAD_CHAR_TO_FULL_LENGTH"), "{err}");
     }
 
     #[test]

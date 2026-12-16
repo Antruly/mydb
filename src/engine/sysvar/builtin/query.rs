@@ -19,6 +19,57 @@ use crate::types::QueryError;
 
 static GLOBAL_SQL_SELECT_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 static GLOBAL_SQL_MODE: OnceLock<RwLock<String>> = OnceLock::new();
+
+pub(crate) const SQL_MODE_FLAGS: &[&str] = &[
+    "ALLOW_INVALID_DATES",
+    "ANSI",
+    "ANSI_QUOTES",
+    "ERROR_FOR_DIVISION_BY_ZERO",
+    "HIGH_NOT_PRECEDENCE",
+    "IGNORE_SPACE",
+    "NO_AUTO_VALUE_ON_ZERO",
+    "NO_BACKSLASH_ESCAPES",
+    "NO_DIR_IN_CREATE",
+    "NO_ENGINE_SUBSTITUTION",
+    "NO_UNSIGNED_SUBTRACTION",
+    "NO_ZERO_DATE",
+    "NO_ZERO_IN_DATE",
+    "ONLY_FULL_GROUP_BY",
+    "PAD_CHAR_TO_FULL_LENGTH",
+    "PIPES_AS_CONCAT",
+    "REAL_AS_FLOAT",
+    "STRICT_ALL_TABLES",
+    "STRICT_TRANS_TABLES",
+    "TIME_TRUNCATE_FRACTIONAL",
+    "TRADITIONAL",
+];
+
+const DEFAULT_SQL_MODE: &str = "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION";
+
+/// Validate and canonicalize a startup/CLI/environment `sql_mode` value using
+/// the same flag set as the registered sysvar. Empty input is valid and means
+/// the permissive empty mode, matching MySQL's `sql_mode=''`.
+pub(crate) fn normalize_startup_sql_mode(raw: &str) -> Result<String, String> {
+    let coerced = DataType::SetType {
+        values: SQL_MODE_FLAGS,
+    }
+    .coerce("sql_mode", SysVarValue::String(raw.to_string()))
+    .map_err(|err| err.message().to_string())?;
+    let value = coerced.to_display_string();
+    if value
+        .split(',')
+        .any(|mode| mode.trim().eq_ignore_ascii_case("PAD_CHAR_TO_FULL_LENGTH"))
+    {
+        return Err("PAD_CHAR_TO_FULL_LENGTH sql_mode is not supported".to_string());
+    }
+    Ok(value)
+}
+
+fn initial_global_sql_mode(configured: Option<&str>) -> String {
+    configured
+        .and_then(|raw| normalize_startup_sql_mode(raw).ok())
+        .unwrap_or_else(|| DEFAULT_SQL_MODE.to_string())
+}
 static GLOBAL_SELECT_INTO_BUFFER_SIZE: AtomicU64 = AtomicU64::new(131_072);
 static GLOBAL_SELECT_INTO_DISK_SYNC: AtomicBool = AtomicBool::new(false);
 static GLOBAL_SELECT_INTO_DISK_SYNC_DELAY: AtomicU64 = AtomicU64::new(0);
@@ -26,7 +77,8 @@ static GLOBAL_SECURE_FILE_PRIV: OnceLock<RwLock<String>> = OnceLock::new();
 
 fn global_sql_mode_cell() -> &'static RwLock<String> {
     GLOBAL_SQL_MODE.get_or_init(|| {
-        RwLock::new("ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION".to_string())
+        let configured = crate::startup_config::var("WB_SQL_MODE").ok();
+        RwLock::new(initial_global_sql_mode(configured.as_deref()))
     })
 }
 
@@ -290,29 +342,7 @@ pub(crate) fn register(reg: &mut Registry) {
                 "sql_mode",
                 Scope::Both,
                 DataType::SetType {
-                    values: &[
-                        "ALLOW_INVALID_DATES",
-                        "ANSI",
-                        "ANSI_QUOTES",
-                        "ERROR_FOR_DIVISION_BY_ZERO",
-                        "HIGH_NOT_PRECEDENCE",
-                        "IGNORE_SPACE",
-                        "NO_AUTO_VALUE_ON_ZERO",
-                        "NO_BACKSLASH_ESCAPES",
-                        "NO_DIR_IN_CREATE",
-                        "NO_ENGINE_SUBSTITUTION",
-                        "NO_UNSIGNED_SUBTRACTION",
-                        "NO_ZERO_DATE",
-                        "NO_ZERO_IN_DATE",
-                        "ONLY_FULL_GROUP_BY",
-                        "PAD_CHAR_TO_FULL_LENGTH",
-                        "PIPES_AS_CONCAT",
-                        "REAL_AS_FLOAT",
-                        "STRICT_ALL_TABLES",
-                        "STRICT_TRANS_TABLES",
-                        "TIME_TRUNCATE_FRACTIONAL",
-                        "TRADITIONAL",
-                    ],
+                    values: SQL_MODE_FLAGS,
                 },
             )
             .with_doc("SQL mode flags; comma-separated string."),
@@ -1445,4 +1475,25 @@ fn register_storage_engine(
             Ok(())
         },
     ));
+}
+
+#[cfg(test)]
+mod startup_sql_mode_tests {
+    use super::*;
+
+    #[test]
+    fn startup_sql_mode_seed_accepts_configured_modes() {
+        assert_eq!(
+            initial_global_sql_mode(Some("STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION")),
+            "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"
+        );
+        assert_eq!(initial_global_sql_mode(Some("")), "");
+        assert_eq!(initial_global_sql_mode(None), DEFAULT_SQL_MODE);
+        assert_eq!(
+            normalize_startup_sql_mode("strict_trans_tables,no_engine_substitution").unwrap(),
+            "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"
+        );
+        assert!(normalize_startup_sql_mode("NOT_A_SQL_MODE").is_err());
+        assert!(normalize_startup_sql_mode("PAD_CHAR_TO_FULL_LENGTH").is_err());
+    }
 }
