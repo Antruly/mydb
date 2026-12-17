@@ -9914,7 +9914,6 @@ fn eval_function_inner(
         "__JSON_OBJECTAGG_KEY" => json_objectagg_key(eval_one(name, args, &mut eval_arg)?),
         "__JSON_AGG_VALUE" => eval_one(name, args, &mut eval_arg),
         "JSON_ARRAY" => {
-            use crate::engine::executor::memory_footprint::AllocatedBytes;
             let mut memory = string_allocation(
                 args.len()
                     .saturating_mul(std::mem::size_of::<Vec<u8>>())
