@@ -1036,6 +1036,10 @@ impl Dialect for WbDialect {
         true
     }
 
+    fn supports_filter_during_aggregation(&self) -> bool {
+        true
+    }
+
     fn supports_group_by_with_modifier(&self) -> bool {
         true
     }

@@ -2558,7 +2558,7 @@ pub(super) fn execute_parallel_rollup_aggregate(
         slot_exprs.push(h);
     }
     let mut slots: Vec<AggregateSlot> = collect_aggregate_slots(&slot_exprs);
-    super::aggregate::bind_slot_comparisons(&mut slots, input);
+    super::aggregate::bind_slot_comparisons(&mut slots, input, db.data_dir());
     // Prefix derivation now walks sorted finest groups with one live state
     // per level. Wide grouping keys no longer require duplicate hash maps or
     // a serial sort over all raw input rows. Unsupported aggregates still
@@ -3893,6 +3893,9 @@ fn k_way_merge_sorted(
     let mut tree = super::loser_tree::LoserTree::new(initial_heads);
     let mut out: Vec<PlanRow> = Vec::with_capacity(total);
     while let Some((_, row, leaf)) = tree.pop_winner() {
+        if out.len() % 1024 == 0 {
+            crate::engine::cancel::check_cancelled()?;
+        }
         out.push(row);
         let next = match iters[leaf].next() {
             Some(entry) => Some((

@@ -2083,16 +2083,15 @@ pub(crate) fn aggregate_result_type(
                 }
             }
         }
-        "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP" | "VAR_SAMP" => {
-            ExprType::new(
-                ExprTypeKind::Float {
-                    single: false,
-                    precision: None,
-                    scale: None,
-                },
-                true,
-            )
-        }
+        "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "PERCENTILE_CONT"
+        | "VAR_POP" | "VAR_SAMP" => ExprType::new(
+            ExprTypeKind::Float {
+                single: false,
+                precision: None,
+                scale: None,
+            },
+            true,
+        ),
         "GROUP_CONCAT" => {
             let binary = argument.is_some_and(|argument| {
                 matches!(
@@ -3938,6 +3937,7 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                 | "STDDEV_POP"
                 | "STDDEV_SAMP"
                 | "VARIANCE"
+                | "PERCENTILE_CONT"
                 | "VAR_POP"
                 | "VAR_SAMP" => aggregate_result_type(
                     name,
@@ -4079,7 +4079,7 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                     result
                 }
                 "PERCENT_RANK" | "CUME_DIST" | "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP"
-                | "VARIANCE" | "VAR_POP" | "VAR_SAMP" => ExprType::new(
+                | "VARIANCE" | "PERCENTILE_CONT" | "VAR_POP" | "VAR_SAMP" => ExprType::new(
                     Float {
                         single: false,
                         precision: None,

@@ -2192,6 +2192,7 @@ fn infer_view_expr_type(
                     | "STDDEV_POP"
                     | "STDDEV_SAMP"
                     | "VARIANCE"
+                    | "PERCENTILE_CONT"
                     | "VAR_POP"
                     | "VAR_SAMP"
                     | "GROUP_CONCAT"
@@ -2202,11 +2203,13 @@ fn infer_view_expr_type(
                 "COUNT" | "BIT_AND" | "BIT_OR" | "BIT_XOR" => {
                     crate::storage::schema::DataTypeKind::BigInt
                 }
-                "AVG" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP"
-                | "VAR_SAMP" => crate::storage::schema::DataTypeKind::Double {
-                    precision: None,
-                    scale: None,
-                },
+                "AVG" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE"
+                | "PERCENTILE_CONT" | "VAR_POP" | "VAR_SAMP" => {
+                    crate::storage::schema::DataTypeKind::Double {
+                        precision: None,
+                        scale: None,
+                    }
+                }
                 "GROUP_CONCAT" => crate::storage::schema::DataTypeKind::Text {
                     max_len: crate::storage::schema::DEFAULT_LOB_MAX,
                 },

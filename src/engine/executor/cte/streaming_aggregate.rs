@@ -265,11 +265,13 @@ pub(crate) fn try_plan(
                 offset: offset.unwrap_or(0),
                 binding,
                 estimated_rows: groups.min(k as f64),
-                cost: crate::engine::cbo::operator_cost::top_k(
+                cost: crate::engine::cbo::operator_cost::top_k_with_keys(
+                    &crate::engine::cbo::CboContext::from_db(db),
                     &cost,
                     groups,
                     k as f64,
                     select.projection.len() as f64 * 32.0,
+                    crate::engine::cbo::operator_cost::SortKeys::fixed(select.order_by.len()),
                 ),
             }
         } else {

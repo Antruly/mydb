@@ -1682,6 +1682,11 @@ The following expression differences are retained:
 
 ### Query Engine
 
+- [Analytical extensions](analytical-queries.md) include GROUP BY ALL, GROUPING_ID, FILTER on selected aggregates, QUALIFY over named window results, FETCH FIRST, and WITHIN GROUP for JSON_ARRAYAGG and PERCENTILE_CONT. Inline ORDER BY in JSON_ARRAYAGG remains a syntax error.
+- GROUP_CONCAT orders NULL keys according to the normal ORDER BY rules. MySQL 8.0.46 can place a NULL among zero-valued keys for some numeric expressions. For portable ordering, use an explicit discriminator such as `GROUP_CONCAT(id ORDER BY (v IS NOT NULL), v, id)`.
+- With ONLY_FULL_GROUP_BY enabled, WITH ROLLUP does not extend functional dependencies from detail rows to subtotals. Use explicit aggregates or ANY_VALUE when an arbitrary representative is intended. A global set-operation ORDER BY binds only output names and positions. A subquery in a sort expression has its own scope.
+- Exact division and AVG use the available intermediate fractional words. When output consumes the last available digit, there is no additional guard digit for rounding. This can alter a HAVING comparison at a precision boundary.
+
 - `TIME` vs. string comparisons preserve operand microsecond precision instead of re-rounding the comparison constant to the stored column's fsp; time literals also compare as time values. Hence `TIME '10:00:00' = '10:00:00.000000'` is true. This keeps exact-value semantics and requires index, scan, and row-based/vectorized agreement.
 - An UPDATE target table may also appear in a scalar subquery; non-correlated scalar subqueries in reports materialize before writes, avoiding the extra derived-table rewrites demanded by MySQL's 1093 restriction.
 - `PI()` returns the double-precision value `3.141592653589793` and is not truncated to six decimals to match the display form.

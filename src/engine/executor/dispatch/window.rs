@@ -2169,7 +2169,7 @@ fn finish_window_plan_result(
     let mut all_rows = all_rows;
     let mut page_selected = match (&order, page_window) {
         (Some(order), Some(window)) => {
-            order.select_before_projection(&mut all_rows, &final_cols, window)
+            order.select_before_projection(&mut all_rows, &final_cols, window)?
         }
         _ => false,
     };
@@ -2208,7 +2208,7 @@ fn finish_window_plan_result(
         let order = order.get_or_insert_with(|| {
             page::Order::bind(&final_columns, &original_order_by, &order_key_map)
         });
-        order.apply(&mut final_rows, page_window);
+        order.apply(&mut final_rows, page_window)?;
         page_selected = page_window.is_some();
     }
     let visible = final_columns.len().saturating_sub(final_options.hidden);
@@ -2217,17 +2217,30 @@ fn finish_window_plan_result(
         row.truncate(visible);
     }
     if final_options.distinct {
+        use crate::engine::executor::memory_footprint::AllocatedBytes;
         let mut seen = std::collections::HashSet::new();
-        final_rows.retain(|row| {
-            seen.insert(
-                row.iter()
-                    .zip(&final_columns)
-                    .map(|(v, c)| {
-                        crate::engine::expr::ValueKey::from_with_collation(v, c.source.collation_id)
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        });
+        let mut charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+        let mut keep = 0;
+        for i in 0..final_rows.len() {
+            if i % 1024 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
+            let key = final_rows[i]
+                .iter()
+                .zip(&final_columns)
+                .map(|(v, c)| {
+                    crate::engine::expr::ValueKey::from_with_collation(v, c.source.collation_id)
+                })
+                .collect::<Vec<_>>();
+            if !seen.contains(&key) {
+                charge
+                    .add_non_spillable(key.allocated_bytes() + std::mem::size_of_val(&key) + 16)?;
+                seen.insert(key);
+                final_rows.swap(i, keep);
+                keep += 1;
+            }
+        }
+        final_rows.truncate(keep);
     }
     // Resolve LIMIT/OFFSET through the shared helpers so an auto-parameterized
     // `LimitValue::Placeholder` (auto-param folds literal LIMIT/OFFSET) binds

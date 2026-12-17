@@ -60,7 +60,8 @@ wodenbase also offers a PostgreSQL 18-style `INSERT|UPDATE|DELETE ... RETURNING`
 - `UNION`, `INTERSECT`, `EXCEPT`, and their ALL variants.
 - Plain CTEs, recursive CTEs, shared materialization, predicate pushdown, projection pruning, and result cache invalidation.
 - Aggregation, DISTINCT, HAVING, and functional-dependency grouping; `WITH ROLLUP`, standard functional `ROLLUP(...)`, `CUBE(...)`, `GROUPING SETS(...)`, and `GROUPING()`.
-- Window functions, ROWS/RANGE/GROUPS frames with EXCLUDE; ORDER BY/GROUP BY ordinal and alias rules.
+- Window functions, ROWS/RANGE/GROUPS frames with EXCLUDE, and ORDER BY/GROUP BY ordinal and alias rules.
+- [Analytical queries](analytical-queries.md) support aggregate FILTER, GROUP BY ALL, GROUPING_ID, ordered JSON_ARRAYAGG, continuous percentiles, projected-window QUALIFY and FETCH WITH TIES.
 - Row constructor comparisons, NULL-safe equality, LIKE/REGEXP, full-text MATCH, and expression semantics involving MySQL sql_mode, character sets, and collations.
 - `FOR UPDATE`, `FOR SHARE`, NOWAIT, SKIP LOCKED.
 - `EXPLAIN` in TRADITIONAL/JSON/TREE formats, `EXPLAIN ANALYZE`, DML EXPLAIN, `EXPLAIN FOR CONNECTION`, and `EXPLAIN TABLE`.

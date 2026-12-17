@@ -196,12 +196,12 @@ pub(crate) fn compare_payload_rows(left: &[Value], right: &[Value]) -> Ordering 
 
 struct KeyedIndex {
     keys: Vec<Value>,
-    index: u32,
+    index: usize,
 }
 
 struct SingleKeyedIndex {
     key: Value,
-    index: u32,
+    index: usize,
 }
 
 /// Sort `items` ascending under `fields`, evaluating each row's ORDER
@@ -287,10 +287,7 @@ pub(crate) fn sort_by_precomputed_keys<T>(
     let mut keyed: Vec<KeyedIndex> = keys
         .into_iter()
         .enumerate()
-        .map(|(index, keys)| KeyedIndex {
-            keys,
-            index: index as u32,
-        })
+        .map(|(index, keys)| KeyedIndex { keys, index })
         .collect();
     keyed.sort_by(|a, b| {
         compare_sort_keys(fields, &a.keys, &b.keys).then_with(|| a.index.cmp(&b.index))
@@ -318,7 +315,7 @@ pub(crate) fn sort_by_precomputed_single_key<T>(
                 let Value::Int(value) = value else {
                     unreachable!("integer capability checked above")
                 };
-                (encode_i64_for_sort(value, field.ascending), index as u32)
+                (encode_i64_for_sort(value, field.ascending), index)
             })
             .collect::<Vec<_>>();
         encoded.sort_unstable_by_key(|&(key, index)| (key, index));
@@ -328,10 +325,7 @@ pub(crate) fn sort_by_precomputed_single_key<T>(
     let mut keyed = keys
         .into_iter()
         .enumerate()
-        .map(|(index, key)| SingleKeyedIndex {
-            key,
-            index: index as u32,
-        })
+        .map(|(index, key)| SingleKeyedIndex { key, index })
         .collect::<Vec<_>>();
     keyed.sort_by(|left, right| {
         compare_value_for_sort(&left.key, &right.key, field)
@@ -379,10 +373,7 @@ pub(crate) fn select_nth_by_precomputed_keys<T>(
     let mut keyed: Vec<KeyedIndex> = keys
         .into_iter()
         .enumerate()
-        .map(|(index, keys)| KeyedIndex {
-            keys,
-            index: index as u32,
-        })
+        .map(|(index, keys)| KeyedIndex { keys, index })
         .collect();
     keyed.select_nth_unstable_by(nth, |a, b| {
         compare_sort_keys(fields, &a.keys, &b.keys).then_with(|| a.index.cmp(&b.index))
@@ -408,7 +399,7 @@ pub(crate) fn select_nth_by_precomputed_single_key<T>(
                 let Value::Int(value) = value else {
                     unreachable!("integer capability checked above")
                 };
-                (encode_i64_for_sort(value, field.ascending), index as u32)
+                (encode_i64_for_sort(value, field.ascending), index)
             })
             .collect::<Vec<_>>();
         encoded.select_nth_unstable_by_key(nth, |&(key, index)| (key, index));
@@ -418,10 +409,7 @@ pub(crate) fn select_nth_by_precomputed_single_key<T>(
     let mut keyed = keys
         .into_iter()
         .enumerate()
-        .map(|(index, key)| SingleKeyedIndex {
-            key,
-            index: index as u32,
-        })
+        .map(|(index, key)| SingleKeyedIndex { key, index })
         .collect::<Vec<_>>();
     keyed.select_nth_unstable_by(nth, |left, right| {
         compare_value_for_sort(&left.key, &right.key, field)
@@ -451,6 +439,20 @@ pub(crate) fn select_nth_by_precomputed_i64_key<T>(
     apply_sorted_perm_in_place_raw(items, keyed.into_iter().map(|entry| entry.1));
 }
 
+// The integer paths use compact u32 positions. A rejected reservation
+// leaves input untouched and the caller can sort its original keys.
+fn integer_workspace(
+    rows: usize,
+    bytes_per_row: usize,
+) -> Option<crate::engine::executor::mem_budget::ScopedCharge> {
+    if rows > u32::MAX as usize {
+        return None;
+    }
+    let mut charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+    charge.add(rows.checked_mul(bytes_per_row)?).ok()?;
+    Some(charge)
+}
+
 /// Preserve the encoded-integer comparator fast path after expression keys
 /// have been prepared fallibly. Capability is decided from the complete key
 /// set, so no row is evaluated a second time when a later key is NULL or has
@@ -466,6 +468,10 @@ fn apply_precomputed_int_sort<T>(
     if row_count < 2 || key_count == 0 {
         return true;
     }
+    let Some(_charge) = integer_workspace(row_count, key_count.saturating_mul(8).saturating_add(8))
+    else {
+        return false;
+    };
     let mut encoded = Vec::with_capacity(row_count.saturating_mul(key_count));
     for row_keys in keys {
         if row_keys.len() != key_count {
@@ -496,16 +502,12 @@ fn apply_precomputed_int_sort<T>(
 }
 
 fn build_keyed<T>(items: &[T], key_fn: &mut impl FnMut(&T) -> Vec<Value>) -> Vec<KeyedIndex> {
-    debug_assert!(
-        items.len() <= u32::MAX as usize,
-        "sort_by_cached_keys: in-memory sort exceeds u32::MAX rows"
-    );
     items
         .iter()
         .enumerate()
         .map(|(index, item)| KeyedIndex {
             keys: key_fn(item),
-            index: index as u32,
+            index,
         })
         .collect()
 }
@@ -523,8 +525,28 @@ fn apply_sorted_perm_in_place<T>(items: &mut [T], keyed: &[KeyedIndex]) {
 /// permutation as an iterator of original positions. Used by both the
 /// `KeyedIndex`-based path (general sort) and the fast path below that
 /// works directly on `(u64, u32)` encoded keys.
-fn apply_sorted_perm_in_place_raw<T, I: IntoIterator<Item = u32>>(items: &mut [T], sorted_perm: I) {
+fn apply_sorted_perm_in_place_raw<T, P: TryInto<usize>, I: IntoIterator<Item = P>>(
+    items: &mut [T],
+    sorted_perm: I,
+) {
     let n = items.len();
+    let sorted_perm = sorted_perm
+        .into_iter()
+        .map(|i| i.try_into().ok().expect("valid sort index"));
+    if n > u32::MAX as usize {
+        let mut inv = vec![0usize; n];
+        for (new_pos, orig) in sorted_perm.enumerate() {
+            inv[orig] = new_pos;
+        }
+        for i in 0..n {
+            while inv[i] != i {
+                let target = inv[i];
+                items.swap(i, target);
+                inv.swap(i, target);
+            }
+        }
+        return;
+    }
     let mut inv: Vec<u32> = vec![0u32; n];
     let mut count = 0usize;
     for (new_pos, orig) in sorted_perm.into_iter().enumerate() {
@@ -575,7 +597,9 @@ pub(crate) fn try_sort_by_int_key<T>(
     if n < 2 {
         return true;
     }
-    debug_assert!(n <= u32::MAX as usize);
+    let Some(_charge) = integer_workspace(n, std::mem::size_of::<(u64, u32)>() + 4) else {
+        return false;
+    };
     let mut keys: Vec<(u64, u32)> = Vec::with_capacity(n);
     for (i, item) in items.iter().enumerate() {
         match key_fn(item) {
@@ -604,7 +628,9 @@ pub(crate) fn try_select_nth_by_int_key<T>(
     if n < 2 || nth >= n {
         return true;
     }
-    debug_assert!(n <= u32::MAX as usize);
+    let Some(_charge) = integer_workspace(n, std::mem::size_of::<(u64, u32)>() + 4) else {
+        return false;
+    };
     let mut keys: Vec<(u64, u32)> = Vec::with_capacity(n);
     for (i, item) in items.iter().enumerate() {
         match key_fn(item) {
@@ -663,7 +689,9 @@ pub(crate) fn try_sort_by_int_keys_multi<T>(
     if n < 2 || k == 0 {
         return true;
     }
-    debug_assert!(n <= u32::MAX as usize);
+    let Some(_charge) = integer_workspace(n, k.saturating_mul(8).saturating_add(8)) else {
+        return false;
+    };
     let mut keys_flat: Vec<u64> = Vec::with_capacity(n.saturating_mul(k));
     for (i, item) in items.iter().enumerate() {
         let _ = i;
@@ -714,7 +742,9 @@ pub(crate) fn try_select_nth_by_int_keys_multi<T>(
     if n < 2 || k == 0 || nth >= n {
         return true;
     }
-    debug_assert!(n <= u32::MAX as usize);
+    let Some(_charge) = integer_workspace(n, k.saturating_mul(8).saturating_add(8)) else {
+        return false;
+    };
     let mut keys_flat: Vec<u64> = Vec::with_capacity(n.saturating_mul(k));
     for item in items.iter() {
         for (col, &asc) in direction.iter().enumerate() {

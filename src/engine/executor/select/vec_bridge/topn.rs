@@ -54,24 +54,11 @@ pub(super) fn scalar_order_key_preflight(
     let mut all_keys_are_columns = true;
     for (key_index, order) in order_by.iter().enumerate() {
         if set_operation_scope {
-            if let Expr::CompoundIdentifier(parts) = &order.expr {
-                let table = parts.first().map(String::as_str).unwrap_or("");
-                return Err(crate::storage::error(
-                    crate::error::catalog::ER_TABLENAME_NOT_ALLOWED_HERE,
-                    format!(
-                        "Table '{table}' from one of the SELECTs cannot be used in global ORDER BY"
-                    ),
-                ));
-            }
-            if crate::engine::executor::select::expr_has_aggregate(&order.expr) {
-                return Err(crate::storage::error(
-                    crate::error::catalog::ER_AGGREGATE_ORDER_FOR_UNION,
-                    format!(
-                        "Expression #{} of ORDER BY contains aggregate function and applies to a UNION",
-                        key_index + 1
-                    ),
-                ));
-            }
+            super::super::external_sort::validate_set_order(
+                &order.expr,
+                key_index,
+                template.iter().map(|f| f.column.as_str()),
+            )?;
         }
         if crate::engine::executor::select::expr_has_subquery(&order.expr)
             || crate::engine::executor::select::expr_has_aggregate(&order.expr)
@@ -5676,15 +5663,23 @@ pub(super) fn try_build_vec_sort_input<'a>(
         )
         .collect();
     Ok(Some(VecBatchInput {
-        stream: Box::new(vec_sort::ExternalSortBatchOperator::new(
-            Some(plan),
-            stream,
-            schema,
-            keys.properties,
-            sources,
-            fields,
-            db.data_dir(),
-        )),
+        stream: Box::new(
+            vec_sort::ExternalSortBatchOperator::new(
+                Some(plan),
+                stream,
+                schema,
+                keys.properties,
+                sources,
+                fields,
+                db.data_dir(),
+            )
+            .with_prefix(match plan {
+                PhysicalPlan::IncrementalSort {
+                    presorted_prefix, ..
+                } => *presorted_prefix,
+                _ => 0,
+            }),
+        ),
         template,
     }))
 }

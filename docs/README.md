@@ -42,6 +42,7 @@ the matching Git tag's documentation. For upgrades, follow
 | [Hints](hints.md) | Index, join, parallelism, and query hints |
 | [DML RETURNING](dml-returning.md) | OLD/NEW row images and result-set semantics |
 | [Sequences](sequences.md) | Counters, caching, durability, and replication |
+| [Analytical queries](analytical-queries.md) | Grouping extensions, ordered aggregates, window filtering and pagination |
 | [SQL ROWID](rowid.md) | Physical addresses, direct access, lifetime, and reuse |
 | [generate_series](generate-series.md) | Table function syntax, types, and boundaries |
 | [JSON_TABLE](json-table.md) | Row sources from JSON arrays, nesting, and column mapping |

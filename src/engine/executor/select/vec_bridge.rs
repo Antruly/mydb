@@ -6753,6 +6753,9 @@ pub(super) fn forward_vec_hash_agg_metrics(plan: &PhysicalPlan) {
         analyze_stats::set_streaming(plan, true);
     }
     analyze_stats::add_vector_runtime(plan, m.batches, m.conversion_rows, m.workers);
+    if m.finalize_workers > 0 {
+        analyze_stats::add_partition_schedule(plan, m.finalize_workers, m.weighted_partitions);
+    }
     if let Some(mode) = m.expression_mode {
         analyze_stats::add_expression_runtime(
             plan,

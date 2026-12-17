@@ -247,6 +247,7 @@ impl RowEncoder {
 }
 
 impl<'a> Encoder<'a> {
+    #[cfg(test)]
     fn new(fields: &'a [SortField], rows: usize) -> Self {
         Self {
             fields,
@@ -428,6 +429,7 @@ fn f32_order_bits(v: f32) -> u32 {
 /// Sort `items` by memcmp-encoded keys. Returns `false` (items
 /// untouched) when any row's key shape is outside the encodable set —
 /// the caller falls back to `sort_by_cached_keys`.
+#[cfg(test)]
 pub(crate) fn try_sort_by_encoded_keys<T>(
     items: &mut Vec<T>,
     fields: &[SortField],

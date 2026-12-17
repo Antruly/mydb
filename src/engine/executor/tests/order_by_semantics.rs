@@ -230,9 +230,13 @@ fn union_order_by_unknown_column_rejected_1054() {
         .execute("SELECT id FROM a UNION SELECT id FROM b ORDER BY missing")
         .unwrap_err();
     assert_eq!(err.code(), 1054, "expected 1054, got {err:?}");
-    // Unknown columns inside expressions may yield NULL keys or errors; MySQL reports
-    // 1054 on failed evaluation-time binding, while wodenbase's permissive key evaluation uses NULL.
-    // The requirement here is that legal expressions actually affect sorting, as tested above.
+    assert_eq!(
+        engine
+            .execute("SELECT id FROM a UNION SELECT id FROM b ORDER BY missing+1")
+            .unwrap_err()
+            .code(),
+        1054
+    );
 }
 
 // ---- Explicit COLLATE ----

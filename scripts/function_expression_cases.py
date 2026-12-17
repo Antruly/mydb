@@ -414,6 +414,17 @@ def build_cases():
                 comparison="numeric",
             )
         )
+    cases.append(
+        dict(
+            id="percentile_cont",
+            name="PERCENTILE_CONT",
+            category="aggregate-window",
+            sql="SELECT id%1024 AS k,PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY n) AS result FROM bench GROUP BY id%1024",
+            comparison="numeric",
+            oracle_class="wb_extension",
+            mysql_unavailable="wb_extension",
+        )
+    )
     extra_aggregate = {
         "GROUP_CONCAT": "SELECT id%1024 AS k,GROUP_CONCAT(s ORDER BY id SEPARATOR ':') AS result FROM bench GROUP BY id%1024",
         "GROUPING": "SELECT id%1024 AS k,GROUPING(id%1024) AS result FROM bench GROUP BY id%1024 WITH ROLLUP",

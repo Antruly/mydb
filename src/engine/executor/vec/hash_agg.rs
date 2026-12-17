@@ -443,23 +443,15 @@ impl SharedHashAggSpill {
         Ok((bytes, first))
     }
 
-    /// Scheduling estimate for the largest partition, including generic and
-    /// dictionary epochs. It limits parallel replay; hard allocation admission
-    /// remains responsible for concurrent queries and unexpected pressure.
-    pub(crate) fn max_partition_replay_bytes(&self) -> usize {
-        self.partitions
-            .iter()
-            .zip(&self.dictionary_partitions)
-            .map(|(generic, dictionary)| {
-                let bytes = |partition: &Mutex<SharedHashAggPartition>| {
-                    partition
-                        .lock()
-                        .map_or(usize::MAX, |partition| partition.replay_bytes)
-                };
-                bytes(generic).saturating_add(bytes(dictionary))
-            })
-            .max()
-            .unwrap_or(0)
+    /// Expanded replay cost includes both generic and dictionary epochs.
+    /// A poisoned partition must not increase the concurrency allowance.
+    pub(crate) fn partition_replay_bytes(&self, index: usize) -> usize {
+        let bytes = |partition: &Mutex<SharedHashAggPartition>| {
+            partition
+                .lock()
+                .map_or(usize::MAX, |part| part.replay_bytes)
+        };
+        bytes(&self.partitions[index]).saturating_add(bytes(&self.dictionary_partitions[index]))
     }
 
     pub(crate) fn partition_snapshots(&self) -> Result<Vec<Option<PartitionPartial>>, QueryError> {
@@ -6352,6 +6344,8 @@ pub struct AggMetrics {
     pub is_streaming: bool,
     pub batches: u64,
     pub workers: u32,
+    pub finalize_workers: u32,
+    pub weighted_partitions: u32,
     pub conversion_rows: u64,
     pub expression_mode: Option<&'static str>,
     pub native_expression_rows: u64,
@@ -7368,6 +7362,24 @@ impl HashAggregateCore {
         self.partitions.len()
     }
 
+    /// O(1) scheduling weight. Use live groups, not preallocated empty slots
+    /// or input frequencies already collapsed by worker-local aggregation.
+    pub(crate) fn partition_work_bytes(&self, index: usize) -> usize {
+        let part = &self.partitions[index];
+        let mut groups = part.buckets.len();
+        let mut bytes = if groups == 0 { 0 } else { part.resident_bytes };
+        if let Some(arena) = &self.dictionary_count {
+            groups = groups.saturating_add(arena.partitions[index].keys.len());
+        }
+        if let Some(arena) = &self.fixed_width {
+            groups = groups.saturating_add(arena.partition_groups[index].len());
+            if index == 0 {
+                bytes = bytes.saturating_add(arena.compressed_i64_decimal_allocated_bytes);
+            }
+        }
+        bytes.max(merge_work_bytes(groups, self.aggs.len()))
+    }
+
     /// Set the input schema (used to derive the spill / partial-state
     /// schema) on an operator built via `new`. Idempotent. Useful for
     /// the parallel worker path which builds the operator without a
@@ -7482,6 +7494,8 @@ impl HashAggregateCore {
             is_streaming: self.is_streaming,
             batches: self.batches_consumed,
             workers: 1,
+            finalize_workers: 0,
+            weighted_partitions: 0,
             conversion_rows: 0,
             expression_mode: None,
             native_expression_rows: 0,
@@ -9153,7 +9167,29 @@ struct FixedWidthDecimalPartitionPartial {
     sorted_i64: bool,
 }
 
+fn merge_work_bytes(groups: usize, slots: usize) -> usize {
+    groups.saturating_mul(
+        std::mem::size_of::<GroupBucketSnapshot>()
+            .saturating_add(slots.saturating_mul(std::mem::size_of::<AggStateSnapshot>())),
+    )
+}
+
 impl PartitionPartial {
+    pub(crate) fn merge_work_bytes(&self, slots: usize) -> usize {
+        let groups = if let Some(columns) = &self.columnar_sums {
+            columns.owner.arena.partition_groups[columns.partition].len()
+        } else if let Some(dictionary) = &self.dictionary_count {
+            dictionary.partition.keys.len()
+        } else if let Some(compressed) = &self.compressed_i64_decimal {
+            compressed.runs.iter().map(|run| run.sum_tokens.len()).sum()
+        } else if let Some(fixed) = &self.fixed_width_decimal {
+            fixed.len()
+        } else {
+            self.buckets.len()
+        };
+        merge_work_bytes(groups, slots)
+    }
+
     /// Consume the partial, yielding its per-group snapshots. Used by the
     /// ROLLUP fast path to seed row accumulators from the vectorized
     /// finest grouping (each `GroupBucketSnapshot` carries the group's key

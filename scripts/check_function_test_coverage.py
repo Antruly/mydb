@@ -38,6 +38,7 @@ WINDOW_NAMES = {
 # Keep these explicit so a newly registered function still requires coverage.
 INTEGRATION_SUITES = {
     "expression_contract.rs": CONSTRUCTIVE_SPATIAL,
+    "sort_group_contract.rs": {"PERCENTILE_CONT"},
     "mysql80_compat_binlog_multi.rs": {"WAIT_FOR_EXECUTED_GTID_SET", "SOURCE_POS_WAIT", "MASTER_POS_WAIT"},
     "sm_crypto.rs": {'SM4_GCM_DECRYPT', 'SM2_DECRYPT', 'SM4_DECRYPT', 'SM2_SIGN', 'SM3', 'SM4_GCM_ENCRYPT', 'SM2_ENCRYPT', 'SM2_VERIFY', 'SM4_ENCRYPT'},
     "prime_functions.rs": {"IS_PRIME", "PRIME", "PRIME_FACTORS"},

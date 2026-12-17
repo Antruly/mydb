@@ -22,6 +22,7 @@
 | [`MIN`](min.md) | Returns the minimum of non-`NULL` values in the group; also usable as a window aggregate function. |
 | [`NTH_VALUE`](nth_value.md) | Returns the Nth value in the current window frame. |
 | [`NTILE`](ntile.md) | Distributes the rows of a window partition as evenly as possible into a given number of buckets. |
+| [`PERCENTILE_CONT`](percentile_cont.md) | Interpolates a percentile over the non-NULL values in an ordered group. |
 | [`PERCENT_RANK`](percent_rank.md) | Returns the percentage rank of the current row within its window partition. |
 | [`RANK`](rank.md) | Returns a peer ranking with gaps within the window partition. |
 | [`ROW_NUMBER`](row_number.md) | Returns the sequential number of a row within its window partition. |
@@ -99,8 +100,10 @@ JSON_OBJECTAGG rejects NULL keys and keeps the last encountered duplicate key.
 
 Grouped COUNT/SUM/AVG/MIN/MAX and the documented GROUP_CONCAT/ST_COLLECT forms accept
 DISTINCT. COUNT(DISTINCT a,b) excludes a row if any key component is NULL. Collation
-and type conversion affect grouping/equality. JSON_ARRAYAGG has no in-function
-ORDER BY clause; use its window ordering/frame when a stable ordered array is needed.
+and type conversion affect grouping/equality. For ordered JSON_ARRAYAGG results,
+use WITHIN GROUP (ORDER BY ...) for grouped queries or specify the window
+ordering and frame when using OVER. Inline ORDER BY inside the function
+arguments is unsupported.
 
 Integer/DECIMAL SUM uses exact decimal accumulation; AVG adds div_precision_increment
 to its result scale. Floating input uses approximate arithmetic; statistics return

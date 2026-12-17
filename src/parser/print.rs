@@ -509,6 +509,37 @@ fn render_expr_options(expr: &Expr, canonical: bool, queries: bool) -> String {
             args,
             distinct,
         } => {
+            if name.eq_ignore_ascii_case("PERCENTILE_CONT") {
+                if let [value, p, Expr::Literal(Literal::String(dir))] = args.as_slice() {
+                    return format!(
+                        "PERCENTILE_CONT({}) WITHIN GROUP (ORDER BY {} {})",
+                        expr_to_sql(p),
+                        expr_to_sql(value),
+                        dir
+                    );
+                }
+            }
+            if name.eq_ignore_ascii_case("JSON_ARRAYAGG") {
+                if let [Expr::Function { name, args, .. }] = args.as_slice() {
+                    if name == super::GROUP_CONCAT_ORDERED_FN && args.len() >= 3 {
+                        let keys = args[1..]
+                            .chunks_exact(2)
+                            .map(|pair| {
+                                let dir = match &pair[1] {
+                                    Expr::Literal(Literal::String(s)) => s.replace('_', " "),
+                                    _ => String::new(),
+                                };
+                                format!("{} {}", expr_to_sql(&pair[0]), dir)
+                            })
+                            .collect::<Vec<_>>();
+                        return format!(
+                            "JSON_ARRAYAGG({}) WITHIN GROUP (ORDER BY {})",
+                            expr_to_sql(&args[0]),
+                            keys.join(", ")
+                        );
+                    }
+                }
+            }
             if !distinct
                 && super::IntrinsicFunction::from_name(name)
                     == Some(super::IntrinsicFunction::MatchAgainst)

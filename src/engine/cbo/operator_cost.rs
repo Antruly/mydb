@@ -1035,99 +1035,89 @@ pub fn nested_loop_join(
     }
 }
 
-/// Cost of an in-memory or external sort over `input_rows` of width
-/// `width`. When the input fits in `mem_budget_bytes`, sort is purely
-/// CPU `O(n log n)`; otherwise external-sort spill cost kicks in.
-///
-/// Sort is fully pipeline-breaking: `startup == total - emit_cpu`,
-/// because nothing can leave the operator until the entire input is
-/// consumed.
-pub fn sort(ctx: &CboContext, input_cost: &Cost, input_rows: f64, width: f64) -> Cost {
-    let consts = cbo_consts();
-    let n = input_rows.max(0.0);
-    if n == 0.0 {
-        return *input_cost;
+/// The materialized payload width excludes the sort key envelope.
+#[derive(Clone, Copy)]
+pub(crate) struct SortKeys {
+    pub count: usize,
+    pub bytes: f64,
+}
+
+impl SortKeys {
+    pub fn fixed(count: usize) -> Self {
+        Self {
+            count,
+            bytes: count as f64 * 8.,
+        }
     }
-    let log = n.max(2.0).log2();
-    let cpu = n * log * consts.sort_cost_factor() * consts.cpu_operator_cost();
-    let input_bytes = n * width;
-    let spill =
-        super::spill_model::sort_spill_cost(input_bytes, ctx.planning_mem_budget_bytes as f64);
-    let emit_cpu = n * consts.cpu_tuple_cost();
-    let startup = input_cost.total + cpu + spill;
-    let total = startup + emit_cpu;
-    Cost {
-        startup,
-        total,
-        io_seq_pages: input_cost.io_seq_pages
-            + (spill / consts.spill_page_cost().max(0.001) / 2.0).max(0.0),
-        io_rnd_pages: input_cost.io_rnd_pages,
-        cpu_units: input_cost.cpu_units + cpu + emit_cpu,
-        mem_bytes: input_cost
-            .mem_bytes
-            .max(input_bytes.min(ctx.planning_mem_budget_bytes as f64)),
-        spill_bytes: input_cost.spill_bytes + if spill > 0.0 { input_bytes } else { 0.0 },
+
+    fn row_state(self, width: f64) -> f64 {
+        let value = std::mem::size_of::<crate::types::Value>() as f64;
+        // One key fits inline. Multiple keys need an owned Value array.
+        // Narrow eager runs also retain a payload slot per direct key.
+        let slots = self.count.max(1)
+            + if self.count > 1 && width < 256. {
+                self.count
+            } else {
+                0
+            };
+        width + 32. + self.bytes + value * slots as f64
     }
 }
 
-/// Cost of incremental sort when the input is already ordered by a
-/// non-empty ORDER BY prefix. Without group cardinality stats for the
-/// prefix, model it as a full sort with a CPU and spill discount
-/// proportional to the presorted-key fraction.
+#[derive(Default)]
+pub(crate) struct PrefixDistribution {
+    pub groups: f64,
+    pub hot_fractions: Vec<f64>,
+}
+
+fn sort_cost(input: &Cost, cpu: f64, emit: f64, memory: f64, writes: f64) -> Cost {
+    let startup = input.total + cpu + super::spill_model::sort_io_cost(writes);
+    Cost {
+        startup,
+        total: startup + emit,
+        io_seq_pages: input.io_seq_pages + (writes / PAGE_SIZE_BYTES as f64).ceil(),
+        io_rnd_pages: input.io_rnd_pages,
+        cpu_units: input.cpu_units + cpu + emit,
+        mem_bytes: input.mem_bytes.max(memory),
+        spill_bytes: input.spill_bytes + writes,
+    }
+}
+
+pub fn sort(ctx: &CboContext, input: &Cost, rows: f64, width: f64) -> Cost {
+    ordered_sort(ctx, input, rows, width, SortKeys::fixed(1), None)
+}
+
+/// Without frequency statistics the largest segment can span the input.
+/// Preserve the public estimator for callers that only know key counts.
 pub fn incremental_sort(
     ctx: &CboContext,
     input_cost: &Cost,
     input_rows: f64,
     width: f64,
-    presorted_prefix: usize,
+    _presorted_prefix: usize,
     total_keys: usize,
 ) -> Cost {
-    let full = sort(ctx, input_cost, input_rows, width);
-    let total_keys = total_keys.max(1) as f64;
-    let prefix = (presorted_prefix as f64).clamp(0.0, total_keys);
-    let discount = (1.0 - 0.6 * (prefix / total_keys)).clamp(0.25, 1.0);
-    let input_total = input_cost.total;
-    let adjusted_extra = (full.total - input_total).max(0.0) * discount;
-    let adjusted_startup_extra = (full.startup - input_total).max(0.0) * discount;
-    Cost {
-        startup: input_total + adjusted_startup_extra,
-        total: input_total + adjusted_extra,
-        io_seq_pages: input_cost.io_seq_pages
-            + (full.io_seq_pages - input_cost.io_seq_pages).max(0.0) * discount,
-        io_rnd_pages: full.io_rnd_pages,
-        cpu_units: input_cost.cpu_units
-            + (full.cpu_units - input_cost.cpu_units).max(0.0) * discount,
-        mem_bytes: full.mem_bytes,
-        spill_bytes: input_cost.spill_bytes
-            + (full.spill_bytes - input_cost.spill_bytes).max(0.0) * discount,
-    }
+    ordered_sort(
+        ctx,
+        input_cost,
+        input_rows,
+        width,
+        SortKeys::fixed(total_keys),
+        None,
+    )
 }
 
-/// Cost of a TopK heap of capacity `k` over `input_rows`. Memory is
-/// fixed at `k × width`, CPU is `n log k`.
 pub fn top_k(input_cost: &Cost, input_rows: f64, k: f64, width: f64) -> Cost {
-    let consts = cbo_consts();
-    let n = input_rows.max(1.0);
-    let k = k.max(1.0);
-    let log_k = k.max(2.0).log2();
-    let cpu = n * log_k * consts.cpu_operator_cost();
-    let mem = k * width;
-    let startup = input_cost.total + cpu;
-    let emit_cpu = k.min(n) * consts.cpu_tuple_cost();
-    Cost {
-        startup,
-        total: startup + emit_cpu,
-        io_seq_pages: input_cost.io_seq_pages,
-        io_rnd_pages: input_cost.io_rnd_pages,
-        cpu_units: input_cost.cpu_units + cpu + emit_cpu,
-        mem_bytes: input_cost.mem_bytes.max(mem),
-        spill_bytes: input_cost.spill_bytes,
-    }
+    top_k_with_keys(
+        &CboContext::stable_for_planning(),
+        input_cost,
+        input_rows,
+        k,
+        width,
+        SortKeys::fixed(1),
+    )
 }
 
-/// Cost of a deep-page ORDER BY window. The executor evaluates each
-/// sort key once, uses quickselect to isolate `[offset, offset+limit)`,
-/// then sorts only the final page.
 pub fn top_window(
     input_cost: &Cost,
     input_rows: f64,
@@ -1136,34 +1126,133 @@ pub fn top_window(
     width: f64,
     order_keys: usize,
 ) -> Cost {
-    let consts = cbo_consts();
-    let n = input_rows.max(1.0);
-    let limit = limit.max(0.0);
-    let offset = offset.max(0.0);
-    let page_rows = if offset >= n {
-        0.0
-    } else {
-        limit.min(n - offset)
-    };
-    let key_eval = n * (order_keys.max(1) as f64) * consts.cpu_operator_cost();
-    let partition = n * 2.0 * consts.cpu_operator_cost();
-    let page_sort = if page_rows > 1.0 {
-        page_rows * page_rows.log2() * consts.cpu_operator_cost()
-    } else {
-        0.0
-    };
-    let cpu = key_eval + partition + page_sort;
-    let startup = input_cost.total + cpu;
-    let emit_cpu = page_rows * consts.cpu_tuple_cost();
-    Cost {
-        startup,
-        total: startup + emit_cpu,
-        io_seq_pages: input_cost.io_seq_pages,
-        io_rnd_pages: input_cost.io_rnd_pages,
-        cpu_units: input_cost.cpu_units + cpu + emit_cpu,
-        mem_bytes: input_cost.mem_bytes.max(n * width),
-        spill_bytes: input_cost.spill_bytes,
+    top_window_with_keys(
+        &CboContext::stable_for_planning(),
+        input_cost,
+        input_rows,
+        limit,
+        offset,
+        width,
+        SortKeys::fixed(order_keys),
+    )
+}
+
+/// Price heavy prefix groups separately, then charge the remaining rows
+/// as equal-size segments. Only one segment is resident at a time.
+pub(crate) fn ordered_sort(
+    ctx: &CboContext,
+    input: &Cost,
+    rows: f64,
+    width: f64,
+    keys: SortKeys,
+    prefix: Option<PrefixDistribution>,
+) -> Cost {
+    if rows <= 0. {
+        return *input;
     }
+    let c = cbo_consts();
+    let budget = super::spill_model::SortBudget::new(ctx.planning_mem_budget_bytes as f64);
+    let mut memory = 0_f64;
+    let mut writes = 0.;
+    let mut comparisons = 0.;
+    let mut segment = |size: f64, count: f64| {
+        if size <= 0. || count <= 0. {
+            return;
+        }
+        let state = size * keys.row_state(width);
+        memory = memory.max(state.min(budget.run));
+        writes += count * budget.writes(state, size * (width + 8.));
+        comparisons += count * size * size.max(1.).log2();
+    };
+    let mut remaining = rows;
+    let mut groups = 1.;
+    if let Some(stats) = prefix {
+        groups = stats.groups.clamp(1., rows.max(1.));
+        for fraction in stats.hot_fractions {
+            if groups <= 1. {
+                break;
+            }
+            let hot = (rows * fraction).min(remaining - (groups - 1.));
+            if hot <= remaining / groups {
+                continue;
+            }
+            segment(hot, 1.);
+            remaining -= hot;
+            groups -= 1.;
+        }
+    }
+    segment(remaining / groups, groups);
+    let cpu = comparisons * c.sort_cost_factor() * c.cpu_operator_cost()
+        + if groups > 1. || remaining < rows {
+            rows * c.cpu_operator_cost()
+        } else {
+            0.
+        };
+    sort_cost(input, cpu, rows * c.cpu_tuple_cost(), memory, writes)
+}
+
+/// Heap admission is based on retained candidates, never the full input.
+/// A failed heap falls back to ordinary sorted runs.
+pub(crate) fn top_k_with_keys(
+    ctx: &CboContext,
+    input: &Cost,
+    rows: f64,
+    k: f64,
+    width: f64,
+    keys: SortKeys,
+) -> Cost {
+    if k <= 0. || rows <= 0. {
+        return *input;
+    }
+    let c = cbo_consts();
+    let n = rows.min(k);
+    let state = n * keys.row_state(width);
+    let budget = super::spill_model::SortBudget::new(ctx.planning_mem_budget_bytes as f64);
+    if state > budget.heap {
+        return ordered_sort(ctx, input, rows, width, keys, None);
+    }
+    sort_cost(
+        input,
+        rows * n.max(2.).log2() * c.cpu_operator_cost(),
+        n * c.cpu_tuple_cost(),
+        state,
+        0.,
+    )
+}
+
+/// Compact window selection retains every key and only reads back payload
+/// batches touched by the requested page. If keys cannot fit, replay through
+/// the same bounded heap / external sort used at execution.
+pub(crate) fn top_window_with_keys(
+    ctx: &CboContext,
+    input: &Cost,
+    rows: f64,
+    limit: f64,
+    offset: f64,
+    width: f64,
+    keys: SortKeys,
+) -> Cost {
+    if limit <= 0. || rows <= 0. {
+        return *input;
+    }
+    let c = cbo_consts();
+    let page = (rows - offset).max(0.).min(limit);
+    let cap = ctx.planning_mem_budget_bytes as f64 * 0.75;
+    let key_state = rows * (20. + keys.bytes + keys.count as f64 * 8.);
+    let payload = rows * width;
+    let spool = payload > cap / 2.;
+    if key_state + payload.min(cap / 2.) > cap || (spool && key_state * 2. > cap / 2.) {
+        return top_k_with_keys(ctx, input, rows, offset + limit, width, keys);
+    }
+    let cpu =
+        (rows * (keys.count as f64 + 2.) + page * page.max(1.).log2()) * c.cpu_operator_cost();
+    sort_cost(
+        input,
+        cpu,
+        page * c.cpu_tuple_cost(),
+        key_state + payload.min(cap / 2.),
+        (payload - cap / 2.).max(0.),
+    )
 }
 
 /// Per-group state size of a numeric/scalar accumulator. The values
@@ -2435,10 +2524,51 @@ mod tests {
     }
 
     #[test]
+    fn sort_prices_hot_segments_heap_and_page_spool_independently() {
+        let ctx = CboContext::new(0, 8 << 20);
+        let input = Cost {
+            spill_bytes: 17.,
+            ..Cost::default()
+        };
+        let keys = SortKeys::fixed(2);
+        let segmented = |hot| {
+            ordered_sort(
+                &ctx,
+                &input,
+                16000.,
+                1024.,
+                keys,
+                Some(PrefixDistribution {
+                    groups: 400.,
+                    hot_fractions: vec![hot],
+                }),
+            )
+        };
+        let even = segmented(0.);
+        let skew = segmented(0.75);
+        assert_eq!(even.spill_bytes, 17.);
+        assert!(skew.spill_bytes > even.spill_bytes && skew.mem_bytes > even.mem_bytes);
+        assert!(skew.total > even.total);
+        let heap = top_k_with_keys(&ctx, &input, 16000., 16., 1024., keys);
+        let external = top_k_with_keys(&ctx, &input, 16000., 15000., 1024., keys);
+        let spool = top_window_with_keys(&ctx, &input, 16000., 10., 15000., 1024., keys);
+        assert_eq!(heap.spill_bytes, 17.);
+        assert!(heap.spill_bytes < spool.spill_bytes && spool.spill_bytes < external.spill_bytes);
+        assert_eq!(
+            top_k_with_keys(&ctx, &input, 16., 1e12, 1024., keys).mem_bytes,
+            heap.mem_bytes
+        );
+        assert_eq!(
+            top_window_with_keys(&ctx, &input, 16000., 0., 0., 1024., keys).spill_bytes,
+            17.
+        );
+    }
+
+    #[test]
     fn topk_cheaper_than_full_sort_for_large_n() {
         let input = small_cost(1_000_000.0);
         let s = sort(&ctx(), &input, 1_000_000.0, 16.0);
-        let t = top_k(&input, 1_000_000.0, 100.0, 16.0);
+        let t = top_k_with_keys(&ctx(), &input, 1_000_000.0, 100.0, 16.0, SortKeys::fixed(1));
         assert!(t.total < s.total);
     }
 

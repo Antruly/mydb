@@ -79,20 +79,54 @@ pub fn hash_agg_spill_cost(state_bytes: f64, budget_bytes: f64) -> f64 {
     hash_join_spill_cost(state_bytes, budget_bytes)
 }
 
-/// External-sort spill. Modelled as 2 × pages × log_M(runs) where M is
-/// a fixed merge fan-in of 32 (matches typical PG/MySQL defaults). When
-/// the input fits in memory, returns 0.
-pub fn sort_spill_cost(input_bytes: f64, budget_bytes: f64) -> f64 {
-    if input_bytes <= 0.0 || (budget_bytes > 0.0 && input_bytes <= budget_bytes) {
-        return 0.0;
+/// Planning uses only the stable memory baseline and captured configuration.
+/// Runtime also caps fan-in by open descriptors and live headroom.
+#[derive(Clone, Copy)]
+pub(crate) struct SortBudget {
+    pub run: f64,
+    pub heap: f64,
+    fanin: usize,
+}
+
+impl SortBudget {
+    pub fn new(budget: f64) -> Self {
+        let tuning = crate::engine::executor::tuning::current_or_capture();
+        let run = budget.min(tuning.sort_run_bytes.map_or_else(
+            || (budget / 4.).clamp(1048576., 268435456.),
+            |cap| cap as f64,
+        ));
+        let block = (budget / 16.).clamp(16384., 262144.);
+        let readers = (budget / 2. / (block * 4. + 32768.)) as usize;
+        Self {
+            run,
+            heap: run.min(budget / 4.),
+            fanin: tuning.sort_merge_fanin.unwrap_or(128).min(readers).max(2),
+        }
     }
-    let consts = cbo_consts();
-    let pages = (input_bytes / page_size_bytes() as f64).ceil();
-    let effective_budget = budget_bytes.max(page_size_bytes() as f64);
-    let runs = (input_bytes / effective_budget).ceil().max(2.0);
-    let merge_fanin = 32.0_f64;
-    let passes = runs.log(merge_fanin).max(1.0).ceil();
-    pages * 2.0 * consts.spill_page_cost() * passes
+
+    /// Distinguish resident state (including row/key containers) from
+    /// columnar bytes written on each pass. Never round an exact fan-in
+    /// power up by a pass due to floating-point logarithm error.
+    pub fn writes(self, state: f64, data: f64) -> f64 {
+        if state <= self.run || data <= 0. {
+            return 0.;
+        }
+        let mut runs = (state / self.run.max(1.)).ceil().max(2.) as u64;
+        let mut passes = 0;
+        while runs > 1 {
+            runs = runs.div_ceil(self.fanin as u64);
+            passes += 1;
+        }
+        data * passes as f64
+    }
+}
+
+pub(crate) fn sort_io_cost(writes: f64) -> f64 {
+    (writes / page_size_bytes() as f64).ceil() * 2. * cbo_consts().spill_page_cost()
+}
+
+pub fn sort_spill_cost(input_bytes: f64, budget_bytes: f64) -> f64 {
+    sort_io_cost(SortBudget::new(budget_bytes).writes(input_bytes, input_bytes))
 }
 
 /// Page size in bytes. Storage uses 16 KiB pages; this constant is
@@ -107,6 +141,20 @@ const fn page_size_bytes() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn configured_fanin_changes_merge_passes() {
+        let budget = 1024. * 1024.;
+        let model = SortBudget {
+            run: budget,
+            heap: budget,
+            fanin: 8,
+        };
+        let one = model.writes(8. * budget, 8. * budget);
+        let three = SortBudget { fanin: 2, ..model }.writes(8. * budget, 8. * budget);
+        assert_eq!(one, 8. * budget);
+        assert_eq!(model.writes(8. * budget + 1., 10.), 20.);
+        assert!((three - 3. * one).abs() < 1e-8);
+    }
 
     #[test]
     fn no_spill_when_under_budget() {
