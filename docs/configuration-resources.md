@@ -266,6 +266,11 @@ the previous capacity intact. `innodb_buffer_pool_instances` reports native
 cache shards. `innodb_read_io_threads` and `innodb_write_io_threads` both report
 the shared native I/O worker count, not two independently sized worker pools.
 
+Buffer pool I/O workers wait up to 200 ms when the pool is clean and the
+prefetch queue is empty. A first dirty page can wait until the next poll.
+With dirty pages pending, the periodic cleaner keeps its 25 ms interval.
+Prefetch, bulk writes and capacity pressure can wake workers early.
+
 InnoDB-only capacity names `innodb_log_buffer_size`, `innodb_log_file_size`,
 `innodb_log_files_in_group`, and `innodb_redo_log_capacity` are not supported:
 native WAL retention and buffering do not have equivalent fixed InnoDB limits.
@@ -423,11 +428,12 @@ separate so retained allocator pages cannot hide new mandatory reservations.
 Counters are aggregated over 100 ms and pressure is retained for 250 ms;
 the byte threshold is 1% of the
 effective limit, capped at 64 MiB. Filesystem reclaimability alone does not
-guarantee timely room for the next anonymous-page fault. The sampler remains
-active during SQL; the additional OS signals have a 10 ms sampling bound to avoid repeated
-filesystem reads, while logical ownership/forecast and hard admission remain
-fresh on allocation samples. Allocation samplers request bounded eviction outside storage
-latches. Pinned pages, dirty pages and deferred WAL changes are preserved,
+guarantee timely room for the next anonymous-page fault. The background
+memory pressure worker waits 200 ms between checks, including during SQL.
+Allocation samples reuse additional OS signals for up to 10 ms to avoid
+repeated filesystem reads. They still check logical ownership, forecast
+and hard admission on each sample and request bounded eviction outside
+storage latches. Pinned pages, dirty pages and deferred WAL changes are preserved,
 and configured capacity, durability and hard admission limits do not change.
 Advisory eviction preserves one fifth of configured buffer capacity, with a
 16 MiB minimum and a ceiling of 10% of effective memory or 1 GiB, whichever is
