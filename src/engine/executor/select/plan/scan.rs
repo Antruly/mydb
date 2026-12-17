@@ -3469,13 +3469,14 @@ pub(in crate::engine::executor::select) fn execute_covering_index_aggregate(
     aggregates: &[Expr],
 ) -> Result<Vec<PlanRow>, QueryError> {
     let spec = build_covering_index_aggregate_spec(table, index, group_by, having, aggregates)?;
-    if db.has_pending_index_repairs_for(table.schema.id, &index.name) {
-        let entries =
-            db.range_index_bounds_entries_visible(&table.schema, index, low, high, txn)?;
-        let _exact = crate::storage::ExactIndexVisibility::enter();
-        let rows = read_plan_table_entries(db, txn, table, index, entries, &None, None)?;
-        return aggregate_plan_rows(rows, group_by, having, &spec.slots);
-    }
+    db.check_index_read_view(&table.schema, index, txn)?;
+    // A repair epoch may also cover unrelated indexes. Even when repairs
+    // really are pending, the snapshot visitor reconciles retired keys per
+    // leaf and retries overlapping rollbacks. Keep exact visibility without
+    // collecting the entire range and then materializing a second row set.
+    let _exact = db
+        .has_pending_index_repairs_for(table.schema.id, &index.name)
+        .then(crate::storage::ExactIndexVisibility::enter);
     let leaf_ids = db.range_index_leaf_ids(&table.schema, index, low.clone(), high.clone())?;
     let partial = scan_covering_index_aggregate_leaf_ids(
         db, txn, table, index, low, high, &leaf_ids, None, &spec,
@@ -3661,7 +3662,7 @@ pub(in crate::engine::executor::select) fn scan_covering_index_aggregate_leaf_id
     let heap = db.cached_heap_handle(table.schema.id)?;
     let streaming = covering_group_is_index_prefix(index, spec);
     let mut repairs =
-        db.snapshot_leaf_repairs(&table.schema, index, low.clone(), high.clone(), txn);
+        db.snapshot_leaf_repairs(&table.schema, index, low.clone(), high.clone(), txn)?;
     let epoch = db.index_repair_rollback_epoch(table.schema.id, &index.name);
     // A writer retiring keys mid-stream restarts the slice in buffered mode.
     let state = loop {

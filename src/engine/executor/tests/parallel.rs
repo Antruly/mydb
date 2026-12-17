@@ -4107,3 +4107,34 @@ fn aggregate_preflight_rebinds_having_constants_between_executions() {
         2
     );
 }
+
+#[test]
+fn covering_aggregate_streams_pending_index_repairs() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    populate_covering_agg_table(&engine, 5000);
+    let mut writer = SessionContext::default();
+    let sql = "SELECT /*+ PARALLEL(4) */ COUNT(*), COUNT(v) FROM agg_t FORCE INDEX(idx_g_v_n) WHERE g >= 0";
+    let expected = raw_rows(&engine, sql);
+    assert_eq!(expected[0], vec![Value::Int(5000), Value::Int(4545)]);
+    for statement in [
+        "BEGIN",
+        "UPDATE agg_t SET g=-1, v=NULL WHERE id=1",
+        "UPDATE agg_t SET g=100 WHERE id=2",
+        "DELETE FROM agg_t WHERE id=3",
+    ] {
+        engine.execute_with_session(&mut writer, statement).unwrap();
+    }
+    let tree = explain_text(&engine, &format!("EXPLAIN ANALYZE FORMAT=TREE {sql}"));
+    assert!(tree.contains("aggregate_mode=ordered_index"), "{tree}");
+    assert_eq!(raw_rows(&engine, sql), expected);
+    let QueryResponse::ResultSet(own) = engine.execute_with_session(&mut writer, sql).unwrap()
+    else {
+        panic!("expected aggregate result");
+    };
+    assert_eq!(own.rows[0], vec![Value::Int(4998), Value::Int(4543)]);
+    engine
+        .execute_with_session(&mut writer, "ROLLBACK")
+        .unwrap();
+    assert_eq!(raw_rows(&engine, sql), expected);
+}

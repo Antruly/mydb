@@ -687,6 +687,7 @@ impl SpillCharger {
                 .owner
                 .as_ref()
                 .and_then(|owner| owner.reclaim_database())
+                .or_else(crate::engine::executor::mem_budget::current_reclaim_database)
                 .map_or(0, |db| db.disk_spill_floor(&self.inner.data_dir));
             let headroom = space
                 .headroom(reserve_pct)
@@ -1697,6 +1698,22 @@ pub(crate) fn writer_buffer_capacity(writer_count: usize) -> usize {
 /// already below the reserve threshold we refuse to start spilling at
 /// all (1041) rather than write a few blocks and then hit ENOSPC.
 pub(crate) fn charger_for_new_dir(data_dir: &Path) -> Result<SpillCharger, QueryError> {
+    charger_for_dir(
+        data_dir,
+        crate::engine::executor::mem_budget::current_budget(),
+    )
+}
+
+/// Shared read accelerators outlive statements. Attribute their temporary
+/// files to the process quota without retaining the first reader's query.
+pub(crate) fn charger_for_shared_cache(data_dir: &Path) -> Result<SpillCharger, QueryError> {
+    charger_for_dir(data_dir, None)
+}
+
+fn charger_for_dir(
+    data_dir: &Path,
+    owner: Option<Arc<crate::engine::executor::mem_budget::MemBudget>>,
+) -> Result<SpillCharger, QueryError> {
     retry_orphan_cleanup();
     let data_dir = std::fs::canonicalize(data_dir).map_err(spill_io_error)?;
     let global_limit = effective_global_limit(&data_dir);
@@ -1704,7 +1721,6 @@ pub(crate) fn charger_for_new_dir(data_dir: &Path) -> Result<SpillCharger, Query
     if cur >= global_limit {
         return Err(quota_error(0, QuotaScope::Global, cur, global_limit));
     }
-    let owner = crate::engine::executor::mem_budget::current_budget();
     let charger = SpillCharger {
         inner: Arc::new(ChargerInner {
             data_dir,

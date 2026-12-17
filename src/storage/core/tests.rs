@@ -33200,9 +33200,14 @@ fn txn_concurrency_table_wait_includes_every_owner_and_effective_mode() {
 
 #[test]
 fn projected_scan_cache_matches_heap_across_updates_and_rollback() {
+    check_projected_scan_cache(false);
+    check_projected_scan_cache(true);
+}
+
+fn check_projected_scan_cache(spilled: bool) {
     let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
     let mut config = test_storage_config(DurabilityMode::Relaxed, false);
-    config.buffer_pool_pages = 512;
+    config.buffer_pool_pages = if spilled { 512 } else { 768 };
     config.heap_update_reserve_bytes = 0;
     let db = Database::open_with_config(dir.path(), config.clone()).unwrap();
     let mut tag = checkpoint_test_pk_column();
@@ -33256,35 +33261,37 @@ fn projected_scan_cache_matches_heap_across_updates_and_rollback() {
     let read = |view, columns: &[usize], lo, hi| {
         let mut result = Vec::new();
         let mut scratch = DirectScanScratch::default();
-        db.scan_rows_payloads_storage_streaming_range(
-            &table,
-            table.id,
-            view,
-            columns,
-            lo,
-            hi,
-            None,
-            &mut scratch,
-            &mut |hit| {
-                let mut values = Vec::new();
-                match hit {
-                    PayloadStreamHit::Values(v) => values.extend_from_slice(v),
-                    PayloadStreamHit::Payload(row) => {
-                        decode_row_schema_columns_into_with_plan_ext_for_layout(
-                            row.payload,
-                            row.codec,
-                            row.layout_id,
-                            row.plan,
-                            &mut values,
-                            row.has_external,
-                        )?;
+        for page in (lo..hi).step_by(7) {
+            db.scan_rows_payloads_storage_streaming_range(
+                &table,
+                table.id,
+                view,
+                columns,
+                page,
+                (page + 7).min(hi),
+                None,
+                &mut scratch,
+                &mut |hit| {
+                    let mut values = Vec::new();
+                    match hit {
+                        PayloadStreamHit::Values(v) => values.extend_from_slice(v),
+                        PayloadStreamHit::Payload(row) => {
+                            decode_row_schema_columns_into_with_plan_ext_for_layout(
+                                row.payload,
+                                row.codec,
+                                row.layout_id,
+                                row.plan,
+                                &mut values,
+                                row.has_external,
+                            )?;
+                        }
                     }
-                }
-                result.push(values);
-                Ok(())
-            },
-        )
-        .unwrap();
+                    result.push(values);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
         result.sort_by_key(|row| match row[0] {
             Value::Int(n) => n,
             _ => unreachable!(),
@@ -33295,32 +33302,48 @@ fn projected_scan_cache_matches_heap_across_updates_and_rollback() {
     let columns = &[0, 3, 1, 0];
     // The load can occupy every raw page. Exercise the fallback first,
     // then release resident frames for optional projection admission.
-    let (pressure, _) = read(snapshot, columns, 16, 64);
+    let block = scan_cache::PAGES as u64;
+    let end = 4 * block;
+    let first_page = block + 6;
+    let middle_page = 2 * block + 6;
+    let (pressure, _) = read(snapshot, columns, block, end);
     db.flush_data_cache().unwrap();
-    let (expected, hit) = read(snapshot, columns, 16, 64);
+    let (expected, hit) = read(snapshot, columns, block, end);
     assert!(!hit);
     assert!(!expected.is_empty());
     assert_eq!(pressure, expected);
-    let (actual, hit) = read(snapshot, columns, 16, 64);
+    let (actual, hit) = read(snapshot, columns, block, end);
     assert_eq!(actual, expected);
     assert!(hit);
-    let (part, hit) = read(snapshot, columns, 20, 45);
+    {
+        let heap = handle.read();
+        assert_eq!(
+            heap.buffer_pool
+                .scan_cache
+                .get()
+                .unwrap()
+                .is_spilled(&heap, first_page),
+            spilled
+        );
+        assert_eq!(heap.has_projected_page(first_page, 0), !spilled);
+    }
+    let (part, hit) = read(snapshot, columns, block + 4, 3 * block - 3);
     assert!(hit);
     assert!(expected.windows(part.len()).any(|w| w == part));
-    let (wide, hit) = read(snapshot, &[0, 2], 20, 45);
+    let (wide, hit) = read(snapshot, &[0, 2], block + 4, 3 * block - 3);
     assert!(!hit);
     assert!(wide.iter().all(|r| r[1] == Value::String("p".repeat(3000))));
     let probes = [
         RowId {
-            page_id: 22,
+            page_id: first_page as u32,
             slot_id: 0,
         },
         RowId {
-            page_id: 32,
+            page_id: (2 * block) as u32,
             slot_id: 2,
         },
         RowId {
-            page_id: 55,
+            page_id: (3 * block + 7) as u32,
             slot_id: 3,
         },
     ];
@@ -33380,6 +33403,66 @@ fn projected_scan_cache_matches_heap_across_updates_and_rollback() {
                 .collect::<Vec<_>>()
         );
     }
+    // Cover a full block, a corrupt middle block and a valid suffix.
+    // The sorted prefix visitor must stop before the damaged range and
+    // the predicate-first reader must resume without replaying callbacks.
+    let bulk: Vec<_> = (block as u32..end as u32)
+        .flat_map(|page_id| (0..2).map(move |slot_id| RowId { page_id, slot_id }))
+        .collect();
+    let check_bulk = |expected_prefix| {
+        let mut seen = Vec::new();
+        {
+            let heap = handle.read();
+            let plan = RowDecodePlan::compile_with_codec(&[0], &heap.codec);
+            let consumed = heap
+                .visit_projection_prefix(&bulk, 0, &plan, |row| {
+                    seen.push(row.row_id);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(consumed, expected_prefix);
+            assert_eq!(seen, bulk[..consumed]);
+        }
+        let mut calls = Vec::new();
+        let selected = db
+            .read_row_columns_many_predicate_first_with_handle(
+                &handle,
+                &table,
+                &bulk,
+                snapshot,
+                &[0],
+                &[0, 3, 1, 0],
+                |row| {
+                    calls.push(row[0].clone());
+                    Ok(true)
+                },
+            )
+            .unwrap();
+        assert_eq!(calls.len(), bulk.len());
+        assert_eq!(selected.len(), bulk.len());
+        for ((id, values), called) in selected.iter().zip(calls) {
+            let oracle = db
+                .read_row_with_handle(&handle, &table, *id, snapshot)
+                .unwrap()
+                .unwrap();
+            assert_eq!(called, oracle.values[0]);
+            assert_eq!(*values, [0, 3, 1, 0].map(|j| oracle.values[j].clone()));
+        }
+    };
+    check_bulk(bulk.len());
+    if spilled {
+        let heap = handle.read();
+        heap.buffer_pool
+            .scan_cache
+            .get()
+            .unwrap()
+            .damage_spilled_page(&heap, middle_page);
+        drop(heap);
+        check_bulk(scan_cache::PAGES * 2);
+    }
+    // One damaged block followed by valid cached blocks must fall back
+    // without duplicate visits, lost rows or exposing corrupt projected data.
+    assert_eq!(read(snapshot, columns, block, end).0, expected);
     // A covered predicate cannot authorize a missing output column. A
     // callback that asks to resume mid-window must not see later rows.
     {
@@ -33406,13 +33489,14 @@ fn projected_scan_cache_matches_heap_across_updates_and_rollback() {
         let stamp = heap.projection_cache().unwrap().stamp(&heap.file_key);
         let mut file = std::fs::File::open(&heap.file_key.path).unwrap();
         let mut bytes = vec![0; scan_cache::PAGES * PAGE_SIZE];
-        file.seek(SeekFrom::Start(16 * PAGE_SIZE as u64)).unwrap();
+        file.seek(SeekFrom::Start(block * PAGE_SIZE as u64))
+            .unwrap();
         file.read_exact(&mut bytes).unwrap();
         (stamp, bytes)
     };
     let writer = db.begin_txn().unwrap();
     let id = RowId {
-        page_id: 22,
+        page_id: first_page as u32,
         slot_id: 0,
     };
     db.update_row_by_id(writer, &table, id, |old| {
@@ -33425,7 +33509,7 @@ fn projected_scan_cache_matches_heap_across_updates_and_rollback() {
         writer,
         &table,
         RowId {
-            page_id: 38,
+            page_id: middle_page as u32,
             slot_id: 1,
         },
     )
@@ -33434,22 +33518,22 @@ fn projected_scan_cache_matches_heap_across_updates_and_rollback() {
         let heap = handle.read();
         heap.projection_cache()
             .unwrap()
-            .remember(&heap, 16, &image, stamp);
+            .remember(&heap, block, &image, stamp);
     }
-    let (dirty, hit) = read(writer, columns, 16, 64);
+    let (dirty, hit) = read(writer, columns, block, end);
     assert!(!hit);
     assert_eq!(dirty.len() + 1, expected.len());
     assert!(dirty
         .iter()
         .any(|row| row[2] == Value::String("changed".into())));
-    assert_eq!(read(snapshot, columns, 16, 64).0, expected);
+    assert_eq!(read(snapshot, columns, block, end).0, expected);
     db.rollback_txn(writer.txn_id).unwrap();
-    assert_eq!(read(snapshot, columns, 16, 64).0, expected);
-    assert!(read(snapshot, columns, 48, 64).1);
+    assert_eq!(read(snapshot, columns, block, end).0, expected);
+    assert!(read(snapshot, columns, 3 * block, end).1);
     db.flush_data_cache().unwrap();
-    assert!(!read(snapshot, columns, 48, 64).1);
+    assert!(!read(snapshot, columns, 3 * block, end).1);
     assert!(handle.read().buffer_pool.release_scan_blocks(usize::MAX));
-    assert_eq!(read(snapshot, columns, 16, 64), (expected, false));
+    assert_eq!(read(snapshot, columns, block, end), (expected, false));
     db.rollback_txn(snapshot.txn_id).unwrap();
 
     let final_write = db.begin_txn().unwrap();
@@ -33461,7 +33545,7 @@ fn projected_scan_cache_matches_heap_across_updates_and_rollback() {
     .unwrap();
     db.commit_txn(final_write.txn_id).unwrap();
     let reader = db.begin_txn().unwrap();
-    let committed = read(reader, columns, 16, 64).0;
+    let committed = read(reader, columns, block, end).0;
     assert_eq!(
         committed
             .iter()
@@ -33486,4 +33570,57 @@ fn projected_scan_cache_matches_heap_across_updates_and_rollback() {
         .unwrap();
     assert_eq!(row.values[1], Value::String("durable".into()));
     reopened.rollback_txn(txn.txn_id).unwrap();
+}
+
+#[test]
+fn aggregate_page_count_disambiguates_repair_epoch_collisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_memory_test_db(dir.path());
+    pmtx_test_table(&db);
+    let seed = db.begin_txn().unwrap();
+    db.insert_rows(
+        seed,
+        "test.pmtx",
+        (0..32)
+            .map(|i| vec![Value::Int(i), Value::String("seed".into())])
+            .collect(),
+    )
+    .unwrap();
+    db.commit_txn(seed.txn_id).unwrap();
+    db.gc_committed_txn_slots();
+    let (table, index) = pmtx_primary(&db);
+    let upper = db.index_page_id_upper_bound(&table, &index).unwrap();
+    let scope = db.index_repair_epochs.version(table.id, &index.name);
+    let other = (table.id + 1..table.id + 10000)
+        .find(|&id| std::ptr::eq(scope, db.index_repair_epochs.version(id, &index.name)))
+        .unwrap();
+    let view = db.begin_txn().unwrap();
+    let writer = db.begin_txn().unwrap();
+    let register = |table_id| {
+        db.txns
+            .write()
+            .register_index_repairs(
+                writer.txn_id,
+                [IndexRepairKey {
+                    table_id,
+                    index_name: normalize_name(&index.name),
+                    key: IndexKey::from(vec![KeyPart::Int(1)]),
+                }],
+                RowId::new(1, 1),
+            )
+            .unwrap();
+    };
+    let prefix = || {
+        db.count_visible_index_leaf_prefix_page_range(&table, &index, 0, upper, view)
+            .unwrap()
+    };
+    assert_eq!(prefix(), (32, upper));
+    register(other);
+    assert!(db.has_pending_index_repairs_for(table.id, &index.name));
+    assert_eq!(prefix(), (32, upper));
+    register(table.id);
+    assert_eq!(prefix().0, 0);
+    db.rollback_txn(writer.txn_id).unwrap();
+    assert_eq!(prefix(), (32, upper));
+    db.rollback_txn(view.txn_id).unwrap();
 }

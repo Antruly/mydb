@@ -496,6 +496,18 @@ impl Database {
                 && self.index_repair_epochs.has_keys(table_id, index_name))
     }
 
+    /// At aggregate scan admission, disambiguate a positive epoch bucket
+    /// before abandoning the page-count path. A concurrent publication or
+    /// a retained delete still requires the conservative snapshot walk.
+    pub(crate) fn aggregate_needs_index_repairs(&self, table_id: u64, index_name: &str) -> bool {
+        let epoch = self.index_repair_scope_version(table_id, index_name);
+        self.retained_index_deletes.load(Ordering::Acquire) != 0
+            || (epoch & 1 != 0
+                && (self.index_repair_state.has_entries_for(table_id, index_name)
+                    || self.index_repair_scope_version(table_id, index_name) != epoch
+                    || self.retained_index_deletes.load(Ordering::Acquire) != 0))
+    }
+
     /// Anticipate MVCC and topology contention before a same-table writer
     /// reaches its first old-key registration. This is only a costing hint.
     pub(crate) fn table_has_write_intent_for_cost(&self, table: &TableSchema) -> bool {
@@ -3207,9 +3219,15 @@ impl Database {
         low: Option<IndexBound>,
         high: Option<IndexBound>,
         txn: TxnView,
-    ) -> SnapshotLeafRepairs {
-        SnapshotLeafRepairs {
-            feed: (!txn.historical).then(|| SnapshotIndexRepairFeed {
+    ) -> Result<SnapshotLeafRepairs, QueryError> {
+        // The physical leaf walk binds deferred parameters before comparing
+        // keys. Use the same concrete bounds for the repair directory, even
+        // when the retired key is the only match in this snapshot.
+        let (low, low_unsat) = resolve_index_bound(index, low)?;
+        let (high, high_unsat) = resolve_index_bound(index, high)?;
+        let needs_feed = !txn.historical && !low_unsat && !high_unsat;
+        Ok(SnapshotLeafRepairs {
+            feed: needs_feed.then(|| SnapshotIndexRepairFeed {
                 db: Arc::clone(self),
                 table_id: table.id,
                 index_name: index.name.clone(),
@@ -3223,7 +3241,7 @@ impl Database {
             seen: HashSet::new(),
             returned_row_ids: HashSet::new(),
             buffered: false,
-        }
+        })
     }
 
     /// [`Self::visit_index_leaf_entry_chunks_with_bound`] for a snapshot
@@ -3665,7 +3683,7 @@ impl Database {
         txn: TxnView,
     ) -> Result<(u64, u64), QueryError> {
         self.check_index_read_view(table, index, txn)?;
-        if self.has_pending_index_repairs_for(table.id, &index.name) {
+        if self.aggregate_needs_index_repairs(table.id, &index.name) {
             return Ok((0, page_lo.max(INDEX_EMPTY_ROOT)));
         }
         let mut snapshot_prefix = None;

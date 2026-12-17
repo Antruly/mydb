@@ -743,6 +743,9 @@ impl Database {
             config.buffer_pool_io_threads,
             config.buffer_pool_prefetch_pages,
         );
+        if !snapshot_read_only {
+            let _ = buffer_pool.scan_cache.set(scan_cache::ScanCache::with_spill_root(&data_dir));
+        }
         let next_txn_id_seed = txns.next_txn_id;
         let next_scn_seed = txns.next_scn;
         let active_write_seed = txns.active_write_count;

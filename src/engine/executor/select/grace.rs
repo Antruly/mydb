@@ -1374,11 +1374,27 @@ impl SpillTmpDir {
         parent_data_dir: &Path,
         kind: &'static str,
     ) -> Result<Self, QueryError> {
+        Self::create_owned(parent_data_dir, kind, false)
+    }
+
+    pub(crate) fn create_shared_cache(parent_data_dir: &Path) -> Result<Self, QueryError> {
+        Self::create_owned(parent_data_dir, "scan-cache", true)
+    }
+
+    fn create_owned(
+        parent_data_dir: &Path,
+        kind: &'static str,
+        shared: bool,
+    ) -> Result<Self, QueryError> {
         // P0-3 - refuse to start spilling if the volume is already below
         // the reserve threshold (1041 rather than a later ENOSPC).
         let parent = crate::storage::naming::system_tmp_dir(parent_data_dir);
         std::fs::create_dir_all(&parent).map_err(io_err)?;
-        let charger = crate::engine::executor::spill_quota::charger_for_new_dir(&parent)?;
+        let charger = if shared {
+            crate::engine::executor::spill_quota::charger_for_shared_cache(&parent)?
+        } else {
+            crate::engine::executor::spill_quota::charger_for_new_dir(&parent)?
+        };
         let pid = std::process::id();
         let seq = NEXT_SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
         let path = parent.join(format!("{}-{}-{}", kind, pid, seq));
