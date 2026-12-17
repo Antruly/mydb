@@ -5,7 +5,7 @@ param(
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')]
     [string]$Name = 'wodenbase',
     [Parameter(ParameterSetName='Install')]
-    [string]$Binary = (Join-Path $PSScriptRoot 'wodenbase.exe'),
+    [string]$Binary,
     [Parameter(ParameterSetName='Install')]
     [string]$InstallDir,
     [Parameter(ParameterSetName='Install')]
@@ -28,6 +28,14 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not [Environment]::Is64BitProcess -or $env:OS -ne 'Windows_NT') {
     throw 'Use 64-bit Windows PowerShell.'
+}
+if ([string]::IsNullOrEmpty($Binary)) {
+    $scriptRoot = if (-not [string]::IsNullOrEmpty($PSScriptRoot)) {
+        $PSScriptRoot
+    } else {
+        Split-Path -Parent $MyInvocation.MyCommand.Path
+    }
+    $Binary = Join-Path $scriptRoot 'wodenbase.exe'
 }
 
 $account = "NT SERVICE\$Name"
