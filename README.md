@@ -244,11 +244,16 @@ from the extracted directory in elevated 64-bit Windows PowerShell:
 Start-Service wodenbase
 ```
 
-Review the private configuration before starting. Installation creates a
-virtual service account and a new data directory. See the
-[Windows service guide](docs/windows-service.md) for the initial password,
-boot startup, custom instances, shutdown and uninstall. The 1.1.1 archive
-predates the installer.
+For guided installation double-click `install-windows-service.bat`; it prompts
+for the instance name, installation/configuration/data directories, listen
+address, port and root password, then shows a summary, progress and can start
+the service. The PowerShell installer accepts the same custom paths and
+defaults through `-InstallDir`, `-ConfigDir`, `-DataDir`, `-BindAddress`,
+`-Port` and `-RootPassword`. Review the private configuration before starting.
+Installation creates a virtual service account and a new data directory. See
+the [Windows service guide](docs/windows-service.md) for the initial password,
+boot startup, custom instances, shutdown and data-preserving uninstall. The
+1.1.1 archive predates the installer.
 
 ### Linux systemd service
 

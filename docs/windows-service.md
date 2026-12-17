@@ -16,10 +16,19 @@ Verify the archive, extract it to a local NTFS volume and open an elevated
 Get-Service wodenbase
 ```
 
-Installation leaves the service stopped with manual startup. Review the
-configuration before starting it. Default locations on a standard installation
-are shown below. The installer uses the Windows Program Files and ProgramData
-known folders.
+Or double-click `install-windows-service.bat` (it requests elevation) for the
+guided installer. The guided flow prompts for the service instance name,
+installation/config/data directories, listen address, port and root password,
+shows an installation summary for confirmation, displays progress, verifies the
+result and can start the service when installation completes. Defaults are the
+current Program Files/ProgramData paths, `127.0.0.1:8738` and a generated
+48-hex root password.
+
+Installation leaves the service stopped with manual startup unless `-Start` or
+the guided flow starts it. Review the configuration before starting it. Default
+locations on a standard installation are shown below. The installer uses the
+Windows Program Files and ProgramData known folders unless custom paths are
+supplied.
 
 | Item | Default |
 | --- | --- |
@@ -62,6 +71,51 @@ same spelling for all operations. Repeat installation with the same binary
 and name preserves configuration, data and activation state unless activation
 is requested. Use `-Port` only when creating a new configuration. Name,
 installation or binary conflicts require manual review.
+
+### Custom paths and defaults
+
+The installer accepts optional parameters for non-default locations and
+configuration values. Each path must be an absolute local-drive path (UNC,
+network and drive-root paths are rejected). Directories created by the
+installer receive private ACLs and the `NT SERVICE\<Name>` account receives
+access as described above. Existing directories without an installer record are
+rejected unless they are the dedicated parent of a custom data directory.
+The data directory must be separate from the installation and configuration
+directories and must be inside a dedicated parent directory (for example
+`D:\Wodenbase\data`, not `D:\data`).
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `-InstallDir` | `C:\Program Files\Wodenbase-<Name>` | Server binary, installer marker and default configuration directory |
+| `-ConfigDir` | `-InstallDir` | Directory for `wodenbase.cnf` |
+| `-DataDir` | `C:\ProgramData\Wodenbase-<Name>\data` | Database data directory; its parent gets the virtual-account directory-flush permission |
+| `-BindAddress` | `127.0.0.1` | IPv4 or IPv6 listen address written to `host` |
+| `-Port` | `8738` | TCP listen port |
+| `-RootPassword` | random 48-hex value | Initial root password, 8–128 printable characters without whitespace, quotes or backslashes |
+
+```powershell
+.\install-windows-service.ps1 -Name wodenbase `
+  -InstallDir 'D:\Wodenbase\app' `
+  -ConfigDir 'D:\Wodenbase\config' `
+  -DataDir 'D:\Wodenbase\data' `
+  -BindAddress 127.0.0.1 -Port 8740 -RootPassword 'ChangeMe-2026' -Automatic -Start
+```
+
+Custom paths are recorded in the service command (`--config`) and the
+configuration (`data_dir`). `-Uninstall` and repeat installation derive the
+existing paths from the registered service, so `-Name` alone is sufficient
+once the service exists. When the service is absent after a data-preserving
+uninstall, pass the same custom path parameters to reuse the preserved
+instance. Changing `-Port`, `-BindAddress` or `-RootPassword` after the initial
+installation still requires editing the preserved configuration.
+
+### Guided uninstall
+
+`install-windows-service.bat` menu `[2]` first lists installed Wodenbase
+instances and asks which one to uninstall. It keeps configuration and data,
+stops the service, removes the registration and server copy with a progress
+bar, and reports the preserved paths. The non-interactive form is
+`./install-windows-service.ps1 -Name <instance> -Uninstall`.
 
 ## Configuration and lifecycle
 

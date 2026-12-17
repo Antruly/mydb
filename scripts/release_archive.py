@@ -68,19 +68,23 @@ Configuration, all database files, and the `wodenbase` account/group are preserv
 for a later reinstall. Modified service units require manual handling.
 '''
     if windows:
-        installer = 'install-windows-service.ps1'
-        shutil.copy2(Path(__file__).with_name(installer), payload / installer)
+        for installer in ('install-windows-service.ps1', 'install-windows-service.bat'):
+            shutil.copy2(Path(__file__).with_name(installer), payload / installer)
         service = r'''
 ## Windows service
 
 From an elevated 64-bit PowerShell prompt in this directory, run
-`./install-windows-service.ps1`. Review the private configuration and random
-initial password in `C:\Program Files\Wodenbase-wodenbase\wodenbase.cnf`.
-Start with `Start-Service wodenbase`. New services use a virtual account,
-a new data directory, loopback port 8738 and manual startup. Use
-`-Automatic` to enable startup at boot. Manage restarts with
+`./install-windows-service.ps1` or launch `install-windows-service.bat` for
+the guided installer that prompts for the installation, configuration and data
+directories, listen address, port and root password. Review the private
+configuration and initial password in
+`C:\Program Files\Wodenbase-wodenbase\wodenbase.cnf` unless custom paths
+were selected. Start with `Start-Service wodenbase`. New services use a virtual
+account, loopback port 8738, manual startup and the default Windows known
+folders. Use `-Automatic` to enable startup at boot. Manage restarts with
 `Restart-Service wodenbase`. Run `./install-windows-service.ps1 -Uninstall`
-to stop and remove the service while retaining configuration and data.
+(or choose Uninstall in the BAT menu) to stop and remove the service while
+retaining configuration and data.
 See the [service guide](https://github.com/yzsind/wodenbase/blob/main/docs/windows-service.md).
 '''
     (payload / 'README.md').write_text(f'''# wodenbase {version}
@@ -141,6 +145,7 @@ def runtime_files(payload, *, windows=False, linux=False):
         names.append('install-systemd.sh')
     if windows:
         names.append('install-windows-service.ps1')
+        names.append('install-windows-service.bat')
     contents = {name: payload / name for name in names}
     for name, path in contents.items():
         if not path.is_file():
