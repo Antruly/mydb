@@ -1106,16 +1106,13 @@ pub(crate) fn spawn_memory_pressure_worker(
     crate::engine::background::BackgroundWorker::spawn(
         "wodenbase-memory-pressure",
         move |shutdown| {
-            let mut next_owned_reclaim = std::time::Instant::now();
-            let interval = if cfg!(target_os = "linux") { 10 } else { 50 };
-            while !shutdown.wait_timeout(std::time::Duration::from_millis(interval)) {
+            while !shutdown.wait_timeout(std::time::Duration::from_millis(200)) {
                 if !crate::engine::memory_reclaimer::enabled() {
                     continue;
                 }
                 // Kernel residency and governed cache ownership are distinct
                 // signals. Do not turn a kernel-cache hint into another CLOCK
-                // sweep of reusable engine frames. Preserve the existing cadence
-                // for logical/hard reclamation while covering I/O-free growth.
+                // sweep of reusable engine frames.
                 if crate::engine::memory_reclaimer::kernel_cache_headroom_reclaim_bytes(0) != 0
                     && crate::engine::memory_reclaimer::kernel_cache_pressure_observed()
                 {
@@ -1124,11 +1121,6 @@ pub(crate) fn spawn_memory_pressure_worker(
                     // stall independent work-area/cache admission behind kernel IO.
                     reclaim_kernel_cache_headroom(&database, 0);
                 }
-                if std::time::Instant::now() < next_owned_reclaim {
-                    continue;
-                }
-                next_owned_reclaim =
-                    std::time::Instant::now() + std::time::Duration::from_millis(50);
                 let hard_deficit = crate::engine::memory_reclaimer::process_headroom_reclaim_bytes(
                     0,
                     operational_memory_limit_bytes(),

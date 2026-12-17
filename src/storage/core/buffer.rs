@@ -819,10 +819,11 @@ impl BufferPool {
                         let Ok(guard) = pool.worker_lock.lock() else {
                             break;
                         };
-                        let _ = pool.worker_cv.wait_timeout(
-                            guard,
-                            next_clean.saturating_duration_since(Instant::now()),
-                        );
+                        if pool.shutdown.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let timeout = pool.io_worker_timeout(next_clean);
+                        let _ = pool.worker_cv.wait_timeout(guard, timeout);
                     }
                 });
             if let Ok(handle) = handle {
@@ -831,6 +832,17 @@ impl BufferPool {
         }
         if let Ok(mut slot) = self.flusher.lock() {
             slot.extend(handles);
+        }
+    }
+
+    fn io_worker_timeout(&self, next_clean: Instant) -> Duration {
+        // Keep the 25 ms writeback budget and prefetch cadence while busy.
+        if self.dirty_pages.load(Ordering::Relaxed) == 0
+            && self.prefetch_queue.try_lock().is_ok_and(|q| q.is_empty())
+        {
+            Duration::from_millis(200)
+        } else {
+            next_clean.saturating_duration_since(Instant::now())
         }
     }
 
@@ -8578,8 +8590,7 @@ impl BufferPool {
     }
 
     fn wake_workers(&self) {
-        // D-4 - workers park on their own condvar now; closing the same
-        // race window protects their 25ms timeout from lost wakeups.
+        // Pair with the workers' condvar gate before notifying them.
         if let Ok(_g) = self.worker_lock.lock() {}
         self.worker_cv.notify_all();
     }
@@ -13274,6 +13285,28 @@ fn periodic_cleaner_tick_due(next: &mut Instant, now: Instant) -> bool {
     }
     *next = now + Duration::from_millis(25);
     true
+}
+
+#[cfg(test)]
+#[test]
+fn buffer_pool_long_wait_requires_no_dirty_pages_or_queued_prefetch() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = Arc::new(parking_lot::Mutex::new(
+        LogManager::open(dir.path()).unwrap(),
+    ));
+    let pool = BufferPool::new_with_options(8, log, DurabilityMode::Memory, Duration::ZERO, 1, 4);
+    let key = PageKey {
+        file: Arc::new(BufferPool::heap_file_key(dir.path().join("idle.heap"), 1)),
+        page_id: 0,
+    };
+    let due = Instant::now();
+    assert_eq!(pool.io_worker_timeout(due), Duration::from_millis(200));
+    pool.enqueue_prefetch_batch(vec![key.clone()], 4, None);
+    assert_eq!(pool.io_worker_timeout(due), Duration::ZERO);
+    pool.cancel_all_queued_prefetch();
+    assert_eq!(pool.io_worker_timeout(due), Duration::from_millis(200));
+    pool.store_page(key, vec![0; PAGE_SIZE], 1).unwrap();
+    assert_eq!(pool.io_worker_timeout(due), Duration::ZERO);
 }
 
 #[cfg(test)]
