@@ -266,8 +266,8 @@ class PackageLayoutTests(unittest.TestCase):
                     self.assertEqual(len(contents), 9 if windows else (7 if linux else 6))
                     self.assertEqual('install-systemd.sh' in contents, linux)
                     installer = 'install-windows-service.ps1'
-                    interactive = 'install-windows-service.bat'
-                    uninstaller = 'uninstall-windows-service.bat'
+                    interactive = 'install-wodenbase-service.bat'
+                    uninstaller = 'uninstall-wodenbase-service.bat'
                     self.assertEqual(installer in contents, windows)
                     self.assertEqual(interactive in contents, windows)
                     self.assertEqual(uninstaller in contents, windows)
