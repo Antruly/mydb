@@ -859,6 +859,7 @@ pub(crate) fn status_var_defs() -> &'static [StatusVarDef] {
                 "Wb_disk_write_limited",
                 "Wb_disk_available_bytes",
                 "Wb_disk_recovery_reserve_armed",
+                "Wb_disk_cleanup_reserved_bytes",
                 "Wb_active_transactions",
                 "Wb_undo_bytes",
                 "Wb_undo_records",

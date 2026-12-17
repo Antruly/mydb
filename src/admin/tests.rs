@@ -279,6 +279,30 @@ fn recovery_binlog_sql_replays_password_and_secondary_removal_atomically() {
 }
 
 #[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn startup_releases_recovery_space_before_opening_the_engine() {
+    let dir = directory();
+    let root = dir.path();
+    std::env::set_var("WB_DISK_RECOVERY_RESERVE_BYTES", "2097152");
+    std::env::set_var("WB_WAL_SEGMENT_BYTES", "16777216");
+    std::env::set_var("WB_DURABILITY", "strict");
+    let db = engine(root);
+    context::finish_startup(db.db_handle(), false).unwrap();
+    db.shutdown().unwrap();
+    drop(db);
+    let reserve = root.join("system/disk-recovery.reserve");
+    assert!(reserve.is_file());
+    context::load(root).unwrap();
+
+    // Force a known low-space reading without filling the host filesystem.
+    std::env::set_var("WB_DISK_WRITE_MIN_FREE_BYTES", "9223372036854775807");
+    let _startup_lock = crate::backup::lock_data_directory(root).unwrap();
+    context::begin_startup(root).unwrap();
+    assert!(!reserve.exists());
+    assert!(context::load(root).is_err());
+}
+
+#[test]
 fn recovery_context_tracks_effective_global_changes_but_not_persist_only() {
     let dir = directory();
     let engine = engine(dir.path());
