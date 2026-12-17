@@ -95,7 +95,7 @@ directories and must be inside a dedicated parent directory (for example
 | `-DataDir` | `C:\ProgramData\Wodenbase-<Name>\data` | Database data directory; its parent gets the virtual-account directory-flush permission |
 | `-BindAddress` | `127.0.0.1` | IPv4 or IPv6 listen address written to `host` |
 | `-Port` | `8738` | TCP listen port |
-| `-RootPassword` | random 48-hex value | Initial root password, 8–128 printable characters without whitespace, quotes or backslashes |
+| `-RootPassword` | random 48-hex value | Initial root password, 8–128 printable characters without whitespace, quotes or backslashes; the guided installer asks for it twice and masks it in summaries |
 
 ```powershell
 .\install-windows-service.ps1 -Name wodenbase `

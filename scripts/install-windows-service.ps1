@@ -462,10 +462,17 @@ if ($existing) {
     })
     $customPassword = ''
     while ($true) {
-        $customPassword = Read-PlainSecret 'Root password (leave blank to generate a random 48-hex password)'
-        if ([string]::IsNullOrEmpty($customPassword)) { break }
-        try { Assert-SafeRootPassword $customPassword; break }
-        catch { Write-Host $_.Exception.Message }
+        $candidate = Read-PlainSecret 'Root password (leave blank to generate a random 48-hex password)'
+        if ([string]::IsNullOrEmpty($candidate)) { break }
+        try { Assert-SafeRootPassword $candidate }
+        catch { Write-Host $_.Exception.Message; continue }
+        $confirmation = Read-PlainSecret 'Confirm root password'
+        if ($candidate -cne $confirmation) {
+            Write-Host 'Passwords do not match. Please enter the root password again.'
+            continue
+        }
+        $customPassword = $candidate
+        break
     }
     if (-not [string]::IsNullOrEmpty($customPassword)) { $RootPassword = $customPassword }
     else { $RootPassword = '' }
@@ -480,9 +487,9 @@ if ($existing) {
     Write-Host "  Data directory     : $data"
     Write-Host "  Listen address     : ${BindAddress}:$Port"
     if ([string]::IsNullOrEmpty($RootPassword)) {
-        Write-Host '  Root password      : <generated random 48-hex password>'
+        Write-Host '  Root password      : ******** (generated, stored in config)'
     } else {
-        Write-Host "  Root password      : $RootPassword"
+        Write-Host '  Root password      : ********'
     }
     Write-Host "  Service auto-start : $(if ($Automatic) { 'yes' } else { 'no' })"
     Write-Host "  Start after install: $(if ($Start) { 'yes' } else { 'no' })"
@@ -694,7 +701,7 @@ $finalService = Get-Instance
 Write-Output "  Service auto-start: $(if ($finalService.StartMode -eq 'Auto') { 'Automatic' } else { $finalService.StartMode })"
 Write-Output "  Service state : $($finalService.State)"
 if ($script:InteractiveMode -and -not $existing -and -not $known) {
-    Write-Output "  Root password : $password"
+    Write-Output "  Root password : ******** (stored in $config)"
 }
 if ($Start) {
     Write-Output "Installation complete. Service $Name is running."
