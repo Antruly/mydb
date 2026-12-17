@@ -155,11 +155,30 @@ instead (ranges clipped to the mean ± 8 standard deviations per axis); rows
 whose code residual is too large keep exact navigation, and the final candidate
 pool is always rescored exactly. `WB_HNSW_NAV_CODE=0` disables the scan code.
 
+For large paged FLOAT32 COSINE builds, a common offset in each coordinate
+can make a single global scale too coarse. When the observed ranges permit,
+the builder centers unit vectors per coordinate and uses two integer scales
+for temporary graph construction. It refines the graph and checks connectivity
+before publishing the original FLOAT32 vectors from a checksummed temporary
+snapshot. This route uses the existing build memory and spill budgets.
+Zero vectors are invalid for a COSINE index. Outliers and poorly resolved
+axes retain the existing per-dimension construction path.
+`WB_HNSW_BUILD_NAV_CODE=0` disables both per-dimension construction routes.
+
+A newly built, fully coded COSINE index can keep a contiguous copy of
+verified navigation bytes within the existing navigation and memory limits.
+The copy belongs to the read-only index mapping and is released with that
+mapping on invalidation or eviction. Reopening an index keeps lazy validation.
+The on-disk format, exact rerank pool and visibility checks are unchanged.
+
 Eligible single-table distance ordering can use KNN truncation. JOIN,
 aggregation, DISTINCT and window queries retain their complete relational
 input. Old snapshots, unusable indexes and selective filters may require an
 exact scan. Prepared executions rebind their query vector and validate its
-dimension at execution.
+dimension at execution. Simple text queries with a large numeric array in
+a single `STRING_TO_VECTOR` or `TO_VECTOR` ordering probe may also reuse
+a parsed statement. Each execution binds the new array and checks the current
+column type and dimension. This optimization stores no result rows.
 
 ## Query tuning
 

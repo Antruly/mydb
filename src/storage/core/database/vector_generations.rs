@@ -378,16 +378,42 @@ impl Database {
             // being appended, so the final sync only covers the tail. A sync
             // request is skipped (never queued) while one is in flight.
             const SYNC_EVERY: u64 = 256 * 1024 * 1024;
-            let (sync_sender, sync_receiver) = std::sync::mpsc::sync_channel::<u64>(0);
+            let (sync_sender, sync_receiver) = std::sync::mpsc::sync_channel::<(u64, u64)>(0);
             let log = &self.log;
             let syncer = scope.spawn(move || -> Result<(), QueryError> {
-                for lsn in sync_receiver {
+                #[cfg(target_os = "linux")]
+                let mut advised = 0;
+                for (_first, lsn) in sync_receiver {
                     crate::wal::LogManager::sync_durable_to(log, lsn)?;
+                    // An initial image can exceed the entire useful file cache.
+                    // Let Linux retire clean pages of sealed, already durable
+                    // segments in this image's LSN interval. Never hold the
+                    // WAL mutex across open, advice or descriptor release.
+                    #[cfg(target_os = "linux")]
+                    {
+                        let sealed: Vec<_> = log
+                            .lock()
+                            .segments
+                            .iter()
+                            .rev()
+                            .take_while(|s| s.last_lsn > advised && s.first_lsn >= _first)
+                            .filter(|s| s.last_lsn <= lsn)
+                            .take(32)
+                            .map(|s| (s.last_lsn, s.path.clone()))
+                            .collect();
+                        for (last, path) in sealed {
+                            advised = advised.max(last);
+                            if let Ok(file) = crate::platform::file::File::open(path) {
+                                crate::platform::file::advise_completed_read(&file);
+                            }
+                        }
+                    }
                 }
                 Ok(())
             });
             let mut appended = Ok(());
             let mut unsynced = 0u64;
+            let mut first = None;
             for record in receiver {
                 match record
                     .and_then(|pre| crate::wal::LogManager::append_pre_encoded_to(&self.log, pre))
@@ -395,7 +421,8 @@ impl Database {
                     Ok(lsn) => {
                         last = lsn;
                         unsynced += CHUNK as u64;
-                        if unsynced >= SYNC_EVERY && sync_sender.try_send(lsn).is_ok() {
+                        let begin = *first.get_or_insert(lsn);
+                        if unsynced >= SYNC_EVERY && sync_sender.try_send((begin, lsn)).is_ok() {
                             unsynced = 0;
                         }
                     }

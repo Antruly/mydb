@@ -14,6 +14,9 @@ pub struct PreparedExecution {
     pub(crate) original_source: parking_lot::Mutex<Option<Arc<Statement>>>,
     pub(crate) select: Option<Arc<crate::engine::api::PreparedSelectMemo>>,
     select_bindings: Option<SelectAdmissionBindings>,
+    // Single-use input decoded from this exact SQL during text admission.
+    // Prepared parameters never populate this field.
+    text_probe: Option<Box<AdmittedProbe>>,
     pub(crate) uncached: Option<(
         Arc<crate::engine::api::PreparedSelectTemplate>,
         Arc<crate::engine::cache::CompiledSelectPlan>,
@@ -25,6 +28,31 @@ pub struct PreparedExecution {
     deps: Vec<crate::engine::cache::PlanDep>,
     _charge: mem_budget::ControlledMemoryCharge,
     _deps_charge: Option<mem_budget::ControlledMemoryCharge>,
+}
+
+#[derive(Debug)]
+struct AdmittedProbe {
+    vector: parking_lot::Mutex<Option<crate::vector::VectorValue>>,
+    _charge: mem_budget::ControlledMemoryCharge,
+}
+
+impl AdmittedProbe {
+    fn capture(sql: &str, mut params: Vec<Value>) -> Option<Box<Self>> {
+        if sql.len() <= TEXT_DML_SHAPE_MAX_BYTES || params.len() != 1 {
+            return None;
+        }
+        let Value::Vector(vector) = params.pop()? else {
+            return None;
+        };
+        let charge = mem_budget::ControlledMemoryCharge::try_new_optional(
+            mem_budget::ControlledMemoryCategory::ProtocolTransient,
+            std::mem::size_of::<Self>() + vector.payload.capacity(),
+        )?;
+        Some(Box::new(Self {
+            vector: parking_lot::Mutex::new(Some(vector)),
+            _charge: charge,
+        }))
+    }
 }
 
 #[derive(Debug)]
@@ -79,6 +107,14 @@ pub(crate) struct PrepareMemo {
 }
 
 impl PreparedExecution {
+    pub(super) fn take_text_probe(&self, sql: &str) -> Option<crate::vector::VectorValue> {
+        let probe = self.text_probe.as_ref()?;
+        if self.sql != sql {
+            return None;
+        }
+        probe.vector.lock().take()
+    }
+
     pub(super) fn matches_select_bindings(
         &self,
         db: &Database,
@@ -340,14 +376,18 @@ impl StorageQueryEngine {
                 return Ok(Some(prepared));
             }
         }
-        if let Some((cost, memo)) = self.reusable_workload_select(session, sql, parsed, params) {
-            return Ok(Some(self.workload_envelope(
-                session,
-                sql,
-                cost,
-                None,
-                Some(memo),
-            )?));
+        if let Some((memo, probe)) = self.reusable_workload_select(session, sql, parsed, params) {
+            let mut prepared =
+                self.workload_envelope(session, sql, memo.workload_cost, None, Some(memo))?;
+            Arc::get_mut(&mut prepared).unwrap().text_probe = probe;
+            return Ok(Some(prepared));
+        }
+        // The only long, parameterized read accepted by the text scanner
+        // is a non-locking table probe. After a plan miss it cannot use the
+        // inline constant or locking-point estimators below. Let the planning
+        // worker bind the input once and transfer it to the executor.
+        if parsed.is_none() && sql.len() > TEXT_DML_SHAPE_MAX_BYTES && select_keyword_prefix(sql) {
+            return Ok(None);
         }
         let candidate;
         let mut candidate_params = None;
@@ -433,11 +473,14 @@ impl StorageQueryEngine {
         sql: &str,
         parsed: Option<&Arc<Statement>>,
         params: &[Value],
-    ) -> Option<(Option<f64>, Arc<crate::engine::api::PreparedSelectMemo>)> {
+    ) -> Option<(
+        Arc<crate::engine::api::PreparedSelectMemo>,
+        Option<Box<AdmittedProbe>>,
+    )> {
         let Some(cached) = session.workload_memo.as_ref() else {
             return None;
         };
-        let text;
+        let mut text = None;
         let (source, params) = if let Some(parsed) = parsed {
             (parsed, params)
         } else if cached.sql.as_ref() == sql {
@@ -460,8 +503,8 @@ impl StorageQueryEngine {
             params,
         );
         let Some(memo) = memo else { return None };
-        let cost = memo.workload_cost;
-        Some((cost, memo))
+        let probe = text.and_then(|(_, params, _)| AdmittedProbe::capture(sql, params));
+        Some((memo, probe))
     }
 
     fn workload_envelope(
@@ -514,6 +557,7 @@ impl StorageQueryEngine {
                         value.sql.push_str(sql);
                         value.select = select;
                         value.select_bindings = None;
+                        value.text_probe = None;
                         value.uncached = None;
                         value.deps = Vec::new();
                         value._deps_charge = None;
@@ -546,6 +590,7 @@ impl StorageQueryEngine {
             original_source: parking_lot::Mutex::new(None),
             select,
             select_bindings: None,
+            text_probe: None,
             uncached: None,
             epoch,
             cbo_epoch,
@@ -878,6 +923,7 @@ impl StorageQueryEngine {
             ),
             select: memo,
             select_bindings: None,
+            text_probe: owned_params.and_then(|params| AdmittedProbe::capture(sql, params)),
             uncached,
             epoch: self.plan_cache.current_epoch(),
             cbo_epoch: crate::engine::cbo::cbo_epoch(),
@@ -1280,6 +1326,7 @@ impl ExecutionGuard {
             original_source: parking_lot::Mutex::new(None),
             select: None,
             select_bindings: None,
+            text_probe: None,
             uncached: None,
             epoch: 0,
             cbo_epoch: 0,

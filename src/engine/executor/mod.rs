@@ -70,6 +70,7 @@ mod dispatch;
 pub(crate) mod graph;
 mod integer_range_text;
 mod salvage;
+mod vector_text;
 pub mod workload_execution;
 pub(crate) use dispatch::statement_writes_only_temp_tables;
 pub(crate) mod rls;
@@ -5697,15 +5698,19 @@ impl QueryEngine for StorageQueryEngine {
         // policy; the cache publisher, not the configured broad DML mode,
         // owns the provenance proof. Unproven shapes simply miss here.
         let parser_mode_bits = crate::engine::api::parse_temporal_sql_mode_bits(&session.sql_mode);
-        let shaped = text_shape_key_and_params(sql, parser_mode_bits).and_then(|(key, params)| {
-            self.statement_cache
-                .get(&key)
-                .filter(|statement| {
-                    !integer_range_text::is_template(statement)
-                        || integer_range_text::candidate(&self.db, session, statement, &params)
-                })
-                .map(|statement| (key, statement, params))
-        });
+        let shaped = if sql.len() > TEXT_DML_SHAPE_MAX_BYTES {
+            vector_text::lookup(self, session, sql, parser_mode_bits)
+        } else {
+            text_shape_key_and_params(sql, parser_mode_bits).and_then(|(key, params)| {
+                self.statement_cache
+                    .get(&key)
+                    .filter(|statement| {
+                        !integer_range_text::is_template(statement)
+                            || integer_range_text::candidate(&self.db, session, statement, &params)
+                    })
+                    .map(|statement| (key, statement, params))
+            })
+        };
         let (key, statement, mut params) = if let Some(shaped) = shaped {
             shaped
         } else {

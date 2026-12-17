@@ -1302,13 +1302,15 @@ impl VectorIndexFile {
     /// [`Self::bulk_build_direct`] with page encoding fanned out over
     /// `threads` workers. Node placement is computed first, so every worker
     /// packs a disjoint run of whole pages exactly as the serial writer would
-    /// and the resulting file image is byte-identical.
+    /// and the resulting file image is byte-identical. Each successfully
+    /// written range can release its private input independently.
     pub(crate) fn bulk_build_direct_parallel<FT, FF>(
         &self,
         node_count: usize,
         entry: Option<(u32, usize)>,
         top_layer: FT,
         fetch: FF,
+        release: impl Fn(std::ops::Range<usize>) + Sync,
         threads: usize,
     ) -> Result<(), QueryError>
     where
@@ -1337,7 +1339,7 @@ impl VectorIndexFile {
         })?;
         let cursor = std::sync::atomic::AtomicUsize::new(0);
         let nav_exact_nodes = AtomicU64::new(0);
-        let (layout_ref, fetch_ref, nav_quant) = (&layout, &fetch, &nav_quant);
+        let (layout_ref, fetch_ref, nav_quant, release) = (&layout, &fetch, &nav_quant, &release);
         crate::util::thread_spawn::scope(|scope| -> Result<(), QueryError> {
             let workers: Vec<_> = (0..threads)
                 .map(|_| {
@@ -1359,6 +1361,7 @@ impl VectorIndexFile {
                                 fetch_ref(id, v, l)
                             })?;
                             packer.flush()?;
+                            release(first..last);
                         }
                         nav_exact_nodes.fetch_add(packer.nav_exact_nodes, Ordering::Relaxed);
                         Ok(())
@@ -4102,9 +4105,23 @@ mod vector_page_tests {
         serial
             .bulk_build_direct(NODES, Some((5, 2)), level, fetch)
             .unwrap();
+        let released = std::sync::Mutex::new(vec![false; NODES]);
         parallel
-            .bulk_build_direct_parallel(NODES, Some((5, 2)), level, fetch, 7)
+            .bulk_build_direct_parallel(
+                NODES,
+                Some((5, 2)),
+                level,
+                fetch,
+                |range| {
+                    for done in &mut released.lock().unwrap()[range] {
+                        assert!(!*done);
+                        *done = true;
+                    }
+                },
+                7,
+            )
             .unwrap();
+        assert!(released.into_inner().unwrap().into_iter().all(|done| done));
         assert_eq!(
             serial.meta().node_next_page_id,
             parallel.meta().node_next_page_id
@@ -5022,18 +5039,30 @@ mod vector_page_tests {
     #[test]
     fn scan_code_navigation_persists_and_returns_exact_distances() {
         use crate::engine::vector::distance::{Metric, PreparedF32Distance};
-        for metric in [0u8, 1, 2] {
+        for (metric, dim) in [(0u8, 96usize), (1, 96), (2, 96), (1, 193), (1, 257)] {
             let dir = tempfile::Builder::new()
                 .prefix("scan-code-nav-")
                 .tempdir_in("/tmp/mydb")
                 .unwrap();
-            let dim = 96usize;
             let mut vectors = gen_vectors(160, dim, 4242 + u64::from(metric));
             for v in &mut vectors {
                 for x in &mut v[dim / 2..] {
                     *x *= 0.004;
                 }
                 v[0] += 0.75; // keep COSINE rows away from the origin
+            }
+            if dim == 193 {
+                // Give all rows the same length, with a narrow range on one half.
+                for v in &mut vectors {
+                    for (i, x) in v.iter_mut().enumerate() {
+                        *x = x.signum() * if i >= dim / 2 { 0.001 } else { 0.25 };
+                    }
+                }
+            }
+            if dim == 257 {
+                // Force one row outside the clipped scan-code ranges.
+                vectors[0].fill(0.0);
+                vectors[0][dim - 1] = 1.0;
             }
             let mut stats = crate::engine::vector::hnsw::CompactHnswStats::new(
                 Metric::from_u8(metric).unwrap(),
@@ -5114,6 +5143,47 @@ mod vector_page_tests {
                     .file()
                     .with_navigation_mapping(|view| view.codec.is_some())
                     .unwrap());
+                graph
+                    .file()
+                    .with_navigation_mapping(|view| {
+                        assert!(view.cosine_codes.get().is_none());
+                        let query = &vectors[11];
+                        let prepared =
+                            PreparedF32Distance::new(query, Metric::from_u8(metric).unwrap());
+                        let codec = view.codec.as_ref().unwrap();
+                        let standard =
+                            crate::engine::vector::scan_codes::ScanQuery::new(codec, query)
+                                .unwrap();
+                        let mut expected = Vec::new();
+                        let mut actual = Vec::new();
+                        view.code_distances(&vids[..157], &prepared, &standard, &mut expected)
+                            .unwrap();
+                        view.prepare_cosine_codes().unwrap();
+                        assert_eq!(view.cosine_codes.get().is_some(), dim == 193);
+                        if let Some(arena) = view.cosine_codes.get() {
+                            assert!(arena.row(vid_make(0, 0)).is_none());
+                            assert!(arena
+                                .row(vid_make(view.meta.node_next_page_id, 0))
+                                .is_none());
+                            for &vid in &vids {
+                                let row = arena.row(vid).unwrap();
+                                assert_eq!(row.as_ptr().align_offset(64), 0);
+                            }
+                        }
+                        if dim == 257 {
+                            assert!(view.meta.nav_exact_nodes > 0);
+                        }
+                        view.code_distances(&vids[..157], &prepared, &standard, &mut actual)
+                            .unwrap();
+                        assert_eq!(actual.len(), expected.len());
+                        for (got, want) in actual.iter().zip(&expected) {
+                            assert_eq!(got.to_bits(), want.to_bits());
+                        }
+                        assert!(view
+                            .code_distances(&[VEC_NO_VID], &prepared, &standard, &mut actual)
+                            .is_err());
+                    })
+                    .unwrap();
                 let mut hits = 0;
                 for q in [3usize, 41, 97, 150] {
                     let query = &vectors[q];

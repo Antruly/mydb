@@ -2914,6 +2914,7 @@ impl PagedHnsw {
             graph.build_entry(),
             |id| graph.build_node_top_layer(id),
             |id, vector, neighbors| Ok(graph.copy_build_node_into(id, vector, neighbors)),
+            |_| {},
             threads,
         )?;
         if timing {

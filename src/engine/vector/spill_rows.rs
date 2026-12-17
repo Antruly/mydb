@@ -213,12 +213,22 @@ fn io_error(err: std::io::Error) -> QueryError {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SpillRead {
+    Reused,
+    OnePass,
+    /// Read once for encoding, then retire disjoint runs during publication.
+    Snapshot,
+}
+
 /// Read-only mapping of a completed private spill. Owns the directory and
 /// its disk quota through the last reader, including readers on other threads.
 pub(crate) struct MappedSpillBytes {
     mapping: Option<crate::platform::mapping::FileMapping>,
     address: *mut libc::c_void,
     len: usize,
+    #[cfg(target_os = "linux")]
+    snapshot: Option<crate::platform::file::File>,
     _tmp: SpillTmpDir,
 }
 
@@ -272,6 +282,37 @@ impl MappedSpillBytes {
         }
     }
 
+    /// Retire only complete pages of an already copied snapshot run. A
+    /// boundary page can also hold data for a different publication worker.
+    pub(super) fn retire_snapshot(&self, bytes: std::ops::Range<usize>) {
+        #[cfg(target_os = "linux")]
+        if let Some(file) = &self.snapshot {
+            use std::os::fd::AsRawFd;
+            let page = mapping_page_bytes();
+            let Some(start) = bytes.start.checked_next_multiple_of(page) else {
+                return;
+            };
+            let end = bytes.end.min(self.len) / page * page;
+            if start >= end {
+                return;
+            }
+            // SAFETY: this is a page-aligned subrange of the immutable,
+            // file-backed view. Neither hint changes the file, the mapping
+            // nor its lifetime. A subsequent read can fault the bytes back in.
+            unsafe {
+                libc::madvise(self.address.add(start), end - start, libc::MADV_DONTNEED);
+                libc::posix_fadvise(
+                    file.as_raw_fd(),
+                    start as libc::off_t,
+                    (end - start) as libc::off_t,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = bytes;
+    }
+
     /// Hardware prefetch cannot bring a nonresident mapped file page into
     /// memory. Queue bounded read-ahead only for images larger than the
     /// physical-memory share; small, already resident images need no syscall.
@@ -305,18 +346,18 @@ impl MappedSpillBytes {
         file: crate::platform::file::File,
         tmp: SpillTmpDir,
     ) -> Result<Self, QueryError> {
-        Self::open_with_reuse(file, tmp, true)
+        Self::open_for_read(file, tmp, SpillRead::Reused)
     }
 
     /// One-pass streams should not promote their source pages over random
     /// navigation records. This hint does not discard or alter any bytes.
-    pub(crate) fn open_with_reuse(
+    pub(super) fn open_for_read(
         file: crate::platform::file::File,
         tmp: SpillTmpDir,
-        reuse: bool,
+        access: SpillRead,
     ) -> Result<Self, QueryError> {
         #[cfg(target_os = "linux")]
-        if !reuse {
+        if access == SpillRead::OnePass {
             use std::os::fd::AsRawFd;
             // SAFETY: the file is live and offset/length zero denotes its
             // full extent. Failure only omits an optional cache policy hint.
@@ -325,7 +366,7 @@ impl MappedSpillBytes {
             }
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = reuse;
+        let _ = access;
         let len = usize::try_from(file.metadata().map_err(io_error)?.len())
             .ok()
             .filter(|len| *len <= isize::MAX as usize)
@@ -352,6 +393,8 @@ impl MappedSpillBytes {
             mapping,
             address,
             len,
+            #[cfg(target_os = "linux")]
+            snapshot: (access == SpillRead::Snapshot).then_some(file),
             _tmp: tmp,
         })
     }

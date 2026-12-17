@@ -103,6 +103,14 @@ impl<'a> PrivateVectorIndexBuild<'a> {
             prepared,
         )?;
         graph.prepare_query_navigation()?;
+        if let VectorGraph::Paged(paged) = graph.as_ref() {
+            // The private snapshot is complete, and no cutover or registry
+            // lock is held. Catch-up writes revoke this view normally.
+            paged
+                .file()
+                .with_navigation_mapping(|view| view.prepare_cosine_codes())
+                .transpose()?;
+        }
         Ok(())
     }
 
