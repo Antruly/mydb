@@ -26,13 +26,14 @@ static GLOBAL: wodenbase::util::mapped_alloc::MappedSystem =
 
 /// Text banner printed with the product identity before server initialization.
 const WB_BANNER: &str = r#"
+
    ██╗    ██╗  ██████╗  ██████╗  ███████╗ ███╗   ██╗ ██████╗   █████╗  ███████╗ ███████╗
    ██║    ██║ ██╔═══██╗ ██╔══██╗ ██╔════╝ ████╗  ██║ ██╔══██╗ ██╔══██╗ ██╔════╝ ██╔════╝
    ██║ █╗ ██║ ██║   ██║ ██║  ██║ █████╗   ██╔██╗ ██║ ██████╔╝ ███████║ ███████╗ █████╗
    ██║███╗██║ ██║   ██║ ██║  ██║ ██╔══╝   ██║╚██╗██║ ██╔══██╗ ██╔══██║ ╚════██║ ██╔══╝
    ╚███╔███╔╝ ╚██████╔╝ ██████╔╝ ███████╗ ██║ ╚████║ ██████╔╝ ██║  ██║ ███████║ ███████╗
     ╚══╝╚══╝   ╚═════╝  ╚═════╝  ╚══════╝ ╚═╝  ╚═══╝ ╚═════╝  ╚═╝  ╚═╝ ╚══════╝ ╚══════╝
-   high-performance database.
+   A high-performance MySQL-compatible database for HTAP and AI agents.
 "#;
 
 fn main() -> std::io::Result<()> {

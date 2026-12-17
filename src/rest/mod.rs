@@ -264,7 +264,11 @@ impl<E: QueryEngine> RestServer<E> {
             let state = self.state.clone();
             if let Err(error) = crate::util::connection_dispatch::spawn(move || async move {
                 let _permit = permit;
-                let _ = stream.set_nodelay(true);
+                if let Err(error) = stream.set_nodelay(true) {
+                    crate::util::logging::log_message(format_args!(
+                        "wodenbase-rest: set_nodelay failed for {addr}: {error}"
+                    ));
+                }
                 let mut peer = Peer {
                     host: addr.ip().to_string(),
                     cipher: None,

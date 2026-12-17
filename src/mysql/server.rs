@@ -162,7 +162,11 @@ where
                     break;
                 }
             };
-            let _ = stream.set_nodelay(true);
+            if let Err(err) = stream.set_nodelay(true) {
+                log_message(format_args!(
+                    "wodenbase-mysql: set_nodelay failed for {peer_addr}: {err}"
+                ));
+            }
             // Apply optional SO_SNDBUF / SO_RCVBUF overrides from
             // `WB_TCP_SNDBUF` / `WB_TCP_RCVBUF`. Defaults are
             // unspecified (OS default), so this is purely an opt-in
