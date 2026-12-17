@@ -1575,7 +1575,7 @@ pub(super) fn execute_parallel_index_fast_scan(
         let mut eval_ctx = super::eval::EvalQueryContext::default();
         let filter_owned = filter.cloned();
         let mut repairs =
-            db.snapshot_leaf_repairs(&table.schema, index, low.clone(), high.clone(), txn);
+            db.snapshot_leaf_repairs(&table.schema, index, low.clone(), high.clone(), txn)?;
         // A writer retiring keys mid-stream restarts the scan in buffered mode.
         while !db.visit_index_leaf_entry_chunks_for_snapshot(
             &mut repairs,
@@ -1637,7 +1637,7 @@ pub(super) fn execute_parallel_index_fast_scan(
                             low_ref.clone(),
                             high_ref.clone(),
                             txn,
-                        );
+                        )?;
                         while !db_ref.visit_index_leaf_entry_chunks_for_snapshot(
                             &mut repairs,
                             &table_ref.schema,
@@ -1728,7 +1728,7 @@ pub(super) fn execute_parallel_index_range_scan(
         // Tiny range — fall back to the serial cursor path so we don't
         // pay the worker-spawn tax for ~one leaf's worth of rows.
         let mut repairs =
-            db.snapshot_leaf_repairs(&table.schema, index, low.clone(), high.clone(), txn);
+            db.snapshot_leaf_repairs(&table.schema, index, low.clone(), high.clone(), txn)?;
         let row_ids = db.range_index_row_ids_for_leaf_ids_for_snapshot(
             &mut repairs,
             &table.schema,
@@ -1793,7 +1793,7 @@ pub(super) fn execute_parallel_index_range_scan(
                                     low_ref.clone(),
                                     high_ref.clone(),
                                     txn,
-                                );
+                                )?;
                                 let row_ids = if let Some(icp) = icp {
                                     // ICP: pre-filter entries on the index key
                                     // before the heap fetch.
@@ -1912,7 +1912,7 @@ fn execute_parallel_global_range(
                             low.clone(),
                             high.clone(),
                             txn,
-                        );
+                        )?;
                         let mut eval = super::eval::EvalQueryContext::default();
                         let mut examined = 0u64;
                         let mut fetched = 0u64;

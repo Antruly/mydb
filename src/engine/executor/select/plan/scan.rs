@@ -3662,7 +3662,7 @@ pub(in crate::engine::executor::select) fn scan_covering_index_aggregate_leaf_id
     let heap = db.cached_heap_handle(table.schema.id)?;
     let streaming = covering_group_is_index_prefix(index, spec);
     let mut repairs =
-        db.snapshot_leaf_repairs(&table.schema, index, low.clone(), high.clone(), txn);
+        db.snapshot_leaf_repairs(&table.schema, index, low.clone(), high.clone(), txn)?;
     let epoch = db.index_repair_rollback_epoch(table.schema.id, &index.name);
     // A writer retiring keys mid-stream restarts the slice in buffered mode.
     let state = loop {

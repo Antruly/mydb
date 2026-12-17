@@ -3219,9 +3219,15 @@ impl Database {
         low: Option<IndexBound>,
         high: Option<IndexBound>,
         txn: TxnView,
-    ) -> SnapshotLeafRepairs {
-        SnapshotLeafRepairs {
-            feed: (!txn.historical).then(|| SnapshotIndexRepairFeed {
+    ) -> Result<SnapshotLeafRepairs, QueryError> {
+        // The physical leaf walk binds deferred parameters before comparing
+        // keys. Use the same concrete bounds for the repair directory, even
+        // when the retired key is the only match in this snapshot.
+        let (low, low_unsat) = resolve_index_bound(index, low)?;
+        let (high, high_unsat) = resolve_index_bound(index, high)?;
+        let needs_feed = !txn.historical && !low_unsat && !high_unsat;
+        Ok(SnapshotLeafRepairs {
+            feed: needs_feed.then(|| SnapshotIndexRepairFeed {
                 db: Arc::clone(self),
                 table_id: table.id,
                 index_name: index.name.clone(),
@@ -3235,7 +3241,7 @@ impl Database {
             seen: HashSet::new(),
             returned_row_ids: HashSet::new(),
             buffered: false,
-        }
+        })
     }
 
     /// [`Self::visit_index_leaf_entry_chunks_with_bound`] for a snapshot
