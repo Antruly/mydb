@@ -81,7 +81,7 @@ pub(in crate::engine::executor::select) fn execute_hash_rollup_aggregate(
         slot_exprs.push(h);
     }
     let mut slots: Vec<AggregateSlot> = collect_aggregate_slots(&slot_exprs);
-    super::aggregate::bind_slot_comparisons(&mut slots, input);
+    super::aggregate::bind_slot_comparisons(&mut slots, input, db.data_dir());
 
     // Compute the finest grouping set with the same columnar HashAggregate
     // used by ordinary GROUP BY, then seed the mergeable row accumulators for
@@ -1096,11 +1096,16 @@ pub(in crate::engine::executor::select) fn update_rollup_accumulators_ordered(
     inputs: &[Option<Value>],
     row: &PlanRow,
 ) -> Result<(), QueryError> {
-    for ((slot, acc), input) in slots
-        .iter()
-        .zip(state.accumulators.iter_mut())
-        .zip(inputs.iter())
-    {
+    update_finest_accumulators(&mut state.accumulators, slots, inputs, row)
+}
+
+fn update_finest_accumulators(
+    accumulators: &mut [Box<dyn super::aggregate::Accumulator>],
+    slots: &[super::aggregate::AggregateSlot],
+    inputs: &[Option<Value>],
+    row: &PlanRow,
+) -> Result<(), QueryError> {
+    for ((slot, acc), input) in slots.iter().zip(accumulators.iter_mut()).zip(inputs.iter()) {
         if slot.is_count_star {
             acc.update_count_star();
         } else if let Some(value) = input {
@@ -1478,6 +1483,7 @@ pub(in crate::engine::executor::select) fn aggregate_rollup_plan_rows(
             match level.entry(key) {
                 Entry::Occupied(mut e) => {
                     let dst = e.get_mut();
+                    let before = accumulator_bytes(&dst.accumulators);
                     for (acc, src) in dst
                         .accumulators
                         .iter_mut()
@@ -1485,6 +1491,7 @@ pub(in crate::engine::executor::select) fn aggregate_rollup_plan_rows(
                     {
                         acc.merge_from(src.clone_box().into_any());
                     }
+                    group_charge.resize_component(before, accumulator_bytes(&dst.accumulators))?;
                 }
                 Entry::Vacant(e) => {
                     let charge = e
@@ -1967,7 +1974,7 @@ pub(in crate::engine::executor::select) fn execute_hash_grouping_sets_aggregate(
         slot_exprs.push(h);
     }
     let mut slots: Vec<AggregateSlot> = collect_aggregate_slots(&slot_exprs);
-    super::aggregate::bind_slot_comparisons(&mut slots, input);
+    super::aggregate::bind_slot_comparisons(&mut slots, input, db.data_dir());
     if let Some(finest) = super::vec_bridge::vec_rollup_finest_groups(
         db, txn, input, group_by, &slots, false, degree,
     )? {
@@ -1979,7 +1986,7 @@ pub(in crate::engine::executor::select) fn execute_hash_grouping_sets_aggregate(
             &slots,
         );
     }
-    let input_rows = execute_plan_rows(db, txn, input)?;
+    let input_rows = execute_plan_stream(db, txn, input)?;
     aggregate_grouping_sets_plan_rows(input_rows, group_by, grouping_sets, having, &slots)
 }
 
@@ -2011,14 +2018,17 @@ fn grouping_sets_emit_from_vec_finest(
     }
     let mut groups: hashbrown::HashMap<Vec<ValueKey>, FinestGroupState, ahash::RandomState> =
         hashbrown::HashMap::with_hasher(ahash::RandomState::new());
+    let mut group_charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
     for group in finest.groups {
-        let key = group
+        use crate::engine::executor::memory_footprint::AllocatedBytes;
+        crate::engine::cancel::check_cancelled()?;
+        let key: Vec<ValueKey> = group
             .key_values
             .iter()
             .zip(&finest.collations)
             .map(|(v, c)| ValueKey::from_with_collation(v, *c))
             .collect();
-        let accumulators = slots
+        let accumulators: Vec<_> = slots
             .iter()
             .zip(group.agg_states.iter())
             .map(|(slot, state)| {
@@ -2031,6 +2041,11 @@ fn grouping_sets_emit_from_vec_finest(
                 )
             })
             .collect();
+        group_charge.add_non_spillable(
+            64 + key.iter().map(|k| 24 + k.payload_size()).sum::<usize>()
+                + group.key_values.allocated_bytes()
+                + accumulator_bytes(&accumulators),
+        )?;
         groups.insert(
             key,
             FinestGroupState {
@@ -2040,19 +2055,18 @@ fn grouping_sets_emit_from_vec_finest(
             },
         );
     }
-    let mut group_charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
     derive_grouping_sets_from_finest(
-        &groups,
+        groups,
         group_by_len,
         grouping_sets,
         having,
         slots,
-        &mut group_charge,
+        group_charge,
     )
 }
 
-pub(in crate::engine::executor::select) fn aggregate_grouping_sets_plan_rows(
-    input_rows: Vec<PlanRow>,
+fn aggregate_grouping_sets_plan_rows(
+    mut input_rows: Box<dyn PlanStream>,
     group_by: &[Expr],
     grouping_sets: &[Vec<usize>],
     having: Option<&Expr>,
@@ -2073,16 +2087,16 @@ pub(in crate::engine::executor::select) fn aggregate_grouping_sets_plan_rows(
     let per_group_bytes = 64 + slots.len() * 32;
     let mut group_charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
 
-    if input_rows.is_empty() {
+    let Some(first) = input_rows.next()? else {
         return emit_empty_grouping_sets(group_by_len, grouping_sets, having, slots);
-    }
+    };
 
     // ---- Phase 1: aggregate the finest grouping (ALL columns), one probe/row.
     let collations: Vec<_> = group_by
         .iter()
-        .map(|expr| super::eval::plan_expr_collation(expr, &input_rows[0]).map(|c| c.id))
+        .map(|expr| super::eval::plan_expr_collation(expr, &first).map(|c| c.id))
         .collect();
-    let input_schema = super::eval::input_schema_for_plan_row(&input_rows[0]);
+    let input_schema = super::eval::input_schema_for_plan_row(&first);
     let compiled_group_by: Vec<super::eval::CompiledPlanExpr> = group_by
         .iter()
         .map(|expr| super::eval::CompiledPlanExpr::compile_once(expr, &input_schema))
@@ -2101,7 +2115,9 @@ pub(in crate::engine::executor::select) fn aggregate_grouping_sets_plan_rows(
         .collect();
     let mut finest: hashbrown::HashMap<Vec<ValueKey>, FinestGroupState, ahash::RandomState> =
         hashbrown::HashMap::with_hasher(ahash::RandomState::new());
-    for row in &input_rows {
+    let mut pending = Some(first);
+    while let Some(current) = pending.take() {
+        let row = &current;
         crate::engine::cancel::check_cancelled()?;
         let full_values = compiled_group_by
             .iter()
@@ -2129,7 +2145,10 @@ pub(in crate::engine::executor::select) fn aggregate_grouping_sets_plan_rows(
             .collect();
         match finest.entry(key) {
             Entry::Occupied(mut e) => {
-                update_finest_accumulators(&mut e.get_mut().accumulators, slots, &slot_inputs)?;
+                let acc = &mut e.get_mut().accumulators;
+                let before = accumulator_bytes(acc);
+                update_finest_accumulators(acc, slots, &slot_inputs, row)?;
+                group_charge.resize_component(before, accumulator_bytes(acc))?;
             }
             Entry::Vacant(e) => {
                 let charge = e
@@ -2141,7 +2160,17 @@ pub(in crate::engine::executor::select) fn aggregate_grouping_sets_plan_rows(
                 group_charge.add_or_fallback(charge)?;
                 let mut accumulators: Vec<_> =
                     slots.iter().map(|slot| slot.make_accumulator()).collect();
-                update_finest_accumulators(&mut accumulators, slots, &slot_inputs)?;
+                update_finest_accumulators(&mut accumulators, slots, &slot_inputs, row)?;
+                use crate::engine::executor::memory_footprint::AllocatedBytes;
+                group_charge.add_non_spillable(
+                    accumulator_bytes(&accumulators)
+                        + full_values.allocated_bytes()
+                        + if needs_sample_fields {
+                            row.allocated_bytes()
+                        } else {
+                            0
+                        },
+                )?;
                 e.insert(FinestGroupState {
                     key_values: full_values,
                     sample_fields: if needs_sample_fields {
@@ -2153,20 +2182,21 @@ pub(in crate::engine::executor::select) fn aggregate_grouping_sets_plan_rows(
                 });
             }
         }
+        pending = input_rows.next()?;
     }
-
+    drop(input_rows);
     derive_grouping_sets_from_finest(
-        &finest,
+        finest,
         group_by_len,
         grouping_sets,
         having,
         slots,
-        &mut group_charge,
+        group_charge,
     )
 }
 
 fn derive_grouping_sets_from_finest(
-    finest: &hashbrown::HashMap<
+    mut finest: hashbrown::HashMap<
         Vec<crate::engine::expr::ValueKey>,
         FinestGroupState,
         ahash::RandomState,
@@ -2175,27 +2205,102 @@ fn derive_grouping_sets_from_finest(
     grouping_sets: &[Vec<usize>],
     having: Option<&Expr>,
     slots: &[super::aggregate::AggregateSlot],
-    group_charge: &mut crate::engine::executor::mem_budget::ScopedCharge,
+    _finest_charge: crate::engine::executor::mem_budget::ScopedCharge,
 ) -> Result<Vec<PlanRow>, QueryError> {
+    use crate::engine::executor::memory_footprint::AllocatedBytes;
     use crate::engine::expr::ValueKey;
     use hashbrown::hash_map::Entry;
 
     let per_group_bytes = 64 + slots.len() * 32;
     let needs_sample_fields = aggregate_slots_need_sample_fields(slots);
     let mut out = Vec::new();
-    // Derive each grouping set from the common finest groups. Each set is
-    // keyed independently, so duplicate sets (for example `(a),(a)`) retain
-    // their SQL multiplicity.
-    // Each set is keyed independently (by its own column projection), so
-    // duplicate sets (e.g. GROUPING SETS ((a),(a))) each emit their own row,
-    // exactly as the per-row path did via the `set_ordinal` key component.
-    for set_indices in grouping_sets.iter() {
+    let mut output_charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+    // Only reuse a finished level when finalization has no diagnostics
+    // and cannot observe iteration order. Preserve duplicate output rows.
+    use super::aggregate::AggregateKind;
+    let reuse = having.is_none()
+        && grouping_sets.len() > 1
+        && slots.iter().all(|s| {
+            matches!(
+                s.kind(),
+                Some(
+                    AggregateKind::CountStar
+                        | AggregateKind::Count
+                        | AggregateKind::CountDistinct
+                        | AggregateKind::Min
+                        | AggregateKind::Max
+                )
+            )
+        });
+    let mut ranges = std::collections::HashMap::<&[usize], std::ops::Range<usize>>::new();
+    // Keep duplicate sets and their HAVING evaluations. Full sets are
+    // already unique, so skip the second hash table entirely.
+    for (level_no, set_indices) in grouping_sets.iter().enumerate() {
+        if reuse {
+            if let Some(previous) = ranges.get(set_indices.as_slice()) {
+                for index in previous.clone() {
+                    crate::engine::cancel::check_cancelled()?;
+                    let row: &PlanRow = &out[index];
+                    output_charge.add_non_spillable(
+                        std::mem::size_of::<PlanRow>() + row.allocated_bytes(),
+                    )?;
+                    out.push(row.clone());
+                }
+                continue;
+            }
+        }
+        let start = out.len();
+        let mut emit = |state| -> Result<(), QueryError> {
+            let old = out.len();
+            emit_grouping_set_group_state(&mut out, slots, group_by_len, state, having)?;
+            if let Some(row) = out.get(old) {
+                output_charge
+                    .add_non_spillable(std::mem::size_of::<PlanRow>() + row.allocated_bytes())?;
+            }
+            Ok(())
+        };
+        let mut group_charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+        if set_indices.len() == group_by_len && (0..group_by_len).all(|i| set_indices.contains(&i))
+        {
+            let mut emit_full = |group: FinestGroupState| {
+                emit(GroupingSetGroupState {
+                    set_indices: set_indices.clone(),
+                    group_values: group.key_values,
+                    sample_fields: group.sample_fields,
+                    accumulators: group.accumulators,
+                })
+            };
+            if level_no + 1 == grouping_sets.len() {
+                for group in finest.drain().map(|(_, g)| g) {
+                    crate::engine::cancel::check_cancelled()?;
+                    emit_full(group)?;
+                }
+            } else {
+                for group in finest.values() {
+                    crate::engine::cancel::check_cancelled()?;
+                    let mut scratch = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+                    scratch.add_non_spillable(
+                        accumulator_bytes(&group.accumulators) + group.key_values.allocated_bytes(),
+                    )?;
+                    emit_full(FinestGroupState {
+                        key_values: group.key_values.clone(),
+                        sample_fields: group.sample_fields.clone(),
+                        accumulators: group.accumulators.iter().map(|a| a.clone_box()).collect(),
+                    })?;
+                }
+            }
+            if reuse {
+                ranges.insert(set_indices, start..out.len());
+            }
+            continue;
+        }
         let mut level: hashbrown::HashMap<
             Vec<ValueKey>,
             GroupingSetGroupState,
             ahash::RandomState,
         > = hashbrown::HashMap::with_hasher(ahash::RandomState::new());
-        for (finest_key, finest_state) in finest {
+        for (finest_key, finest_state) in &finest {
+            crate::engine::cancel::check_cancelled()?;
             let key: Vec<ValueKey> = set_indices
                 .iter()
                 .filter_map(|idx| finest_key.get(*idx).cloned())
@@ -2225,6 +2330,10 @@ fn derive_grouping_sets_from_finest(
                             group_values[*idx] = value.clone();
                         }
                     }
+                    group_charge.add_non_spillable(
+                        group_values.allocated_bytes()
+                            + accumulator_bytes(&finest_state.accumulators),
+                    )?;
                     e.insert(GroupingSetGroupState {
                         set_indices: set_indices.clone(),
                         group_values,
@@ -2243,27 +2352,18 @@ fn derive_grouping_sets_from_finest(
             }
         }
         for (_, state) in level {
-            emit_grouping_set_group_state(&mut out, slots, group_by_len, state, having)?;
+            crate::engine::cancel::check_cancelled()?;
+            emit(state)?;
+        }
+        if reuse {
+            ranges.insert(set_indices, start..out.len());
         }
     }
     Ok(out)
 }
 
-fn update_finest_accumulators(
-    accumulators: &mut [Box<dyn super::aggregate::Accumulator>],
-    slots: &[super::aggregate::AggregateSlot],
-    inputs: &[Option<Value>],
-) -> Result<(), QueryError> {
-    for ((slot, acc), input) in slots.iter().zip(accumulators.iter_mut()).zip(inputs.iter()) {
-        if slot.is_count_star {
-            acc.update_count_star();
-        } else if let Some(value) = input {
-            acc.update_ref(value)?;
-        } else {
-            acc.update(Value::Null)?;
-        }
-    }
-    Ok(())
+fn accumulator_bytes(accumulators: &[Box<dyn super::aggregate::Accumulator>]) -> usize {
+    accumulators.iter().map(|a| a.resident_bytes()).sum()
 }
 
 fn emit_empty_grouping_sets(

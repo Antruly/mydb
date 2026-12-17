@@ -2116,6 +2116,99 @@ impl OwnedColumns {
     }
 }
 
+/// Copy only when the retained source has substantial unused capacity or
+/// invisible rows. The input remains authoritative if optional admission is
+/// refused; copying values never re-evaluates expressions or diagnostics.
+#[inline(never)]
+pub(crate) fn compact_for_retention(
+    batch: &Batch,
+    max_bytes: usize,
+) -> Result<Option<Batch>, crate::types::QueryError> {
+    use crate::engine::executor::mem_budget;
+    if batch.num_rows() > u32::MAX as usize {
+        return Ok(None);
+    }
+    let rows = batch.visible_rows();
+    let value_header = std::mem::size_of::<Value>();
+    let metadata = batch.columns().len().saturating_mul(
+        std::mem::size_of::<ColumnVector>() + 32 + rows.div_ceil(8).saturating_mul(2),
+    );
+    let bound = batch.columns().iter().fold(
+        rows.saturating_mul(std::mem::size_of::<u32>())
+            .saturating_add(metadata)
+            .saturating_add(256),
+        |bytes, column| {
+            let fixed = match column {
+                ColumnVector::Null { .. } | ColumnVector::Bool { .. } => Some(0usize),
+                ColumnVector::Date32 { .. } | ColumnVector::Decimal32 { .. } => Some(4),
+                ColumnVector::I64 { .. }
+                | ColumnVector::U64 { .. }
+                | ColumnVector::F64 { .. }
+                | ColumnVector::Time64 { .. }
+                | ColumnVector::DateTime64 { .. }
+                | ColumnVector::Timestamp64 { .. }
+                | ColumnVector::Decimal64 { .. } => Some(8),
+                ColumnVector::Decimal128 { .. } => Some(16),
+                _ => None,
+            };
+            if let Some(width) = fixed {
+                return bytes.saturating_add(rows.saturating_mul(width));
+            }
+            // Unselected variable lanes already expose their used byte span.
+            // Only selections and individually allocated values need a row
+            // walk; fixed lanes never inspect every value just to size a copy.
+            if batch.selection().is_none() {
+                match column {
+                    ColumnVector::Utf8 { data, .. }
+                    | ColumnVector::Bytes { data, .. }
+                    | ColumnVector::Json { data, .. }
+                    | ColumnVector::Geometry { data, .. }
+                    | ColumnVector::Vector { data, .. } => {
+                        return bytes
+                            .saturating_add(data.len())
+                            .saturating_add(rows.saturating_mul(4));
+                    }
+                    _ => {}
+                }
+            }
+            batch.visible_indices().fold(bytes, |bytes, row| {
+                let size = match column {
+                    ColumnVector::DecimalWide { .. } => column
+                        .owned_value_bytes(row)
+                        .saturating_sub(value_header)
+                        .max(std::mem::size_of::<crate::types::DecimalWide>() + 32),
+                    ColumnVector::Generic { .. } => column.owned_value_bytes(row),
+                    _ => column
+                        .owned_value_bytes(row)
+                        .saturating_sub(value_header)
+                        .saturating_add(4),
+                };
+                bytes.saturating_add(size)
+            })
+        },
+    );
+    // Do not copy a batch that would still be too large to retain.
+    if bound > max_bytes
+        || (batch.selection().is_none() && batch.resident_bytes() <= bound.saturating_mul(3) / 2)
+    {
+        return Ok(None);
+    }
+    let mut charge = batch.memory_charge();
+    if !charge.add_within(bound, charge.remaining().saturating_add(charge.charged())) {
+        return Ok(None);
+    }
+    let mut indices = mem_budget::try_vec_with_capacity(rows, "resident visible row positions")?;
+    indices.extend(batch.visible_indices().map(|row| row as u32));
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| column.take_indices_exact(&indices))
+        .collect();
+    let output = Batch::with_row_count(batch.schema().clone(), columns, rows);
+    drop(indices);
+    output.with_memory_charge(charge).map(Some)
+}
+
 /// A single morsel of columnar data flowing through the executor.
 #[derive(Debug, Clone)]
 pub struct Batch {

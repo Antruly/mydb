@@ -1881,13 +1881,14 @@ fn plan_query_physical_checked(
             if let Some(limit) = limit.filter(|_| ordered_window) {
                 let rows = estimated_rows(&plan);
                 let output_rows = (rows - offset as f64).max(0.0).min(limit as f64);
-                let cost = crate::engine::cbo::operator_cost::top_window(
+                let cost = crate::engine::cbo::operator_cost::top_window_with_keys(
+                    &crate::engine::cbo::CboContext::from_db(db),
                     &plan_cost(&plan),
                     rows,
                     limit as f64,
                     offset as f64,
                     plan_output_width(&plan),
-                    set.order_by.len(),
+                    sort_keys_in_plan(&plan, &set.order_by),
                 );
                 plan = PhysicalPlan::TopWindow {
                     input: Box::new(plan),
@@ -1900,9 +1901,14 @@ fn plan_query_physical_checked(
                 };
             } else if !set.order_by.is_empty() {
                 let rows = estimated_rows(&plan);
-                let mut sort_cost =
-                    plan_cost(&plan).with_added_total(rows.max(2.0) * rows.max(2.0).log2() * 0.01);
-                sort_cost.startup = sort_cost.total;
+                let sort_cost = crate::engine::cbo::operator_cost::ordered_sort(
+                    &crate::engine::cbo::CboContext::from_db(db),
+                    &plan_cost(&plan),
+                    rows,
+                    plan_output_width(&plan),
+                    sort_keys_in_plan(&plan, &set.order_by),
+                    None,
+                );
                 plan = PhysicalPlan::Sort {
                     input: Box::new(plan),
                     order_by: set.order_by.clone(),
@@ -8557,7 +8563,14 @@ fn finish_plan(
             if k <= topk_max_heap_from_env() {
                 let rows = estimated_rows(&plan);
                 let width = plan_output_width(&plan);
-                let cost = operator_cost::top_k(&plan_cost(&plan), rows, k as f64, width);
+                let cost = operator_cost::top_k_with_keys(
+                    ctx,
+                    &plan_cost(&plan),
+                    rows,
+                    k as f64,
+                    width,
+                    sort_keys_in_plan(&plan, &select.order_by),
+                );
                 plan = PhysicalPlan::TopK {
                     input: Box::new(plan),
                     order_by: select.order_by.clone(),
@@ -8574,6 +8587,7 @@ fn finish_plan(
     if !select.order_by.is_empty() && !plan_satisfies_order_by(&plan, &select.order_by) {
         let rows = estimated_rows(&plan);
         let width = plan_output_width(&plan);
+        let keys = sort_keys_in_plan(&plan, &select.order_by);
         // Phase B: when ORDER BY is paired with a concrete LIMIT and
         // there's no DISTINCT in the way, choose between a small TopK
         // heap and a deep-page TopWindow quickselect. TopWindow emits
@@ -8586,14 +8600,16 @@ fn finish_plan(
         if let Some(limit_count) = limit_val.filter(|_| !select.distinct || bounded_distinct) {
             let k = offset_val.saturating_add(limit_count);
             let input_cost = plan_cost(&plan);
-            let topk_cost = operator_cost::top_k(&input_cost, rows, k as f64, width);
-            let window_cost = operator_cost::top_window(
+            let topk_cost =
+                operator_cost::top_k_with_keys(ctx, &input_cost, rows, k as f64, width, keys);
+            let window_cost = operator_cost::top_window_with_keys(
+                ctx,
                 &input_cost,
                 rows,
                 limit_count as f64,
                 offset_val as f64,
                 width,
-                select.order_by.len(),
+                keys,
             );
             let topk_allowed = k <= topk_max;
             let want_top_window = !bounded_distinct
@@ -8634,14 +8650,9 @@ fn finish_plan(
         if !ordered_limit_planned {
             let presorted_prefix = provided_order_prefix_len(&plan, &select.order_by);
             if presorted_prefix > 0 && presorted_prefix < select.order_by.len() {
-                let cost = operator_cost::incremental_sort(
-                    ctx,
-                    &plan_cost(&plan),
-                    rows,
-                    width,
-                    presorted_prefix,
-                    select.order_by.len(),
-                );
+                let stats = prefix_distribution(&plan, &select.order_by[..presorted_prefix]);
+                let cost =
+                    operator_cost::ordered_sort(ctx, &plan_cost(&plan), rows, width, keys, stats);
                 plan = PhysicalPlan::IncrementalSort {
                     input: Box::new(plan),
                     order_by: select.order_by.clone(),
@@ -8650,7 +8661,8 @@ fn finish_plan(
                     cost,
                 };
             } else {
-                let sort_cost = operator_cost::sort(ctx, &plan_cost(&plan), rows, width);
+                let sort_cost =
+                    operator_cost::ordered_sort(ctx, &plan_cost(&plan), rows, width, keys, None);
                 plan = PhysicalPlan::Sort {
                     input: Box::new(plan),
                     order_by: select.order_by.clone(),
@@ -14629,6 +14641,7 @@ fn choose_scan_checked(
                 seq_output_rows,
                 row_width,
                 ordered_limit,
+                hints.order_by.len(),
             )
             .weighted_total();
             let force_order = hints.index_hints.iter().any(|hint| {
@@ -14987,6 +15000,7 @@ fn choose_scan_checked(
                 estimated_rows(&index_plan),
                 row_width,
                 row_goal,
+                hints.order_by.len(),
             )
             .weighted_total();
             let ordered_cost = plan_cost(&ordered).weighted_total();
@@ -15064,6 +15078,7 @@ fn choose_scan_checked(
                         seq_output_rows,
                         row_width,
                         limit,
+                        hints.order_by.len(),
                     )
                 })
                 .unwrap_or(scan_cost)
@@ -15232,13 +15247,15 @@ fn anticipated_ordered_limit_cost(
     input_rows: f64,
     row_width: f64,
     row_goal: usize,
+    key_count: usize,
 ) -> crate::engine::cbo::Cost {
     use crate::engine::cbo::operator_cost;
+    let keys = operator_cost::SortKeys::fixed(key_count);
 
     if row_goal <= topk_max_heap_from_env() {
-        operator_cost::top_k(&input, input_rows, row_goal as f64, row_width)
+        operator_cost::top_k_with_keys(ctx, &input, input_rows, row_goal as f64, row_width, keys)
     } else {
-        operator_cost::sort(ctx, &input, input_rows, row_width)
+        operator_cost::ordered_sort(ctx, &input, input_rows, row_width, keys, None)
     }
 }
 
@@ -16938,20 +16955,32 @@ fn aggregate_state_bytes_per_group_for_plan(
         else {
             continue;
         };
-        let direct_column = args.first().and_then(expr_column_name);
-        let argument_ndv = direct_column
-            .and_then(|column| ndv_in_plan(plan, column))
-            .map(|ndv| ndv as f64)
-            // Unknown expression NDV: reserve for a meaningful fraction of
-            // input rather than pretending the set has only one member. The
-            // runtime governor remains the hard bound and can spill sooner.
-            .unwrap_or_else(|| (input_rows * 0.10).max(1.0));
-        let total_entries = input_rows.max(0.0).min(argument_ndv.max(1.0) * groups);
+        // COUNT(DISTINCT a,b,...) stores the complete tuple. Bound the
+        // independence estimate by input cardinality and do not multiply
+        // repeated arguments. GROUP_CONCAT's separator is not a key.
+        let inputs = if name.eq_ignore_ascii_case("COUNT") {
+            args.as_slice()
+        } else {
+            &args[..args.len().min(1)]
+        };
+        let mut width = 0.0;
+        let mut argument_ndv = 1.0;
+        for (idx, arg) in inputs.iter().enumerate() {
+            let column = expr_column_name(arg);
+            width += column
+                .and_then(|c| average_column_width_in_plan(plan, c))
+                .unwrap_or(32.0)
+                .clamp(1.0, 4096.0);
+            if !inputs[..idx].contains(arg) {
+                let ndv = column
+                    .and_then(|c| ndv_in_plan(plan, c))
+                    .map(|n| n as f64)
+                    .unwrap_or(input_rows * 0.10);
+                argument_ndv = (argument_ndv * ndv.max(1.0)).min(input_rows.max(1.0));
+            }
+        }
+        let total_entries = input_rows.max(0.0).min(argument_ndv * groups);
         let entries_per_group = total_entries / groups;
-        let width = direct_column
-            .and_then(|column| average_column_width_in_plan(plan, column))
-            .unwrap_or(32.0)
-            .clamp(1.0, 4096.0);
         // hashbrown control bytes/alignment + the concrete key/value headers.
         // COUNT DISTINCT's compact state stores only its canonical key;
         // SUM/AVG DISTINCT retain both key and representative value.
@@ -22207,6 +22236,78 @@ fn ndv_in_plan(plan: &PhysicalPlan, col: &str) -> Option<u64> {
     walk(plan, col)
 }
 
+fn sort_keys_in_plan(
+    plan: &PhysicalPlan,
+    order: &[OrderBy],
+) -> crate::engine::cbo::operator_cost::SortKeys {
+    let bytes = order
+        .iter()
+        .map(|key| {
+            expr_column_name(&key.expr)
+                .and_then(|name| average_column_width_in_plan(plan, name))
+                .unwrap_or(8.)
+        })
+        .sum();
+    crate::engine::cbo::operator_cost::SortKeys {
+        count: order.len(),
+        bytes,
+    }
+}
+
+/// A composite prefix needs a joint NDV. Do not assign a leading column's
+/// frequency to a tuple or borrow statistics from the inner side of a join.
+fn prefix_distribution(
+    mut plan: &PhysicalPlan,
+    order: &[OrderBy],
+) -> Option<crate::engine::cbo::operator_cost::PrefixDistribution> {
+    use crate::engine::cbo::operator_cost::PrefixDistribution;
+    while let PhysicalPlan::Filter { input, .. }
+    | PhysicalPlan::Limit { input, .. }
+    | PhysicalPlan::Projection {
+        input,
+        distinct: false,
+        ..
+    } = plan
+    {
+        plan = input;
+    }
+    if order.len() > 1 {
+        let keys = order.iter().map(|k| k.expr.clone()).collect::<Vec<_>>();
+        let groups =
+            composite_ndv_in_plan(plan, &keys).or_else(|| multi_column_ndv_in_plan(plan, &keys))?;
+        return Some(PrefixDistribution {
+            groups: groups as f64,
+            hot_fractions: Vec::new(),
+        });
+    }
+    if matches!(plan, PhysicalPlan::IndexNestedLoopJoin { .. }) {
+        return None;
+    }
+    let schema = plan_table_stats(plan)?;
+    let name = normalize_expr_column(expr_column_name(&order.first()?.expr)?);
+    let stats = schema.stats.columns.get(&name);
+    let nulls = stats.map_or(0, |s| s.null_count);
+    let groups = ndv_for_column(schema, &name)
+        .unwrap_or(0)
+        .saturating_add(u64::from(nulls > 0));
+    if groups == 0 {
+        return None;
+    }
+    let rows = schema.stats.row_count.max(1) as f64;
+    let mut hot_fractions = stats
+        .into_iter()
+        .flat_map(|s| s.top_values.iter().map(|v| v.count))
+        .chain(std::iter::once(nulls))
+        .map(|count| count as f64 / rows)
+        .filter(|f| *f > 1. / groups as f64)
+        .collect::<Vec<_>>();
+    hot_fractions.sort_unstable_by(|a, b| b.total_cmp(a));
+    Some(PrefixDistribution {
+        groups: groups as f64,
+        hot_fractions,
+    })
+}
+
 fn average_column_width_in_plan(plan: &PhysicalPlan, col: &str) -> Option<f64> {
     fn walk(plan: &PhysicalPlan, col: &str) -> Option<f64> {
         if let Some(schema) = plan_table_stats(plan) {
@@ -26783,6 +26884,22 @@ pub(crate) fn check_only_full_group_by(db: &Database, select: &Select) -> Result
             allowed.insert(name);
         }
     }
+    // A subtotal replaces absent grouping columns with NULL. MySQL does
+    // not propagate ordinary functional dependencies across WITH ROLLUP.
+    // For explicit sets only common determinants survive every level.
+    let direct_keys = (select.group_by_modifier == GroupByModifier::Rollup
+        || !select.grouping_sets.is_empty())
+    .then(|| allowed.clone());
+    if !select.grouping_sets.is_empty() {
+        allowed.clear();
+        for (index, group) in select.group_by.iter().enumerate() {
+            if select.grouping_sets.iter().all(|set| set.contains(&index)) {
+                if let Some(name) = column_key(group) {
+                    allowed.insert(name);
+                }
+            }
+        }
+    }
     // WHERE equalities (col = col) and constants (col = literal).
     let mut equalities: Vec<(String, String)> = Vec::new();
     if let Some(selection) = &select.selection {
@@ -26893,6 +27010,13 @@ pub(crate) fn check_only_full_group_by(db: &Database, select: &Select) -> Result
         }
         if allowed.len() == before {
             break;
+        }
+    }
+    if let Some(direct_keys) = direct_keys {
+        if select.group_by_modifier == GroupByModifier::Rollup {
+            allowed = direct_keys;
+        } else {
+            allowed.extend(direct_keys);
         }
     }
     // Flag the first hidden column not covered by the closure. Columns whose

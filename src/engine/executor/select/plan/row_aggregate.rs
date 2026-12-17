@@ -15,6 +15,21 @@ pub(super) struct RowAggregateGroup {
 }
 
 impl RowAggregateGroup {
+    pub(super) fn dynamic_bytes(&self) -> usize {
+        self.accumulators.iter().map(|acc| acc.heap_bytes()).sum()
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        use crate::engine::executor::memory_footprint::AllocatedBytes;
+        self.key_values.allocated_bytes()
+            + self.sample_values.allocated_bytes()
+            + self
+                .accumulators
+                .iter()
+                .map(|acc| acc.resident_bytes())
+                .sum::<usize>()
+    }
+
     pub(super) fn empty(slots: &[AggregateSlot]) -> Self {
         Self {
             key_values: Vec::new(),
@@ -255,17 +270,30 @@ impl RowAggregateGroups {
         program: &RowAggregateProgram,
         row: &PlanRow,
     ) -> Result<(), QueryError> {
-        let per_group_bytes = 64 + program.slots.len() * 32;
+        let per_group_bytes = std::mem::size_of::<RowAggregateGroup>()
+            + program.slots.len() * std::mem::size_of::<Box<dyn Accumulator>>();
         if program.group_by.len() == 1 {
             let value = program.group_by[0].eval(row)?;
             let key = ValueKey::from_with_collation(&value, program.group_collations[0]);
             let bytes = 24 + key.payload_size() + per_group_bytes;
             match self.single.entry(key) {
-                Entry::Occupied(mut entry) => program.update(entry.get_mut(), row),
+                Entry::Occupied(mut entry) => {
+                    let group = entry.get_mut();
+                    let before = group.dynamic_bytes();
+                    program.update(group, row)?;
+                    let after = group.dynamic_bytes();
+                    if after > before {
+                        Self::charge::<RETRY_SPILL>(&mut self.charge, after - before)?;
+                    } else if before > after {
+                        self.charge.release_bytes(before - after);
+                    }
+                    Ok(())
+                }
                 Entry::Vacant(entry) => {
                     Self::charge::<RETRY_SPILL>(&mut self.charge, bytes)?;
                     let mut state = program.new_group(row, vec![value]);
                     program.update(&mut state, row)?;
+                    Self::charge::<RETRY_SPILL>(&mut self.charge, state.retained_bytes())?;
                     entry.insert(state);
                     Ok(())
                 }
@@ -284,11 +312,23 @@ impl RowAggregateGroups {
             let bytes =
                 key.iter().map(|key| 24 + key.payload_size()).sum::<usize>() + per_group_bytes;
             match self.multi.entry(key) {
-                Entry::Occupied(mut entry) => program.update(entry.get_mut(), row),
+                Entry::Occupied(mut entry) => {
+                    let group = entry.get_mut();
+                    let before = group.dynamic_bytes();
+                    program.update(group, row)?;
+                    let after = group.dynamic_bytes();
+                    if after > before {
+                        Self::charge::<RETRY_SPILL>(&mut self.charge, after - before)?;
+                    } else if before > after {
+                        self.charge.release_bytes(before - after);
+                    }
+                    Ok(())
+                }
                 Entry::Vacant(entry) => {
                     Self::charge::<RETRY_SPILL>(&mut self.charge, bytes)?;
                     let mut state = program.new_group(row, values);
                     program.update(&mut state, row)?;
+                    Self::charge::<RETRY_SPILL>(&mut self.charge, state.retained_bytes())?;
                     entry.insert(state);
                     Ok(())
                 }

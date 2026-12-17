@@ -13,7 +13,7 @@
 //! coordinator performs its cross-worker merge.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::engine::executor::mem_budget::MemBudget;
@@ -679,6 +679,7 @@ pub(crate) fn run_rollup_finest_compact_parallel(
         &aggs,
         worker_count,
         spill_context.as_ref(),
+        &mut metrics,
     )?;
     Ok(if buckets.is_empty() {
         None
@@ -699,6 +700,7 @@ fn merge_rollup_partitions(
     aggs: &[AggregateSpec],
     workers: usize,
     spill: Option<&ParallelSpillContext>,
+    metrics: &mut AggMetrics,
 ) -> Result<Vec<vec_hash_agg::GroupBucketSnapshot>, QueryError> {
     let count = partials.first().map_or(0, Vec::len);
     if count == 0 {
@@ -715,9 +717,29 @@ fn merge_rollup_partitions(
         (context.budget.limit() / (8 * 1024 * 1024)).max(1)
     });
     let workers = workers.max(1).min(4).min(count).min(budget_workers);
+    let shared = spill.and_then(|context| context.shared_spill.as_deref());
+    let replay = replay_weights(count, shared);
+    let workers = replay_degree(workers, spill.map(|s| s.budget.limit()), &replay);
+    let weights = partitions
+        .iter()
+        .enumerate()
+        .map(|(i, parts)| {
+            parts
+                .iter()
+                .flatten()
+                .flatten()
+                .fold(replay[i], |total, partial| {
+                    total.saturating_add(partial.merge_work_bytes(aggs.len()))
+                })
+        })
+        .collect::<Vec<_>>();
+    metrics.finalize_workers = workers as u32;
+    metrics.weighted_partitions = weights.iter().filter(|&&w| w > 0).count() as u32;
+    // ROLLUP owns the partials outright. Balance them before moving each
+    // list into its worker, then restore partition order after joining.
     let mut jobs: Vec<Vec<_>> = (0..workers).map(|_| Vec::new()).collect();
-    for (partition, parts) in partitions.into_iter().enumerate() {
-        jobs[partition % workers].push((partition, parts));
+    for (i, worker) in balanced_owners(&weights, workers).into_iter().enumerate() {
+        jobs[worker].push((i, std::mem::take(&mut partitions[i])));
     }
     let session = crate::engine::expr::current_session_expr_info();
     let params = crate::engine::params::snapshot_current_context();
@@ -1271,6 +1293,51 @@ fn finalize_worker_count(requested: usize, budget: Option<usize>, replay_bytes: 
     }
 }
 
+fn replay_weights(count: usize, shared: Option<&SharedHashAggSpill>) -> Vec<usize> {
+    (0..count)
+        .map(|i| shared.map_or(0, |s| s.partition_replay_bytes(i)))
+        .collect()
+}
+
+/// Any concurrent set of k distinct jobs is bounded by the sum of the k
+/// largest expansions. A single hot partition need not serialize small peers.
+fn replay_degree(requested: usize, budget: Option<usize>, replay: &[usize]) -> usize {
+    let requested = requested.min(replay.len()).max(1);
+    let largest = replay.iter().copied().max().unwrap_or(0);
+    let floor = finalize_worker_count(requested, budget, largest);
+    if floor == requested {
+        return requested;
+    }
+    let mut sizes = replay.to_vec();
+    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    let mut remaining = budget.expect("only budget can lower degree") / 2;
+    for (i, bytes) in sizes.into_iter().take(requested).enumerate() {
+        if bytes > remaining {
+            return i.max(1);
+        }
+        remaining -= bytes;
+    }
+    requested
+}
+
+fn heavy_first(weights: &[usize]) -> Vec<usize> {
+    let mut order = (0..weights.len()).collect::<Vec<_>>();
+    order.sort_unstable_by_key(|&i| (std::cmp::Reverse(weights[i]), i));
+    order
+}
+
+fn balanced_owners(weights: &[usize], workers: usize) -> Vec<usize> {
+    let mut loads = vec![0usize; workers];
+    let mut owners = vec![0; weights.len()];
+    for i in heavy_first(weights) {
+        let worker = (0..workers).min_by_key(|&w| loads[w]).unwrap();
+        owners[i] = worker;
+        loads[worker] = loads[worker].saturating_add(weights[i].max(1));
+    }
+    owners
+}
+
+#[allow(clippy::too_many_arguments)]
 fn parallel_finalize_stream(
     schema: Arc<BatchSchema>,
     aggs: Vec<AggregateSpec>,
@@ -1279,18 +1346,22 @@ fn parallel_finalize_stream(
     budget: Option<Arc<MemBudget>>,
     final_filter: Option<vec_hash_agg::AggregateFinalFilter>,
     count_topk: Option<vec_hash_agg::AggregateCountTopKHint>,
+    metrics: &mut AggMetrics,
 ) -> ParallelHashAggOutputStream {
-    let worker_count = finalize_worker_count(
-        sinks.len(),
-        budget.as_ref().map(|budget| budget.limit()),
-        shared_spill
-            .as_ref()
-            .map_or(0, |spill| spill.max_partition_replay_bytes()),
-    );
-    let num_partitions = sinks
-        .first()
-        .map(|sink| sink.agg.num_partitions())
-        .unwrap_or(0);
+    let count = sinks.first().map_or(0, |s| s.agg.num_partitions());
+    let mut weights = replay_weights(count, shared_spill.as_deref());
+    let worker_count = replay_degree(sinks.len(), budget.as_ref().map(|b| b.limit()), &weights);
+    for (i, weight) in weights.iter_mut().enumerate() {
+        for sink in &sinks {
+            *weight = weight.saturating_add(sink.agg.partition_work_bytes(i));
+        }
+    }
+    metrics.finalize_workers = worker_count as u32;
+    metrics.weighted_partitions = weights.iter().filter(|&&w| w > 0).count() as u32;
+    // Hand out whole partitions only. Worker order inside each merge is
+    // unchanged, including representative values and floating-point sums.
+    let order = Arc::new(heavy_first(&weights));
+    let cursor = Arc::new(AtomicUsize::new(0));
     let sinks = Arc::new(
         sinks
             .into_iter()
@@ -1308,7 +1379,9 @@ fn parallel_finalize_stream(
     let vector_mode = crate::engine::executor::vec::config::effective_mode();
     let mut workers = Vec::with_capacity(worker_count);
 
-    for worker in 0..worker_count {
+    for _ in 0..worker_count {
+        let order = Arc::clone(&order);
+        let cursor = Arc::clone(&cursor);
         let sender = sender.clone();
         let sinks = Arc::clone(&sinks);
         let schema = schema.clone();
@@ -1324,7 +1397,7 @@ fn parallel_finalize_stream(
             let _cancel_guard = cancel_token.map(crate::engine::cancel::enter);
             let _vector_mode = crate::engine::executor::vec::config::enter_mode(vector_mode);
             let run = || -> Result<(), QueryError> {
-                for partition in (worker..num_partitions).step_by(worker_count) {
+                while let Some(&partition) = order.get(cursor.fetch_add(1, Ordering::Relaxed)) {
                     if abort.load(Ordering::Relaxed) {
                         return Ok(());
                     }
@@ -1704,6 +1777,7 @@ pub fn run_hash_agg_parallel_stream_with_count_topk(
                     spill_context.as_ref().map(|context| context.budget.clone()),
                     final_filter.clone(),
                     count_topk,
+                    &mut metrics,
                 )),
                 metrics,
                 final_filter.is_some(),
@@ -1823,6 +1897,23 @@ mod tests {
             sort(&mut actual);
             assert_eq!(actual, expected);
         });
+    }
+
+    #[test]
+    fn skewed_replay_bounds_all_active_sets_and_balances_rollup() {
+        let weights = [40, 1, 39, 1, 20, 1, 18, 1];
+        assert_eq!(heavy_first(&weights), [0, 2, 4, 6, 1, 3, 5, 7]);
+        let mut loads = [0; 2];
+        for (i, owner) in balanced_owners(&weights, 2).into_iter().enumerate() {
+            loads[owner] += weights[i];
+        }
+        // The 121 units cannot be split evenly across two workers.
+        assert_eq!(loads.iter().sum::<usize>(), weights.iter().sum::<usize>());
+        assert_eq!(loads, [61, 60]);
+        assert_eq!(replay_degree(4, Some(100), &[1, 44, 2, 3]), 4);
+        assert_eq!(replay_degree(4, Some(98), &[1, 44, 2, 3]), 3);
+        assert_eq!(replay_degree(4, Some(98), &[usize::MAX, 0, 0, 0]), 1);
+        assert_eq!(replay_degree(4, None, &[1, 2]), 2);
     }
 
     #[test]

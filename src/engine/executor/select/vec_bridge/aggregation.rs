@@ -371,6 +371,16 @@ pub(super) fn hash_agg_output_preflight_for_template(
                 {
                     schema.fields()[column].source.clone().nullable_aggregate()
                 }
+                AggInputSpec::Expr(program)
+                    if matches!(
+                        function,
+                        vec_hash_agg::AggregateKind::Min | vec_hash_agg::AggregateKind::Max
+                    ) =>
+                {
+                    computed_batch_field(&program, "__agg_input", format!("v{slot_index}"))?
+                        .source
+                        .nullable_aggregate()
+                }
                 _ => crate::types::ColumnSource::default(),
             };
             if matches!(
@@ -459,6 +469,13 @@ pub(super) fn hash_agg_output_preflight_for_template(
             );
             let mut source = if matches!(slot.name.to_ascii_uppercase().as_str(), "MIN" | "MAX") {
                 arg_source.nullable_aggregate()
+            } else if slot
+                .name
+                .eq_ignore_ascii_case(crate::parser::HIDDEN_FIRST_VALUE_FN)
+            {
+                // HAVING and post-aggregate sort programs bind to this schema
+                // before the scalar kernel opens its input.
+                arg_source.nullable_field()
             } else {
                 crate::types::ColumnSource::default()
             };
@@ -492,6 +509,7 @@ pub(super) fn hash_agg_output_preflight_for_template(
                     | "STDDEV_POP"
                     | "STDDEV_SAMP"
                     | "VARIANCE"
+                    | "PERCENTILE_CONT"
                     | "VAR_POP"
                     | "VAR_SAMP"
                     | "BIT_AND"
@@ -1395,7 +1413,7 @@ pub(super) fn build_vec_hash_agg_stream_from_input(
                 )
         })
     {
-        return build_scalar_aggregate_kernel_stream(input, group_by, aggregates);
+        return build_scalar_aggregate_kernel_stream(input, group_by, aggregates, db.data_dir());
     }
     let VecBatchInput {
         stream: mut input_stream,
@@ -1806,6 +1824,7 @@ pub(super) fn build_scalar_aggregate_kernel_stream<'a>(
     input: VecBatchInput<'a>,
     group_by: &[Expr],
     aggregates: &[Expr],
+    data_dir: &std::path::Path,
 ) -> Result<Option<HashAggregateStream>, QueryError> {
     let VecBatchInput {
         stream: input_stream,
@@ -1968,6 +1987,8 @@ pub(super) fn build_scalar_aggregate_kernel_stream<'a>(
             && !input_field.is_some_and(|field| {
                 matches!(field.column_type, ColumnType::Double | ColumnType::Float)
             });
+        let mut slot = slot;
+        slot.bind_spill(data_dir);
         runtime_slots.push(ScalarAggregateRuntimeSlot {
             slot,
             input_column,

@@ -533,6 +533,7 @@ mod select;
 mod select_audit;
 mod sequence;
 mod show_memory;
+mod sort_group_contract;
 mod stats_estimation;
 mod stats_surface;
 mod streaming_agg;

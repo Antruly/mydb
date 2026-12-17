@@ -3413,7 +3413,7 @@ pub(super) fn execute_plan_rows_inner(
             order_by,
             presorted_prefix,
             ..
-        } => execute_incremental_sort(db, txn, input, order_by, *presorted_prefix),
+        } => execute_incremental_sort(db, txn, plan, input, order_by, *presorted_prefix),
         PhysicalPlan::TopK {
             input,
             order_by,
@@ -5764,78 +5764,95 @@ pub(super) fn apply_ordered_limit(
     Ok(())
 }
 
+/// Lend one contiguous prefix to the bounded run builder. At most one
+/// lookahead row survives a segment, and its prefix is not evaluated twice.
+struct PrefixGroup<'a> {
+    input: &'a mut dyn PlanStream,
+    pending: &'a mut Option<(PlanRow, Vec<Value>)>,
+    first: Option<PlanRow>,
+    key: Vec<Value>,
+    prefix: &'a [OrderBy],
+    fields: &'a [crate::engine::executor::sort::SortField],
+}
+impl PlanStream for PrefixGroup<'_> {
+    fn next(&mut self) -> Result<Option<PlanRow>, QueryError> {
+        if self.first.is_some() {
+            return Ok(self.first.take());
+        }
+        if self.pending.is_some() {
+            return Ok(None);
+        }
+        let Some(row) = self.input.next()? else {
+            return Ok(None);
+        };
+        let key = precompute_order_keys(&row, self.prefix)?;
+        if crate::engine::executor::sort::compare_sort_keys(self.fields, &self.key, &key)
+            == std::cmp::Ordering::Equal
+        {
+            Ok(Some(row))
+        } else {
+            *self.pending = Some((row, key));
+            Ok(None)
+        }
+    }
+}
+
 fn execute_incremental_sort(
     db: &Arc<Database>,
     txn: TxnView,
+    plan: &PhysicalPlan,
     input: &PhysicalPlan,
     order_by: &[OrderBy],
     presorted_prefix: usize,
 ) -> Result<Vec<PlanRow>, QueryError> {
-    if presorted_prefix == 0 || presorted_prefix >= order_by.len() {
-        let rows = execute_plan_rows(db, txn, input)?;
-        return super::external_sort::sort_plan_rows(db.data_dir(), rows, order_by);
-    }
-    let prefix_order = &order_by[..presorted_prefix];
-    let mut prefix_fields = crate::engine::executor::sort::fields_from_order_by(prefix_order);
+    let mut stream = execute_plan_stream(db, txn, input)?;
     let mut out = Vec::new();
-    let mut group = Vec::new();
-    let mut current_prefix: Option<Vec<Value>> = None;
-    for row in execute_plan_rows(db, txn, input)? {
-        crate::engine::cancel::check_cancelled()?;
-        if current_prefix.is_none() {
-            for (field, order) in prefix_fields.iter_mut().zip(prefix_order) {
-                field.collation_id =
-                    super::eval::plan_expr_collation(&order.expr, &row).map(|info| info.id);
-            }
+    if presorted_prefix == 0 || presorted_prefix >= order_by.len() {
+        let mut sorted = super::external_sort::sort_plan_input_stream(
+            db.data_dir(),
+            stream,
+            order_by,
+            Some(plan),
+        )?;
+        while let Some(row) = sorted.next()? {
+            out.push(row);
         }
-        let prefix = precompute_order_keys(&row, prefix_order)?;
-        let same_group = current_prefix.as_ref().is_some_and(|current| {
-            crate::engine::executor::sort::compare_sort_keys(&prefix_fields, current, &prefix)
-                == std::cmp::Ordering::Equal
-        });
-        if current_prefix.is_some() && !same_group {
-            let sorted =
-                sort_incremental_group(db.data_dir(), std::mem::take(&mut group), order_by)?;
-            out.extend(sorted);
-        }
-        if current_prefix.is_none() || !same_group {
-            current_prefix = Some(prefix);
-        }
-        group.push(row);
+        return Ok(out);
     }
-    if !group.is_empty() {
-        let sorted = sort_incremental_group(db.data_dir(), group, order_by)?;
-        out.extend(sorted);
+    let Some(first) = stream.next()? else {
+        return Ok(out);
+    };
+    let (prefix, suffix) = order_by.split_at(presorted_prefix);
+    let mut fields = crate::engine::executor::sort::fields_from_order_by(prefix);
+    for (field, order) in fields.iter_mut().zip(prefix) {
+        field.collation_id =
+            super::eval::plan_expr_collation(&order.expr, &first).map(|info| info.id);
+    }
+    let key = precompute_order_keys(&first, prefix)?;
+    let mut pending = Some((first, key));
+    while let Some((row, key)) = pending.take() {
+        crate::engine::cancel::check_cancelled()?;
+        let start = out.len();
+        let group = PrefixGroup {
+            input: stream.as_mut(),
+            pending: &mut pending,
+            first: Some(row),
+            key,
+            prefix,
+            fields: &fields,
+        };
+        let mut sorted = super::external_sort::sort_plan_input_stream(
+            db.data_dir(),
+            Box::new(group),
+            suffix,
+            Some(plan),
+        )?;
+        while let Some(row) = sorted.next()? {
+            out.push(row);
+        }
+        super::analyze_stats::add_sort_segment(plan, (out.len() - start) as u64);
     }
     Ok(out)
-}
-
-/// Sort one `IncrementalSort` prefix-group. Groups under
-/// `INCREMENTAL_SORT_SMALL_GROUP_LIMIT` rows take a fast path that
-/// bypasses the full `external_sort::sort_plan_rows` pipeline.
-///
-/// The expensive part of `sort_plan_rows` is
-/// `estimate_sort_work_bytes`, which evaluates every ORDER BY
-/// expression on every row just to compute a byte estimate for the
-/// budget / spill decision — those evals are then *redone* by the
-/// in-memory Schwartzian. For an `IncrementalSort` with high-
-/// cardinality prefix (many small groups), that wasted pre-eval can
-/// dominate the operator. At this size the group will never spill
-/// regardless of the query budget, so it's safe to skip the
-/// estimate/charge entirely.
-const INCREMENTAL_SORT_SMALL_GROUP_LIMIT: usize = 4096;
-
-fn sort_incremental_group(
-    data_dir: &std::path::Path,
-    rows: Vec<PlanRow>,
-    order_by: &[OrderBy],
-) -> Result<Vec<PlanRow>, QueryError> {
-    if rows.len() <= INCREMENTAL_SORT_SMALL_GROUP_LIMIT {
-        let mut rows = rows;
-        super::eval::sort_plan_rows_by_order(&mut rows, order_by)?;
-        return Ok(rows);
-    }
-    super::external_sort::sort_plan_rows(data_dir, rows, order_by)
 }
 
 pub(super) fn apply_plain_limit(

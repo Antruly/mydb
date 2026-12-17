@@ -1407,13 +1407,16 @@ pub(in crate::engine::executor::select) fn execute_streaming_aggregate(
         slot_exprs.push(h);
     }
     let mut slots: Vec<AggregateSlot> = collect_aggregate_slots(&slot_exprs);
-    super::aggregate::bind_slot_comparisons(&mut slots, input);
+    super::aggregate::bind_slot_comparisons(&mut slots, input, db.data_dir());
 
     let mut out = Vec::new();
     let mut current_keys: Option<Vec<Value>> = None;
     let mut group_collations = Vec::new();
     let mut current_sample: Option<Vec<PlanField>> = None;
     let mut current_accs: Vec<Box<dyn Accumulator>> = Vec::new();
+    use crate::engine::executor::{mem_budget::ScopedCharge, memory_footprint::AllocatedBytes};
+    let mut active = ScopedCharge::new(0);
+    let mut output = ScopedCharge::new(0);
     let mut have_active = false;
     let mut compiled_group_by: Option<
         Vec<crate::engine::executor::select::eval::CompiledPlanExpr>,
@@ -1497,15 +1500,31 @@ pub(in crate::engine::executor::select) fn execute_streaming_aggregate(
             let keys_prev = current_keys.take().expect("group keys missing");
             let sample_fields = current_sample.take().expect("sample missing");
             let accs = std::mem::take(&mut current_accs);
+            let prev = out.len();
             emit_streaming_accum_group(&mut out, &slots, keys_prev, sample_fields, accs, having)?;
+            active = ScopedCharge::new(0);
+            if let Some(row) = out.get(prev) {
+                output.add_non_spillable(std::mem::size_of::<PlanRow>() + row.allocated_bytes())?;
+            }
             have_active = false;
         }
         if !have_active {
             current_keys = Some(keys);
             current_sample = Some(row.fields.clone());
             current_accs = make_accs();
+            active.add_non_spillable(
+                row.allocated_bytes()
+                    + current_keys
+                        .as_ref()
+                        .map_or(0, AllocatedBytes::allocated_bytes)
+                    + current_accs
+                        .iter()
+                        .map(|a| a.resident_bytes())
+                        .sum::<usize>(),
+            )?;
             have_active = true;
         }
+        let before = current_accs.iter().map(|a| a.heap_bytes()).sum();
         feed(
             &slots,
             &mut current_accs,
@@ -1514,8 +1533,10 @@ pub(in crate::engine::executor::select) fn execute_streaming_aggregate(
                 .as_deref()
                 .expect("streaming aggregate inputs not compiled"),
         )?;
+        active.resize_component(before, current_accs.iter().map(|a| a.heap_bytes()).sum())?;
     }
     if have_active {
+        let prev = out.len();
         let keys_prev = current_keys.expect("group keys missing");
         let sample_fields = current_sample.expect("sample missing");
         emit_streaming_accum_group(
@@ -1526,6 +1547,10 @@ pub(in crate::engine::executor::select) fn execute_streaming_aggregate(
             current_accs,
             having,
         )?;
+        drop(active);
+        if let Some(row) = out.get(prev) {
+            output.add_non_spillable(std::mem::size_of::<PlanRow>() + row.allocated_bytes())?;
+        }
     }
     Ok(out)
 }
@@ -1572,7 +1597,7 @@ pub(in crate::engine::executor::select) fn ordered_group_stream(
     };
     let exprs = aggregates.iter().chain(having.iter()).collect::<Vec<_>>();
     let mut slots = collect_aggregate_slots(&exprs);
-    bind_slot_comparisons(&mut slots, input);
+    bind_slot_comparisons(&mut slots, input, db.data_dir());
     let mut levels = if let Some(sets) = sets {
         if sets
             .iter()

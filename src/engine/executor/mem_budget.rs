@@ -2905,6 +2905,21 @@ impl ScopedCharge {
         }
     }
 
+    /// Update one retained component without conflating its lifetime with
+    /// other components covered by this reservation.
+    pub(crate) fn resize_component(
+        &mut self,
+        before: usize,
+        after: usize,
+    ) -> Result<(), QueryError> {
+        if after > before {
+            self.add_non_spillable(after - before)?;
+        } else if before > after {
+            self.release_bytes(before - after);
+        }
+        Ok(())
+    }
+
     /// Admit required state for a non-spillable consumer (for example TopK).
     /// Production query limits are spill watermarks: a producer may already
     /// exceed them while completing a spill pass. The consumer must still be

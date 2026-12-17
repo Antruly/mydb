@@ -1799,16 +1799,20 @@ fn execute_in_query(
                 else {
                     return Err(crate::engine::expr::operand_columns_error(numeric.len()));
                 };
-                super::super::dispatch::combine_set_operation_results(
-                    set.op,
-                    set.all,
-                    left,
-                    right,
-                    set.order_by,
-                    set.limit,
-                    set.offset,
-                    db.data_dir(),
-                )
+                let (op, all, order_by, limit, offset) =
+                    (set.op, set.all, set.order_by, set.limit, set.offset);
+                with_subquery_context(db, txn, || {
+                    super::super::dispatch::combine_set_operation_results(
+                        op,
+                        all,
+                        left,
+                        right,
+                        order_by,
+                        limit,
+                        offset,
+                        db.data_dir(),
+                    )
+                })
             }
             (QueryExpr::Select(mut select), QueryExpr::Select(source))
                 if in_subquery_query(source).is_some() =>

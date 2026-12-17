@@ -89,7 +89,11 @@ pub(in crate::engine::executor::select) fn execute_hash_aggregate_keyed(
         }
         crate::engine::executor::select::aggregate::collect_aggregate_slots(&slot_exprs)
     };
-    crate::engine::executor::select::aggregate::bind_slot_comparisons(&mut slots, input);
+    crate::engine::executor::select::aggregate::bind_slot_comparisons(
+        &mut slots,
+        input,
+        db.data_dir(),
+    );
 
     if fixed_scale_approximate_aggregate_requires_row_oracle(input, &slots) {
         // Fast aggregate routes intentionally prune input descriptors, but a
@@ -435,6 +439,7 @@ pub(super) fn merge_row_hash_agg_spill_partitions(
         while let Some((key_values, slot_inputs, order_keys, sample_values)) =
             read_row_hash_agg_spill_record(&mut reader)?
         {
+            crate::engine::cancel::check_cancelled()?;
             let key: Vec<ValueKey> = key_values
                 .iter()
                 .zip(group_collations)
@@ -444,12 +449,15 @@ pub(super) fn merge_row_hash_agg_spill_partitions(
                 key.iter().map(|vk| 24 + vk.payload_size()).sum::<usize>() + 64 + slots.len() * 32;
             match groups.entry(key) {
                 Entry::Occupied(mut e) => {
+                    let state = e.get_mut();
+                    let before = state.dynamic_bytes();
                     update_spilled_accumulators(
                         slots,
-                        &mut e.get_mut().accumulators,
+                        &mut state.accumulators,
                         &slot_inputs,
                         &order_keys,
                     )?;
+                    group_charge.resize_component(before, state.dynamic_bytes())?;
                 }
                 Entry::Vacant(e) => {
                     group_charge.add_or_fallback(charge)?;
@@ -464,6 +472,7 @@ pub(super) fn merge_row_hash_agg_spill_partitions(
                         &slot_inputs,
                         &order_keys,
                     )?;
+                    group_charge.add_non_spillable(state.retained_bytes())?;
                     e.insert(state);
                 }
             }

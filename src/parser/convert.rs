@@ -4,6 +4,8 @@ use super::entry::parse_error_with_spec_at_zero as numeric_spec_error;
 use super::function_names::{scalar_call_name, validate_clock_column_option, validate_identifier};
 use super::*;
 
+mod analytics;
+
 /// LIKE escape-clause conversion with MySQL defaults: no ESCAPE clause
 /// means `\` is the escape character; an explicit `ESCAPE ''` disables
 /// escaping entirely.
@@ -2318,6 +2320,7 @@ struct QueryTail {
 }
 
 struct QueryHeader {
+    fetch: Option<(usize, bool)>,
     ctes: Option<(bool, Vec<CteDef>)>,
     tail: Result<QueryTail, Statement>,
 }
@@ -2339,6 +2342,10 @@ impl PreparedQuery {
         let body = match header.tail {
             Ok(tail) => convert_body(tail)?,
             Err(unsupported) => unsupported,
+        };
+        let body = match header.fetch {
+            Some((rows, ties)) => analytics::fetch(body, rows, ties)?,
+            None => body,
         };
         Ok(match header.ctes {
             Some((recursive, ctes)) => Statement::WithCte(WithCte {
@@ -2409,7 +2416,10 @@ fn prepare_query(sql: &str, query: &Query) -> Result<PreparedQuery, ParseError> 
         pipe_operators: _,
     } = query;
     if query.for_clause.is_some()
-        || query.fetch.is_some()
+        || query
+            .fetch
+            .as_ref()
+            .is_some_and(|f| f.percent || query.limit_clause.is_some())
         || query.settings.is_some()
         || query.format_clause.is_some()
         || !query.pipe_operators.is_empty()
@@ -2468,7 +2478,24 @@ fn prepare_query(sql: &str, query: &Query) -> Result<PreparedQuery, ParseError> 
     } else {
         None
     };
+    let fetch = if let Some(f) = &query.fetch {
+        let n = match &f.quantity {
+            None => 1,
+            Some(expr) => match convert_limit_value(expr) {
+                Ok(LimitValue::Rows(n)) => n,
+                _ => {
+                    return Err(parse_error_at_zero(
+                        "FETCH requires an unsigned integer literal",
+                    ))
+                }
+            },
+        };
+        Some((n, f.with_ties))
+    } else {
+        None
+    };
     Ok(PreparedQuery::Ready(QueryHeader {
+        fetch,
         ctes,
         tail: convert_query_tail(sql, query)?,
     }))
@@ -2954,7 +2981,6 @@ fn convert_select(
         || !select.cluster_by.is_empty()
         || !select.distribute_by.is_empty()
         || !select.sort_by.is_empty()
-        || select.qualify.is_some()
         || select.value_table_mode.is_some()
     {
         return Ok(Statement::Unsupported {
@@ -3131,7 +3157,14 @@ fn convert_select(
             }
         }
     }
-    let (mut group_by, grouping_sets, group_by_modifier) = convert_group_by(&select.group_by)?;
+    let (mut group_by, grouping_sets, group_by_modifier) = match &select.group_by {
+        sqlparser::ast::GroupByExpr::All(modifiers) if modifiers.is_empty() => (
+            analytics::projection_keys(&projection)?,
+            Vec::new(),
+            GroupByModifier::None,
+        ),
+        other => convert_group_by(other)?,
+    };
     match resolve_group_by_ordinals(&mut group_by, &projection) {
         Ok(()) => {}
         Err(GroupByRefError::Ref(SelectListRefError::OutOfRange(pos))) => {
@@ -3157,7 +3190,7 @@ fn convert_select(
             });
         }
     }
-    Ok(Statement::Select(Select {
+    let block = Select {
         rls_security_context: None,
         rls_expression_settings: None,
         projection,
@@ -3191,7 +3224,11 @@ fn convert_select(
         named_windows: resolved_named,
         query_hints,
         hint_warnings,
-    }))
+    };
+    if let Some(predicate) = &select.qualify {
+        return analytics::qualify(block, convert_expr(predicate)?);
+    }
+    Ok(Statement::Select(block))
 }
 
 /// Both WINDOW declarations and inline OVER clauses carry the same fields.
@@ -5334,14 +5371,23 @@ fn convert_expr_inner(expr: &SqlExpr) -> Result<Expr, ParseError> {
             })
         }
         SqlExpr::Function(function) => {
+            let name = scalar_call_name(function, function_object_name(&function.name)?)?;
+            if name.eq_ignore_ascii_case("PERCENTILE_CONT") {
+                return analytics::percentile(function);
+            }
+            let name = if name.eq_ignore_ascii_case("GROUPING_ID") {
+                "GROUPING".to_owned()
+            } else {
+                name
+            };
             if function.null_treatment == Some(sqlparser::ast::NullTreatment::IgnoreNulls)
-                || !function.within_group.is_empty()
+                || (!function.within_group.is_empty()
+                    && (!name.eq_ignore_ascii_case("JSON_ARRAYAGG") || function.over.is_some()))
             {
                 let mut err = parse_error_at_zero("IGNORE NULLS / WITHIN GROUP is not supported");
                 err.spec = crate::error::catalog::ER_NOT_SUPPORTED_YET;
                 return Err(err);
             }
-            let name = scalar_call_name(function, function_object_name(&function.name)?)?;
             validate_function_syntax(function, &name)?;
             if name.eq_ignore_ascii_case("DATE_ADD") || name.eq_ignore_ascii_case("DATE_SUB") {
                 let valid = matches!(&function.args, FunctionArguments::List(list)
@@ -5371,6 +5417,9 @@ fn convert_expr_inner(expr: &SqlExpr) -> Result<Expr, ParseError> {
                 args.len(),
                 function_args_distinct(&function.args),
             )?;
+            if let Some(filter) = function.filter.as_deref() {
+                analytics::filter(&upper_name, &mut args, filter)?;
+            }
             // sqlparser represents MySQL's explicit ROW(a, b, ...) syntax as
             // an ordinary function call. It is a row constructor, not a
             // stored-function lookup; normalize it to the same Tuple node
@@ -5435,6 +5484,12 @@ fn convert_expr_inner(expr: &SqlExpr) -> Result<Expr, ParseError> {
                 //     literal becomes args[1] for GROUP_CONCAT only.
                 let value_expr_count = args.len();
                 let mut order_pairs: Vec<Expr> = Vec::new();
+                for key in &function.within_group {
+                    order_pairs.push(convert_expr(&key.expr)?);
+                    order_pairs.push(Expr::Literal(Literal::String(
+                        analytics::direction(key).into(),
+                    )));
+                }
                 let mut separator: Option<Expr> = None;
                 if let FunctionArguments::List(list) = &function.args {
                     for clause in &list.clauses {
@@ -5453,7 +5508,6 @@ fn convert_expr_inner(expr: &SqlExpr) -> Result<Expr, ParseError> {
                             }
                             FunctionArgumentClause::OrderBy(order_exprs) => {
                                 for item in order_exprs {
-                                    let asc = item.options.asc.unwrap_or(true);
                                     let mut order_expr = convert_expr(&item.expr)?;
                                     if matches!(
                                         &order_expr,
@@ -5490,14 +5544,7 @@ fn convert_expr_inner(expr: &SqlExpr) -> Result<Expr, ParseError> {
                                     // optional explicit NULLS placement suffix
                                     // (wodenbase extension). Decoded by
                                     // `aggregate::unwrap_group_concat_ordered`.
-                                    let dir = match (asc, item.options.nulls_first) {
-                                        (true, None) => "ASC",
-                                        (false, None) => "DESC",
-                                        (true, Some(true)) => "ASC_NULLS_FIRST",
-                                        (true, Some(false)) => "ASC_NULLS_LAST",
-                                        (false, Some(true)) => "DESC_NULLS_FIRST",
-                                        (false, Some(false)) => "DESC_NULLS_LAST",
-                                    };
+                                    let dir = analytics::direction(item);
                                     order_pairs.push(Expr::Literal(Literal::String(dir.into())));
                                 }
                             }
@@ -6323,7 +6370,9 @@ fn validate_function_syntax(
         over,
         within_group: _,
     } = function;
-    if !matches!(parameters, FunctionArguments::None) || filter.is_some() {
+    if !matches!(parameters, FunctionArguments::None)
+        || filter.is_some() && (over.is_some() || !is_aggregate_function(name))
+    {
         return Err(parse_error_at_zero(
             "function parameters / FILTER are not supported",
         ));
@@ -9597,6 +9646,7 @@ pub fn is_aggregate_function(name: &str) -> bool {
             | "VARIANCE"
             | "VAR_POP"
             | "VAR_SAMP"
+            | "PERCENTILE_CONT"
             | "ST_COLLECT"
             | "__HIDDEN_FIRST_VALUE"
     )

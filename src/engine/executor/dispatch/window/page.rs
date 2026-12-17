@@ -71,16 +71,18 @@ impl Order {
         }
     }
 
-    fn key(&self, row: &[Value]) -> Vec<Value> {
+    fn key(&self, row: &[Value]) -> Result<Vec<Value>, QueryError> {
         self.keys
             .iter()
             .enumerate()
-            .map(|(idx, e)| {
-                self.positions[idx]
-                    .and_then(|pos| row.get(pos).cloned())
-                    .unwrap_or_else(|| {
-                        crate::engine::expr::eval_expr(e, &self.schema, row).unwrap_or(Value::Null)
-                    })
+            .map(|(idx, e)| match self.positions[idx] {
+                Some(pos) => row.get(pos).cloned().ok_or_else(|| {
+                    crate::storage::error(
+                        crate::error::catalog::ER_BAD_FIELD_ERROR,
+                        "Unknown column in window order clause",
+                    )
+                }),
+                None => crate::engine::expr::eval_expr(e, &self.schema, row),
             })
             .collect()
     }
@@ -90,14 +92,14 @@ impl Order {
         rows: &mut Vec<Vec<Value>>,
         projection: &[WindowFinalCol],
         window: (usize, usize),
-    ) -> bool {
+    ) -> Result<bool, QueryError> {
         // Pure slot copies have no diagnostics or side effects to preserve on
         // discarded rows. Computed projections must still evaluate every row.
         if !projection
             .iter()
             .all(|p| matches!(p, WindowFinalCol::Index(_)))
         {
-            return false;
+            return Ok(false);
         }
         let Some(positions) = self
             .positions
@@ -110,36 +112,109 @@ impl Order {
             })
             .collect::<Option<Vec<_>>>()
         else {
-            return false;
+            return Ok(false);
         };
-        crate::engine::executor::sort::sort_window_by_cached_keys(
-            rows,
-            &self.fields,
-            window.0,
-            window.1,
-            |row| {
-                positions
-                    .iter()
-                    .map(|&p| row.get(p).cloned().unwrap_or(Value::Null))
-                    .collect()
-            },
-        );
-        true
+        self.apply_columns(rows, &positions, Some(window))?;
+        Ok(true)
     }
 
-    pub(super) fn apply(&self, rows: &mut Vec<Vec<Value>>, window: Option<(usize, usize)>) {
+    /// The materialized producer may already be above the soft spill
+    /// watermark. Borrow its values and charge only a single permutation
+    /// alongside the mandatory result buffers, including during paging.
+    fn apply_columns(
+        &self,
+        rows: &mut Vec<Vec<Value>>,
+        positions: &[usize],
+        window: Option<(usize, usize)>,
+    ) -> Result<(), QueryError> {
+        use crate::engine::executor::{mem_budget, sort::compare_value_for_sort};
+        use std::cmp::Ordering;
+        let n = rows.len();
+        let (offset, limit) = window.unwrap_or((0, n));
+        if offset >= n || limit == 0 {
+            rows.clear();
+            return Ok(());
+        }
+        let end = offset.saturating_add(limit).min(n);
+        if positions
+            .iter()
+            .max()
+            .is_some_and(|&last| rows.iter().any(|row| row.len() <= last))
+        {
+            return Err(crate::storage::error(
+                crate::error::catalog::ER_BAD_FIELD_ERROR,
+                "Unknown column in window order clause",
+            ));
+        }
+        let _charge =
+            mem_budget::force_charge_scoped(n.saturating_mul(std::mem::size_of::<usize>()))?;
+        let mut order = mem_budget::try_vec_with_capacity(n, "window result order")?;
+        order.extend(0..n);
+        let compare = |&a: &usize, &b: &usize| {
+            for (&pos, &field) in positions.iter().zip(&self.fields) {
+                let cmp = compare_value_for_sort(&rows[a][pos], &rows[b][pos], field);
+                if cmp != Ordering::Equal {
+                    return cmp;
+                }
+            }
+            a.cmp(&b)
+        };
+        if end < n {
+            order.select_nth_unstable_by(end, compare);
+        }
+        if offset > 0 {
+            order[..end].select_nth_unstable_by(offset, compare);
+        }
+        order[offset..end].sort_unstable_by(compare);
+        // Destination -> source cycles. Mark visited slots in the same array.
+        for start in 0..n {
+            if start % 1024 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
+            let mut i = start;
+            while order[i] != start {
+                let next = order[i];
+                rows.swap(i, next);
+                order[i] = i;
+                i = next;
+            }
+            order[i] = i;
+        }
+        rows.truncate(end);
+        rows.drain(..offset);
+        Ok(())
+    }
+
+    pub(super) fn apply(
+        &self,
+        rows: &mut Vec<Vec<Value>>,
+        window: Option<(usize, usize)>,
+    ) -> Result<(), QueryError> {
+        if let Some(columns) = self.positions.iter().copied().collect::<Option<Vec<_>>>() {
+            return self.apply_columns(rows, &columns, window);
+        }
+        use crate::engine::executor::memory_footprint::AllocatedBytes;
+        let mut charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+        let mut prepared = Vec::new();
+        for row in rows.iter() {
+            let key = self.key(row)?;
+            charge.add_non_spillable(key.allocated_bytes() + std::mem::size_of_val(&key) + 16)?;
+            prepared.push(key);
+        }
+        let mut keys = prepared.into_iter();
         if let Some((offset, limit)) = window {
             crate::engine::executor::sort::sort_window_by_cached_keys(
                 rows,
                 &self.fields,
                 offset,
                 limit,
-                |row| self.key(row),
+                |_| keys.next().expect("one prepared key per row"),
             );
         } else {
-            crate::engine::executor::sort::sort_by_cached_keys(rows, &self.fields, |row| {
-                self.key(row)
+            crate::engine::executor::sort::sort_by_cached_keys(rows, &self.fields, |_| {
+                keys.next().expect("one prepared key per row")
             });
         }
+        Ok(())
     }
 }

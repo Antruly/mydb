@@ -174,10 +174,21 @@ fn prepare_distinct_with_order(
             if seen.contains(key_buf.as_slice()) {
                 continue;
             }
+            // Grow geometrically, then in bounded chunks. Admit even the
+            // unused slots before allocating so low grants spill first.
+            let additional = if rows.len() == rows.capacity() {
+                rows.capacity().clamp(1, 1024)
+            } else {
+                0
+            };
             let added_bytes = key_buf
                 .len()
                 .saturating_add(HASH_SET_ENTRY_OVERHEAD)
-                .saturating_add(projected_row_bytes(&batch, output_columns, physical_row));
+                .saturating_add(
+                    projected_row_bytes(&batch, output_columns, physical_row)
+                        .saturating_sub(std::mem::size_of::<Vec<Value>>()),
+                )
+                .saturating_add(additional * std::mem::size_of::<(u64, Vec<Value>)>());
             let decision = if force_spill_after.is_some_and(|limit| seen.len() >= limit) {
                 GrantResize::Spill
             } else {
@@ -193,11 +204,13 @@ fn prepare_distinct_with_order(
                         "unable to grow DISTINCT key set",
                     )
                 })?;
-                crate::engine::executor::mem_budget::try_reserve_vec_exact(
-                    &mut rows,
-                    1,
-                    "DISTINCT retained rows",
-                )?;
+                if additional > 0 {
+                    crate::engine::executor::mem_budget::try_reserve_vec_exact(
+                        &mut rows,
+                        additional,
+                        "DISTINCT retained rows",
+                    )?;
+                }
                 let row = project_row(&batch, output_columns, physical_row)?;
                 seen.insert(crate::engine::executor::mem_budget::try_copy_bytes(
                     &key_buf,
@@ -268,7 +281,7 @@ fn output_batch_bytes() -> usize {
     })
 }
 
-fn rows_to_batch(schema: &Arc<BatchSchema>, rows: Vec<Vec<Value>>) -> Batch {
+pub(crate) fn rows_to_batch(schema: &Arc<BatchSchema>, rows: Vec<Vec<Value>>) -> Batch {
     let count = rows.len();
     let mut columns = (0..schema.len())
         .map(|_| Vec::with_capacity(count))

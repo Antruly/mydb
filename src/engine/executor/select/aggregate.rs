@@ -147,6 +147,7 @@ pub(crate) fn aggregate_key(expr: &Expr) -> u64 {
 /// ORDER BY of a SELECT.
 #[derive(Debug, Clone)]
 pub(super) struct AggregateSlot {
+    concat_spill: Option<concat_spill::Config>,
     pub comparison_collation: Option<u16>,
     /// `aggregate_key(expr)` — used as the `PlanRow::agg_values` cache
     /// key. `u64` (Copy) instead of `String` so the per-row HAVING /
@@ -319,6 +320,12 @@ pub(super) fn register_bit_aggregate_width_hint(key: u64, width: usize) {
 }
 
 impl AggregateSlot {
+    pub(super) fn bind_spill(&mut self, dir: &std::path::Path) {
+        if self.distinct && self.name.eq_ignore_ascii_case("GROUP_CONCAT") {
+            self.concat_spill = Some(concat_spill::Config::new(dir));
+        }
+    }
+
     pub(super) fn from_expr(expr: &Expr) -> Option<Self> {
         match expr {
             Expr::Function {
@@ -469,6 +476,7 @@ impl AggregateSlot {
                 }
                 Some(Self {
                     comparison_collation: None,
+                    concat_spill: None,
                     key: aggregate_key(expr),
                     name: name.clone(),
                     args: slot_args,
@@ -524,6 +532,27 @@ impl AggregateSlot {
                 collation_id: None,
             })
             .collect();
+        if let Some(config) = &self.concat_spill {
+            let mut acc = GroupConcatAcc::new(
+                true,
+                self.separator.clone().unwrap_or_else(|| ",".into()),
+                order_fields,
+                group_concat_max_len(),
+            );
+            acc.spool = Some(Box::new(concat_spill::Spool::new(config.clone())));
+            return Box::new(acc);
+        }
+        if self.name.eq_ignore_ascii_case("PERCENTILE_CONT") {
+            if let [_, Expr::Literal(crate::parser::Literal::Float(p)), Expr::Literal(crate::parser::Literal::String(dir))] =
+                self.args.as_slice()
+            {
+                return Box::new(ContinuousPercentile {
+                    fraction: *p,
+                    descending: dir == "DESC",
+                    values: Vec::new(),
+                });
+            }
+        }
         if self.name.eq_ignore_ascii_case("JSON_ARRAYAGG") {
             let mut acc = JsonArrayAggAcc::new(order_fields);
             acc.boolean = self
@@ -617,8 +646,10 @@ pub(super) fn bind_slot_comparisons_for_row(
 pub(super) fn bind_slot_comparisons(
     slots: &mut [AggregateSlot],
     input: &crate::planner::PhysicalPlan,
+    data_dir: &std::path::Path,
 ) {
     for slot in slots {
+        slot.bind_spill(data_dir);
         if matches!(slot.kind(), Some(AggregateKind::Min | AggregateKind::Max)) {
             slot.comparison_collation = slot
                 .args
@@ -896,6 +927,7 @@ fn accumulator_for(
 
 #[derive(Clone)]
 struct SpatialCollectAcc {
+    payload_bytes: usize,
     distinct: bool,
     seen: HashSet<Vec<u8>>,
     values: Vec<Vec<u8>>,
@@ -904,11 +936,25 @@ struct SpatialCollectAcc {
 }
 
 impl SpatialCollectAcc {
+    // Group admission samples heap_bytes on every row. Maintain bytes in
+    // constant time even when the geometry collection is very large.
+    fn retain(&mut self, bytes: Vec<u8>) {
+        if self.distinct {
+            if !self.seen.insert(bytes.clone()) {
+                return;
+            }
+            self.payload_bytes = self.payload_bytes.saturating_add(bytes.len());
+        }
+        self.payload_bytes = self.payload_bytes.saturating_add(bytes.capacity());
+        self.values.push(bytes);
+    }
+
     fn new(distinct: bool) -> Self {
         Self {
             distinct,
             seen: HashSet::new(),
             values: Vec::new(),
+            payload_bytes: 0,
             srid: None,
             merge_srid_mismatch: None,
         }
@@ -931,9 +977,7 @@ impl Accumulator for SpatialCollectAcc {
         } else {
             self.srid = Some(geometry.srid);
         }
-        if !self.distinct || self.seen.insert(bytes.clone()) {
-            self.values.push(bytes);
-        }
+        self.retain(bytes);
         Ok(())
     }
 
@@ -992,12 +1036,7 @@ impl Accumulator for SpatialCollectAcc {
         self.values
             .capacity()
             .saturating_mul(std::mem::size_of::<Vec<u8>>())
-            .saturating_add(
-                self.values
-                    .iter()
-                    .map(|bytes| bytes.capacity())
-                    .sum::<usize>(),
-            )
+            .saturating_add(self.payload_bytes)
             .saturating_add(
                 self.seen
                     .capacity()
@@ -1024,9 +1063,7 @@ impl Accumulator for SpatialCollectAcc {
             self.srid = other.srid;
         }
         for bytes in other.values {
-            if !self.distinct || self.seen.insert(bytes.clone()) {
-                self.values.push(bytes);
-            }
+            self.retain(bytes);
         }
     }
 
@@ -1632,7 +1669,14 @@ pub(crate) fn finalize_avg_value(state: &NumericAggState, n: u64) -> Value {
             let mut target_scale = (acc.scale as u32 + incr as u32)
                 .min(crate::util::decimal::MAX_DECIMAL_SCALE as u32)
                 as u8;
-            let mut rounding = crate::util::decimal::DecimalRoundingMode::HalfAwayFromZero;
+            let mut rounding =
+                if crate::util::decimal::division_intermediate_scale(acc.scale, 0, incr)
+                    <= target_scale
+                {
+                    crate::util::decimal::DecimalRoundingMode::Truncate
+                } else {
+                    crate::util::decimal::DecimalRoundingMode::HalfAwayFromZero
+                };
             if let crate::util::decimal::ExactDecimal::Big(magnitude, scale) = &total {
                 // A cheap upper bound avoids extra division/string work for
                 // wide inputs whose integer and guard digits already fit.
@@ -2539,7 +2583,9 @@ struct GroupConcatPart {
     binary: bool,
 }
 
+mod concat_spill;
 struct GroupConcatAcc {
+    spool: Option<Box<concat_spill::Spool>>,
     // Increasing byte endpoints retain only the bounded output prefix. Empty
     // contributions need no entry, but ordinals still count them for warnings.
     prefix_ends: Vec<(usize, u64)>,
@@ -2586,6 +2632,7 @@ impl Clone for GroupConcatAcc {
         let parts = self.parts.clone();
         let seen = self.seen.clone();
         Self {
+            spool: self.spool.clone(),
             prefix_ends: self.prefix_ends.clone(),
             parts_heap_bytes: parts.iter().map(GroupConcatPart::heap_bytes).sum(),
             seen_heap_bytes: seen.iter().map(Vec::capacity).sum(),
@@ -2613,6 +2660,7 @@ impl GroupConcatAcc {
         max_len_bytes: usize,
     ) -> Self {
         Self {
+            spool: None,
             prefix_ends: Vec::new(),
             parts: Vec::new(),
             parts_heap_bytes: 0,
@@ -2800,6 +2848,7 @@ impl GroupConcatAcc {
             self.reserve_part()?;
             self.parts_heap_bytes = self.parts_heap_bytes.saturating_add(part.heap_bytes());
             self.parts.push(part);
+            self.flush_if_large()?;
             return Ok(());
         }
         // Keep the best output prefix in a max heap. A contribution worse
@@ -2912,6 +2961,9 @@ impl Accumulator for GroupConcatAcc {
         if let Some(error) = self.pending_error.take() {
             return Err(error);
         }
+        if self.has_chunks() {
+            return self.finish_spooled();
+        }
         if self.next_ordinal == 0 {
             return Ok(Value::Null);
         }
@@ -3002,9 +3054,10 @@ impl Accumulator for GroupConcatAcc {
         }
     }
     fn heap_bytes(&self) -> usize {
-        self.prefix_ends
-            .capacity()
-            .saturating_mul(std::mem::size_of::<(usize, u64)>())
+        self.spool
+            .as_ref()
+            .map_or(0, |s| s.bytes())
+            .saturating_add(self.prefix_ends.capacity() * std::mem::size_of::<(usize, u64)>())
             .saturating_add(
                 self.parts
                     .capacity()
@@ -3036,6 +3089,12 @@ impl Accumulator for GroupConcatAcc {
         }
         if let Some(error) = other.pending_error.take() {
             self.pending_error = Some(error);
+            return;
+        }
+        if other.has_chunks() {
+            if let Err(e) = self.append_chunks(&mut other) {
+                self.pending_error = Some(e);
+            }
             return;
         }
         let previous_count = self.next_ordinal;
@@ -3095,6 +3154,10 @@ impl Accumulator for GroupConcatAcc {
                 }
                 self.parts_heap_bytes = self.parts_heap_bytes.saturating_add(part.heap_bytes());
                 self.parts.push(part);
+                if let Err(error) = self.flush_if_large() {
+                    self.pending_error = Some(error);
+                    return;
+                }
             } else if let Err(error) =
                 self.push_part_with_len(part.bytes, part.binary, part.sort_keys, part.original_len)
             {
@@ -3397,6 +3460,90 @@ impl Accumulator for BitAcc {
     fn merge_from(&mut self, other: Box<dyn std::any::Any + Send>) {
         let other = *other.downcast::<Self>().expect("BitAcc type mismatch");
         self.state.merge(other.state);
+    }
+    fn clone_box(&self) -> Box<dyn Accumulator> {
+        Box::new(self.clone())
+    }
+}
+
+/// Numeric ordered-set aggregate. Selection needs only the two adjacent
+/// ranks, so avoid a full sort or a second array during finalization.
+#[derive(Clone)]
+struct ContinuousPercentile {
+    fraction: f64,
+    descending: bool,
+    values: Vec<f64>,
+}
+
+impl Accumulator for ContinuousPercentile {
+    fn update(&mut self, value: Value) -> Result<(), QueryError> {
+        match value {
+            Value::Null => return Ok(()),
+            Value::Int(_)
+            | Value::UInt(_)
+            | Value::Float(_)
+            | Value::Double(_)
+            | Value::Decimal(_)
+            | Value::DecimalCompact(..)
+            | Value::Decimal128(..)
+            | Value::DecimalWide(_) => {}
+            _ => {
+                return Err(error(
+                    crate::error::catalog::ER_WRONG_ARGUMENTS,
+                    "PERCENTILE_CONT requires numeric input",
+                ))
+            }
+        }
+        let x = numeric(&value)?;
+        if !x.is_finite() {
+            return Err(error(
+                crate::error::catalog::ER_DATA_OUT_OF_RANGE,
+                "Non-finite PERCENTILE_CONT input",
+            ));
+        }
+        self.values.try_reserve(1).map_err(|_| {
+            crate::engine::executor::mem_budget::allocation_error("PERCENTILE_CONT input")
+        })?;
+        self.values.push(x);
+        Ok(())
+    }
+    fn finalize(mut self: Box<Self>) -> Result<Value, QueryError> {
+        if self.values.is_empty() {
+            return Ok(Value::Null);
+        }
+        crate::engine::cancel::check_cancelled()?;
+        let rank = (self.values.len() - 1) as f64 * self.fraction;
+        let desc = self.descending;
+        let cmp = |a: &f64, b: &f64| if desc { b.total_cmp(a) } else { a.total_cmp(b) };
+        let (_, lo, tail) = self
+            .values
+            .select_nth_unstable_by(rank.floor() as usize, cmp);
+        let f = rank.fract();
+        let x = if f == 0.0 {
+            *lo
+        } else {
+            let hi = tail
+                .iter()
+                .copied()
+                .min_by(cmp)
+                .expect("fractional rank has successor");
+            if lo.signum() == hi.signum() {
+                *lo + (hi - *lo) * f
+            } else {
+                *lo * (1.0 - f) + hi * f
+            }
+        };
+        Ok(Value::Double(x))
+    }
+    fn heap_bytes(&self) -> usize {
+        self.values.capacity() * std::mem::size_of::<f64>()
+    }
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
+        self
+    }
+    fn merge_from(&mut self, other: Box<dyn std::any::Any + Send>) {
+        let mut other = other.downcast::<Self>().expect("PERCENTILE_CONT state");
+        self.values.append(&mut other.values);
     }
     fn clone_box(&self) -> Box<dyn Accumulator> {
         Box::new(self.clone())
