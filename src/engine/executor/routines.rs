@@ -2008,8 +2008,9 @@ struct RoutineResult {
     prepared_out_params: Vec<(String, crate::types::ColumnType, Value)>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 struct RoutineLocals {
+    memory: Option<super::mem_budget::ScopedCharge>,
     values: HashMap<String, Value>,
     collations: HashMap<String, String>,
 }
@@ -2025,6 +2026,74 @@ impl std::ops::DerefMut for RoutineLocals {
     }
 }
 impl RoutineLocals {
+    fn reserve(&mut self, bytes: usize) -> Result<(), QueryError> {
+        self.memory
+            .get_or_insert_with(super::mem_budget::ScopedCharge::tracked)
+            .add_force(bytes)
+    }
+
+    fn release_local(&mut self, key: &str) {
+        use super::memory_footprint::AllocatedBytes;
+        if let (Some(memory), Some(old)) = (&mut self.memory, self.values.get(key)) {
+            memory.release_bytes(old.allocated_bytes());
+        }
+    }
+
+    fn assign(&mut self, key: String, value: Value) -> Result<(), QueryError> {
+        use super::memory_footprint::AllocatedBytes;
+        self.reserve(value.allocated_bytes())?;
+        self.release_local(&key);
+        self.values.insert(key, value);
+        Ok(())
+    }
+
+    // A cursor sees the bindings from its declaration depth. Only allocate
+    // a separate view when a nested scope actually changed the bindings.
+    fn cursor_snapshot(&self, scopes: &[RoutineLexicalScope]) -> Result<Option<Self>, QueryError> {
+        use super::memory_footprint::{hash_table_capacity_bytes, AllocatedBytes};
+        if scopes
+            .iter()
+            .all(|s| s.locals.is_empty() && s.collations.is_empty())
+        {
+            return Ok(None);
+        }
+        let mut view = Self::default();
+        let mut bytes = hash_table_capacity_bytes::<(String, Value)>(self.values.capacity())
+            .saturating_add(hash_table_capacity_bytes::<(String, String)>(
+                self.collations.capacity(),
+            ));
+        for (key, value) in &self.values {
+            bytes = bytes
+                .saturating_add(key.len())
+                .saturating_add(value.allocated_bytes());
+        }
+        for (key, value) in &self.collations {
+            bytes = bytes.saturating_add(key.len()).saturating_add(value.len());
+        }
+        view.reserve(bytes)?;
+        view.values = self.values.clone();
+        view.collations = self.collations.clone();
+        for scope in scopes.iter().rev() {
+            for (name, saved, _) in &scope.locals {
+                view.release_local(name);
+                view.values.remove(name);
+                if let Some(value) = saved {
+                    view.reserve(value.allocated_bytes())?;
+                    view.values.insert(name.clone(), value.clone());
+                }
+            }
+            for (name, saved) in &scope.collations {
+                if let Some(value) = saved {
+                    view.reserve(name.len().saturating_add(value.len()))?;
+                    view.collations.insert(name.clone(), value.clone());
+                } else {
+                    view.collations.remove(name);
+                }
+            }
+        }
+        Ok(Some(view))
+    }
+
     fn bind(&self, key: &str, value: Expr) -> Expr {
         match self.collations.get(key) {
             Some(collation) => Expr::Function {
@@ -2212,6 +2281,9 @@ impl RoutineLexicalScope {
             }
         }
         for (key, value, kind) in self.locals {
+            // The saved copy was admitted on entry. Transfer it back without
+            // another fallible admission while unwinding a handler.
+            frame.locals.release_local(&key);
             entry(&mut frame.locals, key.clone(), value);
             entry(&mut frame.local_types, key, kind);
         }
@@ -3010,7 +3082,7 @@ fn execute_routine_inner(
                 None => Value::Null,
             };
             frame.locals.declare_collation(&name, &param.data_type_sql);
-            frame.locals.insert(name, value);
+            frame.locals.assign(name, value)?;
             if let Some(binding) = binding {
                 out_bindings.push((param.name.clone(), binding));
             }
@@ -3244,13 +3316,13 @@ fn execute_trigger_body_inner(
         trigger_new_writable: new_writable,
         trigger_table: Some(trigger.table_qualified_name()),
     };
-    populate_trigger_row_locals(&mut frame, table, "OLD", old_row.as_deref());
-    populate_trigger_row_locals(&mut frame, table, "NEW", new_row.as_deref());
+    populate_trigger_row_locals(&mut frame, table, "OLD", old_row.as_deref())?;
+    populate_trigger_row_locals(&mut frame, table, "NEW", new_row.as_deref())?;
     if trigger.event == crate::storage::TriggerEventSchema::Insert && new_writable {
         if let Some(idx) = table.auto_increment_column_index() {
             if new_row.as_ref().is_some_and(|row| row[idx] == Value::Null) {
                 let key = normalize_local(&format!("NEW.{}", table.columns[idx].name));
-                frame.locals.insert(key.clone(), Value::Int(0));
+                frame.locals.assign(key.clone(), Value::Int(0))?;
                 frame.trigger_pending_auto_increment = Some(key);
             }
         }
@@ -3353,9 +3425,9 @@ fn populate_trigger_row_locals(
     table: &TableSchema,
     qualifier: &str,
     row: Option<&[Value]>,
-) {
+) -> Result<(), QueryError> {
     let Some(row) = row else {
-        return;
+        return Ok(());
     };
     for (idx, column) in table.columns.iter().enumerate() {
         if column.state == crate::storage::ColumnState::Dropped || idx >= row.len() {
@@ -3365,7 +3437,7 @@ fn populate_trigger_row_locals(
         // triggers all read the same final materialized image.
         let generated = column.generated_expr.is_some();
         let key = normalize_local(&format!("{qualifier}.{}", column.name));
-        frame.locals.insert(key.clone(), row[idx].clone());
+        frame.locals.assign(key.clone(), row[idx].clone())?;
         if let Some(collation) = &column.collation {
             frame
                 .locals
@@ -3388,6 +3460,7 @@ fn populate_trigger_row_locals(
             frame.trigger_old_keys.insert(key);
         }
     }
+    Ok(())
 }
 
 fn extract_trigger_new_row(
@@ -3988,6 +4061,12 @@ fn exec_scoped_block(
         }
     }
 
+    use super::memory_footprint::AllocatedBytes;
+    let snapshot_bytes = local_keys
+        .iter()
+        .filter_map(|key| frame.locals.get(key))
+        .fold(0usize, |sum, v| sum.saturating_add(v.allocated_bytes()));
+    frame.locals.reserve(snapshot_bytes)?;
     let saved_locals = local_keys
         .iter()
         .map(|key| {
@@ -4068,10 +4147,10 @@ fn exec_stmt(
                 frame
                     .local_types
                     .insert(key.clone(), (data_type.clone(), unsigned));
-                frame.locals.insert(
+                frame.locals.assign(
                     key,
                     coerce_routine_value(value.clone(), name, &data_type, unsigned)?,
-                );
+                )?;
             }
             Ok(RoutineControl::None)
         }
@@ -4333,35 +4412,16 @@ fn exec_stmt(
             let incoming_row_count = session.last_row_count;
             // Restore only locals hidden since DECLARE. Unshadowed slots
             // retain their latest values, including assignments before OPEN.
-            let mut visible = std::borrow::Cow::Borrowed(&frame.locals);
-            for scope in frame.lexical_scopes[cursor.declaration_depth..]
-                .iter()
-                .rev()
-            {
-                for (name, saved, _) in &scope.locals {
-                    let locals = visible.to_mut();
-                    if let Some(value) = saved {
-                        locals.insert(name.clone(), value.clone());
-                    } else {
-                        locals.remove(name);
-                    }
-                }
-                for (name, saved) in &scope.collations {
-                    let collations = &mut visible.to_mut().collations;
-                    if let Some(value) = saved {
-                        collations.insert(name.clone(), value.clone());
-                    } else {
-                        collations.remove(name);
-                    }
-                }
-            }
+            let visible = frame
+                .locals
+                .cursor_snapshot(&frame.lexical_scopes[cursor.declaration_depth..])?;
             let response = execute_sql_in_routine(
                 db,
                 session,
                 registry,
                 &cursor.select_sql,
                 &[],
-                &visible,
+                visible.as_ref().unwrap_or(&frame.locals),
                 &frame.static_statements,
                 &frame.parameterized_statements,
                 frame.forbid_transaction_control,
@@ -5998,7 +6058,7 @@ fn assign_target(
             if trigger_pending_auto_increment.as_ref() == Some(&key) {
                 *trigger_pending_auto_increment = None;
             }
-            locals.insert(key, value);
+            locals.assign(key, value)?;
         }
         RoutineTarget::UserVariable(name) => {
             if crate::engine::rls::policy_active() {
@@ -7025,6 +7085,48 @@ pub(crate) fn validate_ai_invocation() -> Result<(), QueryError> {
 #[cfg(test)]
 mod audit1125_unwind_tests {
     use super::*;
+
+    #[test]
+    fn sql_memory_cursor_snapshot_releases_shadowed_values() {
+        use crate::engine::executor::mem_budget::{with_query_budget, MemBudget};
+        let budget = Arc::new(MemBudget::new(64));
+        with_query_budget(budget.clone(), || {
+            let mut locals = RoutineLocals::default();
+            locals.assign("v".into(), Value::Int(1)).unwrap();
+            assert!(locals.cursor_snapshot(&[]).unwrap().is_none());
+            let scope = RoutineLexicalScope {
+                locals: vec![("v".into(), Some(Value::Bytes(vec![7; 65536])), None)],
+                collations: vec![],
+                conditions: vec![],
+                cursors: vec![],
+            };
+            let before = budget.used();
+            let snapshot = locals.cursor_snapshot(&[scope]).unwrap().unwrap();
+            assert!(matches!(&snapshot["v"], Value::Bytes(v) if v.len() == 65536));
+            assert!(budget.used() >= before + 65536);
+            drop(snapshot);
+            assert_eq!(budget.used(), before);
+            assert_eq!(locals["v"], Value::Int(1));
+        });
+    }
+
+    #[test]
+    fn sql_memory_repeated_local_assignment_releases_displaced_values() {
+        use crate::engine::executor::mem_budget::{with_query_budget, MemBudget};
+        let budget = Arc::new(MemBudget::new(64));
+        with_query_budget(budget.clone(), || {
+            let mut frame = RoutineFrame::default();
+            for _ in 0..32 {
+                frame
+                    .locals
+                    .assign("v".into(), Value::Bytes(vec![0; 65536]))
+                    .unwrap();
+                assert_eq!(budget.used(), 65536);
+            }
+            frame.locals.assign("v".into(), Value::Null).unwrap();
+            assert_eq!(budget.used(), 0);
+        });
+    }
 
     #[test]
     fn audit1125_routine_invocation_restores_tls_on_unwind() {

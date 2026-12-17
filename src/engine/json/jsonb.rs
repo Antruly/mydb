@@ -285,19 +285,23 @@ pub(crate) fn key_order(a: &[u8], b: &[u8]) -> Ordering {
     a.len().cmp(&b.len()).then_with(|| a.cmp(b))
 }
 
+fn container_header(tag: u8, count: usize, bytes: usize) -> Vec<u8> {
+    let payload_len = super::uvarint_len(count as u64) + bytes;
+    let mut out = Vec::with_capacity(1 + super::uvarint_len(payload_len as u64) + payload_len);
+    out.push(tag);
+    write_uvarint(&mut out, payload_len as u64);
+    write_uvarint(&mut out, count as u64);
+    out
+}
+
 /// Build an ARRAY node from a list of already-encoded jsonb element nodes.
 /// Used to autowrap multi-match `JSON_EXTRACT` results and to encode
 /// `JSON_ARRAY(...)` directly (so decimal / temporal elements keep their tag
 /// instead of degrading through a serde DOM).
 pub(crate) fn build_array(nodes: &[Vec<u8>]) -> Vec<u8> {
-    let payload =
-        super::uvarint_len(nodes.len() as u64) + nodes.iter().map(Vec::len).sum::<usize>();
-    let mut out = Vec::with_capacity(1 + super::uvarint_len(payload as u64) + payload);
-    out.push(T_ARRAY);
-    write_uvarint(&mut out, payload as u64);
-    write_uvarint(&mut out, nodes.len() as u64);
-    for n in nodes {
-        out.extend_from_slice(n);
+    let mut out = container_header(T_ARRAY, nodes.len(), nodes.iter().map(Vec::len).sum());
+    for node in nodes {
+        out.extend_from_slice(node);
     }
     out
 }
@@ -313,15 +317,11 @@ pub(crate) fn build_object(pairs: &[(String, Vec<u8>)]) -> Vec<u8> {
     let mut entries: Vec<_> = pairs.iter().rev().collect();
     entries.sort_by(|a, b| key_order(a.0.as_bytes(), b.0.as_bytes()));
     entries.dedup_by(|a, b| a.0 == b.0);
-    let payload = super::uvarint_len(entries.len() as u64)
-        + entries
-            .iter()
-            .map(|(k, v)| super::uvarint_len(k.len() as u64) + k.len() + v.len())
-            .sum::<usize>();
-    let mut out = Vec::with_capacity(1 + super::uvarint_len(payload as u64) + payload);
-    out.push(T_OBJECT);
-    write_uvarint(&mut out, payload as u64);
-    write_uvarint(&mut out, entries.len() as u64);
+    let bytes = entries
+        .iter()
+        .map(|(k, v)| super::uvarint_len(k.len() as u64) + k.len() + v.len())
+        .sum();
+    let mut out = container_header(T_OBJECT, entries.len(), bytes);
     for (key, val) in entries {
         write_uvarint(&mut out, key.len() as u64);
         out.extend_from_slice(key.as_bytes());

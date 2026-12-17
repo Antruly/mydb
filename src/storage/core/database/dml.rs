@@ -2070,6 +2070,8 @@ impl Database {
         F: FnMut(&[Value]) -> Result<bool, QueryError>,
         G: FnMut(&[Value]) -> Result<Vec<Value>, QueryError>,
     {
+        use crate::engine::executor::memory_footprint::AllocatedBytes;
+        let mut retained = crate::engine::executor::mem_budget::ScopedCharge::tracked();
         let table = self.table_by_key(table_name).ok_or_else(|| {
             error(
                 crate::error::catalog::ER_NO_SUCH_TABLE,
@@ -2098,9 +2100,10 @@ impl Database {
         // Foreign-key parent actions require per-row publication.
         if !table.fk_referenced_by.is_empty() {
             self.acquire_table_write_binding(txn.txn_id, &table)?;
-            let rows = self.dml_candidate_rows(&table, txn, candidates)?;
+            let rows = self.dml_candidate_rows(&table, txn, candidates, &mut retained)?;
             let mut count = 0;
             for row in rows {
+                let _candidate = retained.split(row.values.allocated_bytes());
                 let _rowid_scope = crate::storage::rowid::RowScope::enter(
                     &table,
                     crate::storage::DmlRowRef {
@@ -2154,7 +2157,7 @@ impl Database {
         }
         self.acquire_table_write_binding(txn.txn_id, &table)?;
         let result = (|| {
-            let rows = self.dml_candidate_rows(&table, txn, candidates)?;
+            let rows = self.dml_candidate_rows(&table, txn, candidates, &mut retained)?;
             let mut updates = Vec::new();
             // Constraint probes only see keys already in the index. Reserve
             // new keys from earlier rows in this batch before any heap write.
@@ -2186,6 +2189,7 @@ impl Database {
                 .map(|_| Default::default())
                 .collect();
             for row in rows {
+                let _candidate = retained.split(row.values.allocated_bytes());
                 let _rowid_scope = crate::storage::rowid::RowScope::enter(
                     &table,
                     crate::storage::DmlRowRef {
@@ -2333,18 +2337,24 @@ impl Database {
                     }
                     for (set_pos, key) in pending {
                         if let Some(key) = key {
+                            retained.add_force(constraint_key_payload_bytes(&key)
+                                .saturating_add(4 * std::mem::size_of::<IndexKey>()))?;
+                            batch_unique_keys[set_pos].try_reserve(1).map_err(|_| crate::engine::executor::mem_budget::allocation_error("update unique keys"))?;
                             batch_unique_keys[set_pos].insert(key);
                         }
                         let index_pos = batch_unique_indexes[set_pos].0;
+                        retained.add_force(4 * (std::mem::size_of::<RowId>() + 1))?;
+                        released_unique_keys[index_pos].try_reserve(1).map_err(|_| crate::engine::executor::mem_budget::allocation_error("released unique keys"))?;
                         released_unique_keys[index_pos].insert(row.row_id);
                     }
                 }
-                updates.push(DmlUpdate {
+                let bytes = current.values.allocated_bytes().saturating_add(new_values.allocated_bytes());
+                retained.push_owned(&mut updates, DmlUpdate {
                     row_id: row.row_id,
                     header: current.header,
                     old_values: current.values,
                     new_values,
-                });
+                }, bytes)?;
             }
             self.lock_update_rows(txn.txn_id, &table, &updates, effective_changed_columns)?;
             // M1.A2 — Track every chain `prepare_update_lob` allocates
@@ -2613,20 +2623,21 @@ impl Database {
                 updates.iter().map(|update| update.row_id),
             );
             self.record_non_temp_table_modifications(txn.txn_id, &table, updates.len() as u64, 0)?;
+            let updated_count = updates.len();
             if crate::binlog::should_record_table_rows(&table) {
                 crate::binlog::record_update_rows(
                     txn.txn_id,
                     &table,
                     updates
-                        .iter()
-                        .map(|update| (update.old_values.clone(), update.new_values.clone()))
+                        .into_iter()
+                        .map(|update| (update.old_values, update.new_values))
                         .collect(),
                 )?;
             }
-            _io.rows(updates.len() as u64);
-            self.dml_stats.record_updates(updates.len() as u64);
+            _io.rows(updated_count as u64);
+            self.dml_stats.record_updates(updated_count as u64);
             crate::engine::cancel::check_cancelled()?;
-            Ok(updates.len())
+            Ok(updated_count)
         })();
         result
     }
@@ -2677,6 +2688,8 @@ impl Database {
     where
         F: FnMut(&[Value]) -> Result<bool, QueryError>,
     {
+        use crate::engine::executor::memory_footprint::AllocatedBytes;
+        let mut retained = crate::engine::executor::mem_budget::ScopedCharge::tracked();
         let table = self.table_by_key(table_name).ok_or_else(|| {
             error(
                 crate::error::catalog::ER_NO_SUCH_TABLE,
@@ -2702,9 +2715,10 @@ impl Database {
         // a table no FK points at.
         if !table.fk_referenced_by.is_empty() {
             self.acquire_table_write_binding(txn.txn_id, &table)?;
-            let rows = self.dml_candidate_rows(&table, txn, candidates)?;
+            let rows = self.dml_candidate_rows(&table, txn, candidates, &mut retained)?;
             let mut count = 0;
             for row in rows {
+                let _candidate = retained.split(row.values.allocated_bytes());
                 let _rowid_scope = crate::storage::rowid::RowScope::enter(
                     &table,
                     crate::storage::DmlRowRef {
@@ -2738,14 +2752,10 @@ impl Database {
         }
         self.acquire_table_write_binding(txn.txn_id, &table)?;
         let delete_heap = self.heap_handle(table.id)?;
-        let rows = match candidates {
-            Some(row_ids) => {
-                self.dml_candidate_rows_from_heap(&table, txn, &delete_heap, row_ids)?
-            }
-            None => self.dml_candidate_rows(&table, txn, None)?,
-        };
+        let rows = self.dml_candidate_rows(&table, txn, candidates, &mut retained)?;
         let mut deletes = Vec::new();
         for row in rows {
+            let _candidate = retained.split(row.values.allocated_bytes());
             let _rowid_scope = crate::storage::rowid::RowScope::enter(
                 &table,
                 crate::storage::DmlRowRef {
@@ -2780,12 +2790,13 @@ impl Database {
             )? {
                 continue;
             }
-            deletes.push(DmlDelete {
+            let bytes = current.values.allocated_bytes();
+            retained.push_owned(&mut deletes, DmlDelete {
                 row_id: row.row_id,
                 header: current.header,
                 values: current.values,
                 retain_index_entries: false,
-            });
+            }, bytes)?;
         }
         self.lock_delete_unique_keys(txn.txn_id, &table, &deletes)?;
         let mut heap_writes = Vec::with_capacity(deletes.len().min(256));
@@ -2879,17 +2890,18 @@ impl Database {
             deletes.len() as u64,
             -(deletes.len().min(i64::MAX as usize) as i64),
         )?;
+        let deleted_count = deletes.len();
         if crate::binlog::should_record_table_rows(&table) {
             crate::binlog::record_delete_rows(
                 txn.txn_id,
                 &table,
-                deletes.iter().map(|delete| delete.values.clone()).collect(),
+                deletes.into_iter().map(|delete| delete.values).collect(),
             )?;
         }
-        _io.rows(deletes.len() as u64);
-        self.dml_stats.record_deletes(deletes.len() as u64);
+        _io.rows(deleted_count as u64);
+        self.dml_stats.record_deletes(deleted_count as u64);
         crate::engine::cancel::check_cancelled()?;
-        Ok(deletes.len())
+        Ok(deleted_count)
     }
 
     pub fn delete_row_by_id(
@@ -4240,18 +4252,21 @@ impl Database {
         F: FnMut(&[Value]) -> Result<bool, QueryError>,
         G: FnMut(&[Value]) -> Result<Vec<Value>, QueryError>,
     {
+        use crate::engine::executor::memory_footprint::AllocatedBytes;
+        let mut retained = crate::engine::executor::mem_budget::ScopedCharge::tracked();
         self.acquire_table_write_binding(txn.txn_id, &table)?;
         let generated_changed_columns =
             expand_changed_columns_for_generated(table, changed_columns);
         let effective_changed_columns = generated_changed_columns.as_deref().or(changed_columns);
         let result = (|| {
             let mut total_updated: usize = 0;
-            let mut rows = self.dml_candidate_rows_with_origin_for_write(table, txn, candidates)?;
+            let mut rows = self.charged_write_candidates(table, txn, candidates, &mut retained)?;
             // Stable physical order reduces deadlock cycles for multi-row
             // statements without changing SQL ordering (ORDER/LIMIT uses the
             // point-write path before reaching this batch implementation).
             rows.sort_unstable_by_key(|row| row.row_ref);
             for row in rows {
+                let _candidate = retained.split(row.values.allocated_bytes());
                 let _rowid_scope = crate::storage::rowid::RowScope::enter(&table, row.row_ref)?;
                 crate::engine::cancel::check_cancelled()?;
                 if !predicate(&row.values)? {
@@ -4403,11 +4418,14 @@ impl Database {
     where
         F: FnMut(&[Value]) -> Result<bool, QueryError>,
     {
+        use crate::engine::executor::memory_footprint::AllocatedBytes;
+        let mut retained = crate::engine::executor::mem_budget::ScopedCharge::tracked();
         self.acquire_table_write_binding(txn.txn_id, &table)?;
         let mut total_deleted: usize = 0;
-        let mut rows = self.dml_candidate_rows_with_origin_for_write(table, txn, candidates)?;
+        let mut rows = self.charged_write_candidates(table, txn, candidates, &mut retained)?;
         rows.sort_unstable_by_key(|row| row.row_ref);
         for row in rows {
+            let _candidate = retained.split(row.values.allocated_bytes());
             let _rowid_scope = crate::storage::rowid::RowScope::enter(&table, row.row_ref)?;
             crate::engine::cancel::check_cancelled()?;
             if !predicate(&row.values)? {

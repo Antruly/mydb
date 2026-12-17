@@ -1,4 +1,5 @@
 use super::super::*;
+use crate::engine::executor::{mem_budget::ScopedCharge, memory_footprint::AllocatedBytes};
 pub(crate) mod point_join;
 use super::*;
 use crate::engine::expr_program::CompiledTableExpr;
@@ -431,6 +432,7 @@ fn execute_fused_single_table_from_source(
     aggregate_projection: Option<&Expr>,
 ) -> Result<Option<ResultSet>, QueryError> {
     let (table, ids, filter) = source;
+    let mut memory = ScopedCharge::tracked();
     if aggregate_projection.is_some_and(|projection| {
         wrapper_refs_table_columns_outside_aggregate(projection, &table.schema)
     }) {
@@ -504,6 +506,7 @@ fn execute_fused_single_table_from_source(
                     .as_ref()
                     .map(|f| CompiledTableExpr::compile_once(f, &table.schema));
                 collect_single_table_rows_projected(
+                    &mut memory,
                     db,
                     txn,
                     &table.schema,
@@ -512,7 +515,14 @@ fn execute_fused_single_table_from_source(
                     &referenced,
                 )?
             }
-            _ => collect_single_table_rows(db, txn, &table.schema, ids, filter.as_ref())?,
+            _ => collect_single_table_rows(
+                &mut memory,
+                db,
+                txn,
+                &table.schema,
+                ids,
+                filter.as_ref(),
+            )?,
         };
         return Ok(
             project_single_table_aggregate(stmt, &table.schema, &rows)?.map(|row| ResultSet {
@@ -552,6 +562,7 @@ fn execute_fused_single_table_from_source(
     if ids.is_none() && stmt.order_by.is_empty() {
         if let Some(limit) = select_limit(stmt)? {
             let rows = collect_single_table_rows_streaming_window(
+                &mut memory,
                 db,
                 txn,
                 &table.schema,
@@ -568,6 +579,7 @@ fn execute_fused_single_table_from_source(
     let rows =
         if let (Some(ids_ref), Some(referenced)) = (ids.as_ref(), referenced_columns.as_ref()) {
             if let Some(rows) = collect_single_table_rows_projected_direct(
+                &mut memory,
                 db,
                 txn,
                 &table.schema,
@@ -579,6 +591,7 @@ fn execute_fused_single_table_from_source(
                 return Ok(Some(ResultSet::new(columns, rows)));
             }
             collect_single_table_rows_projected(
+                &mut memory,
                 db,
                 txn,
                 &table.schema,
@@ -587,7 +600,7 @@ fn execute_fused_single_table_from_source(
                 referenced,
             )?
         } else {
-            collect_single_table_rows(db, txn, &table.schema, ids, filter.as_ref())?
+            collect_single_table_rows(&mut memory, db, txn, &table.schema, ids, filter.as_ref())?
         };
 
     let mut rows = rows
@@ -596,8 +609,16 @@ fn execute_fused_single_table_from_source(
             // Order keys evaluate against the intact source row, then
             // the projection takes ownership and moves plain column
             // values out instead of cloning them.
+            let input = values.allocated_bytes();
             let order_values = order_program.eval_keys(&table.schema, &values)?;
             let projected = projection_program.project_row_owned(&table.schema, values)?;
+            memory.add_force(
+                projected
+                    .allocated_bytes()
+                    .saturating_add(order_values.allocated_bytes())
+                    .saturating_add(96),
+            )?;
+            memory.release_bytes(input);
             Ok((projected, order_values))
         })
         .collect::<Result<Vec<_>, QueryError>>()?;
@@ -606,7 +627,10 @@ fn execute_fused_single_table_from_source(
     let dedup_after_sort = can_dedup_distinct_after_sort(stmt);
     if stmt.distinct && !dedup_after_sort {
         let mut seen = ah_hash_set();
-        rows.retain(|(values, _)| {
+        let mut keys = memory.sibling();
+        let mut unique = 0;
+        for i in 0..rows.len() {
+            let values = &rows[i].0;
             let key = values
                 .iter()
                 .zip(distinct_columns.iter())
@@ -617,8 +641,16 @@ fn execute_fused_single_table_from_source(
                     )
                 })
                 .collect::<Vec<_>>();
-            seen.insert(key)
-        });
+            let bytes = key.allocated_bytes().saturating_add(128);
+            keys.add_force(bytes)?;
+            if seen.insert(key) {
+                rows.swap(unique, i);
+                unique += 1;
+            } else {
+                keys.release_bytes(bytes);
+            }
+        }
+        rows.truncate(unique);
     }
 
     if !stmt.order_by.is_empty() {
@@ -1173,6 +1205,43 @@ fn aggregate_fast_path_referenced_columns(
     Some(cols)
 }
 
+/// Preserve caller order across page-local batched reads and admit each
+/// retained row before fetching the next batch.
+fn projected_pairs(
+    db: &Database,
+    txn: TxnView,
+    table: &TableSchema,
+    ids: &[RowId],
+    referenced: &[usize],
+    memory: &mut ScopedCharge,
+) -> Result<Vec<(RowId, Vec<Value>)>, QueryError> {
+    let mut pairs = Vec::new();
+    let mut keep = |id, values: Vec<Value>| {
+        let bytes = values
+            .allocated_bytes()
+            .saturating_add(std::mem::size_of::<Vec<Value>>());
+        memory.push_owned(&mut pairs, (id, values), bytes)
+    };
+    if table.is_partitioned() {
+        for &id in ids {
+            if let Some(values) = db.read_row_columns(table, id, txn, referenced)? {
+                keep(id, values)?;
+            }
+        }
+    } else {
+        let heap = db.cached_heap_handle(table.id)?;
+        for batch in ids.chunks(64) {
+            let mut part =
+                db.read_row_columns_many_with_handle(&heap, table, batch, txn, referenced)?;
+            restore_row_id_order(&mut part, batch, |(row_id, _)| *row_id);
+            for (id, values) in part {
+                keep(id, values)?;
+            }
+        }
+    }
+    Ok(pairs)
+}
+
 /// Column-narrowed counterpart of `collect_single_table_rows` for the
 /// `ids`-driven branch (i.e. index lookup produced a row id list).
 /// Reads only the projected columns from each row's heap payload,
@@ -1181,6 +1250,7 @@ fn aggregate_fast_path_referenced_columns(
 /// code paths can index by schema column position, and applies the
 /// (compiled) residual filter per row.
 fn collect_single_table_rows_projected(
+    memory: &mut ScopedCharge,
     db: &Database,
     txn: TxnView,
     table: &TableSchema,
@@ -1189,8 +1259,11 @@ fn collect_single_table_rows_projected(
     referenced: &[usize],
 ) -> Result<Vec<Vec<Value>>, QueryError> {
     let schema_len = table.columns.len();
-    let mut rows = Vec::with_capacity(ids.len());
+    let pairs = projected_pairs(db, txn, table, ids, referenced, memory)?;
+    let mut rows = Vec::with_capacity(pairs.len());
     let mut push_row = |compact: Vec<Value>| -> Result<(), QueryError> {
+        let extra = schema_len.saturating_mul(std::mem::size_of::<Value>());
+        memory.add_force(extra)?;
         let mut schema_aligned = vec![Value::Null; schema_len];
         for (i, value) in compact.into_iter().enumerate() {
             let col_idx = referenced[i];
@@ -1206,28 +1279,14 @@ fn collect_single_table_rows_projected(
         rows.push(schema_aligned);
         Ok(())
     };
-    if !table.is_partitioned() {
-        // Batched read: one page pin per page run instead of one per
-        // row, and the column decode plan is compiled once for the
-        // whole id list instead of per row.
-        let heap = db.cached_heap_handle(table.id)?;
-        let mut pairs = db.read_row_columns_many_with_handle(&heap, table, ids, txn, referenced)?;
-        restore_row_id_order(&mut pairs, ids, |(row_id, _)| *row_id);
-        for (_row_id, compact) in pairs {
-            push_row(compact)?;
-        }
-        return Ok(rows);
-    }
-    for &row_id in ids {
-        let Some(compact) = db.read_row_columns(table, row_id, txn, referenced)? else {
-            continue;
-        };
+    for (_, compact) in pairs {
         push_row(compact)?;
     }
     Ok(rows)
 }
 
 fn collect_single_table_rows_projected_direct(
+    memory: &mut ScopedCharge,
     db: &Database,
     txn: TxnView,
     table: &TableSchema,
@@ -1290,19 +1349,7 @@ fn collect_single_table_rows_projected_direct(
             }
             None => None,
         };
-        let mut pairs = if !table.is_partitioned() {
-            let heap = db.cached_heap_handle(table.id)?;
-            db.read_row_columns_many_with_handle(&heap, table, ids, txn, referenced)?
-        } else {
-            let mut pairs = Vec::with_capacity(ids.len());
-            for &row_id in ids {
-                if let Some(row) = db.read_row_columns(table, row_id, txn, referenced)? {
-                    pairs.push((row_id, row));
-                }
-            }
-            pairs
-        };
-        restore_row_id_order(&mut pairs, ids, |(row_id, _)| *row_id);
+        let pairs = projected_pairs(db, txn, table, ids, referenced, memory)?;
         let mut rows = if let Some(filter) = &filter_program {
             let mut rows = Vec::with_capacity(pairs.len());
             for (_, values) in pairs {
@@ -1400,19 +1447,7 @@ fn collect_single_table_rows_projected_direct(
         return Ok(None);
     }
 
-    let mut pairs = if !table.is_partitioned() {
-        let heap = db.cached_heap_handle(table.id)?;
-        db.read_row_columns_many_with_handle(&heap, table, ids, txn, referenced)?
-    } else {
-        let mut pairs = Vec::with_capacity(ids.len());
-        for &row_id in ids {
-            if let Some(row) = db.read_row_columns(table, row_id, txn, referenced)? {
-                pairs.push((row_id, row));
-            }
-        }
-        pairs
-    };
-    restore_row_id_order(&mut pairs, ids, |(row_id, _)| *row_id);
+    let pairs = projected_pairs(db, txn, table, ids, referenced, memory)?;
     let mut rows = Vec::with_capacity(pairs.len());
     for (_row_id, values) in pairs {
         if let Some(filter) = &filter_program {
@@ -1420,8 +1455,16 @@ fn collect_single_table_rows_projected_direct(
                 continue;
             }
         }
+        let input = values.allocated_bytes();
         let order_values = order_program.eval_keys(&projected_schema, &values)?;
         let projected = projection_program.project_row_owned(&projected_schema, values)?;
+        memory.add_force(
+            projected
+                .allocated_bytes()
+                .saturating_add(order_values.allocated_bytes())
+                .saturating_add(96),
+        )?;
+        memory.release_bytes(input);
         rows.push((projected, order_values));
     }
 
@@ -1433,7 +1476,10 @@ fn collect_single_table_rows_projected_direct(
     let dedup_after_sort = can_dedup_distinct_after_sort(stmt);
     if stmt.distinct && !dedup_after_sort {
         let mut seen = ah_hash_set();
-        rows.retain(|(values, _)| {
+        let mut keys = memory.sibling();
+        let mut unique = 0;
+        for i in 0..rows.len() {
+            let values = &rows[i].0;
             let key = values
                 .iter()
                 .zip(distinct_columns.iter())
@@ -1444,8 +1490,16 @@ fn collect_single_table_rows_projected_direct(
                     )
                 })
                 .collect::<Vec<_>>();
-            seen.insert(key)
-        });
+            let bytes = key.allocated_bytes().saturating_add(128);
+            keys.add_force(bytes)?;
+            if seen.insert(key) {
+                rows.swap(unique, i);
+                unique += 1;
+            } else {
+                keys.release_bytes(bytes);
+            }
+        }
+        rows.truncate(unique);
     }
 
     if !stmt.order_by.is_empty() {
@@ -1482,6 +1536,7 @@ fn collect_single_table_rows_projected_direct(
 /// distinct) rows has been produced.  This keeps work proportional to the
 /// requested window rather than table cardinality.
 fn collect_single_table_rows_streaming_window(
+    memory: &mut ScopedCharge,
     db: &Database,
     txn: TxnView,
     table: &TableSchema,
@@ -1513,7 +1568,8 @@ fn collect_single_table_rows_streaming_window(
     let projection_program =
         TableProjectionProgram::compile_once(&stmt.projection, &projected_schema);
     let qualified = db.storage_key_for_table(table);
-    let mut rows = Vec::with_capacity(limit.min(64));
+    let mut rows = Vec::new();
+    let mut keys = memory.sibling();
     let mut qualified_rows = 0usize;
     let distinct_columns = if stmt.distinct {
         single_table_result_columns(stmt, table, None)?
@@ -1524,6 +1580,7 @@ fn collect_single_table_rows_streaming_window(
 
     db.scan_rows_columns_streaming_until(&qualified, txn, scan_columns, |values| {
         crate::engine::cancel::check_cancelled()?;
+        let _scope = crate::engine::executor::mem_budget::StorageLatchAdmissionScope::enter();
         if let Some(filter) = &filter_program {
             if !crate::engine::expr::truthy(&filter.eval(&projected_schema, values)?) {
                 return Ok(false);
@@ -1550,7 +1607,10 @@ fn collect_single_table_rows_streaming_window(
                     )
                 })
                 .collect::<Vec<_>>();
+            let bytes = key.allocated_bytes().saturating_add(128);
+            keys.add_force(bytes)?;
             if !seen.insert(key) {
+                keys.release_bytes(bytes);
                 return Ok(false);
             }
             if qualified_rows < offset {
@@ -1560,7 +1620,8 @@ fn collect_single_table_rows_streaming_window(
         }
 
         qualified_rows = qualified_rows.saturating_add(1);
-        rows.push(projected);
+        let bytes = projected.allocated_bytes();
+        memory.push_owned(&mut rows, projected, bytes)?;
         Ok(rows.len() >= limit)
     })?;
     Ok(rows)
@@ -1590,6 +1651,7 @@ fn restore_row_id_order<T>(items: &mut [T], ids: &[RowId], key: impl Fn(&T) -> R
 }
 
 pub(super) fn collect_single_table_rows(
+    memory: &mut ScopedCharge,
     db: &Database,
     txn: TxnView,
     table: &TableSchema,
@@ -1597,60 +1659,47 @@ pub(super) fn collect_single_table_rows(
     filter: Option<&Expr>,
 ) -> Result<Vec<Vec<Value>>, QueryError> {
     let mut rows = Vec::new();
-    if let Some(ids) = ids {
-        if !table.is_partitioned() {
-            // Same batched-read rationale as
-            // `collect_single_table_rows_projected`: page pins and the
-            // decode plan amortize over the whole id list.
-            let heap = db.cached_heap_handle(table.id)?;
-            let mut stored = db.read_rows_many_with_handle(&heap, table, &ids, txn)?;
-            restore_row_id_order(&mut stored, &ids, |row| row.row_id);
-            for row in stored {
-                if filter
-                    .map(|expr| eval_bool(expr, table, &row.values))
-                    .transpose()?
-                    .unwrap_or(true)
-                {
-                    rows.push(row.values);
-                }
-            }
-            return Ok(rows);
-        }
-        for row_id in ids {
-            let Some(row) = db.read_row(table, row_id, txn)? else {
-                continue;
-            };
-            if filter
-                .map(|expr| eval_bool(expr, table, &row.values))
-                .transpose()?
-                .unwrap_or(true)
-            {
-                rows.push(row.values);
-            }
-        }
-        return Ok(rows);
-    }
-
-    // Partition pruning: when the filter exposes equality/range/IN on
-    // the partition key, only visit the matching partition heaps.
-    let pruned =
-        crate::engine::executor::partition_router::pruned_storage_ids_from_filter(table, filter);
-    let storage_key = db.storage_key_for_table(table);
-    let scan_call = || db.scan_rows(&storage_key, txn);
-    let stored = match pruned {
-        Some(ids) => {
-            crate::engine::executor::partition_router::with_pruned_partitions(ids, scan_call)
-        }
-        None => scan_call(),
-    }?;
-    for row in stored {
+    let mut visit = |values: Vec<Value>| -> Result<(), QueryError> {
         if filter
-            .map(|expr| eval_bool(expr, table, &row.values))
+            .map(|expr| eval_bool(expr, table, &values))
             .transpose()?
             .unwrap_or(true)
         {
-            rows.push(row.values);
+            let bytes = values.allocated_bytes();
+            memory.push_owned(&mut rows, values, bytes)?;
         }
+        Ok(())
+    };
+    if let Some(ids) = ids {
+        if !table.is_partitioned() {
+            let heap = db.cached_heap_handle(table.id)?;
+            for batch in ids.chunks(64) {
+                let mut stored = db.read_rows_many_with_handle(&heap, table, batch, txn)?;
+                restore_row_id_order(&mut stored, batch, |row| row.row_id);
+                for row in stored {
+                    visit(row.values)?;
+                }
+            }
+        } else {
+            for row_id in ids {
+                if let Some(row) = db.read_row(table, row_id, txn)? {
+                    visit(row.values)?;
+                }
+            }
+        }
+    } else {
+        let pruned = crate::engine::executor::partition_router::pruned_storage_ids_from_filter(
+            table, filter,
+        );
+        let storage_key = db.storage_key_for_table(table);
+        let mut scan =
+            || db.scan_rows_ordered_streaming_owned(&storage_key, txn, |row| visit(row.values));
+        match pruned {
+            Some(ids) => {
+                crate::engine::executor::partition_router::with_pruned_partitions(ids, scan)
+            }
+            None => scan(),
+        }?;
     }
     Ok(rows)
 }

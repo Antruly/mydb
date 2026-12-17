@@ -375,9 +375,17 @@ pub(super) fn execute_insert(
     }
     let _dml_expression_guard = crate::engine::expr::DmlExpressionGuard::new();
     let _ignore_coercion = crate::storage::DmlIgnoreCoercionGuard::new(stmt.ignore);
+    let mut literals = super::mem_budget::ScopedCharge::new(0);
     if let Some(predicate) = &mut stmt.view_check_predicate {
         let table = db.table(&stmt.table)?;
-        super::dml::prepare_view_check(db, txn, predicate, &table, stmt.target_alias.as_deref())?;
+        super::dml::prepare_view_check(
+            db,
+            txn,
+            &mut literals,
+            predicate,
+            &table,
+            stmt.target_alias.as_deref(),
+        )?;
     }
     // M5.C2 — `INSERT INTO t PARTITION (p0, p1) ...` resolves to a set of
     // allowed storage_ids. Every routed row must land in one of them; if
@@ -413,7 +421,7 @@ pub(super) fn execute_insert(
             for row in &mut rows {
                 for expr in row {
                     if super::prepared_dml::expr_contains_subquery(expr) {
-                        super::dml::materialize_subqueries(db, txn, expr)?;
+                        super::dml::materialize_subqueries(db, txn, &mut literals, expr)?;
                     }
                 }
             }
@@ -3436,8 +3444,9 @@ fn apply_insert_duplicate<const TRIGGERS: bool>(
             let idx = table.column_index(&assignment.column)?;
             let mut expr =
                 bind_on_duplicate_expr(&assignment.value, table, Some(idx), proposed, alias)?;
+            let mut literals = super::mem_budget::ScopedCharge::new(0);
             if super::prepared_dml::expr_contains_subquery(&expr) {
-                super::dml::materialize_subqueries(db, txn, &mut expr)?;
+                super::dml::materialize_subqueries(db, txn, &mut literals, &mut expr)?;
             }
             new_values[idx] = crate::engine::expr::binary_assignment_value(
                 eval_expr(&expr, table, &new_values)?,

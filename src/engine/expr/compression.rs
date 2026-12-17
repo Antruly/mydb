@@ -124,7 +124,8 @@ fn decode(
         return Ok(None);
     }
     decoder.reset(true);
-    let mut out = Vec::with_capacity(expected.min(1024 * 1024));
+    let mut out = Vec::new();
+    let mut memory = crate::engine::executor::mem_budget::ScopedCharge::new(0);
     let mut buffer = [0; 16 * 1024];
     loop {
         crate::engine::cancel::check_cancelled()?;
@@ -146,10 +147,24 @@ fn decode(
             return Ok(None);
         };
         let produced = (decoder.total_out() - previous) as usize;
-        out.extend_from_slice(&buffer[..produced]);
-        if out.len() > expected {
+        if produced > expected.saturating_sub(out.len()) {
             return Ok(None);
         }
+        if produced > out.capacity() - out.len() {
+            let next = out
+                .capacity()
+                .saturating_mul(2)
+                .max(out.len() + produced)
+                .min(expected);
+            let extra = next - out.len();
+            crate::engine::executor::mem_budget::try_reserve_vec_hard(
+                &mut out,
+                extra,
+                &mut memory,
+                "UNCOMPRESS output",
+            )?;
+        }
+        out.extend_from_slice(&buffer[..produced]);
         if status == flate2::Status::StreamEnd {
             return Ok(Some(out));
         }
@@ -379,6 +394,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sql_memory_decoder_admits_actual_growth_and_discards_failed_stream() {
+        use crate::engine::executor::mem_budget::*;
+        let input = vec![42; 512 * 1024];
+        let compressed = fresh(&input).unwrap();
+        let budget = std::sync::Arc::new(MemBudget::process_tracked_for_test(64));
+        with_test_effective_memory_limit(256 * 1024, || {
+            with_query_budget(budget.clone(), || {
+                let err = uncompress(&compressed[4..], input.len()).unwrap_err();
+                assert_eq!(err.code(), 1037);
+                assert_eq!(err.sql_state().as_str(), "HY001");
+            });
+        });
+        assert_eq!(budget.used(), 0);
+        assert_eq!(
+            uncompress(&compressed[4..], input.len()).unwrap(),
+            Some(input)
+        );
     }
 
     #[test]
