@@ -150,7 +150,7 @@ pub(super) fn evaluate(name: &str, values: &[Value]) -> Result<Value, QueryError
     let Value::Bytes(replacement) = &values[2] else {
         unreachable!()
     };
-    let mut out = Vec::new();
+    let mut out = RegexpOutput::new();
     let mut search = start;
     let mut copied = 0;
     let mut seen = 0;
@@ -158,7 +158,7 @@ pub(super) fn evaluate(name: &str, values: &[Value]) -> Result<Value, QueryError
         let m = caps.get(0).unwrap();
         seen += 1;
         if occurrence == 0 || seen == occurrence.max(1) {
-            if !regexp_append(&mut out, 0, &subject[copied..input.byte_offset(m.start())])
+            if !regexp_append(&mut out, 0, &subject[copied..input.byte_offset(m.start())])?
                 || !expand(&caps, &re, replacement, &mut out, &input, subject)?
             {
                 return Ok(Value::Null);
@@ -177,17 +177,17 @@ pub(super) fn evaluate(name: &str, values: &[Value]) -> Result<Value, QueryError
             break;
         }
     }
-    if !regexp_append(&mut out, 0, &subject[copied..]) {
+    if !regexp_append(&mut out, 0, &subject[copied..])? {
         return Ok(Value::Null);
     }
-    Ok(Value::Bytes(out))
+    Ok(Value::Bytes(out.data))
 }
 
 fn expand(
     caps: &crate::engine::mysql_regex::Captures<'_>,
     re: &crate::engine::mysql_regex::Regex,
     replacement: &[u8],
-    out: &mut Vec<u8>,
+    out: &mut RegexpOutput,
     input: &Subject<'_>,
     subject: &[u8],
 ) -> Result<bool, QueryError> {
@@ -219,7 +219,7 @@ fn expand(
                 } else {
                     next
                 };
-                if !regexp_append(out, 0, &[byte]) {
+                if !regexp_append(out, 0, &[byte])? {
                     return Ok(false);
                 }
             }
@@ -244,7 +244,7 @@ fn expand(
                         0,
                         &subject
                             [input.byte_offset(matched.start())..input.byte_offset(matched.end())],
-                    ) {
+                    )? {
                         return Ok(false);
                     }
                 }
@@ -282,11 +282,11 @@ fn expand(
                     out,
                     0,
                     &subject[input.byte_offset(m.start())..input.byte_offset(m.end())],
-                ) {
+                )? {
                     return Ok(false);
                 }
             }
-        } else if !regexp_append(out, 0, &[b]) {
+        } else if !regexp_append(out, 0, &[b])? {
             return Ok(false);
         }
     }

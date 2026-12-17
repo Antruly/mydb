@@ -6358,14 +6358,14 @@ impl<'a> JsonTableLevel<'a> {
                 payload = context.start + range.start..context.start + range.end;
                 Vec::new()
             } else {
-                let nodes = path.eval(root);
+                let nodes = path.eval(root)?;
                 charge.add_non_spillable(
                     nodes
                         .len()
                         .saturating_mul(std::mem::size_of::<std::ops::Range<usize>>()),
                 )?;
                 nodes
-                    .into_iter()
+                    .iter()
                     .map(|node| {
                         // Path evaluation only returns borrowed nodes of this document.
                         let start = node.identity() - doc.as_ptr() as usize;
@@ -6510,9 +6510,9 @@ fn json_table_column_value(
     let path = crate::engine::func_cache::cached_json_path(path)?;
     let root = crate::engine::json::JsonbRef::new(context)?;
     let matches = if !exists && matches!(data_type, crate::parser::DataType::Json) {
-        path.eval(root)
+        path.eval(root)?
     } else {
-        path.first_matches(root, if exists { 1 } else { 2 })
+        path.first_matches(root, if exists { 1 } else { 2 })?
     };
     if exists {
         let present = i64::from(!matches.is_empty());

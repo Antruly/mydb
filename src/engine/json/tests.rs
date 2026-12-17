@@ -204,8 +204,9 @@ fn extract_texts(doc: &str, path: &str) -> Vec<String> {
     let b = parse_text(doc, 1, "t").unwrap();
     let root = JsonbRef::new(&b).unwrap();
     let p = JsonPath::parse(path).unwrap();
-    p.eval(root)
-        .into_iter()
+    let matches = p.eval(root).unwrap();
+    matches
+        .iter()
         .map(|n| {
             let mut s = String::new();
             n.write_text(&mut s);

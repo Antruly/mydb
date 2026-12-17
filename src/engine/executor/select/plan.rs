@@ -4178,13 +4178,37 @@ impl PlanStream for LimitedSeqScanStream {
     }
 }
 
+pub(super) fn scan_field_bytes(values: &[Value]) -> usize {
+    use crate::engine::executor::memory_footprint::AllocatedBytes;
+    values.iter().fold(
+        values
+            .len()
+            .saturating_mul(std::mem::size_of::<PlanField>()),
+        |sum, v| sum.saturating_add(v.allocated_bytes()),
+    )
+}
+
 pub(super) struct MaterializedStream {
+    _charge: Option<crate::engine::executor::mem_budget::ScopedCharge>,
     iter: std::vec::IntoIter<PlanRow>,
 }
 
 impl MaterializedStream {
+    pub(super) fn from_scan(
+        (rows, charge): (
+            Vec<PlanRow>,
+            crate::engine::executor::mem_budget::ScopedCharge,
+        ),
+    ) -> Self {
+        Self {
+            iter: rows.into_iter(),
+            _charge: Some(charge),
+        }
+    }
+
     pub(super) fn new(rows: Vec<PlanRow>) -> Self {
         Self {
+            _charge: None,
             iter: rows.into_iter(),
         }
     }
@@ -4853,15 +4877,17 @@ fn execute_plan_stream_inner(
             ..
         } => {
             if crate::planner::connection_thread_execution_required() {
-                return Ok(Box::new(MaterializedStream::new(scan_plan_table(
-                    db,
-                    txn,
-                    table,
-                    filter,
-                    runtime_filters,
-                    projected_columns.as_deref().map(|v| v.as_slice()),
-                    false,
-                )?)));
+                return Ok(Box::new(MaterializedStream::from_scan(
+                    scan_plan_table_charged(
+                        db,
+                        txn,
+                        table,
+                        filter,
+                        runtime_filters,
+                        projected_columns.as_deref().map(|v| v.as_slice()),
+                        false,
+                    )?,
+                )));
             }
             super::stream::seq_scan_stream(
                 db,
@@ -4881,15 +4907,17 @@ fn execute_plan_stream_inner(
             ..
         } => {
             if crate::planner::connection_thread_execution_required() {
-                return Ok(Box::new(MaterializedStream::new(scan_plan_table(
-                    db,
-                    txn,
-                    table,
-                    filter,
-                    runtime_filters,
-                    projected_columns.as_deref().map(|v| v.as_slice()),
-                    true,
-                )?)));
+                return Ok(Box::new(MaterializedStream::from_scan(
+                    scan_plan_table_charged(
+                        db,
+                        txn,
+                        table,
+                        filter,
+                        runtime_filters,
+                        projected_columns.as_deref().map(|v| v.as_slice()),
+                        true,
+                    )?,
+                )));
             }
             super::stream::seq_scan_stream(
                 db,
