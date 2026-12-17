@@ -33302,13 +33302,17 @@ fn check_projected_scan_cache(spilled: bool) {
     let columns = &[0, 3, 1, 0];
     // The load can occupy every raw page. Exercise the fallback first,
     // then release resident frames for optional projection admission.
-    let (pressure, _) = read(snapshot, columns, 16, 64);
+    let block = scan_cache::PAGES as u64;
+    let end = 4 * block;
+    let first_page = block + 6;
+    let middle_page = 2 * block + 6;
+    let (pressure, _) = read(snapshot, columns, block, end);
     db.flush_data_cache().unwrap();
-    let (expected, hit) = read(snapshot, columns, 16, 64);
+    let (expected, hit) = read(snapshot, columns, block, end);
     assert!(!hit);
     assert!(!expected.is_empty());
     assert_eq!(pressure, expected);
-    let (actual, hit) = read(snapshot, columns, 16, 64);
+    let (actual, hit) = read(snapshot, columns, block, end);
     assert_eq!(actual, expected);
     assert!(hit);
     {
@@ -33318,28 +33322,28 @@ fn check_projected_scan_cache(spilled: bool) {
                 .scan_cache
                 .get()
                 .unwrap()
-                .is_spilled(&heap, 22),
+                .is_spilled(&heap, first_page),
             spilled
         );
-        assert_eq!(heap.has_projected_page(22, 0), !spilled);
+        assert_eq!(heap.has_projected_page(first_page, 0), !spilled);
     }
-    let (part, hit) = read(snapshot, columns, 20, 45);
+    let (part, hit) = read(snapshot, columns, block + 4, 3 * block - 3);
     assert!(hit);
     assert!(expected.windows(part.len()).any(|w| w == part));
-    let (wide, hit) = read(snapshot, &[0, 2], 20, 45);
+    let (wide, hit) = read(snapshot, &[0, 2], block + 4, 3 * block - 3);
     assert!(!hit);
     assert!(wide.iter().all(|r| r[1] == Value::String("p".repeat(3000))));
     let probes = [
         RowId {
-            page_id: 22,
+            page_id: first_page as u32,
             slot_id: 0,
         },
         RowId {
-            page_id: 32,
+            page_id: (2 * block) as u32,
             slot_id: 2,
         },
         RowId {
-            page_id: 55,
+            page_id: (3 * block + 7) as u32,
             slot_id: 3,
         },
     ];
@@ -33402,7 +33406,7 @@ fn check_projected_scan_cache(spilled: bool) {
     // Cover a full block, a corrupt middle block and a valid suffix.
     // The sorted prefix visitor must stop before the damaged range and
     // the predicate-first reader must resume without replaying callbacks.
-    let bulk: Vec<_> = (16..64)
+    let bulk: Vec<_> = (block as u32..end as u32)
         .flat_map(|page_id| (0..2).map(move |slot_id| RowId { page_id, slot_id }))
         .collect();
     let check_bulk = |expected_prefix| {
@@ -33452,13 +33456,13 @@ fn check_projected_scan_cache(spilled: bool) {
             .scan_cache
             .get()
             .unwrap()
-            .damage_spilled_page(&heap, 38);
+            .damage_spilled_page(&heap, middle_page);
         drop(heap);
-        check_bulk(32);
+        check_bulk(scan_cache::PAGES * 2);
     }
     // One damaged block followed by valid cached blocks must fall back
     // without duplicate visits, lost rows or exposing corrupt projected data.
-    assert_eq!(read(snapshot, columns, 16, 64).0, expected);
+    assert_eq!(read(snapshot, columns, block, end).0, expected);
     // A covered predicate cannot authorize a missing output column. A
     // callback that asks to resume mid-window must not see later rows.
     {
@@ -33485,13 +33489,14 @@ fn check_projected_scan_cache(spilled: bool) {
         let stamp = heap.projection_cache().unwrap().stamp(&heap.file_key);
         let mut file = std::fs::File::open(&heap.file_key.path).unwrap();
         let mut bytes = vec![0; scan_cache::PAGES * PAGE_SIZE];
-        file.seek(SeekFrom::Start(16 * PAGE_SIZE as u64)).unwrap();
+        file.seek(SeekFrom::Start(block * PAGE_SIZE as u64))
+            .unwrap();
         file.read_exact(&mut bytes).unwrap();
         (stamp, bytes)
     };
     let writer = db.begin_txn().unwrap();
     let id = RowId {
-        page_id: 22,
+        page_id: first_page as u32,
         slot_id: 0,
     };
     db.update_row_by_id(writer, &table, id, |old| {
@@ -33504,7 +33509,7 @@ fn check_projected_scan_cache(spilled: bool) {
         writer,
         &table,
         RowId {
-            page_id: 38,
+            page_id: middle_page as u32,
             slot_id: 1,
         },
     )
@@ -33513,22 +33518,22 @@ fn check_projected_scan_cache(spilled: bool) {
         let heap = handle.read();
         heap.projection_cache()
             .unwrap()
-            .remember(&heap, 16, &image, stamp);
+            .remember(&heap, block, &image, stamp);
     }
-    let (dirty, hit) = read(writer, columns, 16, 64);
+    let (dirty, hit) = read(writer, columns, block, end);
     assert!(!hit);
     assert_eq!(dirty.len() + 1, expected.len());
     assert!(dirty
         .iter()
         .any(|row| row[2] == Value::String("changed".into())));
-    assert_eq!(read(snapshot, columns, 16, 64).0, expected);
+    assert_eq!(read(snapshot, columns, block, end).0, expected);
     db.rollback_txn(writer.txn_id).unwrap();
-    assert_eq!(read(snapshot, columns, 16, 64).0, expected);
-    assert!(read(snapshot, columns, 48, 64).1);
+    assert_eq!(read(snapshot, columns, block, end).0, expected);
+    assert!(read(snapshot, columns, 3 * block, end).1);
     db.flush_data_cache().unwrap();
-    assert!(!read(snapshot, columns, 48, 64).1);
+    assert!(!read(snapshot, columns, 3 * block, end).1);
     assert!(handle.read().buffer_pool.release_scan_blocks(usize::MAX));
-    assert_eq!(read(snapshot, columns, 16, 64), (expected, false));
+    assert_eq!(read(snapshot, columns, block, end), (expected, false));
     db.rollback_txn(snapshot.txn_id).unwrap();
 
     let final_write = db.begin_txn().unwrap();
@@ -33540,7 +33545,7 @@ fn check_projected_scan_cache(spilled: bool) {
     .unwrap();
     db.commit_txn(final_write.txn_id).unwrap();
     let reader = db.begin_txn().unwrap();
-    let committed = read(reader, columns, 16, 64).0;
+    let committed = read(reader, columns, block, end).0;
     assert_eq!(
         committed
             .iter()

@@ -588,11 +588,13 @@ pub(super) struct VecJoinSpillWriterPool {
     pending: Vec<Option<PendingSpillBatch>>,
     buffer_charge: mem_budget::ScopedCharge,
     buffer_cap: usize,
+    buffer_used: usize,
 }
 
 struct PendingSpillBatch {
     batch: Batch,
     bytes: usize,
+    payload: usize,
 }
 
 impl VecJoinSpillWriterPool {
@@ -623,6 +625,7 @@ impl VecJoinSpillWriterPool {
             epoch: 0,
             bytes: 0,
             pending,
+            buffer_used: buffer_charge.charged(),
             buffer_charge,
             buffer_cap,
         }
@@ -663,9 +666,18 @@ impl VecJoinSpillWriterPool {
             self.write(partition, &pending.batch)?;
             let bytes = pending.bytes;
             drop(pending);
-            self.buffer_charge.release_bytes(bytes);
+            self.release_buffer(bytes);
         }
         Ok(())
+    }
+
+    // Reuse a bounded amount of already charged slack across fragments.
+    fn release_buffer(&mut self, bytes: usize) {
+        self.buffer_used -= bytes;
+        let slack = self.buffer_charge.charged() - self.buffer_used;
+        if slack > 64 * 1024 {
+            self.buffer_charge.release_bytes(slack - 32 * 1024);
+        }
     }
 
     fn reserve_buffer(&mut self, bytes: usize) -> Result<bool, QueryError> {
@@ -673,7 +685,10 @@ impl VecJoinSpillWriterPool {
             return Ok(false);
         }
         loop {
-            if self.buffer_charge.add_within(bytes, self.buffer_cap) {
+            let required = self.buffer_used.saturating_add(bytes);
+            let extra = required.saturating_sub(self.buffer_charge.charged());
+            if extra == 0 || self.buffer_charge.add_within(extra, self.buffer_cap) {
+                self.buffer_used = required;
                 return Ok(true);
             }
             let Some((largest, _)) = self
@@ -691,132 +706,123 @@ impl VecJoinSpillWriterPool {
         }
     }
 
-    /// Radix routing commonly emits only a handful of rows per block.
-    /// Coalesce bounded typed lanes before encoding, so replay does not
-    /// allocate and charge every column once per tiny input fragment.
-    fn append(&mut self, partition: usize, batch: Batch) -> Result<(), QueryError> {
-        if self.pending.is_empty() {
-            return self.write(partition, &batch);
-        }
-        let coalescible = batch.selection().is_none()
-            && batch.columns().iter().all(|column| {
-                matches!(
-                    column,
-                    ColumnVector::Null { .. }
-                        | ColumnVector::Bool { .. }
-                        | ColumnVector::I64 { .. }
-                        | ColumnVector::U64 { .. }
-                        | ColumnVector::F64 { .. }
-                        | ColumnVector::Date32 { .. }
-                        | ColumnVector::Time64 { .. }
-                        | ColumnVector::DateTime64 { .. }
-                        | ColumnVector::Timestamp64 { .. }
-                        | ColumnVector::Decimal32 { .. }
-                        | ColumnVector::Decimal64 { .. }
-                        | ColumnVector::Decimal128 { .. }
-                        | ColumnVector::Utf8 { .. }
-                        | ColumnVector::Bytes { .. }
-                        | ColumnVector::Json { .. }
-                        | ColumnVector::Geometry { .. }
-                        | ColumnVector::Vector { .. }
-                )
-            });
-        let target_rows = DEFAULT_BATCH_ROWS.min(1024);
-        if !coalescible || batch.num_rows() >= target_rows {
-            self.flush_pending(partition)?;
-            return self.write(partition, &batch);
-        }
-        let compatible = self.pending[partition].as_ref().is_none_or(|pending| {
-            Arc::ptr_eq(pending.batch.schema(), batch.schema())
-                && pending.batch.columns().len() == batch.columns().len()
-                && pending
-                    .batch
-                    .columns()
-                    .iter()
-                    .zip(batch.columns())
-                    .all(|(left, right)| {
-                        std::mem::discriminant(left) == std::mem::discriminant(right)
-                            && left.decimal_scale() == right.decimal_scale()
-                    })
-        });
-        if !compatible {
-            self.flush_pending(partition)?;
+    /// Scatter physical row ids directly into the retained native lanes.
+    /// A small partition fragment needs neither a temporary batch nor a
+    /// second gather. Repeated row ids count once per occurrence.
+    fn append_selected(
+        &mut self,
+        partition: usize,
+        batch: &Batch,
+        indices: &[usize],
+    ) -> Result<(), QueryError> {
+        let mut payload = 0usize;
+        let mut native = true;
+        for column in batch.columns() {
+            match column {
+                ColumnVector::Utf8 { offsets, .. }
+                | ColumnVector::Bytes { offsets, .. }
+                | ColumnVector::Json { offsets, .. }
+                | ColumnVector::Geometry { offsets, .. }
+                | ColumnVector::Vector { offsets, .. } => {
+                    for &row in indices {
+                        payload =
+                            payload.saturating_add((offsets[row + 1] - offsets[row]) as usize);
+                    }
+                }
+                ColumnVector::Generic { .. } | ColumnVector::DecimalWide { .. } => {
+                    native = false;
+                    for &row in indices {
+                        payload = payload.saturating_add(column.owned_value_bytes(row));
+                    }
+                }
+                _ => {}
+            }
         }
         let metadata = batch
             .columns()
             .len()
             .saturating_mul(std::mem::size_of::<ColumnVector>())
             .saturating_add(128);
-        let bytes = batch.memory_bytes().saturating_add(metadata);
-        if let Some(pending) = self.pending[partition].take() {
-            let variable_payload = pending.batch.columns().iter().chain(batch.columns()).fold(
-                0usize,
-                |bytes, column| {
-                    bytes.saturating_add(match column {
-                        ColumnVector::Utf8 { data, .. }
-                        | ColumnVector::Bytes { data, .. }
-                        | ColumnVector::Json { data, .. }
-                        | ColumnVector::Geometry { data, .. }
-                        | ColumnVector::Vector { data, .. } => data.capacity(),
-                        _ => 0,
-                    })
-                },
-            );
-            // The old arrays and their replacements may coexist during Vec
-            // growth. The incoming block is still covered by the caller's
-            // gather reservation; reserve the old/new overlap before copying.
-            let rows = pending.batch.num_rows().saturating_add(batch.num_rows());
-            let extra = rows
-                .saturating_mul(batch.columns().len())
-                // Reserve geometric growth at the widest admitted lane,
-                // including new validity masks and column metadata.
-                .saturating_mul(2 * std::mem::size_of::<i128>() + 2)
-                .saturating_add(metadata.saturating_mul(2))
-                // Appending byte lanes may retain the old allocation while
-                // allocating up to twice the combined payload capacity.
-                .saturating_add(variable_payload.saturating_mul(2))
-                .saturating_add(
-                    batch
-                        .num_rows()
-                        .saturating_mul(std::mem::size_of::<usize>()),
-                );
-            if self.reserve_buffer(extra)? {
-                let schema = pending.batch.schema().clone();
-                let old = pending.bytes;
-                let (mut columns, owner) = pending.batch.into_columns()?.into_parts();
-                let indices = (0..batch.num_rows()).collect::<Vec<_>>();
-                for (target, input) in columns.iter_mut().zip(batch.columns()) {
-                    target.append_rows_from(input, &indices);
-                }
-                drop(owner);
-                let merged = Batch::with_row_count(schema, columns, rows);
-                let retained = merged.memory_bytes().saturating_add(metadata);
-                debug_assert!(retained <= old.saturating_add(extra));
-                self.buffer_charge
-                    .release_bytes(old.saturating_add(extra).saturating_sub(retained));
-                self.pending[partition] = Some(PendingSpillBatch {
-                    batch: merged,
-                    bytes: retained,
+        let target_rows = DEFAULT_BATCH_ROWS.min(1024);
+        if !self.pending.is_empty() {
+            let compatible = native
+                && indices.len() < target_rows
+                && self.pending[partition].as_ref().is_none_or(|pending| {
+                    Arc::ptr_eq(pending.batch.schema(), batch.schema())
+                        && pending.batch.columns().len() == batch.columns().len()
+                        && pending.batch.columns().iter().zip(batch.columns()).all(
+                            |(left, right)| {
+                                std::mem::discriminant(left) == std::mem::discriminant(right)
+                                    && left.decimal_scale() == right.decimal_scale()
+                            },
+                        )
                 });
-                if rows >= target_rows {
-                    self.flush_pending(partition)?;
+            if !compatible {
+                self.flush_pending(partition)?;
+            } else {
+                let mut pending = self.pending[partition].take();
+                let old = pending.as_ref().map_or(0, |p| p.bytes);
+                let rows = pending.as_ref().map_or(0, |p| p.batch.num_rows()) + indices.len();
+                let payload = payload.saturating_add(pending.as_ref().map_or(0, |p| p.payload));
+                // Cover the old/new overlap during geometric growth of all
+                // native lanes, offsets, masks and variable-length buffers.
+                let extra = rows
+                    .max(4)
+                    .saturating_mul(batch.columns().len())
+                    .saturating_mul(2 * std::mem::size_of::<i128>() + 2)
+                    .saturating_add(metadata.saturating_mul(2))
+                    .saturating_add(payload.saturating_mul(2));
+                if self.reserve_buffer(extra)? {
+                    let mut merged = match pending.take() {
+                        Some(p) => p.batch,
+                        None => Batch::with_row_count(
+                            batch.schema().clone(),
+                            batch
+                                .columns()
+                                .iter()
+                                .map(|c| c.empty_like_reserved(indices.len()))
+                                .collect::<Result<_, _>>()?,
+                            0,
+                        ),
+                    };
+                    merged.append_private_rows(batch, indices);
+                    let retained = merged.memory_bytes().saturating_add(metadata);
+                    self.release_buffer(old + extra - retained);
+                    self.pending[partition] = Some(PendingSpillBatch {
+                        batch: merged,
+                        bytes: retained,
+                        payload,
+                    });
+                    if rows >= target_rows {
+                        self.flush_pending(partition)?;
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                self.pending[partition] = pending;
+                self.flush_pending(partition)?;
             }
-            // No optional workspace remains. Persist the retained prefix and
-            // the new block directly without retrying or dropping either.
-            self.write(partition, &pending.batch)?;
-            let bytes = pending.bytes;
-            drop(pending);
-            self.buffer_charge.release_bytes(bytes);
-            return self.write(partition, &batch);
         }
-        if self.reserve_buffer(bytes)? {
-            self.pending[partition] = Some(PendingSpillBatch { batch, bytes });
-            Ok(())
-        } else {
-            self.write(partition, &batch)
-        }
+        // No optional coalescing workspace, or a lane requiring the full
+        // codec. Gather exactly one partition, including duplicate payloads.
+        let gather = indices
+            .len()
+            .saturating_mul(batch.columns().len())
+            .saturating_mul(std::mem::size_of::<i128>() + 2)
+            .saturating_add(metadata)
+            .saturating_add(payload)
+            .saturating_add(std::mem::size_of_val(indices));
+        let _charge = mem_budget::force_charge_scoped(gather)?;
+        let ids = indices.iter().map(|&row| row as u32).collect::<Vec<_>>();
+        let compact = Batch::with_row_count(
+            batch.schema().clone(),
+            batch
+                .columns()
+                .iter()
+                .map(|column| column.take_indices_exact(&ids))
+                .collect(),
+            ids.len(),
+        );
+        self.write(partition, &compact)
     }
 
     fn finish(mut self) -> Result<u64, QueryError> {
@@ -848,10 +854,12 @@ pub(super) fn spill_vec_join_batch(
     let _routing_charge = mem_budget::force_charge_scoped(
         batch
             .visible_rows()
-            .saturating_mul(8)
-            .saturating_add(partitions.saturating_mul(std::mem::size_of::<Vec<u32>>())),
+            .saturating_mul(3)
+            .saturating_add(partitions + 1)
+            .saturating_mul(std::mem::size_of::<usize>()),
     )?;
-    let mut routed: Vec<Vec<u32>> = (0..partitions).map(|_| Vec::new()).collect();
+    let mut offsets = vec![0usize; partitions + 1];
+    let mut routed = Vec::with_capacity(batch.visible_rows());
     let mut key = Vec::with_capacity(64);
     let mut filtered = 0u64;
     let component_prefilter_available =
@@ -921,26 +929,26 @@ pub(super) fn spill_vec_join_batch(
             *null_sequence = null_sequence.saturating_add(1);
             partition
         };
-        routed[partition].push(row_idx as u32);
+        offsets[partition] += 1;
+        routed.push((partition, row_idx));
     }
-    for (partition, indices) in routed.iter().enumerate() {
-        if indices.is_empty() {
-            continue;
+    // Prefix sums become start offsets after a stable reverse scatter.
+    let mut end = 0;
+    for count in &mut offsets {
+        end += *count;
+        *count = end;
+    }
+    let mut rows = vec![0usize; routed.len()];
+    for (partition, row) in routed.into_iter().rev() {
+        offsets[partition] -= 1;
+        rows[offsets[partition]] = row;
+    }
+    for (partition, bounds) in offsets.windows(2).enumerate() {
+        let indices = &rows[bounds[0]..bounds[1]];
+        if !indices.is_empty() {
+            crate::engine::cancel::check_cancelled()?;
+            writers.append_selected(partition, batch, indices)?;
         }
-        crate::engine::cancel::check_cancelled()?;
-        // At most one gathered partition batch is live. The ordinary spill
-        // codec preserves every lane type, null bitmap and decimal scale.
-        let _gather_charge = mem_budget::force_charge_scoped(batch.memory_bytes())?;
-        let compact = Batch::with_row_count(
-            batch.schema().clone(),
-            batch
-                .columns()
-                .iter()
-                .map(|column| column.take_indices(indices))
-                .collect(),
-            indices.len(),
-        );
-        writers.append(partition, compact)?;
     }
     Ok(filtered)
 }
@@ -2621,7 +2629,9 @@ mod columnar_partition_tests {
                             .visible_indices()
                             .map(|row| format!("{:?}", batch.row(row))),
                     );
-                    writers.append(0, batch.clone()).unwrap();
+                    writers
+                        .append_selected(0, &batch, &batch.visible_indices().collect::<Vec<_>>())
+                        .unwrap();
                     assert!(writers.buffer_charge.charged() <= writers.buffer_cap);
                 }
                 writers.finish().unwrap();
@@ -2712,7 +2722,9 @@ mod columnar_partition_tests {
                             .visible_indices()
                             .map(|row| format!("{:?}", batch.row(row))),
                     );
-                    writers.append(0, batch).unwrap();
+                    writers
+                        .append_selected(0, &batch, &batch.visible_indices().collect::<Vec<_>>())
+                        .unwrap();
                 }
                 writers.finish().unwrap();
                 let mut reader = crate::engine::executor::spill_quota::TrackedSpillReader::open(

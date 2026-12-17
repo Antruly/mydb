@@ -6,7 +6,10 @@ use crate::engine::executor::mem_budget::ControlledMemoryCharge;
 mod spill;
 pub(super) use spill::ProjectionScratch;
 
-pub(super) const PAGES: usize = 16;
+// Amortize the dictionary and row template over up to 1 MiB of source
+// pages. Reads and integrity checks remain page-granular. The builder
+// holds at most one charged partial block per active scan.
+pub(super) const PAGES: usize = 64;
 const WIDTH: usize = 128;
 const TEXT: usize = 32;
 const SHARDS: usize = 32;

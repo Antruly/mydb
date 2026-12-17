@@ -2271,6 +2271,19 @@ impl Batch {
         }
     }
 
+    /// Append to a private, externally budgeted spill buffer. Callers must
+    /// verify lane and scale compatibility before modifying any column.
+    pub(crate) fn append_private_rows(&mut self, source: &Batch, rows: &[usize]) {
+        debug_assert!(self.selection.is_none());
+        let owner = Arc::get_mut(&mut self.columns).expect("private spill buffer");
+        debug_assert!(owner.charge.is_none());
+        for (target, input) in owner.columns.iter_mut().zip(source.columns()) {
+            target.append_rows_from(input, rows);
+        }
+        self.num_rows += rows.len();
+        owner.rows = self.num_rows;
+    }
+
     #[cfg(test)]
     pub fn empty(schema: Arc<BatchSchema>) -> Self {
         Self {

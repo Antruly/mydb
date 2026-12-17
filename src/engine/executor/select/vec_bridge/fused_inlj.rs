@@ -185,12 +185,11 @@ pub(super) fn try_build_fused_neq_batch_input<'a>(
         input.stream.prefer_key_locality(&[column]);
     }
     let schema = template_to_batch_schema(&template);
+    // A monotone subset can discard unused lanes after probing without
+    // changing physical row ids. Reordered or duplicated outputs retain
+    // the bounded gather path.
     let global_checked = !spec_global_probe_eligible(plan, &spec)
-        || output_columns.len() != left_template.len()
-        || output_columns
-            .iter()
-            .enumerate()
-            .any(|(column, &source)| column != source);
+        || output_columns.windows(2).any(|pair| pair[0] >= pair[1]);
     Ok(Some(VecBatchInput {
         stream: Box::new(FusedNeqBatchOperator {
             plan: Some(plan),
@@ -290,6 +289,13 @@ impl FusedNeqBatchOperator<'_> {
         for (mut batch, selected) in self.replay.drain(..).zip(selections) {
             if selected.is_empty() {
                 continue;
+            }
+            if batch.columns().len() != self.output_columns.len() {
+                let columns = batch.try_columns_mut()?;
+                for (dest, &source) in self.output_columns.iter().enumerate() {
+                    columns.swap(dest, source);
+                }
+                columns.truncate(self.output_columns.len());
             }
             batch.schema = self.schema.clone();
             output.push_back(batch.with_selection(Selection::Indices(selected)));

@@ -270,51 +270,66 @@ fn global_existence_scan_and_budget_replay_match_index_probes() {
                     ));
                 }
             }
-            for limit in [64 << 20, 16 << 10] {
-                let budget = Arc::new(mem_budget::MemBudget::new(limit));
-                mem_budget::with_query_budget(budget.clone(), || {
-                    let spec = super::super::super::plan::compile_fused_neq_batch_spec(
-                        plan,
-                        &left_template,
-                    )
-                    .unwrap();
-                    let mut operator = FusedNeqBatchOperator {
-                        plan: Some(plan),
-                        db,
-                        txn,
-                        upstream: Box::new(MaterializedBatchOperator::new(
-                            input_schema.clone(),
-                            batches.clone(),
-                        )),
-                        spec,
-                        schema: template_to_batch_schema(&template),
-                        output_columns: (0..template.len()).collect(),
-                        cursor: Default::default(),
-                        output_charge: None,
-                        global_checked: false,
-                        replay: Default::default(),
-                        retained_charge: None,
-                        retained_area: None,
-                        replay_input: None,
-                        replay_cursor: Default::default(),
-                        global_output: None,
-                    };
-                    let first = operator.next_batch().unwrap();
-                    assert_eq!(operator.global_output.is_some(), limit > (1 << 20));
-                    let mut actual = Vec::new();
-                    let mut next = first;
-                    while let Some(batch) = next {
-                        actual.extend(batch.visible_indices().map(|row| batch.row(row)));
-                        next = operator.next_batch().unwrap();
-                    }
-                    actual.sort_by_key(|row| format!("{:?}", row[0]));
-                    assert_eq!(
-                        actual, expected,
-                        "first_not={first_not} second_not={second_not} limit={limit}"
-                    );
-                    drop(operator);
-                });
-                assert_eq!(budget.used(), 0);
+            for output_columns in [(0..template.len()).collect::<Vec<_>>(), vec![0, 2, 4]] {
+                let output_template = output_columns
+                    .iter()
+                    .map(|&col| template[col].clone())
+                    .collect::<Vec<_>>();
+                let expected = expected
+                    .iter()
+                    .map(|row| {
+                        output_columns
+                            .iter()
+                            .map(|&col| row[col].clone())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>();
+                for limit in [64 << 20, 16 << 10] {
+                    let budget = Arc::new(mem_budget::MemBudget::new(limit));
+                    mem_budget::with_query_budget(budget.clone(), || {
+                        let spec = super::super::super::plan::compile_fused_neq_batch_spec(
+                            plan,
+                            &left_template,
+                        )
+                        .unwrap();
+                        let mut operator = FusedNeqBatchOperator {
+                            plan: Some(plan),
+                            db,
+                            txn,
+                            upstream: Box::new(MaterializedBatchOperator::new(
+                                input_schema.clone(),
+                                batches.clone(),
+                            )),
+                            spec,
+                            schema: template_to_batch_schema(&output_template),
+                            output_columns: output_columns.clone(),
+                            cursor: Default::default(),
+                            output_charge: None,
+                            global_checked: false,
+                            replay: Default::default(),
+                            retained_charge: None,
+                            retained_area: None,
+                            replay_input: None,
+                            replay_cursor: Default::default(),
+                            global_output: None,
+                        };
+                        let first = operator.next_batch().unwrap();
+                        assert_eq!(operator.global_output.is_some(), limit > (1 << 20));
+                        let mut actual = Vec::new();
+                        let mut next = first;
+                        while let Some(batch) = next {
+                            actual.extend(batch.visible_indices().map(|row| batch.row(row)));
+                            next = operator.next_batch().unwrap();
+                        }
+                        actual.sort_by_key(|row| format!("{:?}", row[0]));
+                        assert_eq!(
+                            actual, expected,
+                            "first_not={first_not} second_not={second_not} limit={limit}"
+                        );
+                        drop(operator);
+                    });
+                    assert_eq!(budget.used(), 0);
+                }
             }
         }
     }
