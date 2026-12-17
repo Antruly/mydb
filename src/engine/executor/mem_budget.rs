@@ -2342,7 +2342,9 @@ impl MemBudget {
                 return OperatorCharge::SoftLimit(Some(error));
             }
         }
-        self.peak_used.fetch_max(new_used, Ordering::Relaxed);
+        if new_used > self.peak_used.load(Ordering::Relaxed) {
+            self.peak_used.fetch_max(new_used, Ordering::Relaxed);
+        }
         self.observe_allocation(bytes);
         OperatorCharge::Granted
     }
@@ -2398,7 +2400,9 @@ impl MemBudget {
                     if self.track_process && cur == 0 {
                         record_owner_start(ControlledMemoryCategory::Executor);
                     }
-                    self.peak_used.fetch_max(next, Ordering::Relaxed);
+                    if next > self.peak_used.load(Ordering::Relaxed) {
+                        self.peak_used.fetch_max(next, Ordering::Relaxed);
+                    }
                     self.observe_allocation(bytes);
                     return Ok(());
                 }

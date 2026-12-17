@@ -855,8 +855,13 @@ impl RowsExaminedCounters {
                     Some(old.saturating_add(bytes))
                 })
                 .expect("unconditional memory allocation");
-            diagnostics.work[peak as usize]
-                .fetch_max(previous.saturating_add(bytes), Ordering::Relaxed);
+            let peak = &diagnostics.work[peak as usize];
+            let next = previous.saturating_add(bytes);
+            // Most replay allocations stay below the established high-water
+            // mark. Avoid a shared RMW for every small decoded column.
+            if next > peak.load(Ordering::Relaxed) {
+                peak.fetch_max(next, Ordering::Relaxed);
+            }
         }
     }
 

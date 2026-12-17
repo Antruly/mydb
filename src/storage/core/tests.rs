@@ -33200,9 +33200,14 @@ fn txn_concurrency_table_wait_includes_every_owner_and_effective_mode() {
 
 #[test]
 fn projected_scan_cache_matches_heap_across_updates_and_rollback() {
+    check_projected_scan_cache(false);
+    check_projected_scan_cache(true);
+}
+
+fn check_projected_scan_cache(spilled: bool) {
     let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
     let mut config = test_storage_config(DurabilityMode::Relaxed, false);
-    config.buffer_pool_pages = 512;
+    config.buffer_pool_pages = if spilled { 512 } else { 768 };
     config.heap_update_reserve_bytes = 0;
     let db = Database::open_with_config(dir.path(), config.clone()).unwrap();
     let mut tag = checkpoint_test_pk_column();
@@ -33256,35 +33261,37 @@ fn projected_scan_cache_matches_heap_across_updates_and_rollback() {
     let read = |view, columns: &[usize], lo, hi| {
         let mut result = Vec::new();
         let mut scratch = DirectScanScratch::default();
-        db.scan_rows_payloads_storage_streaming_range(
-            &table,
-            table.id,
-            view,
-            columns,
-            lo,
-            hi,
-            None,
-            &mut scratch,
-            &mut |hit| {
-                let mut values = Vec::new();
-                match hit {
-                    PayloadStreamHit::Values(v) => values.extend_from_slice(v),
-                    PayloadStreamHit::Payload(row) => {
-                        decode_row_schema_columns_into_with_plan_ext_for_layout(
-                            row.payload,
-                            row.codec,
-                            row.layout_id,
-                            row.plan,
-                            &mut values,
-                            row.has_external,
-                        )?;
+        for page in (lo..hi).step_by(7) {
+            db.scan_rows_payloads_storage_streaming_range(
+                &table,
+                table.id,
+                view,
+                columns,
+                page,
+                (page + 7).min(hi),
+                None,
+                &mut scratch,
+                &mut |hit| {
+                    let mut values = Vec::new();
+                    match hit {
+                        PayloadStreamHit::Values(v) => values.extend_from_slice(v),
+                        PayloadStreamHit::Payload(row) => {
+                            decode_row_schema_columns_into_with_plan_ext_for_layout(
+                                row.payload,
+                                row.codec,
+                                row.layout_id,
+                                row.plan,
+                                &mut values,
+                                row.has_external,
+                            )?;
+                        }
                     }
-                }
-                result.push(values);
-                Ok(())
-            },
-        )
-        .unwrap();
+                    result.push(values);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
         result.sort_by_key(|row| match row[0] {
             Value::Int(n) => n,
             _ => unreachable!(),
@@ -33304,6 +33311,18 @@ fn projected_scan_cache_matches_heap_across_updates_and_rollback() {
     let (actual, hit) = read(snapshot, columns, 16, 64);
     assert_eq!(actual, expected);
     assert!(hit);
+    {
+        let heap = handle.read();
+        assert_eq!(
+            heap.buffer_pool
+                .scan_cache
+                .get()
+                .unwrap()
+                .is_spilled(&heap, 22),
+            spilled
+        );
+        assert_eq!(heap.has_projected_page(22, 0), !spilled);
+    }
     let (part, hit) = read(snapshot, columns, 20, 45);
     assert!(hit);
     assert!(expected.windows(part.len()).any(|w| w == part));
@@ -33380,6 +33399,66 @@ fn projected_scan_cache_matches_heap_across_updates_and_rollback() {
                 .collect::<Vec<_>>()
         );
     }
+    // Cover a full block, a corrupt middle block and a valid suffix.
+    // The sorted prefix visitor must stop before the damaged range and
+    // the predicate-first reader must resume without replaying callbacks.
+    let bulk: Vec<_> = (16..64)
+        .flat_map(|page_id| (0..2).map(move |slot_id| RowId { page_id, slot_id }))
+        .collect();
+    let check_bulk = |expected_prefix| {
+        let mut seen = Vec::new();
+        {
+            let heap = handle.read();
+            let plan = RowDecodePlan::compile_with_codec(&[0], &heap.codec);
+            let consumed = heap
+                .visit_projection_prefix(&bulk, 0, &plan, |row| {
+                    seen.push(row.row_id);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(consumed, expected_prefix);
+            assert_eq!(seen, bulk[..consumed]);
+        }
+        let mut calls = Vec::new();
+        let selected = db
+            .read_row_columns_many_predicate_first_with_handle(
+                &handle,
+                &table,
+                &bulk,
+                snapshot,
+                &[0],
+                &[0, 3, 1, 0],
+                |row| {
+                    calls.push(row[0].clone());
+                    Ok(true)
+                },
+            )
+            .unwrap();
+        assert_eq!(calls.len(), bulk.len());
+        assert_eq!(selected.len(), bulk.len());
+        for ((id, values), called) in selected.iter().zip(calls) {
+            let oracle = db
+                .read_row_with_handle(&handle, &table, *id, snapshot)
+                .unwrap()
+                .unwrap();
+            assert_eq!(called, oracle.values[0]);
+            assert_eq!(*values, [0, 3, 1, 0].map(|j| oracle.values[j].clone()));
+        }
+    };
+    check_bulk(bulk.len());
+    if spilled {
+        let heap = handle.read();
+        heap.buffer_pool
+            .scan_cache
+            .get()
+            .unwrap()
+            .damage_spilled_page(&heap, 38);
+        drop(heap);
+        check_bulk(32);
+    }
+    // One damaged block followed by valid cached blocks must fall back
+    // without duplicate visits, lost rows or exposing corrupt projected data.
+    assert_eq!(read(snapshot, columns, 16, 64).0, expected);
     // A covered predicate cannot authorize a missing output column. A
     // callback that asks to resume mid-window must not see later rows.
     {

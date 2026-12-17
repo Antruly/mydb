@@ -98,6 +98,8 @@ enum HeapScanPageResult {
 pub(crate) struct DirectScanScratch {
     buffer: Vec<std::mem::MaybeUninit<u8>>,
     charge: Option<crate::engine::executor::mem_budget::ControlledMemoryCharge>,
+    projection: scan_cache::ProjectionScratch,
+    projection_fill: scan_cache::ProjectionBuilder,
 }
 
 impl Clone for DirectScanScratch {
@@ -2677,6 +2679,17 @@ impl HeapFile {
             out.push((row_id, header, values, output_stored_count));
             Ok::<_, QueryError>(())
         };
+        let consumed = if let Some(required) = projection {
+            self.visit_projection_prefix(row_ids, required, &predicate_plan, |row| {
+                consume_row(row.row_id, row.payload, Some(row.header))
+            })?
+        } else {
+            0
+        };
+        let row_ids = &row_ids[consumed..];
+        if row_ids.is_empty() {
+            return Ok(());
+        }
         let mut consume_page =
             |rows: &[RowId], page: Option<HeapPageView<'_>>, required: Option<usize>| {
                 if let Some(required) = required {
@@ -2879,7 +2892,24 @@ impl HeapFile {
     ) -> Result<(), QueryError> {
         let page_count = self.page_count()?;
         let projection = self.cached_projection_prefix(plan, &[]);
-        let mut start = 0usize;
+        let decode = |row: PayloadMvccStoredRow<'_>, hits: &mut Vec<_>| {
+            let mut values = Vec::with_capacity(plan.out_len);
+            let stored = decode_row_schema_columns_into_with_plan_ext_for_layout(
+                row.payload,
+                row.codec,
+                row.layout_id,
+                plan,
+                &mut values,
+                false,
+            )?;
+            hits.push((row.row_id, row.header, values, stored));
+            Ok::<_, QueryError>(())
+        };
+        let mut start = if let Some(required) = projection {
+            self.visit_projection_prefix(row_ids, required, plan, |row| decode(row, hits))?
+        } else {
+            0
+        };
         while start < row_ids.len() {
             let first = row_ids[start];
             let mut end = start + 1;
@@ -2893,16 +2923,7 @@ impl HeapFile {
             }
             if let Some(required) = projection {
                 let cached = self.visit_projected_page(page_rows, required, plan, |row| {
-                    let mut values = Vec::with_capacity(plan.out_len);
-                    let stored = decode_row_schema_columns_into_with_plan_ext_for_layout(
-                        row.payload,
-                        row.codec,
-                        row.layout_id,
-                        plan,
-                        &mut values,
-                        false,
-                    )?;
-                    hits.push((row.row_id, row.header, values, stored));
+                    decode(row, hits)?;
                     Ok(true)
                 })?;
                 if cached.is_some() {
@@ -4824,6 +4845,7 @@ impl HeapFile {
             page_hi,
             &mut buffer,
             coherent,
+            None,
             visit,
         )
     }
@@ -4847,6 +4869,7 @@ impl HeapFile {
             page_hi,
             &mut scratch.buffer,
             false,
+            Some(&mut scratch.projection_fill),
             visit,
         )
     }
@@ -4858,6 +4881,7 @@ impl HeapFile {
         page_hi: u64,
         page_buf: &mut [std::mem::MaybeUninit<u8>],
         coherent: bool,
+        mut projection_fill: Option<&mut scan_cache::ProjectionBuilder>,
         mut visit: F,
     ) -> Result<(), QueryError>
     where
@@ -4941,7 +4965,7 @@ impl HeapFile {
                     usize::MAX
                 });
             let batch = &mut page_buf[..count.saturating_mul(PAGE_SIZE)];
-            let projection = if !coherent && count >= scan_cache::PAGES {
+            let projection = if !coherent && (count >= scan_cache::PAGES || projection_fill.is_some()) {
                 self.projection_cache()
                     .map(|cache| (cache, cache.stamp(&self.file_key)))
             } else {
@@ -5063,7 +5087,11 @@ impl HeapFile {
                 }
             }
             if let Some((cache, stamp)) = projection {
-                cache.remember(self, batch_start, batch, stamp);
+                if let Some(fill) = projection_fill.as_deref_mut() {
+                    fill.remember(self, cache, batch_start, batch, stamp);
+                } else {
+                    cache.remember(self, batch_start, batch, stamp);
+                }
             }
             batch_start += count as u64;
         }

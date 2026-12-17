@@ -570,7 +570,7 @@ impl GraceRangePartitioning {
     }
 }
 
-/// Partition files contain bounded columnar blocks. Small fixed-width inputs
+/// Partition files contain bounded columnar blocks. Small native inputs
 /// share a governed coalescing budget; LRU reopening bounds active writers
 /// while preserving the file quota and checksums.
 pub(super) struct VecJoinSpillWriterPool {
@@ -692,13 +692,13 @@ impl VecJoinSpillWriterPool {
     }
 
     /// Radix routing commonly emits only a handful of rows per block.
-    /// Coalesce predictable typed lanes before encoding, so replay does not
+    /// Coalesce bounded typed lanes before encoding, so replay does not
     /// allocate and charge every column once per tiny input fragment.
     fn append(&mut self, partition: usize, batch: Batch) -> Result<(), QueryError> {
         if self.pending.is_empty() {
             return self.write(partition, &batch);
         }
-        let fixed = batch.selection().is_none()
+        let coalescible = batch.selection().is_none()
             && batch.columns().iter().all(|column| {
                 matches!(
                     column,
@@ -714,10 +714,15 @@ impl VecJoinSpillWriterPool {
                         | ColumnVector::Decimal32 { .. }
                         | ColumnVector::Decimal64 { .. }
                         | ColumnVector::Decimal128 { .. }
+                        | ColumnVector::Utf8 { .. }
+                        | ColumnVector::Bytes { .. }
+                        | ColumnVector::Json { .. }
+                        | ColumnVector::Geometry { .. }
+                        | ColumnVector::Vector { .. }
                 )
             });
         let target_rows = DEFAULT_BATCH_ROWS.min(1024);
-        if !fixed || batch.num_rows() >= target_rows {
+        if !coalescible || batch.num_rows() >= target_rows {
             self.flush_pending(partition)?;
             return self.write(partition, &batch);
         }
@@ -744,6 +749,19 @@ impl VecJoinSpillWriterPool {
             .saturating_add(128);
         let bytes = batch.memory_bytes().saturating_add(metadata);
         if let Some(pending) = self.pending[partition].take() {
+            let variable_payload = pending.batch.columns().iter().chain(batch.columns()).fold(
+                0usize,
+                |bytes, column| {
+                    bytes.saturating_add(match column {
+                        ColumnVector::Utf8 { data, .. }
+                        | ColumnVector::Bytes { data, .. }
+                        | ColumnVector::Json { data, .. }
+                        | ColumnVector::Geometry { data, .. }
+                        | ColumnVector::Vector { data, .. } => data.capacity(),
+                        _ => 0,
+                    })
+                },
+            );
             // The old arrays and their replacements may coexist during Vec
             // growth. The incoming block is still covered by the caller's
             // gather reservation; reserve the old/new overlap before copying.
@@ -754,6 +772,9 @@ impl VecJoinSpillWriterPool {
                 // including new validity masks and column metadata.
                 .saturating_mul(2 * std::mem::size_of::<i128>() + 2)
                 .saturating_add(metadata.saturating_mul(2))
+                // Appending byte lanes may retain the old allocation while
+                // allocating up to twice the combined payload capacity.
+                .saturating_add(variable_payload.saturating_mul(2))
                 .saturating_add(
                     batch
                         .num_rows()
@@ -2537,6 +2558,107 @@ mod columnar_partition_tests {
         });
         assert_eq!(budget.used(), 0);
         assert_eq!(budget.spill_bytes(), 0);
+    }
+
+    #[test]
+    fn tiny_nullable_byte_partition_blocks_coalesce_with_bounded_payload_capacity() {
+        let root = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        for memory in [32 * 1024, 8 * 1024 * 1024] {
+            let budget = Arc::new(mem_budget::MemBudget::new(memory));
+            mem_budget::with_query_budget(budget.clone(), || {
+                let dir = crate::engine::executor::select::grace::SpillTmpDir::create_kind(
+                    root.path(),
+                    "coalesced-bytes",
+                )
+                .unwrap();
+                let schema = Arc::new(BatchSchema::new(
+                    (0..3)
+                        .map(|index| BatchField {
+                            table: "t".into(),
+                            alias: None,
+                            name: format!("c{index}"),
+                            column_type: if index == 0 {
+                                ColumnType::LongLong
+                            } else {
+                                ColumnType::VarString
+                            },
+                            source: Default::default(),
+                        })
+                        .collect(),
+                ));
+                let mut valid = crate::engine::executor::vec::bitmap::Bitmap::new_all_valid(16);
+                for row in (0..16).step_by(3) {
+                    valid.set(row, false);
+                }
+                let batch = Batch::new(
+                    schema.clone(),
+                    vec![
+                        ColumnVector::from_values((0..16).map(Value::Int).collect()),
+                        ColumnVector::from_values(
+                            (0..16)
+                                .map(|i| {
+                                    if i % 5 == 0 {
+                                        Value::Null
+                                    } else {
+                                        Value::String(format!("value-{i}é"))
+                                    }
+                                })
+                                .collect(),
+                        ),
+                        ColumnVector::Bytes {
+                            offsets: (0..=16).map(|i| i * 3).collect(),
+                            data: (0u8..16).flat_map(|i| [i, 0, 255]).collect(),
+                            nulls: Some(valid),
+                        },
+                    ],
+                );
+                let mut writers =
+                    VecJoinSpillWriterPool::new(dir.path(), "build", 1, dir.charger(), 1);
+                let mut expected = Vec::new();
+                for _ in 0..65 {
+                    expected.extend(
+                        batch
+                            .visible_indices()
+                            .map(|row| format!("{:?}", batch.row(row))),
+                    );
+                    writers.append(0, batch.clone()).unwrap();
+                    assert!(writers.buffer_charge.charged() <= writers.buffer_cap);
+                }
+                writers.finish().unwrap();
+                let mut reader = crate::engine::executor::spill_quota::TrackedSpillReader::open(
+                    &dir.path().join("build-0"),
+                    dir.charger(),
+                    4096,
+                )
+                .unwrap();
+                let mut actual = Vec::new();
+                let mut blocks = 0;
+                while let Some(batch) = crate::engine::executor::vec::spill::read_owned_batch(
+                    &mut reader,
+                    schema.clone(),
+                )
+                .unwrap()
+                {
+                    blocks += 1;
+                    actual.extend(
+                        batch
+                            .visible_indices()
+                            .map(|row| format!("{:?}", batch.row(row))),
+                    );
+                }
+                assert_eq!(actual, expected);
+                if memory == 32 * 1024 {
+                    assert_eq!(blocks, 65);
+                } else {
+                    assert!(
+                        blocks < 10,
+                        "byte lanes must not replay 65 tiny fragments: {blocks}"
+                    );
+                }
+            });
+            assert_eq!(budget.used(), 0);
+            assert_eq!(budget.spill_bytes(), 0);
+        }
     }
 
     #[test]
