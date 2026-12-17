@@ -1169,12 +1169,13 @@ impl Database {
             .is_some_and(|pressure| pressure.limited(self.disk_pending_page_bytes()))
     }
 
-    pub(crate) fn disk_pressure_status(&self) -> [u64; 3] {
-        self.disk_pressure.as_ref().map_or([0; 3], |pressure| {
+    pub(crate) fn disk_pressure_status(&self) -> [u64; 4] {
+        self.disk_pressure.as_ref().map_or([0; 4], |pressure| {
             [
                 self.disk_space_limited() as u64,
                 pressure.available(),
                 pressure.is_armed() as u64,
+                pressure.cleanup_reserved_bytes(),
             ]
         })
     }
@@ -1208,7 +1209,7 @@ impl Database {
                 intent.files.len().saturating_add(intent.vector_files.len()),
             )
         });
-        if binlogged_ddl && self.active_write_txns_atomic.load(Ordering::Acquire) != 0 {
+        if self.active_write_txns_atomic.load(Ordering::Acquire) != 0 {
             return Err(crate::storage::disk_pressure::limited_error(
                 "wait for the admitted writing transactions to commit or roll back before cleanup",
             ));

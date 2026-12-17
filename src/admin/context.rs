@@ -122,10 +122,21 @@ fn snapshot(db: &Database, native_remote_confirmation: bool) -> Result<Settings,
 
 /// Invalidate the old boot's settings before any new configuration can take effect.
 pub fn begin_startup(path: &Path) -> Result<(), QueryError> {
+    // The server already holds this lock through engine startup. Require it
+    // here as well so a standalone caller cannot spend another process's reserve.
+    let _directory =
+        crate::storage::dir_lock::DataDirLock::acquire_with_wait(path, std::time::Duration::ZERO)?;
     let _guard = UPDATE
         .lock()
         .map_err(|_| failure("context lock poisoned"))?;
     if Control::validate_existing(path)?.is_some_and(|c| c.initialized) {
+        // The pending context is the first mandatory atomic write. Apply the
+        // engine's reserve-release policy before it, even at zero free blocks.
+        // Only the engine starts write admission and rebuilds the reserves.
+        let config = crate::storage::StorageConfig::from_env();
+        if config.durability != crate::storage::DurabilityMode::Memory {
+            crate::storage::disk_pressure::DiskPressure::open(path, config.wal_segment_bytes)?;
+        }
         save(path, None)?;
     }
     Ok(())

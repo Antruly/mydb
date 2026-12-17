@@ -1572,6 +1572,7 @@ pub(crate) fn global_status_pairs(
     push("Wb_disk_write_limited", disk[0]);
     push("Wb_disk_available_bytes", disk[1]);
     push("Wb_disk_recovery_reserve_armed", disk[2]);
+    push("Wb_disk_cleanup_reserved_bytes", disk[3]);
     push("Wb_active_transactions", st.active_transactions as u64);
     push("Wb_undo_bytes", st.undo_bytes);
     push("Wb_undo_records", st.undo_records as u64);

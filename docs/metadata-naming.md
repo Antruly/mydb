@@ -124,8 +124,11 @@ written to spill files in log batches detached for replay. For an index build,
 reports the largest detached logical log segment for one physical index and
 `REPLAYED_ROWS` counts index entries applied after coalescing. `REPLAY_US` includes
 the final replay. `CATCH_UP_PASSES` counts replay passes outside the final
-barrier, including passes that found no work. `BARRIER_WAIT_US` measures time
-spent acquiring the publication metadata lock across attempts. These counters
+exclusive barrier, including passes that found no work. After three unsuccessful
+passes, online COPY can enter `DRAINING_WRITES` even with `LOCK=NONE`. This
+phase blocks new writes while catching up and remains cancellable.
+`BARRIER_WAIT_US` includes time spent acquiring the write barrier and the
+exclusive publication metadata lock across attempts. These counters
 are local to the job and reset on restart. Zero means no recorded activity.
 Other job types may report NULL.
 

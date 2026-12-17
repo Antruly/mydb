@@ -655,10 +655,19 @@ impl Database {
             Self::set_alter_copy_job_state(&job, "CATCH_UP");
             let mut _held = None;
             let mut drains = Vec::new();
-            for attempt in 0..32 {
+            for attempt in 0..=ONLINE_COPY_WRITABLE_PASSES {
                 for capture in &jobs {
                     Self::check_alter_copy_cancelled(capture)?;
                 }
+                let drain = if attempt == ONLINE_COPY_WRITABLE_PASSES {
+                    drains.clear();
+                    Some(self.begin_online_copy_drain(
+                        &job, owner, &sources, crate::storage::txn::metadata_wait_timeout(),
+                    )?)
+                } else {
+                    None
+                };
+                job.changes.catch_up_passes.fetch_add(1, Ordering::Relaxed);
                 self.replay_compound_generations(
                     &sources,
                     &targets,
@@ -707,13 +716,21 @@ impl Database {
                 if attempt == 0 {
                     self.copy_file_test_point(1)?;
                     self.copy_file_test_point(2)?;
+                }
+                #[cfg(test)]
+                {
                     let hook = self.online_copy_publish_test_hook.lock().unwrap().take();
                     if let Some(hook) = hook {
                         hook.pause();
                     }
                 }
+                if drain.is_none()
+                    && jobs.iter().map(|j| j.changes.len()).sum::<usize>() > ONLINE_COPY_MAX_FINAL_ENTRIES
+                {
+                    continue;
+                }
                 self.constraint_barrier(&names, owner, MdlLockType::Exclusive, false)?;
-                let held = OnlineCopyHoldTimer(Instant::now());
+                let held = drain.unwrap_or_else(|| OnlineCopyHoldTimer(Instant::now()));
                 self.try_online_index_data_barrier(txn.txn_id, &lock_ids)?;
                 let tail = jobs.iter().map(|j| j.changes.len()).sum::<usize>();
                 if tail <= ONLINE_COPY_MAX_FINAL_ENTRIES
@@ -734,6 +751,9 @@ impl Database {
                         &mut warnings,
                         Some(online_copy_deadline()),
                     )?;
+                    for capture in &jobs {
+                        Self::check_copy_replay_complete(capture)?;
+                    }
                     for target in &targets {
                         for storage in target
                             .storage_ids()
@@ -756,6 +776,12 @@ impl Database {
                     _held = Some(held);
                     break;
                 }
+                if attempt == ONLINE_COPY_WRITABLE_PASSES {
+                    return Err(error(
+                        crate::error::catalog::ER_TABLE_DEF_CHANGED,
+                        "compound EXCHANGE inputs changed during write exclusion",
+                    ));
+                }
                 if drains.is_empty() {
                     for source in &sources {
                         drains.push(self.retain_online_reader_drain(source, owner)?);
@@ -767,12 +793,7 @@ impl Database {
                 }
                 self.release_mdl_duration(owner, MdlDuration::Transaction);
                 self.notify_non_row_lock_waiters();
-                if attempt == 31 {
-                    return Err(error(
-                        crate::error::catalog::ER_LOCK_WAIT_TIMEOUT,
-                        "compound EXCHANGE could not converge",
-                    ));
-                }
+                job.progress.lock().unwrap_or_else(|p| p.into_inner()).cutover_retries += 1;
             }
             for capture in &jobs {
                 Self::enter_alter_copy_finalizing(capture)?;

@@ -902,7 +902,9 @@ enabling asynchronous DDL. Unsupported action combinations, non-strict mode, and
 Memory durability explicitly requesting `LOCK=NONE` still return 1846. The final
 tail replay budget is controlled by `WB_DDL_COPY_MAX_FINAL_MS`, default 5000 ms
 (maximum 60000 ms). Online COPY accepts up to 100,000 change-log entries and
-4 MiB of row values for final replay. System I/O can extend total lock time.
+16 MiB of estimated row values for final replay. After three unsuccessful
+catch-up passes, COPY pauses writes to drain the backlog even for `LOCK=NONE`.
+This drain precedes the timed exclusive replay and can take longer than its budget.
 See [Online Column Type Change](online-column-type-change.md) for details.
 
 ALTER algorithms and lock capabilities are planned uniformly. Plain column

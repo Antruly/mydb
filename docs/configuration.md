@@ -279,9 +279,16 @@ instances on Linux and macOS. `disk_recovery_reserve_bytes`
 Set a positive byte count to override the reserve size, or set it to `0` to
 disable protection and release any existing reserve at startup. The data and
 WAL directories must share a filesystem that supports physical file allocation.
+While protection is enabled, also budget **two WAL segments plus 32 MiB**
+(544 MiB with the default 256 MiB segments) for online cleanup. This additional
+allocation is held in an anonymous file on the data volume. It counts toward
+filesystem usage but does not appear in directory listings. Process exit
+releases it automatically.
+
 `disk_write_min_free_bytes` (`WB_DISK_WRITE_MIN_FREE_BYTES`) defaults to
 two WAL segments plus 32 MiB. An explicit value must cover at least one
-WAL segment plus 32 MiB.
+WAL segment plus 32 MiB. This watermark applies to free space **after**
+both physical allocations.
 
 The write gate considers free blocks, free inodes, and pending dirty pages.
 Ordinary writes receive a disk pressure error before admission. Consistent
@@ -289,6 +296,10 @@ table reads and completion of admitted transactions remain available while
 storage is healthy. On-volume query spills respect the write headroom.
 Writing resumes above the low watermark by an additional one eighth
 of the watermark, with a minimum gap of 4 MiB.
+Both reserves must be in place before ordinary writes resume. With default
+settings and no pending pages, resuming requires 612 MiB free if both reserves
+are present, 1156 MiB if only the cleanup reserve is missing, or 2180 MiB if
+both must be rebuilt.
 
 An idle administrator session can purge a single recycle-bin entry or
 permanently drop a single table with `SET SESSION wb_recyclebin = OFF`.
@@ -298,6 +309,23 @@ Wait for active writers to finish before retrying a rejected cleanup.
 Permanent drops with foreign keys, triggers, or vector directory cleanup
 require ordinary write headroom. Check the file system after asynchronous
 cleanup to confirm how much space was returned.
+
+If the available blocks cannot cover an eligible cleanup, the server can
+release the online cleanup allocation under the exclusive cleanup lock. It
+checks actual free space again before proceeding. This leaves the startup
+recovery reserve untouched. The budget allows for WAL rotation during the
+purge decision and again during asynchronous file retirement. Large manifests,
+pending data pages, inode exhaustion, separate binlog volumes and competing
+allocations can still require additional space. If cleanup is rejected, stop
+competing writes and free space outside the data directory or extend the
+volume. Never remove database files manually.
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Wb_disk_%';
+SHOW RECYCLEBIN;
+-- After confirming the entry can be permanently deleted, use its RECYCLE_NAME.
+PURGE RECYCLEBIN r_12345;
+```
 
 For a binlogged DROP, the cleanup budget also covers the event, possible
 rotation, and binary log index and manifest staging on their filesystem.
@@ -309,15 +337,22 @@ interrupted rotation before WAL-based binlog recovery. Rotation for this cleanup
 leaves time- and size-based binlog retention to the background worker.
 
 The recovery reserve is a physical allocation in
-`system/disk-recovery.reserve`. Startup may release it under the data directory
-lock before WAL recovery. Ordinary writes stay paused until the reserve can
-be rebuilt. Size it for extra space needed during REDO, UNDO, log rotation,
+`system/disk-recovery.reserve`. When opening an initialized writable database,
+the server checks whether to release it under the data directory lock before
+writing the pending administrator recovery record and starting WAL recovery.
+On filesystems that report inode counts, fewer
+than 32 available inodes also trigger this release. A failed filesystem probe
+leaves a valid recovery reserve intact. Online cleanup preserves its own
+reserve when inodes are scarce or the probe fails.
+Size the recovery reserve for extra space needed during REDO, UNDO, log rotation,
 and index rebuilding. Concurrent external writes, filesystem quotas that the
 available-space probe cannot observe, and allocations that outgrow the
 configured headroom can still exhaust the disk. Existing fail-stop and WAL
 recovery rules apply to storage failures. Inspect
-`Wb_disk_write_limited`, `Wb_disk_available_bytes`, and
-`Wb_disk_recovery_reserve_armed` with `SHOW GLOBAL STATUS`.
+`Wb_disk_write_limited`, `Wb_disk_available_bytes`,
+`Wb_disk_recovery_reserve_armed` and `Wb_disk_cleanup_reserved_bytes` with
+`SHOW GLOBAL STATUS`. The last counter reports the online allocation held
+by the running server and drops to zero when it is released.
 
 ### Shutdown, Corruption Recovery, and Replication Initialization
 
@@ -417,9 +452,11 @@ spill metrics.
 `OPTIMIZE TABLE` reuses the online COPY memory budget, change log, cancellation,
 and progress mechanisms. `WB_DDL_COPY_MAX_FINAL_MS` (default 5000 ms, at most
 60000 ms) bounds the tail replay time inside the final exclusive barrier.
-Online COPY allows up to 100,000 change-log entries and 4 MiB of row values
-in the final replay, with up to 32 catch-up rounds. File syncs and metadata
-commits can extend total lock time beyond the replay budget. `WB_LOB_SHRINK_DISABLE` /
+Online COPY allows up to 100,000 change-log entries and 16 MiB of row values
+in the final replay. After three unsuccessful catch-up passes it blocks new
+writes to drain the backlog before exclusive publication. This also applies
+to `ALTER TABLE ... LOCK=NONE`. The drain, file syncs and metadata commits
+can extend total lock time beyond the replay budget. `WB_LOB_SHRINK_DISABLE` /
 `WB_LOB_SHRINK_MIN_FREE_PAGES` only control the extra shrink of free LOB tail
 pages after replay and do not disable OPTIMIZE's full physical rebuild.
 
@@ -427,9 +464,8 @@ Progress/cancellation: `information_schema.WB_DDL_JOBS`,
 `CANCEL DDL JOB <job_id>`. In `information_schema.WB_ENGINE_STATUS`,
 `ddl_copy_barrier_wait_us`, `ddl_copy_lock_hold_us`, `ddl_copy_lock_hold_max_us`,
 and `ddl_copy_final_tail_rows` are the shared online COPY cumulative metrics; the
-lock-hold metrics describe the publication barrier and do not include the whole
-defragmentation duration. Only persistent storage is supported; see the
-compatibility document for details.
+lock-hold metrics include any write drain and the final publication barrier.
+Only persistent storage is supported. See the compatibility document for details.
 
 ### System Variable Scope and Persistence Protection
 

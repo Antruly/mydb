@@ -20,6 +20,35 @@ const DEFAULT_RECOVERY_RESERVE_BYTES: u64 = if RECOVERY_RESERVE_SUPPORTED {
 const SAMPLE_MS: u64 = 10;
 const RESERVE_FILE: &str = "system/disk-recovery.reserve";
 
+#[derive(Clone, Copy, Debug)]
+enum VolumeSpace {
+    LowInodes,
+    Available { bytes: u64, unit: u64 },
+}
+
+impl VolumeSpace {
+    #[cfg(unix)]
+    fn from_counts(files: u64, free_inodes: u64, free_blocks: u64, unit: u64) -> Self {
+        if files != 0 && free_inodes < 32 {
+            return Self::LowInodes;
+        }
+        let unit = unit.max(1);
+        Self::Available {
+            bytes: free_blocks.saturating_mul(unit),
+            unit,
+        }
+    }
+
+    fn online_bytes(self) -> Option<u64> {
+        match self {
+            // Releasing a single anonymous file cannot guarantee enough
+            // inodes for WAL rotation and metadata staging.
+            Self::LowInodes => None,
+            Self::Available { bytes, .. } => Some(bytes),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct DiskPressure {
     root: PathBuf,
@@ -33,7 +62,11 @@ pub(crate) struct DiskPressure {
     available: AtomicU64,
     sampled_until: AtomicU64,
     clock: Instant,
-    sampler: Mutex<()>,
+    #[cfg(test)]
+    test_space: Option<VolumeSpace>,
+    // Only the sampler may change the allocation. Cleanup takes its own
+    // lease first, so sampling must never block on the cleanup mutex.
+    sampler: Mutex<Option<fs::File>>,
     cleanup: Mutex<()>,
 }
 
@@ -52,13 +85,13 @@ impl CleanupLease<'_> {
 
 impl DiskPressure {
     pub(crate) fn open(root: &Path, wal_segment: u64) -> Result<Option<Self>, QueryError> {
-        Self::open_with_sample(root, wal_segment, volume_available(root))
+        Self::open_with_sample(root, wal_segment, volume_space(root))
     }
 
     fn open_with_sample(
         root: &Path,
         wal_segment: u64,
-        sampled_free: Option<u64>,
+        sample: Option<VolumeSpace>,
     ) -> Result<Option<Self>, QueryError> {
         let reserve_file = root.join(RESERVE_FILE);
         let reserve = config_bytes("WB_DISK_RECOVERY_RESERVE_BYTES")?
@@ -103,6 +136,12 @@ impl DiskPressure {
                 .error("disk_write_min_free_bytes must cover one WAL segment plus 32 MiB"));
         }
         let resume = low.saturating_add((low / 8).max(4 * MIB));
+        // A known inode shortage must release the startup reserve just like
+        // a block shortage. An unsuccessful statvfs must leave it intact.
+        let sampled_free = sample.map(|space| match space {
+            VolumeSpace::LowInodes => 0,
+            VolumeSpace::Available { bytes, .. } => bytes,
+        });
         let free = sampled_free.unwrap_or(0);
         let mut armed = reserve_is_allocated(&reserve_file, reserve)?;
         // Only startup, under the directory lock, may spend the recovery
@@ -123,14 +162,16 @@ impl DiskPressure {
             available: AtomicU64::new(free),
             sampled_until: AtomicU64::new(0),
             clock: Instant::now(),
-            sampler: Mutex::new(()),
+            #[cfg(test)]
+            test_space: None,
+            sampler: Mutex::new(None),
             cleanup: Mutex::new(()),
         }))
     }
 
     pub(crate) fn start(&self) {
         self.started.store(true, Ordering::Release);
-        if self.refresh(0, false) {
+        if self.refresh(0, None) {
             self.log_write_pause();
         }
     }
@@ -143,9 +184,23 @@ impl DiskPressure {
         self.armed.load(Ordering::Acquire)
     }
 
+    fn cleanup_capacity(&self) -> u64 {
+        // The purge decision and asynchronous file retirement each need
+        // room for WAL rotation, even if the first consumes a full segment.
+        self.wal_segment.saturating_mul(2).saturating_add(32 * MIB)
+    }
+
+    pub(crate) fn cleanup_reserved_bytes(&self) -> u64 {
+        if self.sampler.lock().is_some() {
+            self.cleanup_capacity()
+        } else {
+            0
+        }
+    }
+
     pub(crate) fn limited(&self, dirty_bytes: u64) -> bool {
         self.started.load(Ordering::Acquire)
-            && (self.refresh(dirty_bytes, false) || self.cleanup.is_locked())
+            && (self.refresh(dirty_bytes, None) || self.cleanup.is_locked())
     }
 
     #[cfg(unix)]
@@ -198,7 +253,6 @@ impl DiskPressure {
         } else {
             None
         };
-        self.refresh(dirty_bytes, true);
         // Cover segment rotation and the catalog/undo/redo and directory
         // effects of a bounded object retirement, plus pending data pages.
         // Inodes are checked by the volume probe even for small objects.
@@ -209,8 +263,16 @@ impl DiskPressure {
             .saturating_add((files as u64).saturating_mul(64 * 1024))
             .saturating_add(dirty_bytes);
         if let Some(binlog) = &binlog {
-            let (available, unit) = volume_space(&binlog.directory)
-                .ok_or_else(|| limited_error("cannot determine available binary log space"))?;
+            let VolumeSpace::Available {
+                bytes: available,
+                unit,
+            } = volume_space(&binlog.directory)
+                .ok_or_else(|| limited_error("cannot determine available binary log space"))?
+            else {
+                return Err(limited_error(
+                    "insufficient free inodes on the binary log volume",
+                ));
+            };
             let needed = binlog.required_bytes(unit);
             if same_volume(&self.root, &binlog.directory)? {
                 required = required.saturating_add(needed);
@@ -220,6 +282,7 @@ impl DiskPressure {
                 )));
             }
         }
+        self.refresh(dirty_bytes, Some(required));
         if self.available() < required {
             let scope = if binlog.is_some() {
                 " including binary log space"
@@ -237,7 +300,8 @@ impl DiskPressure {
         }))
     }
 
-    fn refresh(&self, dirty_bytes: u64, force: bool) -> bool {
+    fn refresh(&self, dirty_bytes: u64, cleanup_required: Option<u64>) -> bool {
+        let force = cleanup_required.is_some();
         let now = self.clock.elapsed().as_millis() as u64;
         let free = self.available();
         // Account for unmaterialized dirty pages even between samples.
@@ -247,23 +311,55 @@ impl DiskPressure {
         if !force && now < self.sampled_until.load(Ordering::Acquire) {
             return self.limited.load(Ordering::Acquire);
         }
-        let _guard = self.sampler.lock();
+        let mut reserve = self.sampler.lock();
         if !force && now < self.sampled_until.load(Ordering::Acquire) {
             return self.limited.load(Ordering::Acquire);
         }
-        let mut free = volume_available(&self.root).unwrap_or(0);
+        let sample = volume_space(&self.root);
+        #[cfg(test)]
+        let sample = self.test_space.or(sample);
+        let sampled = sample.and_then(VolumeSpace::online_bytes);
+        let mut free = sampled.unwrap_or(0);
+        if let Some(required) = cleanup_required {
+            // Do not spend the reserve for a failed probe, an oversized
+            // request or cleanup that can already proceed. Closing the
+            // anonymous file need not return every block immediately.
+            if sampled.is_some()
+                && reserve.is_some()
+                && free < required
+                && required <= free.saturating_add(self.cleanup_capacity())
+            {
+                drop(reserve.take());
+                free = volume_available(&self.root).unwrap_or(0);
+            }
+        }
         if self.is_armed()
             && !reserve_is_allocated(&self.root.join(RESERVE_FILE), self.reserve).unwrap_or(false)
         {
             self.armed.store(false, Ordering::Release);
         }
         let resume = self.resume.saturating_add(dirty_bytes);
-        if !self.is_armed() && !force {
-            // A missing reserve can be rebuilt only out of ordinary headroom.
-            // The caller's SQL never starts a write in the unarmed interval.
-            if free >= resume.saturating_add(self.reserve) {
+        if !force && (!self.is_armed() || reserve.is_none()) {
+            let mut needed = resume;
+            if !self.is_armed() {
+                needed = needed.saturating_add(self.reserve);
+            }
+            if reserve.is_none() {
+                needed = needed.saturating_add(self.cleanup_capacity());
+            }
+            if free >= needed {
                 if let Some(_cleanup) = self.cleanup.try_lock() {
-                    self.rearm();
+                    if !self.is_armed() {
+                        self.rearm();
+                    }
+                    if self.is_armed() && reserve.is_none() {
+                        match self.create_cleanup_reserve() {
+                            Ok(file) => *reserve = Some(file),
+                            Err(err) => crate::util::logging::log_message(format_args!(
+                                "disk cleanup reserve: {err}"
+                            )),
+                        }
+                    }
                     free = volume_available(&self.root).unwrap_or(0);
                 }
             }
@@ -274,7 +370,7 @@ impl DiskPressure {
         } else {
             self.low.saturating_add(dirty_bytes)
         };
-        let limited = !self.is_armed() || free < threshold;
+        let limited = !self.is_armed() || reserve.is_none() || free < threshold;
         let prior = self.limited.swap(limited, Ordering::Release);
         if prior != limited && limited {
             self.log_write_pause();
@@ -282,6 +378,26 @@ impl DiskPressure {
         self.sampled_until
             .store(now.saturating_add(SAMPLE_MS), Ordering::Release);
         limited
+    }
+
+    fn create_cleanup_reserve(&self) -> io::Result<fs::File> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // No persistent name or recovery dependency. Process exit also
+            // returns these blocks before startup performs WAL recovery.
+            let file = tempfile::tempfile_in(self.root.join("system"))?;
+            let bytes = self.cleanup_capacity();
+            crate::wal::allocate_physical_range(&file, bytes)?;
+            if file.metadata()?.blocks().saturating_mul(512) < bytes {
+                return Err(io::Error::other(
+                    "cleanup reserve was not physically allocated",
+                ));
+            }
+            Ok(file)
+        }
+        #[cfg(not(unix))]
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     fn log_write_pause(&self) {
@@ -310,6 +426,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn full_volume_allows_one_cleanup_but_keeps_ordinary_writes_paused() {
+        let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        fs::create_dir(dir.path().join("system")).unwrap();
+        std::env::set_var("WB_DISK_RECOVERY_RESERVE_BYTES", (2 * MIB).to_string());
+        let mut pressure = DiskPressure::open(dir.path(), MIB).unwrap().unwrap();
+        std::env::remove_var("WB_DISK_RECOVERY_RESERVE_BYTES");
+        pressure.start();
+        assert!(pressure.check_write(0).is_ok());
+        let capacity = pressure.cleanup_reserved_bytes();
+        assert_eq!(capacity, 34 * MIB);
+        pressure.test_space = Some(VolumeSpace::from_counts(100, 32, 30 * MIB / 4096, 4096));
+        drop(pressure.cleanup(0, 1024, 2, false).unwrap().unwrap());
+        assert_eq!(pressure.cleanup_reserved_bytes(), capacity);
+        pressure.test_space = Some(VolumeSpace::from_counts(100, 31, 0, 4096));
+        assert!(pressure.cleanup(0, 1024, 2, false).is_err());
+        assert_eq!(pressure.cleanup_reserved_bytes(), capacity);
+        assert!(pressure.check_write(0).is_err());
+        // Simulate another process taking all free blocks. The initial
+        // sample for each cleanup is empty, subsequent probes see real space.
+        pressure.test_space = Some(VolumeSpace::from_counts(100, 32, 0, 4096));
+        assert!(pressure.cleanup(0, u64::MAX, 1, false).is_err());
+        assert!(pressure.cleanup(12 * MIB, 1024, 2, false).is_err());
+        assert_eq!(pressure.cleanup_reserved_bytes(), capacity);
+        let lease = pressure.cleanup(0, 1024, 2, false).unwrap().unwrap();
+        assert!(pressure.cleanup(0, 1024, 2, false).is_err());
+        assert!(pressure.check_write(0).is_err());
+        assert!(reserve_is_allocated(&dir.path().join(RESERVE_FILE), 2 * MIB).unwrap());
+        drop(lease);
+        assert_eq!(pressure.cleanup_reserved_bytes(), 0);
+        assert!(pressure.check_write(0).is_err());
+        assert!(pressure.cleanup(0, 1024, 2, false).is_err());
+        pressure.test_space = None;
+        pressure.sampled_until.store(0, Ordering::Release);
+        pressure.check_write(0).unwrap();
+        assert_eq!(pressure.cleanup_reserved_bytes(), capacity);
+    }
+
+    #[test]
     fn report1204_failed_disk_sample_keeps_allocated_recovery_reserve() {
         std::env::set_var("WB_DISK_RECOVERY_RESERVE_BYTES", (2 * MIB).to_string());
         let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
@@ -322,11 +476,33 @@ mod tests {
         assert!(protection.is_armed());
         assert!(reserve_is_allocated(&path, 2 * MIB).unwrap());
         drop(protection);
-        let protection = DiskPressure::open_with_sample(dir.path(), MIB, Some(0))
-            .unwrap()
-            .unwrap();
+        let protection = DiskPressure::open_with_sample(
+            dir.path(),
+            MIB,
+            Some(VolumeSpace::from_counts(100, 32, 0, 4096)),
+        )
+        .unwrap()
+        .unwrap();
         assert!(!protection.is_armed());
         assert!(!path.exists());
+        std::env::remove_var("WB_DISK_RECOVERY_RESERVE_BYTES");
+    }
+
+    #[test]
+    fn low_inodes_release_startup_reserve_even_when_free_blocks_are_plentiful() {
+        let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        fs::create_dir(dir.path().join("system")).unwrap();
+        let path = dir.path().join(RESERVE_FILE);
+        std::env::set_var("WB_DISK_RECOVERY_RESERVE_BYTES", (2 * MIB).to_string());
+        for blocks in [0, 65536] {
+            create_reserve(&path, 2 * MIB).unwrap();
+            let sample = VolumeSpace::from_counts(100, 31, blocks, 4096);
+            let pressure = DiskPressure::open_with_sample(dir.path(), MIB, Some(sample))
+                .unwrap()
+                .unwrap();
+            assert!(!pressure.is_armed());
+            assert!(!path.exists());
+        }
         std::env::remove_var("WB_DISK_RECOVERY_RESERVE_BYTES");
     }
 
@@ -369,7 +545,7 @@ fn config_bytes(name: &str) -> Result<Option<u64>, QueryError> {
 }
 
 fn volume_available(path: &Path) -> Option<u64> {
-    volume_space(path).map(|(bytes, _)| bytes)
+    volume_space(path)?.online_bytes()
 }
 
 fn same_volume(a: &Path, b: &Path) -> Result<bool, QueryError> {
@@ -390,7 +566,7 @@ fn same_volume(a: &Path, b: &Path) -> Result<bool, QueryError> {
     }
 }
 
-fn volume_space(path: &Path) -> Option<(u64, u64)> {
+fn volume_space(path: &Path) -> Option<VolumeSpace> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -402,11 +578,12 @@ fn volume_space(path: &Path) -> Option<(u64, u64)> {
             return None;
         }
         let info = unsafe { info.assume_init() };
-        let unit = info.f_frsize.max(1) as u64;
-        if info.f_files != 0 && info.f_favail < 32 {
-            return Some((0, unit));
-        }
-        Some(((info.f_bavail as u64).saturating_mul(unit), unit))
+        Some(VolumeSpace::from_counts(
+            info.f_files as u64,
+            info.f_favail as u64,
+            info.f_bavail as u64,
+            info.f_frsize as u64,
+        ))
     }
     #[cfg(not(unix))]
     {

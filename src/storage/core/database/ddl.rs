@@ -8584,7 +8584,7 @@ impl Database {
             publish_us: progress.publish_us,
             cancel_allowed: matches!(
                 progress.state.as_str(),
-                "COPYING" | "INDEX_BUILD" | "VALIDATING" | "CATCH_UP"
+                "COPYING" | "INDEX_BUILD" | "VALIDATING" | "CATCH_UP" | "DRAINING_WRITES"
             ),
         }
     }
@@ -9572,11 +9572,18 @@ impl Database {
                     .iter()
                     .any(IndexSchema::is_fulltext)
                     .then_some(&candidate);
-                let mut attempts = 0;
-                loop {
+                for attempt in 0..=ONLINE_COPY_WRITABLE_PASSES {
                     Self::check_alter_copy_cancelled(&job)?;
-                    // Catch up while writers are still admitted. Final-tail
-                    // time and byte limits apply only after taking X below.
+                    // Drain a persistent backlog with readers still admitted.
+                    // Only the subsequent X replay uses the final-tail budgets.
+                    let drain = if attempt == ONLINE_COPY_WRITABLE_PASSES {
+                        Some(self.begin_online_copy_drain(
+                            &job, owner, std::slice::from_ref(&old_table),
+                            crate::storage::txn::metadata_wait_timeout(),
+                        )?)
+                    } else {
+                        None
+                    };
                     self.replay_online_copy_rows(
                         &old_table,
                         &shadow_table,
@@ -9617,10 +9624,7 @@ impl Database {
                         }
                     }
                     mapping.prepare_final_tail()?;
-                    // A log already over the hard limit cannot be published.
-                    // Drain it before taking X, with the same retry budget.
-                    if attempts < 3 && job.changes.len() > ONLINE_COPY_MAX_FINAL_ENTRIES {
-                        attempts += 1;
+                    if drain.is_none() && job.changes.len() > ONLINE_COPY_MAX_FINAL_ENTRIES {
                         continue;
                     }
                     let barrier_started = Instant::now();
@@ -9631,7 +9635,7 @@ impl Database {
                         barrier_started.elapsed().as_micros() as u64,
                         Ordering::Relaxed,
                     );
-                    let held = OnlineCopyHoldTimer(Instant::now());
+                    let held = drain.unwrap_or_else(|| OnlineCopyHoldTimer(Instant::now()));
                     let cohort_ids = Self::compound_copy_lock_ids(&old_table, &job);
                     self.try_online_index_data_barrier(ddl_txn_id, &cohort_ids)?;
                     let tail = job.changes.len();
@@ -9652,6 +9656,7 @@ impl Database {
                             &mut warnings,
                             Some(online_copy_deadline()),
                         )?;
+                        Self::check_copy_replay_complete(&job)?;
                         let unbound = prepared_files
                             .as_ref()
                             .map_or(Ok(false), PreparedCopyFiles::has_unbound)?;
@@ -9669,23 +9674,22 @@ impl Database {
                         // A new optional file needs a durable binding. Prepare
                         // it outside X, then retry; never fsync it under X.
                     }
+                    if attempt == ONLINE_COPY_WRITABLE_PASSES {
+                        return Err(error(
+                            crate::error::catalog::ER_TABLE_DEF_CHANGED,
+                            "COPY inputs changed during write exclusion",
+                        ));
+                    }
                     for id in cohort_ids {
                         self.table_locks_sharded
                             .downgrade_exclusive_to_intent_shared(ddl_txn_id, id)?;
                     }
                     self.release_mdl_duration(owner, MdlDuration::Transaction);
                     self.notify_non_row_lock_waiters();
-                    attempts += 1;
                     job.progress
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .cutover_retries += 1;
-                    if attempts >= 32 {
-                        return Err(error(
-                            crate::error::catalog::ER_LOCK_WAIT_TIMEOUT,
-                            "online ALTER could not converge within its bounded final-tail budget",
-                        ));
-                    }
                 }
             }
             Self::enter_alter_copy_finalizing(&job)?;
