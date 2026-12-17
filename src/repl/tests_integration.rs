@@ -1595,7 +1595,7 @@ mod online_apply {
         for backend in ["memory", "paged"] {
             std::env::set_var("WB_VECTOR_STORAGE", backend);
             let (source, _source_dir, service) = build_master_engine().await;
-            let (replica, _replica_dir, mut lifecycle, _status) =
+            let (replica, _replica_dir, mut lifecycle, status) =
                 spawn_replica(service.bind_addr()).await;
             for algo in ["HNSW", "IVF"] {
                 let writer = source.clone();
@@ -1647,6 +1647,22 @@ mod online_apply {
                 assert!(reached, "{result:?}");
                 writes.unwrap();
                 result.unwrap();
+                // The concurrent writes are visible on the old generation too.
+                // Wait for COPY publication before opening a reader or checkpointing.
+                let db = source.database_for_replication();
+                let target = db.wal_log().lock().durable_lsn();
+                wait_for_replica_lsn(&replica, target, &status, Duration::from_secs(10))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    replica
+                        .database_for_replication()
+                        .table("test.vector_live")
+                        .unwrap()
+                        .active_generation,
+                    db.table("test.vector_live").unwrap().active_generation,
+                    "{backend}/{algo}"
+                );
                 let expected = vec![vec![Value::Int(3)], vec![Value::Int(1)]];
                 let query = "SELECT /*+ HNSW_EF(64) IVF_NPROBE(64) */ id FROM vector_live FORCE INDEX(ix) ORDER BY L2_DISTANCE(v,'[0,0]') LIMIT 2";
                 assert_eq!(
@@ -1686,6 +1702,13 @@ mod online_apply {
             }
             lifecycle.stop_and_wait().await;
             service.shutdown().await;
+            // Join vector maintenance before either tempdir or the backend changes.
+            tokio::task::spawn_blocking(move || {
+                replica.shutdown().unwrap();
+                source.shutdown().unwrap();
+            })
+            .await
+            .unwrap();
         }
     }
 
