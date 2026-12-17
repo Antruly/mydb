@@ -2,20 +2,17 @@
 
 Public product, SQL, deployment, and operations documentation. Start with the
 [project README](../README.md) for downloads and a first query.
-The current release is [wodenbase 1.1.1](release-notes-1.1.1.md), published
-on December 15, 2026, with PGO packages for macOS Apple Silicon, Linux x86_64,
-Linux ARM64 and Windows x64.
-
-These guides describe the current source checkout. For a release package, use
-the matching Git tag's documentation. For upgrades, follow
-[changing versions](changing-versions.md).
+These guides describe [wodenbase 1.1.2](release-notes-1.1.2.md) as built
+from this checkout. For [1.1.1 packages](release-notes-1.1.1.md#downloads)
+and other published builds, use the matching Git tag's documentation.
+For upgrades, follow [changing versions](changing-versions.md).
 
 ## Getting Started and Deployment
 
 | Document | Contents |
 | --- | --- |
 | [Project README](../README.md) | Downloads, quick start, building, and client examples |
-| [wodenbase 1.1.1 Release Notes](release-notes-1.1.1.md) | MySQL compatibility, monitoring, DDL, replica retries, backup recovery and upgrade checks |
+| [wodenbase 1.1.2 Release Notes](release-notes-1.1.2.md) | Analytical SQL, MyISAM imports, SQL memory limits, online COPY, Windows services and upgrade checks |
 | [Why wodenbase](why-wodenbase.md) | HTAP mixed workloads, AI capabilities, application benefits, and performance evidence |
 | [Feature Overview](feature-overview.md) | Product capabilities, architecture, and deployment planning |
 | [Character sets and collations](character-sets.md) | Repertoires, conversion, comparisons, and storage compatibility |
@@ -115,10 +112,11 @@ redirects to the November 24 report; it does not establish a separate measuremen
 
 These notes record the capabilities, interfaces and migration requirements
 of each earlier version.
-For the current version, start with the [1.1.1 release notes](release-notes-1.1.1.md).
+For the current version, start with the [1.1.2 release notes](release-notes-1.1.2.md).
 
 | Release | Highlights |
 | --- | --- |
+| [wodenbase 1.1.1](release-notes-1.1.1.md) | MySQL compatibility, monitoring, DDL, replica retries and backup recovery |
 | [wodenbase 1.1.0](release-notes-1.1.0.md) | Graph and search updates, parallel MySQL replication, resource governance, and migration from 1.0.9 |
 | [wodenbase 1.0.9](release-notes-1.0.9.md) | Online graph DDL, atomic compound ALTER, ShangMi SQL, and upgrade instructions |
 | [wodenbase 1.0.8](release-notes-1.0.8.md) | Workload priority, online DDL concurrency, hybrid TLS, and systemd installation |

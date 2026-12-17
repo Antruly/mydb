@@ -26,7 +26,7 @@ wodenbase 是使用 Rust 构建的通用数据库，面向 **HTAP（混合事务
 它兼容 **MySQL 语法与协议**，并扩展了 PostgreSQL 风格的序列、`RETURNING`、部分索引等高级功能，
 旨在成为 **MySQL 数据库替换升级的最佳选择**。
 
-wodenbase **1.1.1** 已于 2026 年 12 月 15 日正式发布，新增能力与升级步骤见 [1.1.1 发布说明](docs/release-notes-1.1.1.md)。
+当前源码构建 wodenbase **1.1.2**。分析 SQL、MySQL 导入、Windows 服务和升级步骤见 [1.1.2 发布说明](docs/release-notes-1.1.2.md)。
 
 | 核心优势 | 带来的能力 |
 | --- | --- |
@@ -113,11 +113,10 @@ wodenbase 与 MySQL 的查询结果如下：
 
 ## 快速开始
 
-下载 [wodenbase 1.1.1](https://github.com/yzsind/wodenbase/releases/tag/v1.1.1)。发布包包含 `wodenbase`、`wodenbase-cli`、`wodenbase-backup` 和许可材料；Linux 发布包还包含 systemd 安装脚本。请使用 `SHA256SUMS` 校验下载文件。
+要运行 **1.1.2**，请在当前代码目录下[从源码构建](#从源码构建)。
+下表提供已发布的 [wodenbase 1.1.1 安装包](https://github.com/yzsind/wodenbase/releases/tag/v1.1.1)，包含 `wodenbase`、`wodenbase-cli`、`wodenbase-backup` 和许可材料。Linux 发布包还包含 systemd 安装脚本。请使用 `SHA256SUMS` 校验下载文件。
 
 四个平台发布包均使用 PGO（基于运行剖面的优化）。平台验证范围和构建信息文件的内容见[发布说明](docs/release-notes-1.1.1.md#distribution)。GitHub 与中国加速下载地址提供相同文件。
-
-如需自行构建，请按照[从源码构建](#从源码构建)操作。
 
 | 平台或文件 | GitHub | 中国加速下载 |
 | --- | --- | --- |
@@ -203,6 +202,12 @@ ORDER BY revenue_rank, region;
 
 输入 `quit` 退出客户端，再在服务器终端按 **Ctrl+C** 停止服务。
 使用同一数据目录重启即可打开已有数据。
+
+### Windows 服务
+
+从 1.1.2 开始，可使用随 Windows 版本提供的 `install-windows-service.ps1` 安装原生服务。
+脚本会为实例创建独立的虚拟账户和数据目录，默认手动启动。启动前请检查配置并读取初始密码。
+源码构建、开机自启和卸载步骤见 [Windows 服务指南](docs/windows-service.md)。1.1.1 发布包不含此功能。
 
 ### Linux systemd 服务
 
