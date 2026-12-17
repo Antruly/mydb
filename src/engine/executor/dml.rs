@@ -221,7 +221,7 @@ fn lock_select_rows_attempt(
         .as_ref()
         .map(|_| super::select::sampling::selected_refs(db, txn, &stmt.from[0]))
         .transpose()?;
-    let mut candidate_memory = mem_budget::ScopedCharge::new(0);
+    let mut candidate_memory = mem_budget::ScopedCharge::tracked();
     let candidates = if let Some((rows, _charge)) = &mut sampled {
         Some(std::mem::take(rows))
     } else {
@@ -238,8 +238,12 @@ fn lock_select_rows_attempt(
             lock_clause.wait,
         )?
     };
-    let rows = db.dml_candidate_rows_with_origin_for_write(&table, txn, candidates)?;
+    let rows = db.charged_write_candidates(&table, txn, candidates, &mut candidate_memory)?;
     let mut matched = Vec::new();
+    candidate_memory.add_force(
+        rows.len()
+            .saturating_mul(2 * std::mem::size_of::<crate::storage::DmlStoredRow>()),
+    )?;
     for row in rows {
         if explicit
             .as_ref()
@@ -269,7 +273,10 @@ fn lock_select_rows_attempt(
                 field
             })
             .collect();
-        let mut ranked = Vec::with_capacity(matched.len());
+        candidate_memory.add_force(matched.len().saturating_mul(
+            2 * std::mem::size_of::<(crate::storage::DmlStoredRow, Vec<Value>)>(),
+        ))?;
+        let mut ranked = mem_budget::try_vec_with_capacity(matched.len(), "locked sort rows")?;
         for row in matched.drain(..) {
             let _rowid_scope = crate::storage::rowid::RowScope::enter(&table, row.row_ref)?;
             let _scores = fulltext.enter(row.row_ref);
@@ -278,6 +285,7 @@ fn lock_select_rows_attempt(
                 .iter()
                 .map(|item| eval_expr(&item.expr, &table, &row.values))
                 .collect::<Result<Vec<_>, _>>()?;
+            candidate_memory.add_force(mem_budget::estimate_row_bytes(&keys))?;
             ranked.push((row, keys));
         }
         ranked.sort_by(|(left_row, left_keys), (right_row, right_keys)| {
@@ -529,7 +537,13 @@ pub(super) fn execute_locked_single_table_select(
     let table = db.table(stmt.table.as_deref().unwrap_or_default())?;
     let fulltext = super::select::fulltext_row::Providers::new(db, txn, &table, stmt)?;
     let columns = single_table_result_columns(stmt, &table, None)?;
-    let mut rows = Vec::with_capacity(row_refs.len());
+    let mut output = mem_budget::ScopedCharge::tracked();
+    output.add_force(
+        row_refs
+            .len()
+            .saturating_mul(2 * std::mem::size_of::<(Vec<Value>, Vec<Value>)>()),
+    )?;
+    let mut rows = mem_budget::try_vec_with_capacity(row_refs.len(), "locked result")?;
     for row_ref in row_refs {
         let _rowid_scope = crate::storage::rowid::RowScope::enter(&table, row_ref)?;
         crate::engine::cancel::check_cancelled()?;
@@ -575,6 +589,10 @@ pub(super) fn execute_locked_single_table_select(
                 .iter()
                 .map(|item| eval_expr(&item.expr, &table, &row.values))
                 .collect::<Result<Vec<_>, _>>()?;
+            output.add_force(
+                mem_budget::estimate_row_bytes(&projected)
+                    .saturating_add(mem_budget::estimate_row_bytes(&order_values)),
+            )?;
             rows.push((projected, order_values));
         }
     }
@@ -628,6 +646,7 @@ pub(super) fn execute_update(
     mut stmt: Update,
     registry: &SessionRegistry,
 ) -> Result<QueryResponse, QueryError> {
+    let mut literals = super::mem_budget::ScopedCharge::new(0);
     if txn.isolation == IsolationLevel::Serializable {
         acquire_serializable_select_table_locks(
             db,
@@ -704,15 +723,22 @@ pub(super) fn execute_update(
     });
     if !selection_is_correlated {
         if let Some(selection) = &mut stmt.selection {
-            materialize_subqueries(db, txn, selection)?;
+            materialize_subqueries(db, txn, &mut literals, selection)?;
         }
     }
     if let Some(check_predicate) = &mut stmt.view_check_predicate {
-        prepare_view_check(db, txn, check_predicate, &table, outer_alias.as_deref())?;
+        prepare_view_check(
+            db,
+            txn,
+            &mut literals,
+            check_predicate,
+            &table,
+            outer_alias.as_deref(),
+        )?;
     }
     for order in &mut stmt.order_by {
         if super::prepared_dml::expr_contains_subquery(&order.expr) {
-            materialize_subqueries(db, txn, &mut order.expr)?;
+            materialize_subqueries(db, txn, &mut literals, &mut order.expr)?;
         }
     }
     // A SET expression whose subquery references the target table's alias /
@@ -728,7 +754,7 @@ pub(super) fn execute_update(
             &outer_tname,
             &table.columns,
         ) {
-            materialize_subqueries(db, txn, &mut assignment.value)?;
+            materialize_subqueries(db, txn, &mut literals, &mut assignment.value)?;
         }
     }
     let selection_for_scan = (!selection_is_correlated)
@@ -832,7 +858,7 @@ pub(super) fn execute_update(
                     values: &new_values,
                 };
                 resolved = resolve_correlated_expr(db, txn, expr, &outer)?;
-                &resolved
+                &resolved.0
             } else {
                 expr
             };
@@ -956,7 +982,7 @@ pub(super) fn execute_update(
     } else {
         candidate_row_ids_for_write(db, txn, &table, selection_for_scan)?
     };
-    let mut candidate_memory = mem_budget::ScopedCharge::new(0);
+    let mut candidate_memory = mem_budget::ScopedCharge::tracked();
     let origin_candidates = if table.is_partitioned() {
         candidate_row_refs_for_write(db, txn, &table, selection_for_scan, &mut candidate_memory)?
     } else {
@@ -974,11 +1000,11 @@ pub(super) fn execute_update(
         return Ok(QueryResponse::OkAffected { affected_rows: 0 });
     }
     if !assignment_matches.is_empty() || has_update_triggers || stmt.returning.is_some() {
-        let rows = db.dml_candidate_rows_with_origin_for_write(&table, txn, origin_candidates)?;
-        let candidate_set = DmlCandidateSet {
-            rows: rows.into_iter().map(|r| r.row_ref).collect(),
-            limit: None,
-        };
+        let rows =
+            db.charged_write_candidates(&table, txn, origin_candidates, &mut candidate_memory)?;
+        let refs = rows.into_iter().map(|r| r.row_ref).collect();
+        drop(candidate_memory);
+        let candidate_set = DmlCandidateSet::new(refs, None)?;
         return execute_update_candidates(
             db,
             session,
@@ -1554,7 +1580,7 @@ pub(super) fn execute_update_borrowed_simple(
         }
     }
 
-    let mut candidate_memory = mem_budget::ScopedCharge::new(0);
+    let mut candidate_memory = mem_budget::ScopedCharge::tracked();
     let candidates = candidate_row_refs_for_write(
         db,
         txn,
@@ -1914,6 +1940,7 @@ pub(super) fn execute_delete(
     mut stmt: Delete,
     registry: &SessionRegistry,
 ) -> Result<QueryResponse, QueryError> {
+    let mut literals = super::mem_budget::ScopedCharge::new(0);
     if txn.isolation == IsolationLevel::Serializable {
         acquire_serializable_select_table_locks(
             db,
@@ -1979,11 +2006,11 @@ pub(super) fn execute_delete(
     });
     if !selection_is_correlated {
         if let Some(selection) = &mut stmt.selection {
-            materialize_subqueries(db, txn, selection)?;
+            materialize_subqueries(db, txn, &mut literals, selection)?;
         }
     }
     for order in &mut stmt.order_by {
-        materialize_subqueries(db, txn, &mut order.expr)?;
+        materialize_subqueries(db, txn, &mut literals, &mut order.expr)?;
     }
     if let Some(selection) = &stmt.selection {
         crate::engine::expr::validate_expr_temporal_literals(selection, &table)?;
@@ -2027,7 +2054,7 @@ pub(super) fn execute_delete(
     } else {
         None
     };
-    let mut candidate_memory = mem_budget::ScopedCharge::new(0);
+    let mut candidate_memory = mem_budget::ScopedCharge::tracked();
     let origin_candidates = if table.is_partitioned() {
         candidate_row_refs_for_write(db, txn, &table, scan_selection, &mut candidate_memory)?
     } else {
@@ -2046,11 +2073,11 @@ pub(super) fn execute_delete(
         return Ok(QueryResponse::OkAffected { affected_rows: 0 });
     }
     if has_delete_triggers || stmt.returning.is_some() || stmt.ignore {
-        let rows = db.dml_candidate_rows_with_origin_for_write(&table, txn, origin_candidates)?;
-        let candidate_set = DmlCandidateSet {
-            rows: rows.into_iter().map(|r| r.row_ref).collect(),
-            limit: None,
-        };
+        let rows =
+            db.charged_write_candidates(&table, txn, origin_candidates, &mut candidate_memory)?;
+        let refs = rows.into_iter().map(|r| r.row_ref).collect();
+        drop(candidate_memory);
+        let candidate_set = DmlCandidateSet::new(refs, None)?;
         return execute_delete_candidates(
             db,
             session,
@@ -2120,7 +2147,7 @@ fn eval_delete_selection(
         table,
         values,
     };
-    let resolved = resolve_correlated_expr(db, txn, expr, &outer)?;
+    let (resolved, _literals) = resolve_correlated_expr(db, txn, expr, &outer)?;
     eval_bool(&resolved, table, values)
 }
 
@@ -2208,7 +2235,7 @@ pub(super) fn execute_delete_borrowed_simple(
         }
         return Ok(Some(QueryResponse::OkAffected { affected_rows }));
     }
-    let mut candidate_memory = mem_budget::ScopedCharge::new(0);
+    let mut candidate_memory = mem_budget::ScopedCharge::tracked();
     let candidates = candidate_row_refs_for_write(
         db,
         txn,
@@ -2217,7 +2244,8 @@ pub(super) fn execute_delete_borrowed_simple(
         &mut candidate_memory,
     )?;
     if stmt.ignore {
-        let rows = db.dml_candidate_rows_with_origin_for_write(&table, txn, candidates.clone())?;
+        let rows =
+            db.charged_write_candidates(&table, txn, candidates.clone(), &mut candidate_memory)?;
         let mut affected_rows = 0u64;
         for row in rows {
             let _rowid_scope = crate::storage::rowid::RowScope::enter(&table, row.row_ref)?;
@@ -2503,10 +2531,10 @@ pub(super) fn ordered_limited_dml_candidates(
             ..Select::default()
         };
         let rows = lock_select_rows_with_policy(db, txn, &select, false)?.unwrap_or_default();
-        return Ok(Some(DmlCandidateSet {
+        return Ok(Some(DmlCandidateSet::new(
             rows,
-            limit: optional_limit_value(limit)?,
-        }));
+            optional_limit_value(limit)?,
+        )?));
     }
     let fulltext = dml_fulltext_providers(db, txn, table, selection, order_by, &[])?;
     if order_by.is_empty() && limit.is_none() && fulltext.is_empty() {
@@ -2532,10 +2560,7 @@ pub(super) fn ordered_limited_dml_candidates(
         }
     }
     if limit == Some(0) {
-        return Ok(Some(DmlCandidateSet {
-            rows: Vec::new(),
-            limit,
-        }));
+        return Ok(Some(DmlCandidateSet::new(Vec::new(), limit)?));
     }
     if limit_counts_matches && !retain_refill_candidates && fulltext.is_empty() {
         let index_candidates = if table.is_partitioned() {
@@ -2546,20 +2571,18 @@ pub(super) fn ordered_limited_dml_candidates(
             ordered_index_limited_dml_candidates(db, txn, table, selection, order_by, limit, None)?
         };
         if let Some(candidates) = index_candidates {
-            return Ok(Some(DmlCandidateSet {
-                rows: candidates,
-                limit,
-            }));
+            return Ok(Some(DmlCandidateSet::new(candidates, limit)?));
         }
     }
     // Preserve the physical origin for every index candidate. RowId alone
     // is not globally unique across a partitioned table.
-    let mut candidate_memory = mem_budget::ScopedCharge::new(0);
+    let mut candidate_memory = mem_budget::ScopedCharge::tracked();
     let base_candidates =
         candidate_row_refs_for_write(db, txn, table, selection, &mut candidate_memory)?;
     if order_by.is_empty() && limit_counts_matches && !retain_refill_candidates {
         if let Some(limit) = limit {
-            let mut matched_refs = Vec::with_capacity(limit.min(1024));
+            let mut matched_refs = Vec::new();
+            let mut refs_memory = candidate_memory.sibling();
             let mut accept = |row: crate::storage::DmlStoredRow| -> Result<bool, QueryError> {
                 let _scores = fulltext.enter(row.row_ref);
                 let matches = match selection {
@@ -2567,7 +2590,7 @@ pub(super) fn ordered_limited_dml_candidates(
                     None => true,
                 };
                 if matches {
-                    matched_refs.push(row.row_ref);
+                    refs_memory.push_owned(&mut matched_refs, row.row_ref, 0)?;
                 }
                 Ok(matched_refs.len() >= limit)
             };
@@ -2587,11 +2610,13 @@ pub(super) fn ordered_limited_dml_candidates(
             }
             return Ok(Some(DmlCandidateSet {
                 rows: matched_refs,
+                _memory: refs_memory,
                 limit: Some(limit),
             }));
         }
     }
-    let mut rows = db.dml_candidate_rows_with_origin_for_write(table, txn, base_candidates)?;
+    let mut rows =
+        db.charged_write_candidates(table, txn, base_candidates, &mut candidate_memory)?;
 
     // M3.B5 — When a positive LIMIT is given alongside ORDER BY, run
     // a TopN heap pass instead of materialising every candidate and
@@ -2605,10 +2630,10 @@ pub(super) fn ordered_limited_dml_candidates(
     if limit_counts_matches && !retain_refill_candidates && fulltext.is_empty() {
         if let (Some(limit), false) = (limit, order_by.is_empty()) {
             if limit > 0 && limit <= DML_IN_MEMORY_SORT_ROWS {
-                return Ok(Some(DmlCandidateSet {
-                    rows: topn_dml_candidates(table, selection, order_by, limit, &mut rows)?,
-                    limit: Some(limit),
-                }));
+                return Ok(Some(DmlCandidateSet::new(
+                    topn_dml_candidates(table, selection, order_by, limit, &mut rows)?,
+                    Some(limit),
+                )?));
             }
         }
     }
@@ -2637,6 +2662,10 @@ pub(super) fn ordered_limited_dml_candidates(
         for item in order_by {
             keys.push(eval_expr(&item.expr, table, &row.values)?);
         }
+        candidate_memory.add_force(
+            mem_budget::estimate_row_bytes(&keys)
+                .saturating_add(2 * std::mem::size_of::<RankedDmlRow>()),
+        )?;
         matched.push(RankedDmlRow {
             row_ref: row.row_ref,
             keys,
@@ -2671,16 +2700,29 @@ pub(super) fn ordered_limited_dml_candidates(
             matched_refs.truncate(limit);
         }
     }
-    Ok(Some(DmlCandidateSet {
-        rows: matched_refs,
-        limit,
-    }))
+    Ok(Some(DmlCandidateSet::new(matched_refs, limit)?))
 }
 
 #[derive(Debug)]
 pub(super) struct DmlCandidateSet {
     pub rows: Vec<crate::storage::DmlRowRef>,
     pub limit: Option<usize>,
+    _memory: mem_budget::ScopedCharge,
+}
+
+impl DmlCandidateSet {
+    fn new(rows: Vec<crate::storage::DmlRowRef>, limit: Option<usize>) -> Result<Self, QueryError> {
+        let mut memory = mem_budget::ScopedCharge::tracked();
+        memory.add_force(
+            rows.capacity()
+                .saturating_mul(std::mem::size_of::<crate::storage::DmlRowRef>()),
+        )?;
+        Ok(Self {
+            rows,
+            limit,
+            _memory: memory,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2734,6 +2776,12 @@ fn topn_dml_candidates(
         .into();
     // Never reserve from a user-controlled LIMIT. The heap grows only as
     // real candidates arrive, preventing usize::MAX from panicking.
+    let mut key_memory = mem_budget::ScopedCharge::tracked();
+    key_memory.add_force(
+        limit
+            .min(rows.len())
+            .saturating_mul(2 * std::mem::size_of::<TopnEntry>()),
+    )?;
     let mut heap: BinaryHeap<TopnEntry> =
         BinaryHeap::with_capacity(limit.min(rows.len()).min(1024));
     for row in rows.drain(..) {
@@ -2753,11 +2801,14 @@ fn topn_dml_candidates(
             fields: fields.clone(),
         };
         if heap.len() < limit {
+            key_memory.add_force(mem_budget::estimate_row_bytes(&entry.keys))?;
             heap.push(entry);
         } else if let Some(top) = heap.peek() {
             // `top` is the current max — if the new row is smaller in
             // ORDER BY order, evict the max and push the new row.
             if entry.cmp(top) == Ordering::Less {
+                key_memory.add_force(mem_budget::estimate_row_bytes(&entry.keys))?;
+                key_memory.release_bytes(mem_budget::estimate_row_bytes(&top.keys));
                 heap.pop();
                 heap.push(entry);
             }
@@ -2855,7 +2906,13 @@ fn ordered_partition_index_limited_dml_candidates(
             field
         })
         .collect();
-    let mut ranked = Vec::with_capacity(candidates.len());
+    let mut memory = mem_budget::ScopedCharge::tracked();
+    memory.add_force(
+        candidates
+            .len()
+            .saturating_mul(std::mem::size_of::<RankedDmlRow>()),
+    )?;
+    let mut ranked = mem_budget::try_vec_with_capacity(candidates.len(), "partition merge")?;
     for row_ref in candidates {
         let Some(row) = db.dml_candidate_row_at_for_write(table, row_ref, txn)? else {
             continue;
@@ -2864,6 +2921,7 @@ fn ordered_partition_index_limited_dml_candidates(
             .iter()
             .map(|item| eval_expr(&item.expr, table, &row.values))
             .collect::<Result<Vec<_>, _>>()?;
+        memory.add_force(mem_budget::estimate_row_bytes(&keys))?;
         ranked.push(RankedDmlRow { row_ref, keys });
     }
     let mut merged = if ranked.len() > 4096 {
@@ -3174,6 +3232,7 @@ pub(in crate::engine::executor) const VIEW_CHECK_ROW_ALIAS: &str = "\0wb_view_ch
 pub(super) fn prepare_view_check(
     db: &Arc<Database>,
     txn: TxnView,
+    literals: &mut super::mem_budget::ScopedCharge,
     predicate: &mut Expr,
     table: &TableSchema,
     alias: Option<&str>,
@@ -3181,7 +3240,7 @@ pub(super) fn prepare_view_check(
     if super::prepared_dml::expr_contains_subquery(predicate)
         && !expr_has_correlated_subquery(db, predicate, alias, &table.name, &table.columns)
     {
-        materialize_subqueries(db, txn, predicate)?;
+        materialize_subqueries(db, txn, literals, predicate)?;
     }
     Ok(())
 }
@@ -3203,14 +3262,37 @@ pub(super) fn eval_view_check(
         table,
         values,
     };
-    let resolved = resolve_correlated_expr(db, txn, predicate, &outer)?;
+    let (resolved, _literals) = resolve_correlated_expr(db, txn, predicate, &outer)?;
     eval_bool(&resolved, table, values)
+}
+
+// The result owner is dropped during rewriting. Retain a separate lease
+// through evaluation, including the expression slots and tuple wrappers.
+fn admit_literals(
+    memory: &mut super::mem_budget::ScopedCharge,
+    rows: &[Vec<Value>],
+    tuples: bool,
+) -> Result<(), QueryError> {
+    use super::memory_footprint::AllocatedBytes;
+    let mut bytes = 0usize;
+    for row in rows {
+        if tuples {
+            bytes = bytes.saturating_add(std::mem::size_of::<Expr>());
+        }
+        for v in row {
+            bytes = bytes
+                .saturating_add(std::mem::size_of::<Expr>())
+                .saturating_add(v.allocated_bytes());
+        }
+    }
+    memory.add_force(bytes)
 }
 
 /// Bind a row-valued scalar subquery without collapsing its width to one.
 fn materialize_row_subquery(
     db: &Arc<Database>,
     txn: TxnView,
+    literals: &mut super::mem_budget::ScopedCharge,
     expr: &mut Expr,
     width: usize,
 ) -> Result<(), QueryError> {
@@ -3228,6 +3310,7 @@ fn materialize_row_subquery(
     if result.columns.len() != width {
         return Err(crate::engine::expr::operand_columns_error(width));
     }
+    admit_literals(literals, &result.rows, true)?;
     let values = if result.rows.len() > 1 {
         crate::engine::expr::multiple_subquery_rows_value()?;
         vec![Value::Null; width]
@@ -3257,11 +3340,13 @@ fn materialize_row_subquery(
 pub(super) fn materialize_subqueries(
     db: &Arc<Database>,
     txn: TxnView,
+    literals: &mut super::mem_budget::ScopedCharge,
     expr: &mut Expr,
 ) -> Result<(), QueryError> {
     match expr {
         Expr::Subquery(subquery) => {
             let value = execute_scalar_subquery(db, txn, subquery)?;
+            literals.add_force(super::mem_budget::estimate_value_bytes(&value))?;
             *expr = literal_value_to_expr(value);
         }
         Expr::InSubquery {
@@ -3269,7 +3354,7 @@ pub(super) fn materialize_subqueries(
             subquery,
             negated,
         } => {
-            materialize_subqueries(db, txn, inner)?;
+            materialize_subqueries(db, txn, literals, inner)?;
             let list = if let Expr::Tuple(items) = inner.as_ref() {
                 let response = execute_expression_subquery(
                     db,
@@ -3287,13 +3372,14 @@ pub(super) fn materialize_subqueries(
                 if result.columns.len() != items.len() {
                     return Err(crate::engine::expr::operand_columns_error(items.len()));
                 }
+                admit_literals(literals, &result.rows, true)?;
                 result
                     .rows
                     .into_iter()
                     .map(|row| Expr::Tuple(row.into_iter().map(literal_value_to_expr).collect()))
                     .collect()
             } else {
-                execute_in_subquery_values(db, txn, subquery)?
+                execute_in_subquery_values(db, txn, literals, subquery)?
                     .into_iter()
                     .map(literal_value_to_expr)
                     .collect()
@@ -3305,17 +3391,17 @@ pub(super) fn materialize_subqueries(
             };
         }
         Expr::QuantifiedComparison { left, right, .. } => {
-            materialize_subqueries(db, txn, left)?;
+            materialize_subqueries(db, txn, literals, left)?;
             match right {
                 QuantifiedComparisonRight::Subquery(subquery) => {
-                    let values = execute_quantified_subquery_values(db, txn, subquery)?;
+                    let values = execute_quantified_subquery_values(db, txn, literals, subquery)?;
                     *right = QuantifiedComparisonRight::List(
                         values.into_iter().map(literal_value_to_expr).collect(),
                     );
                 }
                 QuantifiedComparisonRight::List(list) => {
                     for item in list {
-                        materialize_subqueries(db, txn, item)?;
+                        materialize_subqueries(db, txn, literals, item)?;
                     }
                 }
             }
@@ -3326,30 +3412,30 @@ pub(super) fn materialize_subqueries(
             *expr = Expr::Literal(Literal::Int(result as i64));
         }
         Expr::Unary { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => {
-            materialize_subqueries(db, txn, inner)?;
+            materialize_subqueries(db, txn, literals, inner)?;
         }
         Expr::Binary { left, op, right } => {
             if crate::parser::boolean::is_comparison!(*op) {
                 if let (Expr::Tuple(items), Expr::Subquery(_)) = (&**left, &**right) {
                     let width = items.len();
-                    materialize_subqueries(db, txn, left)?;
-                    return materialize_row_subquery(db, txn, right, width);
+                    materialize_subqueries(db, txn, literals, left)?;
+                    return materialize_row_subquery(db, txn, literals, right, width);
                 }
                 if let (Expr::Subquery(_), Expr::Tuple(items)) = (&**left, &**right) {
                     let width = items.len();
-                    materialize_row_subquery(db, txn, left, width)?;
-                    return materialize_subqueries(db, txn, right);
+                    materialize_row_subquery(db, txn, literals, left, width)?;
+                    return materialize_subqueries(db, txn, literals, right);
                 }
             }
-            materialize_subqueries(db, txn, left)?;
-            materialize_subqueries(db, txn, right)?;
+            materialize_subqueries(db, txn, literals, left)?;
+            materialize_subqueries(db, txn, literals, right)?;
         }
         Expr::InList {
             expr: inner, list, ..
         } => {
-            materialize_subqueries(db, txn, inner)?;
+            materialize_subqueries(db, txn, literals, inner)?;
             for item in list {
-                materialize_subqueries(db, txn, item)?;
+                materialize_subqueries(db, txn, literals, item)?;
             }
         }
         Expr::Between {
@@ -3358,17 +3444,17 @@ pub(super) fn materialize_subqueries(
             high,
             ..
         } => {
-            materialize_subqueries(db, txn, inner)?;
-            materialize_subqueries(db, txn, low)?;
-            materialize_subqueries(db, txn, high)?;
+            materialize_subqueries(db, txn, literals, inner)?;
+            materialize_subqueries(db, txn, literals, low)?;
+            materialize_subqueries(db, txn, literals, high)?;
         }
         Expr::Function { args, .. } => {
             for arg in args {
-                materialize_subqueries(db, txn, arg)?;
+                materialize_subqueries(db, txn, literals, arg)?;
             }
         }
         Expr::GroupKeyRef { expr: inner, .. } => {
-            materialize_subqueries(db, txn, inner)?;
+            materialize_subqueries(db, txn, literals, inner)?;
         }
         Expr::Grouping(_) => {}
         Expr::Like {
@@ -3376,8 +3462,8 @@ pub(super) fn materialize_subqueries(
             pattern,
             ..
         } => {
-            materialize_subqueries(db, txn, inner)?;
-            materialize_subqueries(db, txn, pattern)?;
+            materialize_subqueries(db, txn, literals, inner)?;
+            materialize_subqueries(db, txn, literals, pattern)?;
         }
         Expr::Case {
             operand,
@@ -3386,16 +3472,16 @@ pub(super) fn materialize_subqueries(
             else_result,
         } => {
             if let Some(operand) = operand {
-                materialize_subqueries(db, txn, operand)?;
+                materialize_subqueries(db, txn, literals, operand)?;
             }
             for cond in conditions {
-                materialize_subqueries(db, txn, cond)?;
+                materialize_subqueries(db, txn, literals, cond)?;
             }
             for result in results {
-                materialize_subqueries(db, txn, result)?;
+                materialize_subqueries(db, txn, literals, result)?;
             }
             if let Some(else_result) = else_result {
-                materialize_subqueries(db, txn, else_result)?;
+                materialize_subqueries(db, txn, literals, else_result)?;
             }
         }
         Expr::WindowFunction { args, spec, .. } => {
@@ -3406,18 +3492,18 @@ pub(super) fn materialize_subqueries(
             } = spec.as_mut();
 
             for arg in args {
-                materialize_subqueries(db, txn, arg)?;
+                materialize_subqueries(db, txn, literals, arg)?;
             }
             for expr in partition_by {
-                materialize_subqueries(db, txn, expr)?;
+                materialize_subqueries(db, txn, literals, expr)?;
             }
             for OrderBy { expr, .. } in order_by {
-                materialize_subqueries(db, txn, expr)?;
+                materialize_subqueries(db, txn, literals, expr)?;
             }
         }
         Expr::Tuple(items) => {
             for item in items {
-                materialize_subqueries(db, txn, item)?;
+                materialize_subqueries(db, txn, literals, item)?;
             }
         }
         Expr::Wildcard
@@ -3738,11 +3824,12 @@ fn resolve_correlated_expr(
     txn: TxnView,
     expr: &Expr,
     outer: &UpdateOuterRow,
-) -> Result<Expr, QueryError> {
+) -> Result<(Expr, super::mem_budget::ScopedCharge), QueryError> {
+    let mut literals = super::mem_budget::ScopedCharge::tracked();
     let mut resolved = expr.clone();
     substitute_outer_in_expr(db, &mut resolved, outer);
-    materialize_subqueries(db, txn, &mut resolved)?;
-    Ok(resolved)
+    materialize_subqueries(db, txn, &mut literals, &mut resolved)?;
+    Ok((resolved, literals))
 }
 
 fn execute_scalar_subquery(
@@ -3834,6 +3921,7 @@ pub(super) fn execute_scalar_subquery_strict(
 fn execute_in_subquery_values(
     db: &Arc<Database>,
     txn: TxnView,
+    literals: &mut super::mem_budget::ScopedCharge,
     subquery: &Select,
 ) -> Result<Vec<Value>, QueryError> {
     let response = execute_expression_subquery(db, txn, subquery.clone(), dml_subquery_registry())?
@@ -3849,6 +3937,14 @@ fn execute_in_subquery_values(
             crate::error::catalog::ER_OPERAND_COLUMNS.error("Operand should contain 1 column(s)")
         );
     }
+    admit_literals(literals, &result.rows, false)?;
+    let mut scratch = literals.sibling();
+    scratch.add_force(
+        result
+            .rows
+            .len()
+            .saturating_mul(std::mem::size_of::<Value>()),
+    )?;
     Ok(result
         .rows
         .into_iter()
@@ -3859,6 +3955,7 @@ fn execute_in_subquery_values(
 fn execute_quantified_subquery_values(
     db: &Arc<Database>,
     txn: TxnView,
+    literals: &mut super::mem_budget::ScopedCharge,
     subquery: &Select,
 ) -> Result<Vec<Value>, QueryError> {
     let response = execute_expression_subquery(db, txn, subquery.clone(), dml_subquery_registry())?
@@ -3875,6 +3972,14 @@ fn execute_quantified_subquery_values(
             "Operand should contain 1 column(s)",
         ));
     }
+    admit_literals(literals, &result.rows, false)?;
+    let mut scratch = literals.sibling();
+    scratch.add_force(
+        result
+            .rows
+            .len()
+            .saturating_mul(std::mem::size_of::<Value>()),
+    )?;
     Ok(result
         .rows
         .into_iter()

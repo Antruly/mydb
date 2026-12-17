@@ -321,15 +321,11 @@ impl BatchOperator for WindowBatchOperator<'_> {
                         &columns,
                         &value_rows,
                     )?;
+                    use crate::engine::executor::memory_footprint::AllocatedBytes;
+                    charge.add_force(window_values[window_index].allocated_bytes())?;
                 }
             }
 
-            let output_value_bytes = window_values.iter().flatten().fold(0usize, |bytes, value| {
-                bytes.saturating_add(mem_budget::estimate_value_bytes(value))
-            });
-            // Output is mandatory once evaluation has consumed the input;
-            // only the optional work copy uses the soft spill watermark.
-            charge.add_force(output_value_bytes)?;
             if let Some(kept) = kept_indices {
                 let mut keep = vec![false; value_rows.len()];
                 for index in kept {

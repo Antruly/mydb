@@ -2699,6 +2699,35 @@ pub struct ScopedCharge {
 }
 
 impl ScopedCharge {
+    /// Mandatory retained state also exists on storage and embedded entry
+    /// points with no ambient SQL budget. Never silently skip hard admission.
+    pub(crate) fn tracked() -> Self {
+        Self::for_budget(Some(
+            current_budget().unwrap_or_else(|| Arc::new(MemBudget::from_env())),
+        ))
+    }
+
+    /// For an initially empty vector owned by this lease. The caller supplies
+    /// only the nested heap capacity, not the inline slot.
+    pub(crate) fn push_owned<T>(
+        &mut self,
+        values: &mut Vec<T>,
+        value: T,
+        heap: usize,
+    ) -> Result<(), QueryError> {
+        self.add_force(heap)?;
+        if values.len() == values.capacity() {
+            let growth = values.capacity().max(4);
+            try_reserve_vec_hard(values, growth, self, "retained SQL values")?;
+        }
+        values.push(value);
+        Ok(())
+    }
+
+    pub(crate) fn cover(&mut self, bytes: usize) -> Result<(), QueryError> {
+        self.add_force(bytes.saturating_sub(self.bytes))
+    }
+
     pub(crate) fn for_budget(budget: Option<Arc<MemBudget>>) -> Self {
         Self { budget, bytes: 0 }
     }

@@ -2753,13 +2753,26 @@ pub(crate) fn evaluate_window_prefix_values(
     })
 }
 
+#[derive(Debug)]
+pub(crate) struct WindowPartitions {
+    rows: Vec<Vec<usize>>,
+    _memory: crate::engine::executor::mem_budget::ScopedCharge,
+}
+
+impl std::ops::Deref for WindowPartitions {
+    type Target = [Vec<usize>];
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
 pub(crate) fn compute_window_partitions(
     columns: &[Column],
     rows: &[Vec<Value>],
     partition_by: &[Expr],
     order_by: &[OrderBy],
     top_k: Option<(usize, RankKind)>,
-) -> Result<Vec<Vec<usize>>, QueryError> {
+) -> Result<WindowPartitions, QueryError> {
     let schema = synthetic_set_op_schema(columns);
     let partition_collations: Vec<_> = partition_by
         .iter()
@@ -2773,31 +2786,10 @@ pub(crate) fn compute_window_partitions(
         .iter()
         .map(|o| expr_column_position(&o.expr, columns))
         .collect();
-    // Row indices are the only O(N) side structure for direct column keys.
-    // Keys are now built one row at a time and moved straight into the
-    // partition map; ORDER BY reads the already-materialised row columns.
-    // Complex expressions still need owning values and retain the old
-    // conservative charge.
-    let per_row_bytes = 8usize
-        .saturating_add(
-            partition_positions
-                .iter()
-                .filter(|position| position.is_none())
-                .count()
-                .saturating_mul(32),
-        )
-        .saturating_add(
-            order_positions
-                .iter()
-                .filter(|position| position.is_none())
-                .count()
-                .saturating_mul(32),
-        );
-    let estimated_bytes = rows.len().saturating_mul(per_row_bytes);
-    // The caller selects whole-input or partition-spool execution. Once a
-    // partition is here its index scratch is mandatory to finish that pass.
-    let _release_on_exit =
-        crate::engine::executor::mem_budget::force_charge_scoped(estimated_bytes)?;
+    use crate::engine::executor::{mem_budget::ScopedCharge, memory_footprint::AllocatedBytes};
+    let mut indices = ScopedCharge::tracked();
+    let mut keys = indices.sibling();
+    let mut buckets = indices.sibling();
     // Group rows by partition key in O(N): a HashMap keyed by the partition
     // key replaces the previous linear `partition_keys_unique.position(...)`
     // scan, which was O(N·P) and went quadratic on high-cardinality
@@ -2829,15 +2821,31 @@ pub(crate) fn compute_window_partitions(
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        match partition_index.entry(key) {
-            Entry::Occupied(e) => partitions[*e.get()].push(idx),
-            Entry::Vacant(e) => {
-                let pos = partitions.len();
-                partitions.push(vec![idx]);
-                e.insert(pos);
-            }
+        if partition_index.len() == partition_index.capacity() {
+            let next = partition_index.len().saturating_add(1);
+            buckets.cover(
+                crate::engine::executor::memory_footprint::hash_table_capacity_bytes::<(
+                    Vec<ValueKey>,
+                    usize,
+                )>(next)
+                .saturating_mul(2),
+            )?;
         }
+        let pos = match partition_index.entry(key) {
+            Entry::Occupied(e) => *e.get(),
+            Entry::Vacant(e) => {
+                keys.add_force(e.key().allocated_bytes())?;
+                let pos = partitions.len();
+                indices.push_owned(&mut partitions, Vec::new(), 0)?;
+                e.insert(pos);
+                pos
+            }
+        };
+        indices.push_owned(&mut partitions[pos], idx, 0)?;
     }
+    drop(partition_index);
+    drop(keys);
+    drop(buckets);
     if !order_by.is_empty() {
         let sort_fields = window_sort_fields(columns, order_by);
         if top_k.is_none() && order_positions.iter().all(Option::is_some) {
@@ -2852,29 +2860,34 @@ pub(crate) fn compute_window_partitions(
                 })
             };
             sort_window_partitions(&mut partitions, rows.len(), sort_one)?;
-            return Ok(partitions);
+            return Ok(WindowPartitions {
+                rows: partitions,
+                _memory: indices,
+            });
         }
         // Schwartzian transform: evaluate each row's ORDER BY key values once
         // up front so the comparator does value comparisons instead of
         // re-evaluating the ORDER BY expressions O(N·log N) times per
         // partition.
-        let order_keys: Vec<Vec<Value>> = rows
-            .iter()
-            .map(|row| {
-                crate::engine::cancel::check_cancelled()?;
-                order_by
-                    .iter()
-                    .zip(order_positions.iter())
-                    .map(|(o, pos)| -> Result<Value, QueryError> {
-                        Ok(if let Some(pos) = pos {
-                            row.get(*pos).cloned().unwrap_or(Value::Null)
-                        } else {
-                            eval_expr_against_columns(&o.expr, columns, row)?
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut order_memory = indices.sibling();
+        let mut order_keys = Vec::new();
+        for row in rows {
+            crate::engine::cancel::check_cancelled()?;
+            let mut key = Vec::new();
+            for (o, pos) in order_by.iter().zip(&order_positions) {
+                let value = if let Some(pos) = pos {
+                    let v = row.get(*pos).unwrap_or(&Value::Null);
+                    order_memory.add_force(v.allocated_bytes())?;
+                    v.clone()
+                } else {
+                    let v = eval_expr_against_columns(&o.expr, columns, row)?;
+                    order_memory.add_force(v.allocated_bytes())?;
+                    v
+                };
+                order_memory.push_owned(&mut key, value, 0)?;
+            }
+            order_memory.push_owned(&mut order_keys, key, 0)?;
+        }
         // Precompute SortField once per ORDER BY key. `SortField::from_order_by`
         // resolves NULL placement via `order_by_nulls_default_high()`, which
         // reads `WB_ORDER_BY_NULLS` through the libc env lock; calling it
@@ -2919,7 +2932,10 @@ pub(crate) fn compute_window_partitions(
             }
         }
     }
-    Ok(partitions)
+    Ok(WindowPartitions {
+        rows: partitions,
+        _memory: indices,
+    })
 }
 
 /// Evaluate a single window function given pre-computed partitions

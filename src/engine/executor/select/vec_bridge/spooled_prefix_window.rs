@@ -943,7 +943,7 @@ mod tests {
             let mut expected = rows.clone();
             for (index, window) in windows.iter().enumerate() {
                 let mut result = vec![Value::Null; rows.len()];
-                for part in &parts {
+                for part in parts.iter() {
                     let values = crate::engine::executor::dispatch::evaluate_window_prefix_values(
                         &window.name,
                         index == 5,

@@ -299,6 +299,9 @@ impl Database {
         self.check_primary_read_view(&table, txn)?;
         let storage_ids = partition_storage_ids_for_scan(&table);
         let policy = self.scan_cache_policy_for_storage_ids(&storage_ids)?;
+        use crate::engine::executor::mem_budget::{ScopedCharge, StorageLatchAdmissionScope};
+        use crate::engine::executor::memory_footprint::AllocatedBytes;
+        let mut memory = ScopedCharge::tracked();
         let mut batch = Vec::new();
         let mut vis_cache = ScanVisibilityCache::new();
         let mut examined = 0u64;
@@ -306,17 +309,20 @@ impl Database {
             let page_count = self.with_heap_read(storage_id, |heap| heap.page_count())?;
             for page_lo in (0..page_count).step_by(BATCH_PAGES as usize) {
                 self.with_heap_read(storage_id, |heap| {
+                    let _scope = StorageLatchAdmissionScope::enter();
                     heap.scan_mvcc_pages_range_until_with_policy(
                         page_lo,
                         page_lo.saturating_add(BATCH_PAGES).min(page_count),
                         policy,
                         |row| {
-                            batch.push(row);
+                            let bytes = row.values.allocated_bytes();
+                            memory.push_owned(&mut batch, row, bytes)?;
                             Ok(false)
                         },
                     )
                 })?;
                 for row in batch.drain(..) {
+                    memory.release_bytes(row.values.allocated_bytes());
                     let row_id = row.row_id;
                     let mut values =
                         if self.row_version_visible_cached(&mut vis_cache, row.header, txn)? {
@@ -457,10 +463,15 @@ impl Database {
     ) -> Result<Vec<StoredRow>, QueryError> {
         self.check_primary_read_view(table, txn)?;
         let scan_policy = self.scan_cache_policy_for_table(table)?;
+        use crate::engine::executor::mem_budget::{ScopedCharge, StorageLatchAdmissionScope};
+        use crate::engine::executor::memory_footprint::AllocatedBytes;
+        let mut memory = ScopedCharge::tracked();
         let mut collected: Vec<MvccStoredRow> = Vec::new();
         self.with_heap_read(storage_id, |heap| {
+            let _scope = StorageLatchAdmissionScope::enter();
             heap.scan_mvcc_pages_range_until_with_policy(page_lo, page_hi, scan_policy, |row| {
-                collected.push(row);
+                let bytes = row.values.allocated_bytes();
+                memory.push_owned(&mut collected, row, bytes)?;
                 Ok(false)
             })
         })?;
@@ -1148,28 +1159,44 @@ impl Database {
         Ok(())
     }
 
-    /// The caller owns the unpartitioned table's write binding. Reuse its
-    /// operation-local handle without holding a heap latch across callbacks.
-    fn dml_candidate_rows_from_heap(
+    /// Resolve undo and defaults outside the heap latch. Keep one page range
+    /// in scratch, independent of the candidate set owned by the caller.
+    fn visit_write_scan(
         &self,
         table: &TableSchema,
         txn: TxnView,
-        heap: &HeapHandle,
-        row_ids: Vec<RowId>,
-    ) -> Result<Vec<StoredRow>, QueryError> {
-        self.check_primary_read_view(table, txn)?;
-        let mut rows = Vec::with_capacity(row_ids.len());
-        for row_id in row_ids {
-            self.ensure_writable()?;
-            let Some(row) = Self::read_mvcc_row_with_handle(heap, row_id)? else {
-                continue;
-            };
-            if let Some(mut row) = self.dml_candidate_from_mvcc(row, txn)? {
-                Self::pad_full_row_to_schema(&mut row.values, table);
-                rows.push(row);
+        mut visit: impl FnMut(u64, StoredRow) -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
+        use crate::engine::executor::mem_budget::{ScopedCharge, StorageLatchAdmissionScope};
+        use crate::engine::executor::memory_footprint::AllocatedBytes;
+        let ids = partition_storage_ids_for_scan(table);
+        let policy = self.scan_cache_policy_for_storage_ids(&ids)?;
+        for id in ids {
+            let end = self.with_heap_mut(id, |heap| heap.page_count())?;
+            for start in (0..end).step_by(16) {
+                crate::engine::cancel::check_cancelled()?;
+                let mut memory = ScopedCharge::tracked();
+                let mut batch = Vec::new();
+                self.with_heap_mut(id, |heap| {
+                    let _latch = StorageLatchAdmissionScope::enter();
+                    heap.scan_mvcc_pages_range_until_with_policy(
+                        start, start.saturating_add(16).min(end), policy, |row| {
+                            let bytes = row.values.allocated_bytes();
+                            memory.push_owned(&mut batch, row, bytes)?;
+                            Ok(false)
+                        },
+                    )
+                })?;
+                for row in batch {
+                    memory.release_bytes(row.values.allocated_bytes());
+                    if let Some(mut candidate) = self.dml_candidate_from_mvcc(row, txn)? {
+                        Self::pad_full_row_to_schema(&mut candidate.values, table);
+                        visit(id, candidate)?;
+                    }
+                }
             }
         }
-        Ok(rows)
+        Ok(())
     }
 
     fn dml_candidate_rows(
@@ -1177,39 +1204,29 @@ impl Database {
         table: &TableSchema,
         txn: TxnView,
         candidates: Option<Vec<RowId>>,
+        memory: &mut crate::engine::executor::mem_budget::ScopedCharge,
     ) -> Result<Vec<StoredRow>, QueryError> {
+        use crate::engine::executor::memory_footprint::AllocatedBytes;
         self.check_primary_read_view(table, txn)?;
-        let mut rows: Vec<StoredRow> = match candidates {
-            Some(ids) => ids
-                .into_iter()
-                .filter_map(|row_id| self.dml_candidate_row(table, row_id, txn).transpose())
-                .collect::<Result<Vec<_>, _>>()?,
-            // Full-scan fallback must visit every partition storage for a
-            // partitioned table (rows never live in `table.id`'s own heap),
-            // honouring any active partition prune set.
-            None => {
-                let mut out = Vec::new();
-                let storage_ids = partition_storage_ids_for_scan(table);
-                let scan_policy = self.scan_cache_policy_for_storage_ids(&storage_ids)?;
-                for storage_id in storage_ids {
-                    let scanned = self.with_heap_mut(storage_id, |heap| {
-                        heap.scan_mvcc_with_policy(scan_policy)
-                    })?;
-                    for row in scanned {
-                        if let Some(candidate) = self.dml_candidate_from_mvcc(row, txn)? {
-                            out.push(candidate);
-                        }
+        let mut rows = Vec::new();
+        let mut retain = |_, row: StoredRow| {
+            let bytes = row.values.allocated_bytes();
+            memory.push_owned(&mut rows, row, bytes)
+        };
+        if let Some(ids) = candidates {
+            if !ids.is_empty() {
+                let heap = self.heap_handle(table.id)?;
+                for id in ids {
+                    self.ensure_writable()?;
+                    let Some(row) = Self::read_mvcc_row_with_handle(&heap, id)? else { continue };
+                    if let Some(mut row) = self.dml_candidate_from_mvcc(row, txn)? {
+                        Self::pad_full_row_to_schema(&mut row.values, table);
+                        retain(table.id, row)?;
                     }
                 }
-                out
             }
-        };
-        // Pad each visible row out to the latest schema so DML callers
-        // (UPDATE/DELETE) see and re-emit values for every Public
-        // column even if the heap row predates a recent INSTANT ADD
-        // COLUMN. dml_candidate_row already pads its own path.
-        for row in &mut rows {
-            Self::pad_full_row_to_schema(&mut row.values, table);
+        } else {
+            self.visit_write_scan(table, txn, retain)?;
         }
         Ok(rows)
     }
@@ -1233,37 +1250,37 @@ impl Database {
         txn: TxnView,
         candidates: Option<Vec<crate::storage::DmlRowRef>>,
     ) -> Result<Vec<crate::storage::DmlStoredRow>, QueryError> {
+        self.charged_write_candidates(table, txn, candidates,
+            &mut crate::engine::executor::mem_budget::ScopedCharge::tracked())
+    }
+
+    pub(crate) fn charged_write_candidates(
+        &self,
+        table: &TableSchema,
+        txn: TxnView,
+        candidates: Option<Vec<crate::storage::DmlRowRef>>,
+        memory: &mut crate::engine::executor::mem_budget::ScopedCharge,
+    ) -> Result<Vec<crate::storage::DmlStoredRow>, QueryError> {
+        use crate::engine::executor::memory_footprint::AllocatedBytes;
         self.check_primary_read_view(table, txn)?;
         let mut rows = Vec::new();
-        match candidates {
-            Some(candidates) => {
-                for row_ref in candidates {
-                    if let Some(row) = self.dml_candidate_row_at_for_write(table, row_ref, txn)? {
-                        rows.push(row);
-                    }
+        let mut retain = |row: crate::storage::DmlStoredRow| {
+            let bytes = row.values.allocated_bytes();
+            memory.push_owned(&mut rows, row, bytes)
+        };
+        if let Some(candidates) = candidates {
+            for row_ref in candidates {
+                if let Some(row) = self.dml_candidate_row_at_for_write(table, row_ref, txn)? {
+                    retain(row)?;
                 }
             }
-            None => {
-                let storage_ids = partition_storage_ids_for_scan(table);
-                let scan_policy = self.scan_cache_policy_for_storage_ids(&storage_ids)?;
-                for storage_id in storage_ids {
-                    let scanned = self.with_heap_mut(storage_id, |heap| {
-                        heap.scan_mvcc_with_policy(scan_policy)
-                    })?;
-                    for row in scanned {
-                        if let Some(mut candidate) = self.dml_candidate_from_mvcc(row, txn)? {
-                            Self::pad_full_row_to_schema(&mut candidate.values, table);
-                            rows.push(crate::storage::DmlStoredRow {
-                                row_ref: crate::storage::DmlRowRef {
-                                    storage_id,
-                                    row_id: candidate.row_id,
-                                },
-                                values: candidate.values,
-                            });
-                        }
-                    }
-                }
-            }
+        } else {
+            self.visit_write_scan(table, txn, |storage_id, row| {
+                retain(crate::storage::DmlStoredRow {
+                    row_ref: crate::storage::DmlRowRef { storage_id, row_id: row.row_id },
+                    values: row.values,
+                })
+            })?;
         }
         Ok(rows)
     }
@@ -1307,11 +1324,13 @@ impl Database {
         let storage_ids = partition_storage_ids_for_scan(table);
         let scan_policy = self.scan_cache_policy_for_storage_ids(&storage_ids)?;
         for storage_id in storage_ids {
+            let mut memory = crate::engine::executor::mem_budget::ScopedCharge::tracked();
             let mut deferred = Vec::new();
             let mut visit_err = None;
             let mut stopped = false;
             let mut vis_cache = ScanVisibilityCache::new();
             self.with_heap_mut(storage_id, |heap| {
+                let _scope = crate::engine::executor::mem_budget::StorageLatchAdmissionScope::enter();
                 heap.scan_mvcc_until_with_policy(scan_policy, |row| {
                     if stopped || visit_err.is_some() {
                         return Ok(true);
@@ -1333,10 +1352,10 @@ impl Database {
                             }
                         }
                     } else {
-                        deferred.push(crate::storage::DmlRowRef {
+                        memory.push_owned(&mut deferred, crate::storage::DmlRowRef {
                             storage_id,
                             row_id: row.row_id,
-                        });
+                        }, 0)?;
                     }
                     Ok(stopped || visit_err.is_some())
                 })

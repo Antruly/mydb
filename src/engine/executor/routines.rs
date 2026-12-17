@@ -1911,8 +1911,9 @@ struct RoutineResult {
     prepared_out_params: Vec<(String, crate::types::ColumnType, Value)>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 struct RoutineLocals {
+    memory: Option<super::mem_budget::ScopedCharge>,
     values: HashMap<String, Value>,
     collations: HashMap<String, String>,
 }
@@ -1928,6 +1929,27 @@ impl std::ops::DerefMut for RoutineLocals {
     }
 }
 impl RoutineLocals {
+    fn reserve(&mut self, bytes: usize) -> Result<(), QueryError> {
+        self.memory
+            .get_or_insert_with(super::mem_budget::ScopedCharge::tracked)
+            .add_force(bytes)
+    }
+
+    fn release_local(&mut self, key: &str) {
+        use super::memory_footprint::AllocatedBytes;
+        if let (Some(memory), Some(old)) = (&mut self.memory, self.values.get(key)) {
+            memory.release_bytes(old.allocated_bytes());
+        }
+    }
+
+    fn assign(&mut self, key: String, value: Value) -> Result<(), QueryError> {
+        use super::memory_footprint::AllocatedBytes;
+        self.reserve(value.allocated_bytes())?;
+        self.release_local(&key);
+        self.values.insert(key, value);
+        Ok(())
+    }
+
     fn bind(&self, key: &str, value: Expr) -> Expr {
         match self.collations.get(key) {
             Some(collation) => Expr::Function {
@@ -2114,6 +2136,9 @@ impl RoutineLexicalScope {
             }
         }
         for (key, value, kind) in self.locals {
+            // The saved copy was admitted on entry. Transfer it back without
+            // another fallible admission while unwinding a handler.
+            frame.locals.release_local(&key);
             entry(&mut frame.locals, key.clone(), value);
             entry(&mut frame.local_types, key, kind);
         }
@@ -2878,7 +2903,7 @@ fn execute_routine_inner(
                 None => Value::Null,
             };
             frame.locals.declare_collation(&name, &param.data_type_sql);
-            frame.locals.insert(name, value);
+            frame.locals.assign(name, value)?;
             if let Some(binding) = binding {
                 out_bindings.push((param.name.clone(), binding));
             }
@@ -3112,13 +3137,13 @@ fn execute_trigger_body_inner(
         trigger_new_writable: new_writable,
         trigger_table: Some(trigger.table_qualified_name()),
     };
-    populate_trigger_row_locals(&mut frame, table, "OLD", old_row.as_deref());
-    populate_trigger_row_locals(&mut frame, table, "NEW", new_row.as_deref());
+    populate_trigger_row_locals(&mut frame, table, "OLD", old_row.as_deref())?;
+    populate_trigger_row_locals(&mut frame, table, "NEW", new_row.as_deref())?;
     if trigger.event == crate::storage::TriggerEventSchema::Insert && new_writable {
         if let Some(idx) = table.auto_increment_column_index() {
             if new_row.as_ref().is_some_and(|row| row[idx] == Value::Null) {
                 let key = normalize_local(&format!("NEW.{}", table.columns[idx].name));
-                frame.locals.insert(key.clone(), Value::Int(0));
+                frame.locals.assign(key.clone(), Value::Int(0))?;
                 frame.trigger_pending_auto_increment = Some(key);
             }
         }
@@ -3221,9 +3246,9 @@ fn populate_trigger_row_locals(
     table: &TableSchema,
     qualifier: &str,
     row: Option<&[Value]>,
-) {
+) -> Result<(), QueryError> {
     let Some(row) = row else {
-        return;
+        return Ok(());
     };
     for (idx, column) in table.columns.iter().enumerate() {
         if column.state == crate::storage::ColumnState::Dropped || idx >= row.len() {
@@ -3235,7 +3260,7 @@ fn populate_trigger_row_locals(
         // generated column apart from a plain writable one.
         let generated = column.generated_expr.is_some();
         let key = normalize_local(&format!("{qualifier}.{}", column.name));
-        frame.locals.insert(key.clone(), row[idx].clone());
+        frame.locals.assign(key.clone(), row[idx].clone())?;
         if let Some(collation) = &column.collation {
             frame
                 .locals
@@ -3258,6 +3283,7 @@ fn populate_trigger_row_locals(
             frame.trigger_old_keys.insert(key);
         }
     }
+    Ok(())
 }
 
 fn extract_trigger_new_row(
@@ -3390,7 +3416,7 @@ impl OutBinding {
                         "OUT or INOUT argument must be a variable",
                     ));
                 };
-                locals.insert(normalize_local(name), value);
+                locals.assign(normalize_local(name), value)?;
                 Ok(())
             }
             OutBinding::PreparedParameter(_) => Ok(()),
@@ -3817,6 +3843,12 @@ fn exec_scoped_block(
         }
     }
 
+    use super::memory_footprint::AllocatedBytes;
+    let snapshot_bytes = local_keys
+        .iter()
+        .filter_map(|key| frame.locals.get(key))
+        .fold(0usize, |sum, v| sum.saturating_add(v.allocated_bytes()));
+    frame.locals.reserve(snapshot_bytes)?;
     let saved_locals = local_keys
         .iter()
         .map(|key| {
@@ -3897,10 +3929,10 @@ fn exec_stmt(
                 frame
                     .local_types
                     .insert(key.clone(), (data_type.clone(), unsigned));
-                frame.locals.insert(
+                frame.locals.assign(
                     key,
                     coerce_routine_value(value.clone(), name, &data_type, unsigned)?,
-                );
+                )?;
             }
             Ok(RoutineControl::None)
         }
@@ -5826,7 +5858,7 @@ fn assign_target(
             if trigger_pending_auto_increment.as_ref() == Some(&key) {
                 *trigger_pending_auto_increment = None;
             }
-            locals.insert(key, value);
+            locals.assign(key, value)?;
         }
         RoutineTarget::UserVariable(name) => {
             if crate::engine::rls::policy_active() {
@@ -6853,6 +6885,24 @@ pub(crate) fn validate_ai_invocation() -> Result<(), QueryError> {
 #[cfg(test)]
 mod audit1125_unwind_tests {
     use super::*;
+
+    #[test]
+    fn sql_memory_repeated_local_assignment_releases_displaced_values() {
+        use crate::engine::executor::mem_budget::{with_query_budget, MemBudget};
+        let budget = Arc::new(MemBudget::new(64));
+        with_query_budget(budget.clone(), || {
+            let mut frame = RoutineFrame::default();
+            for _ in 0..32 {
+                frame
+                    .locals
+                    .assign("v".into(), Value::Bytes(vec![0; 65536]))
+                    .unwrap();
+                assert_eq!(budget.used(), 65536);
+            }
+            frame.locals.assign("v".into(), Value::Null).unwrap();
+            assert_eq!(budget.used(), 0);
+        });
+    }
 
     #[test]
     fn audit1125_routine_invocation_restores_tls_on_unwind() {

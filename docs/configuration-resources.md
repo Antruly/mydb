@@ -329,6 +329,23 @@ within ordinary admission. Failed compensation can still stop transaction
 processing to preserve consistency. The last 10% provides room for thread
 stacks, the runtime and the allocator.
 
+The limit applies to admitted allocations. It does not cap process RSS.
+For example, a locking read or a write can retain candidate rows before
+evaluating a filter, even if it ultimately changes no rows. Write images,
+sort keys, materialized scans and window partition indexes also consume
+working memory. A spilled window can still require one complete partition
+in memory. If that partition or another mandatory allocation cannot be
+admitted, the statement can fail with 1037/HY001.
+
+Row scan channels keep each batch charged while queued and while the
+consumer drains it. A producer flushes after reaching the configured row
+count or 2 MiB of accounted batch memory. A single wide row may exceed
+that threshold. Large expression buffers, JSON parsing and path traversal,
+stored program values and outgoing CALL rows can also require admission.
+JSON parsing and hash table growth use conservative estimates. For diagnosis,
+compare the `query_execution`, `controlled_memory` and `process_rss` rows of
+`SHOW WB MEMORY`. Their peaks can occur at different times.
+
 When the default `fast-alloc` build on Linux detects a cgroup limit below
 physical memory, it disables transparent huge pages for this process before
 startup (without modifying system settings), preventing the thread allocator's

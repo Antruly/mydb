@@ -36,6 +36,12 @@ use crate::storage::{error, Database, RowId, TableSchema, TxnView};
 use crate::types::{QueryError, Value};
 
 use super::dml::changed_columns_after_trigger;
+use super::memory_footprint::AllocatedBytes;
+
+struct CurrentRows {
+    rows: HashMap<(u64, RowId), Option<Vec<Value>>>,
+    memory: super::mem_budget::ScopedCharge,
+}
 use super::{
     fire_after_delete, fire_after_update, fire_before_delete, fire_before_update,
     table_has_delete_triggers, table_has_update_triggers,
@@ -689,7 +695,7 @@ fn current_joined_candidate(
     conditions: &[Option<BoundMultiExpr>],
     join_types: &[JoinType],
     selection: Option<&BoundMultiExpr>,
-    cache: &mut HashMap<(u64, RowId), Option<Vec<Value>>>,
+    cache: &mut CurrentRows,
 ) -> Result<Option<Vec<Value>>, QueryError> {
     let mut combined = vec![Value::Null; ctx.expression_schema.columns.len()];
     for (p_idx, participant) in ctx.participants.iter().enumerate() {
@@ -701,7 +707,7 @@ fn current_joined_candidate(
             &stored.values
         } else {
             let identity = (stored.storage_id, stored.row_id);
-            if !cache.contains_key(&identity) {
+            if !cache.rows.contains_key(&identity) {
                 let row = db.read_row_at(
                     &participant.schema,
                     stored.storage_id,
@@ -712,9 +718,16 @@ fn current_joined_candidate(
                         ..txn
                     },
                 )?;
-                cache.insert(identity, row.map(|row| row.values));
+                cache.memory.add_force(
+                    256usize.saturating_add(row.as_ref().map_or(0, |r| r.values.allocated_bytes())),
+                )?;
+                cache
+                    .rows
+                    .try_reserve(1)
+                    .map_err(|_| super::mem_budget::allocation_error("joined current rows"))?;
+                cache.rows.insert(identity, row.map(|row| row.values));
             }
-            let Some(values) = cache[&identity].as_ref() else {
+            let Some(values) = cache.rows[&identity].as_ref() else {
                 return Ok(None);
             };
             if participant.rls_read_required
@@ -778,7 +791,7 @@ fn current_joined_for_target(
     join_types: &[JoinType],
     conditions: &[Option<BoundMultiExpr>],
     selection: Option<&BoundMultiExpr>,
-    cache: &mut HashMap<(u64, RowId), Option<Vec<Value>>>,
+    cache: &mut CurrentRows,
 ) -> Result<Option<Vec<Value>>, QueryError> {
     let first = current_joined_candidate(
         db, txn, ctx, first, conditions, join_types, selection, cache,
@@ -1142,15 +1155,16 @@ pub(super) fn execute_multi_update(
     // the join rows is resolved once, up front (mirrors single-table
     // `execute_update`). Correlated subqueries reference outer columns that
     // won't resolve here and surface a clear error during materialisation.
+    let mut literals = super::mem_budget::ScopedCharge::new(0);
     if let Some(selection) = &mut stmt.selection {
-        super::dml::materialize_subqueries(db, txn, selection)?;
+        super::dml::materialize_subqueries(db, txn, &mut literals, selection)?;
     }
     for assignment in &mut stmt.assignments {
-        super::dml::materialize_subqueries(db, txn, &mut assignment.value)?;
+        super::dml::materialize_subqueries(db, txn, &mut literals, &mut assignment.value)?;
     }
     for join in &mut stmt.joins {
         if let Some(condition) = &mut join.condition {
-            super::dml::materialize_subqueries(db, txn, condition)?;
+            super::dml::materialize_subqueries(db, txn, &mut literals, condition)?;
         }
     }
     // M4 — MySQL allows RIGHT JOIN in multi-table UPDATE; rewrite the common
@@ -1289,6 +1303,7 @@ pub(super) fn execute_multi_update(
         column_assignment_order: Vec<usize>,
         contexts: Vec<(usize, Vec<usize>)>,
     }
+    let mut plan_memory = super::mem_budget::ScopedCharge::tracked();
     let mut planned: HashMap<(u64, RowId), PlannedUpdate> = HashMap::new();
     enumerate_joined(
         &ctx,
@@ -1303,18 +1318,33 @@ pub(super) fn execute_multi_update(
                 }
                 let participant = &ctx.participants[p_idx];
                 let row = &participant.rows[row_idx];
+                if !planned.contains_key(&(row.storage_id, row.row_id)) {
+                    // Hash growth, ordered extraction and the lock-order array overlap.
+                    plan_memory
+                        .add_force(4 * std::mem::size_of::<((u64, RowId), PlannedUpdate)>())?;
+                    planned
+                        .try_reserve(1)
+                        .map_err(|_| super::mem_budget::allocation_error("joined updates"))?;
+                }
                 let entry = planned
                     .entry((row.storage_id, row.row_id))
                     .or_insert_with(|| PlannedUpdate {
                         participant: p_idx,
                         aliases: smallvec::SmallVec::new(),
-                        old: row.values.clone(),
-                        new: row.values.clone(),
+                        old: Vec::new(),
+                        new: Vec::new(),
                         user_columns: Vec::new(),
                         column_assignment_order: Vec::new(),
                         contexts: Vec::new(),
                     });
                 if !entry.aliases.contains(&p_idx) {
+                    plan_memory.add_force(
+                        std::mem::size_of_val(indices)
+                            .saturating_add(192)
+                            .saturating_add(
+                                assignments_per_participant[&p_idx].len().saturating_mul(64),
+                            ),
+                    )?;
                     entry.contexts.push((p_idx, indices.to_vec()));
                     entry.aliases.push(p_idx);
                     entry.participant = entry.participant.min(p_idx);
@@ -1362,7 +1392,10 @@ pub(super) fn execute_multi_update(
     for (sid, rid, p_idx) in lock_order {
         db.lock_row_for_update_at(txn, &ctx.participants[p_idx].schema, sid, rid)?;
     }
-    let mut current_cache = HashMap::new();
+    let mut current_cache = CurrentRows {
+        rows: HashMap::new(),
+        memory: super::mem_budget::ScopedCharge::tracked(),
+    };
     for ((sid, rid), update) in &mut planned {
         let participant = &ctx.participants[update.participant];
         let current = db.dml_candidate_row_at_for_write(
@@ -1374,6 +1407,7 @@ pub(super) fn execute_multi_update(
             txn,
         )?;
         let Some(current) = current else { continue };
+        plan_memory.add_force(current.values.allocated_bytes().saturating_mul(2))?;
         update.old = current.values;
         update.new = update.old.clone();
         let mut matched_aliases = HashSet::new();
@@ -1407,15 +1441,19 @@ pub(super) fn execute_multi_update(
                     update.user_columns.push(*col_idx);
                     update.column_assignment_order.push(*order);
                 }
-                update.new[*col_idx] = crate::engine::expr::binary_assignment_value(
+                let replacement = crate::engine::expr::binary_assignment_value(
                     eval_in_context(expr, &ctx, &combined)?,
                     &expr.expression,
                     &ctx.expression_schema,
                     &participant.schema.columns[*col_idx].data_type,
                 )?;
+                plan_memory.add_force(replacement.allocated_bytes())?;
+                plan_memory.release_bytes(update.new[*col_idx].allocated_bytes());
+                update.new[*col_idx] = replacement;
             }
         }
     }
+    drop(current_cache);
     for ((storage_id, row_id), update) in planned {
         if update.user_columns.is_empty() {
             continue;
@@ -1629,12 +1667,13 @@ pub(super) fn execute_multi_delete(
         });
     }
 
+    let mut literals = super::mem_budget::ScopedCharge::new(0);
     if let Some(selection) = &mut stmt.selection {
-        super::dml::materialize_subqueries(db, txn, selection)?;
+        super::dml::materialize_subqueries(db, txn, &mut literals, selection)?;
     }
     for join in &mut stmt.joins {
         if let Some(condition) = &mut join.condition {
-            super::dml::materialize_subqueries(db, txn, condition)?;
+            super::dml::materialize_subqueries(db, txn, &mut literals, condition)?;
         }
     }
 
@@ -1737,6 +1776,7 @@ pub(super) fn execute_multi_delete(
 
     // Dedup key includes `storage_id`: same-numbered rows in different
     // partitions are distinct and must both be deletable.
+    let mut plan_memory = super::mem_budget::ScopedCharge::tracked();
     let mut planned: BTreeMap<usize, BTreeMap<(u64, RowId), Vec<usize>>> = BTreeMap::new();
     enumerate_joined(
         &ctx,
@@ -1754,11 +1794,16 @@ pub(super) fn execute_multi_delete(
                 }
                 let storage_id = ctx.participants[p_idx].rows[row_idx].storage_id;
                 let row_id = ctx.participants[p_idx].rows[row_idx].row_id;
-                planned
+                if let std::collections::btree_map::Entry::Vacant(slot) = planned
                     .entry(p_idx)
                     .or_default()
                     .entry((storage_id, row_id))
-                    .or_insert_with(|| indices.to_vec());
+                {
+                    // B-tree node, validation set and lock-order entry.
+                    plan_memory
+                        .add_force(384usize.saturating_add(std::mem::size_of_val(indices)))?;
+                    slot.insert(indices.to_vec());
+                }
             }
             Ok(())
         },
@@ -1802,7 +1847,10 @@ pub(super) fn execute_multi_delete(
     for (sid, rid, p_idx) in lock_order {
         db.lock_row_for_update_at(txn, &ctx.participants[p_idx].schema, sid, rid)?;
     }
-    let mut current_cache = HashMap::new();
+    let mut current_cache = CurrentRows {
+        rows: HashMap::new(),
+        memory: super::mem_budget::ScopedCharge::tracked(),
+    };
     let mut valid = HashSet::new();
     for (p_idx, rows) in &planned {
         for (identity, indices) in rows {
@@ -1824,6 +1872,7 @@ pub(super) fn execute_multi_delete(
             }
         }
     }
+    drop(current_cache);
     let mut affected_rows = 0u64;
     for (p_idx, row_ids) in planned {
         let schema = ctx.participants[p_idx].schema.clone();

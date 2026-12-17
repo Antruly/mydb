@@ -454,19 +454,13 @@ fn bind_source(
         }
     } else if reference.sample.is_some() {
         let (refs, _charge) = super::select::sampling::selected_refs(db, txn, reference)?;
-        for row in db.dml_candidate_rows_with_origin_for_write(&table, txn, Some(refs))? {
-            append(row.row_ref, &row.values)?;
+        for origin in refs {
+            if let Some(row) = db.dml_candidate_row_at_for_write(&table, origin, txn)? {
+                append(row.row_ref, &row.values)?;
+            }
         }
     } else {
-        for (storage_id, row) in db.scan_rows_with_storage(&reference.name, txn)? {
-            append(
-                crate::storage::DmlRowRef {
-                    storage_id,
-                    row_id: row.row_id,
-                },
-                &row.values,
-            )?;
-        }
+        db.scan_rows_ordered_streaming_with_refs(&reference.name, txn, &mut append)?;
     }
     let name = super::cte::next_inline_derived_name();
     stores.insert(name.clone(), Arc::new(builder.finish()?));
@@ -502,6 +496,7 @@ pub(super) fn execute(
     stmt: &Select,
     registry: &SessionRegistry,
 ) -> Result<Option<QueryResponse>, QueryError> {
+    let mut literals = super::mem_budget::ScopedCharge::new(0);
     if !stmt.for_update {
         return Ok(None);
     }
@@ -652,7 +647,7 @@ pub(super) fn execute(
             let source = &stmt.from[0];
             let table = db.table(&source.name)?;
             let table_name = crate::storage::split_table_name(DEFAULT_DATABASE, &source.name).1;
-            let materialize = |expr: &mut Expr| -> Result<(), QueryError> {
+            let mut materialize = |expr: &mut Expr| -> Result<(), QueryError> {
                 if expr_has_subquery(expr)
                     && !super::dml::expr_has_correlated_subquery(
                         db,
@@ -662,7 +657,7 @@ pub(super) fn execute(
                         &table.columns,
                     )
                 {
-                    super::dml::materialize_subqueries(db, current, expr)?;
+                    super::dml::materialize_subqueries(db, current, &mut literals, expr)?;
                 }
                 Ok(())
             };

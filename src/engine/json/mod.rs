@@ -195,8 +195,38 @@ fn read_uvarint_slow(b: &[u8], pos: &mut usize) -> Result<u64, QueryError> {
 /// Parse JSON text into a `jsonb` byte string. Returns a MySQL-style
 /// `error 3141` (mentioning `func` / `arg_pos`) on invalid input.
 pub(crate) fn parse_text(text: &str, arg_pos: usize, func: &str) -> Result<Vec<u8>, QueryError> {
+    let _scratch = document_memory(text)?;
     let dom = parse_dom(text, |_| invalid_json_text(arg_pos, func))?;
     encode_document(text, &dom)
+}
+
+fn document_memory(
+    text: &str,
+) -> Result<crate::engine::executor::mem_budget::ControlledMemoryCharge, QueryError> {
+    // Allow for the DOM, its growing containers and the encoded document.
+    // Count structural bytes outside strings so a long scalar does not
+    // receive the per-node allowance for every byte of its contents.
+    let mut bytes = text.len().saturating_mul(4);
+    let (mut quoted, mut escaped) = (false, false);
+    for byte in text.bytes() {
+        if escaped {
+            escaped = false;
+        } else if quoted && byte == b'\\' {
+            escaped = true;
+        } else if byte == b'"' {
+            quoted = !quoted;
+        } else if !quoted {
+            bytes = bytes.saturating_add(match byte {
+                b'[' | b',' => 112,
+                b'{' | b':' => 256,
+                _ => 0,
+            });
+        }
+    }
+    crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
+        crate::engine::executor::mem_budget::ControlledMemoryCategory::Executor,
+        bytes,
+    )
 }
 
 /// Keep wide integer tokens exact instead of staging them through serde's
@@ -349,6 +379,7 @@ pub(crate) fn parse_document(
     arg: usize,
     func: &str,
 ) -> Result<serde_json::Value, QueryError> {
+    let _scratch = document_memory(text)?;
     parse_dom(text, |_| invalid_json_text(arg, func))
 }
 
@@ -378,6 +409,7 @@ pub(crate) fn column_value<'a>(
             )))
         }
     };
+    let _scratch = document_memory(text)?;
     let dom = parse_dom(text, |err| {
         crate::error::catalog::ER_INVALID_JSON_TEXT.error(format!(
             "Invalid JSON text: {err} in value for column '{column}'"
@@ -904,6 +936,13 @@ pub(crate) fn append_borrowed_array(
                 "JSON value is too large",
             )
         })?;
+    let extra = payload.saturating_add(1 + uvarint_len(payload as u64));
+    let _scratch = crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
+        crate::engine::executor::mem_budget::ControlledMemoryCategory::Executor,
+        extra,
+    )?;
+    out.try_reserve_exact(extra)
+        .map_err(|_| crate::engine::executor::mem_budget::allocation_error("JSON array output"))?;
     out.push(jsonb::T_ARRAY);
     write_uvarint(out, payload as u64);
     write_uvarint(out, values.len() as u64);

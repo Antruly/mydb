@@ -248,13 +248,46 @@ pub(in crate::engine::executor::select) fn scan_plan_table(
     projected_columns: Option<&[usize]>,
     use_zone_map: bool,
 ) -> Result<Vec<PlanRow>, QueryError> {
+    let (rows, charge) = scan_plan_table_charged(
+        db,
+        txn,
+        table,
+        filter,
+        runtime_filters,
+        projected_columns,
+        use_zone_map,
+    )?;
+    // Embedded callers can have a materialization frame without a query
+    // budget. The scan then owns a private lease that cannot be transferred.
+    if crate::engine::executor::mem_budget::current_budget().is_some() {
+        commit_transient_materialization_charge(charge);
+    }
+    Ok(rows)
+}
+
+pub(in crate::engine::executor::select) fn scan_plan_table_charged(
+    db: &Arc<Database>,
+    txn: TxnView,
+    table: &PlanTable,
+    filter: &Option<Expr>,
+    runtime_filters: &[RuntimeFilter],
+    projected_columns: Option<&[usize]>,
+    use_zone_map: bool,
+) -> Result<
+    (
+        Vec<PlanRow>,
+        crate::engine::executor::mem_budget::ScopedCharge,
+    ),
+    QueryError,
+> {
+    let mut memory = crate::engine::executor::mem_budget::ScopedCharge::tracked();
     // When the planner has computed a column-pruning list, use the
     // streaming-columns API: storage decodes only the projected columns
     // out of each heap row and we never allocate `StoredRow.values` for
     // the unreferenced ones. The full-row path remains for single-table
     // queries and any case where the planner couldn't project.
     if let Some(projection) = projected_columns {
-        return scan_plan_table_projected(
+        let rows = scan_plan_table_projected_into(
             db,
             txn,
             table,
@@ -262,7 +295,9 @@ pub(in crate::engine::executor::select) fn scan_plan_table(
             runtime_filters,
             projection,
             use_zone_map,
-        );
+            &mut memory,
+        )?;
+        return Ok((rows, memory));
     }
     let mut eval_ctx = EvalQueryContext::default();
     let mut out = Vec::new();
@@ -275,66 +310,65 @@ pub(in crate::engine::executor::select) fn scan_plan_table(
         .as_ref()
         .and_then(|expr| CompiledPredicate::compile(expr, &table.schema));
     let qualified = db.storage_key_for_table(&table.schema);
-    let stored_rows = run_plan_scan_with_partition_pruning(table, filter, || {
-        if table.schema.is_partitioned() {
-            let mut rows = Vec::new();
-            scan_partition_ranges(
-                db,
-                txn,
-                &table.schema,
-                filter.as_ref().filter(|_| use_zone_map),
-                |storage_id, lo, hi| {
-                    rows.extend(db.scan_rows_storage_range(
-                        &table.schema,
-                        storage_id,
-                        txn,
-                        lo,
-                        hi,
-                    )?);
-                    Ok(())
-                },
-            )?;
-            return Ok(rows);
-        }
-        if let Some(ranges) = use_zone_map
-            .then(|| filter.as_ref())
-            .flatten()
-            .and_then(|expr| db.zone_map_candidate_ranges_for_plan(txn, &table.schema, expr))
-        {
-            let mut rows = Vec::new();
-            for (lo, hi) in ranges {
-                rows.extend(db.scan_rows_range(&qualified, txn, lo, hi)?);
-            }
-            Ok(rows)
-        } else {
-            db.scan_rows(&qualified, txn)
-        }
-    })?;
-    for stored in stored_rows {
+    let mut visit = |values: Vec<Value>| -> Result<(), QueryError> {
         crate::engine::cancel::check_cancelled()?;
         if let Some(compiled) = compiled_filter.as_ref() {
-            if !compiled.eval(&stored.values)? {
-                continue;
+            if !compiled.eval(&values)? {
+                return Ok(());
             }
         }
-        if all_fast && !runtime_filters_admit_values(&bloom_fast_indices, &stored.values) {
+        if all_fast && !runtime_filters_admit_values(&bloom_fast_indices, &values) {
             HASH_JOIN_BLOOM_PROBE_FILTERED.fetch_add(1, Ordering::Relaxed);
-            continue;
+            return Ok(());
         }
-        let row = stored_row_to_plan_row(table, stored.values)?;
+        let bytes = scan_field_bytes(&values);
+        let row = stored_row_to_plan_row(table, values)?;
         if !all_fast && !runtime_filters_admit(runtime_filters, &row)? {
             HASH_JOIN_BLOOM_PROBE_FILTERED.fetch_add(1, Ordering::Relaxed);
-            continue;
+            return Ok(());
         }
         let keep = match (filter, compiled_filter.as_ref()) {
             (Some(expr), None) => eval_plan_bool_with_db(db, txn, expr, &row, &mut eval_ctx)?,
             _ => true,
         };
         if keep {
-            out.push(row);
+            memory.push_owned(&mut out, row, bytes)?;
         }
-    }
-    Ok(out)
+        Ok(())
+    };
+    run_plan_scan_with_partition_pruning(table, filter, || {
+        let mut range = |storage_id, lo: u64, hi: u64| {
+            for start in (lo..hi).step_by(16) {
+                let end = start.saturating_add(16).min(hi);
+                for row in db.scan_rows_storage_range(&table.schema, storage_id, txn, start, end)? {
+                    visit(row.values)?;
+                }
+            }
+            Ok(())
+        };
+        if table.schema.is_partitioned() {
+            return scan_partition_ranges(
+                db,
+                txn,
+                &table.schema,
+                filter.as_ref().filter(|_| use_zone_map),
+                range,
+            );
+        }
+        if let Some(ranges) = use_zone_map
+            .then(|| filter.as_ref())
+            .flatten()
+            .and_then(|expr| db.zone_map_candidate_ranges_for_plan(txn, &table.schema, expr))
+        {
+            for (lo, hi) in ranges {
+                range(table.schema.id, lo, hi)?;
+            }
+            Ok(())
+        } else {
+            db.scan_rows_ordered_streaming_owned(&qualified, txn, |row| visit(row.values))
+        }
+    })?;
+    Ok((out, memory))
 }
 
 /// Visit selected partition heaps in storage order. An empty candidate set
@@ -463,6 +497,7 @@ where
         );
     }
     let mut rows = Vec::new();
+    let mut scratch = crate::engine::executor::mem_budget::ScopedCharge::tracked();
     for page in page_lo..page_hi {
         crate::engine::cancel::check_cancelled()?;
         db.scan_rows_columns_storage_streaming_range(
@@ -473,12 +508,20 @@ where
             page,
             page + 1,
             |values| {
-                rows.push(values.to_vec());
+                let _scope =
+                    crate::engine::executor::mem_budget::StorageLatchAdmissionScope::enter();
+                scratch.add_force(crate::engine::executor::mem_budget::estimate_row_bytes(
+                    values,
+                ))?;
+                scratch.push_owned(&mut rows, values.to_vec(), 0)?;
                 Ok(())
             },
         )?;
         for row in rows.drain(..) {
             visit(&row)?;
+            scratch.release_bytes(crate::engine::executor::mem_budget::estimate_row_bytes(
+                &row,
+            ));
         }
     }
     Ok(())
@@ -489,6 +532,7 @@ where
 /// which feeds rows page-by-page without ever materialising a full
 /// `StoredRow` Vec — important for the wide TPC-H tables where 90% of the
 /// columns are never read by the query.
+#[cfg(test)]
 pub(super) fn scan_plan_table_projected(
     db: &Arc<Database>,
     txn: TxnView,
@@ -497,6 +541,28 @@ pub(super) fn scan_plan_table_projected(
     runtime_filters: &[RuntimeFilter],
     projection: &[usize],
     use_zone_map: bool,
+) -> Result<Vec<PlanRow>, QueryError> {
+    scan_plan_table(
+        db,
+        txn,
+        table,
+        filter,
+        runtime_filters,
+        Some(projection),
+        use_zone_map,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scan_plan_table_projected_into(
+    db: &Arc<Database>,
+    txn: TxnView,
+    table: &PlanTable,
+    filter: &Option<Expr>,
+    runtime_filters: &[RuntimeFilter],
+    projection: &[usize],
+    use_zone_map: bool,
+    memory: &mut crate::engine::executor::mem_budget::ScopedCharge,
 ) -> Result<Vec<PlanRow>, QueryError> {
     crate::engine::cancel::check_cancelled()?;
     let bloom_specs: Vec<Option<CompiledRuntimeFilterProbe>> = runtime_filters
@@ -562,6 +628,10 @@ pub(super) fn scan_plan_table_projected(
                     return Ok(());
                 }
             }
+            let _scope = (!outside_latch)
+                .then(crate::engine::executor::mem_budget::StorageLatchAdmissionScope::enter);
+            let bytes = scan_field_bytes(values);
+            memory.add_force(bytes)?;
             let fields: Vec<PlanField> = metas
                 .iter()
                 .zip(values.iter())
@@ -577,12 +647,13 @@ pub(super) fn scan_plan_table_projected(
                 schema: PlanRow::empty_schema(),
             };
             if !all_fast && !runtime_filters_admit(runtime_filters, &row)? {
+                memory.release_bytes(bytes);
                 HASH_JOIN_BLOOM_PROBE_FILTERED.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
             if filter_has_subquery {
                 // Stage the row for a post-scan pass — see comment above.
-                out.push(row);
+                memory.push_owned(&mut out, row, 0)?;
                 return Ok(());
             }
             let keep = match (filter, compiled_filter.as_ref()) {
@@ -590,7 +661,9 @@ pub(super) fn scan_plan_table_projected(
                 _ => true,
             };
             if keep {
-                out.push(row);
+                memory.push_owned(&mut out, row, 0)?;
+            } else {
+                memory.release_bytes(bytes);
             }
             Ok(())
         };
@@ -614,10 +687,19 @@ pub(super) fn scan_plan_table_projected(
     })?;
     if filter_has_subquery {
         if let Some(expr) = filter {
+            let mut slots = memory.sibling();
+            slots.add_force(out.len().saturating_mul(std::mem::size_of::<PlanRow>()))?;
             let mut filtered = Vec::with_capacity(out.len());
             for row in out {
                 if eval_plan_bool_with_db(db, txn, expr, &row, &mut eval_ctx)? {
                     filtered.push(row);
+                } else {
+                    use crate::engine::executor::memory_footprint::AllocatedBytes;
+                    memory.release_bytes(row.fields.iter().fold(0usize, |sum, f| {
+                        sum.saturating_add(
+                            std::mem::size_of::<PlanField>() + f.value.allocated_bytes(),
+                        )
+                    }));
                 }
             }
             out = filtered;

@@ -121,13 +121,19 @@ pub(in crate::engine::executor) fn join_stream_thread(
     })
 }
 
+const STREAM_BATCH_BYTES: usize = 2 * 1024 * 1024;
+
+type ScanMemory = crate::engine::executor::mem_budget::ScopedCharge;
+type ScanBatch = (Vec<PlanRow>, ScanMemory);
+
 pub(super) struct ChannelPlanStream {
-    rx: Option<mpsc::Receiver<Result<Vec<PlanRow>, QueryError>>>,
+    rx: Option<mpsc::Receiver<Result<ScanBatch, QueryError>>>,
     worker: Option<thread::JoinHandle<()>>,
     cancellation: crate::engine::cancel::CancellationSnapshot,
     /// Iterator over the currently-buffered batch. Rows are popped
     /// from here until empty; then we pull the next batch from `rx`.
     current: std::vec::IntoIter<PlanRow>,
+    memory: Option<ScanMemory>,
 }
 
 impl std::fmt::Debug for ChannelPlanStream {
@@ -147,11 +153,16 @@ impl super::plan::PlanStream for ChannelPlanStream {
             if let Some(row) = self.current.next() {
                 return Ok(Some(row));
             }
+            self.current = Vec::new().into_iter();
+            self.memory = None;
             match crate::engine::cancel::recv_cursor_command(
                 self.rx.as_ref().expect("stream receiver present"),
                 || self.cancellation.check(),
             )? {
-                Ok(Ok(batch)) => self.current = batch.into_iter(),
+                Ok(Ok((batch, memory))) => {
+                    self.current = batch.into_iter();
+                    self.memory = Some(memory);
+                }
                 Ok(Err(err)) => return Err(err),
                 Err(_) => {
                     if let Some(worker) = self.worker.take() {
@@ -184,8 +195,8 @@ pub(super) fn seq_scan_stream(
         .as_ref()
         .is_some_and(super::simple::expr_has_subquery)
     {
-        return Ok(Box::new(super::plan::MaterializedStream::new(
-            super::plan::scan_plan_table(
+        return Ok(Box::new(super::plan::MaterializedStream::from_scan(
+            super::plan::scan_plan_table_charged(
                 db,
                 txn,
                 table,
@@ -199,7 +210,7 @@ pub(super) fn seq_scan_stream(
 
     let batch_rows = stream_batch_rows();
     let channel_batches = stream_channel_batches();
-    let (tx, rx) = mpsc::sync_channel::<Result<Vec<PlanRow>, QueryError>>(channel_batches);
+    let (tx, rx) = mpsc::sync_channel::<Result<ScanBatch, QueryError>>(channel_batches);
     let db = Arc::clone(db);
     let table = table.clone();
     let filter = filter.clone();
@@ -274,7 +285,8 @@ pub(super) fn seq_scan_stream(
             // Batch accumulator — flushed to `tx` every `batch_rows`
             // rows so the channel mutex is taken once per batch, not
             // once per row.
-            let mut batch: Vec<PlanRow> = Vec::with_capacity(batch_rows);
+            let mut batch = Vec::new();
+            let mut memory = ScanMemory::tracked();
             let visit = |values: &[Value]| {
                 crate::engine::cancel::check_cancelled()?;
                 if runtime_filters.is_empty() {
@@ -283,6 +295,13 @@ pub(super) fn seq_scan_stream(
                             return Ok(());
                         }
                     }
+                }
+                let bytes = super::plan::scan_field_bytes(values);
+                {
+                    let _scope = (!outside_latch).then(
+                        crate::engine::executor::mem_budget::StorageLatchAdmissionScope::enter,
+                    );
+                    memory.add_force(bytes)?;
                 }
                 // Single-pass construction: zip the pre-interned metas
                 // with the borrowed values. The previous shape was
@@ -303,6 +322,7 @@ pub(super) fn seq_scan_stream(
                 let row = PlanRow::builder(fields).schema(row_schema.clone()).build();
                 if !super::plan::runtime_filters_admit(&runtime_filters, &row)? {
                     super::plan::HASH_JOIN_BLOOM_PROBE_FILTERED.fetch_add(1, Ordering::Relaxed);
+                    memory.release_bytes(bytes);
                     return Ok(());
                 }
                 let keep = match (&filter, compiled_filter.as_ref()) {
@@ -315,9 +335,17 @@ pub(super) fn seq_scan_stream(
                     (None, _) => true,
                 };
                 if keep {
-                    batch.push(row);
-                    if batch.len() >= batch_rows {
-                        let chunk = std::mem::replace(&mut batch, Vec::with_capacity(batch_rows));
+                    {
+                        let _scope = (!outside_latch).then(
+                            crate::engine::executor::mem_budget::StorageLatchAdmissionScope::enter,
+                        );
+                        memory.push_owned(&mut batch, row, 0)?;
+                    }
+                    if batch.len() >= batch_rows || memory.charged() >= STREAM_BATCH_BYTES {
+                        let chunk = (
+                            std::mem::take(&mut batch),
+                            std::mem::replace(&mut memory, ScanMemory::tracked()),
+                        );
                         if crate::util::workload::send(&tx, Ok(chunk)).is_err() {
                             consumer_gone = true;
                             return Err(error(
@@ -326,6 +354,8 @@ pub(super) fn seq_scan_stream(
                             ));
                         }
                     }
+                } else {
+                    memory.release_bytes(bytes);
                 }
                 Ok(())
             };
@@ -341,7 +371,7 @@ pub(super) fn seq_scan_stream(
             )?;
             // Final flush — batch may carry a tail < batch_rows.
             if !batch.is_empty() && !consumer_gone {
-                let chunk = std::mem::take(&mut batch);
+                let chunk = (batch, memory);
                 if crate::util::workload::send(&tx, Ok(chunk)).is_err() {
                     consumer_gone = true;
                     return Err(error(
@@ -365,8 +395,42 @@ pub(super) fn seq_scan_stream(
         rx: Some(rx),
         worker: Some(worker),
         cancellation,
+        memory: None,
         current: Vec::new().into_iter(),
     }))
+}
+
+type QueuedChunk = (ResultChunk, Option<ScanMemory>);
+
+struct PendingRows {
+    rows: Vec<Vec<Value>>,
+    memory: ScanMemory,
+}
+
+impl PendingRows {
+    fn new() -> Self {
+        Self {
+            rows: Vec::new(),
+            memory: ScanMemory::tracked(),
+        }
+    }
+
+    fn push(&mut self, row: Vec<Value>, limit: usize) -> Result<bool, QueryError> {
+        use crate::engine::executor::memory_footprint::AllocatedBytes;
+        let bytes = row.allocated_bytes();
+        self.memory.push_owned(&mut self.rows, row, bytes)?;
+        Ok(self.rows.len() >= limit || self.memory.charged() >= STREAM_BATCH_BYTES)
+    }
+
+    fn flush(&mut self, tx: &mpsc::SyncSender<Result<QueuedChunk, QueryError>>) -> bool {
+        if self.rows.is_empty() {
+            return true;
+        }
+        let next = self.memory.sibling();
+        let lease = std::mem::replace(&mut self.memory, next);
+        let rows = ResultChunk::Rows(std::mem::take(&mut self.rows));
+        crate::util::workload::send(tx, Ok((rows, Some(lease)))).is_ok()
+    }
 }
 
 pub(super) struct PlanStreamCursor {
@@ -376,7 +440,7 @@ pub(super) struct PlanStreamCursor {
     /// once per 64 rows instead of once per row — the row-level shape
     /// became visible as a hotspot on multi-million-row streaming
     /// SELECTs.
-    rx: Option<mpsc::Receiver<Result<ResultChunk, QueryError>>>,
+    rx: Option<mpsc::Receiver<Result<QueuedChunk, QueryError>>>,
     worker: Option<crate::util::blocking_pool::BlockingJoinHandle>,
     cancellation: crate::engine::cancel::CancellationSnapshot,
     budget: Arc<crate::engine::executor::mem_budget::MemBudget>,
@@ -384,6 +448,8 @@ pub(super) struct PlanStreamCursor {
     /// popped from here one at a time so `ResultCursor::next_row`
     /// stays row-shaped from the protocol layer's perspective.
     current: std::vec::IntoIter<Vec<Value>>,
+    // A returned row batch stays admitted until the next pull or close.
+    row_memory: Option<ScanMemory>,
     columnar: Option<(ResultBatch, std::vec::IntoIter<usize>)>,
     warning_sink: crate::engine::api::StatementWarningSink,
     /// Keep a grouping phase active for the complete lazy cursor lifetime.
@@ -457,17 +523,12 @@ fn result_batch_schema(
 }
 
 fn send_columnar_chunk(
-    tx: &mpsc::SyncSender<Result<ResultChunk, QueryError>>,
-    pending_rows: &mut Vec<Vec<Value>>,
+    tx: &mpsc::SyncSender<Result<QueuedChunk, QueryError>>,
+    pending_rows: &mut PendingRows,
     batch: ResultBatch,
 ) -> bool {
-    if !pending_rows.is_empty()
-        && crate::util::workload::send(&tx, Ok(ResultChunk::Rows(std::mem::take(pending_rows))))
-            .is_err()
-    {
-        return false;
-    }
-    crate::util::workload::send(&tx, Ok(ResultChunk::Columnar(batch))).is_ok()
+    pending_rows.flush(tx)
+        && crate::util::workload::send(tx, Ok((ResultChunk::Columnar(batch), None))).is_ok()
 }
 
 struct ResultColumnAdjustment {
@@ -577,7 +638,7 @@ impl PlanStreamCursor {
         let txn = execution_context.txn();
         let batch_rows = stream_batch_rows();
         let channel_batches = stream_channel_batches();
-        let (tx, rx) = mpsc::sync_channel::<Result<ResultChunk, QueryError>>(channel_batches);
+        let (tx, rx) = mpsc::sync_channel::<Result<QueuedChunk, QueryError>>(channel_batches);
         let cancellation = execution_context.cancellation().clone();
         let query_budget = Arc::clone(execution_context.budget());
         let warning_sink = execution_context.warning_sink().clone();
@@ -618,7 +679,7 @@ impl PlanStreamCursor {
                     &stmt.projection,
                     &super::plan::wildcard_source_order(&stmt),
                 )? {
-                    let mut output: Vec<Vec<Value>> = Vec::with_capacity(batch_rows);
+                    let mut output = PendingRows::new();
                     let mut scalar_eval_ctx = super::eval::EvalQueryContext::default();
                     let identity_projection = normalizer.adjustments.is_empty()
                         && input.projection.iter().enumerate().all(|(i, p)|
@@ -822,14 +883,9 @@ impl PlanStreamCursor {
                                     })
                                     .collect()
                             };
-                            output.push(normalize_result_row(projected));
                             emitted_rows = emitted_rows.saturating_add(1);
-                            if output.len() >= batch_rows {
-                                let chunk =
-                                    std::mem::replace(&mut output, Vec::with_capacity(batch_rows));
-                                if crate::util::workload::send(&tx, Ok(ResultChunk::Rows(chunk))).is_err() {
-                                    return Ok(false);
-                                }
+                            if output.push(normalize_result_row(projected), batch_rows)? && !output.flush(&tx) {
+                                return Ok(false);
                             }
                             Ok(true)
                         };
@@ -850,9 +906,7 @@ impl PlanStreamCursor {
                             }
                         }
                     }
-                    if !output.is_empty() {
-                        let _ = crate::util::workload::send(&tx, Ok(ResultChunk::Rows(output)));
-                    }
+                    output.flush(&tx);
                     super::plan::cap_limited_group_concat_warnings(
                         warning_checkpoint,
                         group_concat_slots,
@@ -863,25 +917,19 @@ impl PlanStreamCursor {
 
                 let mut stream = execute_plan_stream(&db, txn, &plan)?;
                 let mut projection_program = None;
-                let mut batch: Vec<Vec<Value>> = Vec::with_capacity(batch_rows);
+                let mut batch = PendingRows::new();
                 while let Some(row) = stream.next()? {
                     crate::engine::cancel::check_cancelled()?;
                     let program = projection_program.get_or_insert_with(|| {
                         PlanProjectionProgram::compile_once(&row, &stmt.projection)
                     });
                     let values = normalize_result_row(program.project_row_owned(row)?);
-                    batch.push(values);
                     emitted_rows = emitted_rows.saturating_add(1);
-                    if batch.len() >= batch_rows {
-                        let chunk = std::mem::replace(&mut batch, Vec::with_capacity(batch_rows));
-                        if crate::util::workload::send(&tx, Ok(ResultChunk::Rows(chunk))).is_err() {
-                            return Ok(());
-                        }
+                    if batch.push(values, batch_rows)? && !batch.flush(&tx) {
+                        return Ok(());
                     }
                 }
-                if !batch.is_empty() {
-                    let _ = crate::util::workload::send(&tx, Ok(ResultChunk::Rows(std::mem::take(&mut batch))));
-                }
+                batch.flush(&tx);
                 super::plan::cap_limited_group_concat_warnings(
                     warning_checkpoint,
                     group_concat_slots,
@@ -900,6 +948,7 @@ impl PlanStreamCursor {
             cancellation,
             budget: query_budget,
             current: Vec::new().into_iter(),
+            row_memory: None,
             columnar: None,
             warning_sink,
             _grouping_stage: grouping_stage,
@@ -950,6 +999,8 @@ impl crate::engine::api::ResultCursor for PlanStreamCursor {
         if self.current.len() != 0 {
             return Ok(Some(ResultChunk::Rows(self.current.by_ref().collect())));
         }
+        self.current = Vec::new().into_iter();
+        self.row_memory = None;
         if let Some((mut owned, indices)) = self.columnar.take() {
             let remaining = indices.map(|row| row as u32).collect::<Vec<_>>();
             if !remaining.is_empty() {
@@ -967,7 +1018,10 @@ impl crate::engine::api::ResultCursor for PlanStreamCursor {
                     .map_err(|error| self.budget.terminal_oom().unwrap_or(error))
             },
         )? {
-            Ok(Ok(chunk)) => return Ok(Some(chunk)),
+            Ok(Ok((chunk, memory))) => {
+                self.row_memory = memory;
+                return Ok(Some(chunk));
+            }
             Ok(Err(err)) => return Err(self.budget.terminal_oom().unwrap_or(err)),
             Err(_) => {
                 if let Some(error) = self.budget.terminal_oom() {
@@ -1009,6 +1063,39 @@ impl Drop for PlanStreamCursor {
             let _ = worker.join();
         }
     }
+}
+
+fn gather_row(batch: &mut ScanBatch, row: PlanRow) -> Result<bool, QueryError> {
+    use crate::engine::executor::memory_footprint::AllocatedBytes;
+    let _scope = crate::engine::executor::mem_budget::StorageLatchAdmissionScope::enter();
+    let bytes = row.fields.iter().fold(
+        row.fields
+            .capacity()
+            .saturating_mul(std::mem::size_of::<PlanField>()),
+        |n, field| n.saturating_add(field.value.allocated_bytes()),
+    );
+    batch.1.push_owned(&mut batch.0, row, bytes)?;
+    Ok(batch.0.len() >= GATHER_BATCH_ROWS || batch.1.charged() >= STREAM_BATCH_BYTES)
+}
+
+fn flush_gather(
+    tx: &mpsc::SyncSender<Result<ScanBatch, QueryError>>,
+    buf: &mut ScanBatch,
+    alive: &std::sync::atomic::AtomicBool,
+) -> Result<(), QueryError> {
+    if buf.0.is_empty() {
+        return Ok(());
+    }
+    let next = (Vec::new(), buf.1.sibling());
+    let batch = std::mem::replace(buf, next);
+    if crate::util::workload::send(tx, Ok(batch)).is_err() {
+        alive.store(false, Ordering::Relaxed);
+        return Err(error(
+            crate::error::catalog::ER_QUERY_INTERRUPTED,
+            "exchange consumer closed",
+        ));
+    }
+    Ok(())
 }
 
 /// Streaming `Exchange { Unordered }` over `ParallelSeqScan`. Each
@@ -1088,7 +1175,7 @@ pub(super) fn parallel_exchange_unordered_stream(
     // Channel capacity is per-worker so each producer always has at
     // least one slot of headroom — keeps fast workers from blocking
     // on slow consumer waits when the others are still ramping up.
-    let (tx, rx) = mpsc::sync_channel::<Result<Vec<PlanRow>, QueryError>>(worker_count.max(1) * 2);
+    let (tx, rx) = mpsc::sync_channel::<Result<ScanBatch, QueryError>>(worker_count.max(1) * 2);
     let consumer_alive = std::sync::Arc::new(AtomicBool::new(true));
     let mut worker_handles: Vec<thread::JoinHandle<()>> = Vec::with_capacity(worker_count);
     let tasks = Arc::new(tasks);
@@ -1111,24 +1198,8 @@ pub(super) fn parallel_exchange_unordered_stream(
         let worker_context = execution_context.clone();
         worker_handles.push(thread::spawn(move || {
             let _active_worker = ActiveStreamWorker::enter();
-            let mut buf: Vec<PlanRow> = Vec::with_capacity(GATHER_BATCH_ROWS);
-            let flush = |buf: &mut Vec<PlanRow>,
-                         alive: &std::sync::Arc<AtomicBool>|
-             -> Result<(), QueryError> {
-                if buf.is_empty() {
-                    return Ok(());
-                }
-                let batch = std::mem::replace(buf, Vec::with_capacity(GATHER_BATCH_ROWS));
-                if crate::util::workload::send(&tx, Ok(batch)).is_err() {
-                    alive.store(false, Ordering::Relaxed);
-                    return Err(error(
-                        crate::error::catalog::ER_QUERY_INTERRUPTED,
-                        "exchange consumer closed",
-                    ));
-                }
-                Ok(())
-            };
             let run = || -> Result<(), QueryError> {
+                let mut buf = (Vec::new(), ScanMemory::tracked());
                 loop {
                     let task_idx = next_task.fetch_add(1, Ordering::Relaxed);
                     let Some(task) = tasks.get(task_idx) else {
@@ -1149,9 +1220,8 @@ pub(super) fn parallel_exchange_unordered_stream(
                                 if !alive.load(Ordering::Relaxed) {
                                     return Ok(false);
                                 }
-                                buf.push(row);
-                                if buf.len() >= GATHER_BATCH_ROWS {
-                                    flush(&mut buf, &alive)?;
+                                if gather_row(&mut buf, row)? {
+                                    flush_gather(&tx, &mut buf, &alive)?;
                                 }
                                 Ok(true)
                             },
@@ -1170,9 +1240,8 @@ pub(super) fn parallel_exchange_unordered_stream(
                                 if !alive.load(Ordering::Relaxed) {
                                     return Ok(false);
                                 }
-                                buf.push(row);
-                                if buf.len() >= GATHER_BATCH_ROWS {
-                                    flush(&mut buf, &alive)?;
+                                if gather_row(&mut buf, row)? {
+                                    flush_gather(&tx, &mut buf, &alive)?;
                                 }
                                 Ok(true)
                             },
@@ -1180,7 +1249,7 @@ pub(super) fn parallel_exchange_unordered_stream(
                     };
                     scan?;
                 }
-                flush(&mut buf, &alive)?;
+                flush_gather(&tx, &mut buf, &alive)?;
                 Ok(())
             };
             let result = worker_context.run(&db, run);
@@ -1197,6 +1266,7 @@ pub(super) fn parallel_exchange_unordered_stream(
     Ok(Box::new(ParallelExchangeStream {
         rx,
         workers: Some(worker_handles),
+        memory: None,
         current: Vec::new().into_iter(),
         consumer_alive,
         cancellation,
@@ -1204,9 +1274,10 @@ pub(super) fn parallel_exchange_unordered_stream(
 }
 
 pub(super) struct ParallelExchangeStream {
-    rx: mpsc::Receiver<Result<Vec<PlanRow>, QueryError>>,
+    rx: mpsc::Receiver<Result<ScanBatch, QueryError>>,
     workers: Option<Vec<thread::JoinHandle<()>>>,
     current: std::vec::IntoIter<PlanRow>,
+    memory: Option<ScanMemory>,
     consumer_alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
     cancellation: crate::engine::cancel::CancellationSnapshot,
 }
@@ -1217,11 +1288,14 @@ impl super::plan::PlanStream for ParallelExchangeStream {
             if let Some(row) = self.current.next() {
                 return Ok(Some(row));
             }
+            self.current = Vec::new().into_iter();
+            self.memory = None;
             match crate::engine::cancel::recv_cursor_command(&self.rx, || {
                 self.cancellation.check()
             })? {
-                Ok(Ok(batch)) => {
+                Ok(Ok((batch, memory))) => {
                     self.current = batch.into_iter();
+                    self.memory = Some(memory);
                 }
                 Ok(Err(err)) => return Err(err),
                 Err(_) => {
@@ -1319,7 +1393,7 @@ pub(super) fn parallel_exchange_partitioned_stream(
         groups[i % effective].push(*sid);
     }
 
-    let (tx, rx) = mpsc::sync_channel::<Result<Vec<PlanRow>, QueryError>>(effective * 2);
+    let (tx, rx) = mpsc::sync_channel::<Result<ScanBatch, QueryError>>(effective * 2);
     let consumer_alive = std::sync::Arc::new(AtomicBool::new(true));
     let mut worker_handles: Vec<thread::JoinHandle<()>> = Vec::with_capacity(effective);
 
@@ -1338,24 +1412,8 @@ pub(super) fn parallel_exchange_partitioned_stream(
         let worker_context = execution_context.clone();
         worker_handles.push(thread::spawn(move || {
             let _active_worker = ActiveStreamWorker::enter();
-            let mut buf: Vec<PlanRow> = Vec::with_capacity(GATHER_BATCH_ROWS);
-            let flush = |buf: &mut Vec<PlanRow>,
-                         alive: &std::sync::Arc<AtomicBool>|
-             -> Result<(), QueryError> {
-                if buf.is_empty() {
-                    return Ok(());
-                }
-                let batch = std::mem::replace(buf, Vec::with_capacity(GATHER_BATCH_ROWS));
-                if crate::util::workload::send(&tx, Ok(batch)).is_err() {
-                    alive.store(false, Ordering::Relaxed);
-                    return Err(error(
-                        crate::error::catalog::ER_QUERY_INTERRUPTED,
-                        "exchange consumer closed",
-                    ));
-                }
-                Ok(())
-            };
             let run = || -> Result<(), QueryError> {
+                let mut buf = (Vec::new(), ScanMemory::tracked());
                 let projection: Vec<usize> = projection_owned.clone().unwrap_or_else(|| {
                     super::plan::logical_visible_column_indices(&table_owned.schema)
                 });
@@ -1423,9 +1481,8 @@ pub(super) fn parallel_exchange_partitioned_stream(
                                 (None, _) => true,
                             };
                             if keep {
-                                buf.push(row);
-                                if buf.len() >= GATHER_BATCH_ROWS {
-                                    flush(&mut buf, &alive)?;
+                                if gather_row(&mut buf, row)? {
+                                    flush_gather(&tx, &mut buf, &alive)?;
                                 }
                             }
                             Ok(())
@@ -1452,7 +1509,7 @@ pub(super) fn parallel_exchange_partitioned_stream(
                         Ok(())
                     },
                 )?;
-                flush(&mut buf, &alive)?;
+                flush_gather(&tx, &mut buf, &alive)?;
                 Ok(())
             };
             let result = worker_context.run(&db, run);
@@ -1470,6 +1527,7 @@ pub(super) fn parallel_exchange_partitioned_stream(
     Ok(Box::new(ParallelExchangeStream {
         rx,
         workers: Some(worker_handles),
+        memory: None,
         current: Vec::new().into_iter(),
         consumer_alive,
         cancellation,
@@ -1550,7 +1608,9 @@ mod cursor_terminal_error_tests {
         )
         .with_selection(Selection::Indices(vec![1, 0, 1]));
         let (tx, rx) = mpsc::sync_channel(3);
-        let mut pending = vec![vec![Value::Int(1)], vec![Value::Int(2)]];
+        let mut pending = PendingRows::new();
+        pending.push(vec![Value::Int(1)], 64).unwrap();
+        pending.push(vec![Value::Int(2)], 64).unwrap();
         assert!(send_columnar_chunk(
             &tx,
             &mut pending,
@@ -1562,7 +1622,7 @@ mod cursor_terminal_error_tests {
         drop(tx);
         let mut actual = Vec::new();
         for chunk in rx {
-            match chunk.unwrap() {
+            match chunk.unwrap().0 {
                 ResultChunk::Rows(rows) => actual.extend(rows),
                 ResultChunk::Columnar(result) => {
                     for row in result.batch.selection().unwrap().iter() {
@@ -1573,7 +1633,7 @@ mod cursor_terminal_error_tests {
             }
         }
         assert_eq!(actual, [1, 2, 4, 3, 4].map(|n| vec![Value::Int(n)]));
-        assert!(pending.is_empty());
+        assert!(pending.rows.is_empty());
     }
 
     #[test]
@@ -1623,15 +1683,18 @@ mod cursor_terminal_error_tests {
         )
         .with_selection(Selection::Indices(vec![2, 0, 2, 1]));
         let (tx, rx) = mpsc::sync_channel(3);
-        tx.send(Ok(ResultChunk::Columnar(ResultBatch {
-            batch,
-            charge: None,
-        })))
+        tx.send(Ok((
+            ResultChunk::Columnar(ResultBatch {
+                batch,
+                charge: None,
+            }),
+            None,
+        )))
         .unwrap();
-        tx.send(Ok(ResultChunk::Rows(vec![
-            vec![Value::Int(5)],
-            vec![Value::Int(6)],
-        ])))
+        tx.send(Ok((
+            ResultChunk::Rows(vec![vec![Value::Int(5)], vec![Value::Int(6)]]),
+            None,
+        )))
         .unwrap();
         drop(tx);
         let mut cursor = PlanStreamCursor {
@@ -1640,6 +1703,7 @@ mod cursor_terminal_error_tests {
             cancellation: crate::engine::cancel::CancellationSnapshot::capture(),
             budget: Arc::new(MemBudget::new(1 << 20)),
             current: Vec::new().into_iter(),
+            row_memory: None,
             columnar: None,
             warning_sink: Default::default(),
             _grouping_stage: None,
@@ -1700,6 +1764,7 @@ mod cursor_terminal_error_tests {
                     cancellation,
                     budget,
                     current: Vec::new().into_iter(),
+                    row_memory: None,
                     columnar: None,
                     warning_sink: Default::default(),
                     _grouping_stage: None,
@@ -1717,11 +1782,33 @@ mod cursor_terminal_error_tests {
     }
 
     #[test]
+    fn sql_memory_queued_results_release_when_consumer_disconnects() {
+        use crate::engine::executor::mem_budget::with_query_budget;
+        let budget = Arc::new(MemBudget::new(64));
+        let (tx, rx) = mpsc::sync_channel(1);
+        with_query_budget(budget.clone(), || {
+            let mut rows = PendingRows::new();
+            assert!(rows
+                .push(vec![Value::Bytes(vec![1; STREAM_BATCH_BYTES])], 64)
+                .unwrap());
+            assert!(rows.flush(&tx));
+            assert!(budget.used() >= STREAM_BATCH_BYTES);
+            drop(rx);
+            assert_eq!(budget.used(), 0);
+            assert!(rows
+                .push(vec![Value::String("lost".repeat(1024))], 1)
+                .unwrap());
+            assert!(!rows.flush(&tx));
+            assert_eq!(budget.used(), 0);
+        });
+    }
+
+    #[test]
     fn plan_cursor_reports_producer_panic_instead_of_truncating() {
         for panics in [false, true] {
             let (tx, rx) = mpsc::sync_channel(4);
             let worker = crate::util::blocking_pool::spawn_joinable(move || {
-                tx.send(Ok(one_row_batch())).unwrap();
+                tx.send(Ok((one_row_batch(), None))).unwrap();
                 if panics {
                     panic!("injected producer panic");
                 }
@@ -1732,6 +1819,7 @@ mod cursor_terminal_error_tests {
                 cancellation: crate::engine::cancel::CancellationSnapshot::capture(),
                 budget: Arc::new(MemBudget::new(1 << 20)),
                 current: Vec::new().into_iter(),
+                row_memory: None,
                 columnar: None,
                 warning_sink: Default::default(),
                 _grouping_stage: None,
@@ -1752,9 +1840,9 @@ mod cursor_terminal_error_tests {
     fn channel_streams_report_producer_panic_instead_of_truncating() {
         use super::super::plan::PlanStream;
         for panics in [false, true] {
-            let (tx, rx) = mpsc::sync_channel::<Result<Vec<PlanRow>, QueryError>>(4);
+            let (tx, rx) = mpsc::sync_channel::<Result<ScanBatch, QueryError>>(4);
             let worker = thread::spawn(move || {
-                tx.send(Ok(Vec::new())).unwrap();
+                tx.send(Ok((Vec::new(), ScanMemory::tracked()))).unwrap();
                 if panics {
                     panic!("injected channel producer panic");
                 }
@@ -1763,16 +1851,17 @@ mod cursor_terminal_error_tests {
                 rx: Some(rx),
                 worker: Some(worker),
                 cancellation: crate::engine::cancel::CancellationSnapshot::capture(),
+                memory: None,
                 current: Vec::new().into_iter(),
             };
             assert_eq!(stream.next().is_err(), panics);
 
-            let (tx, rx) = mpsc::sync_channel::<Result<Vec<PlanRow>, QueryError>>(4);
+            let (tx, rx) = mpsc::sync_channel::<Result<ScanBatch, QueryError>>(4);
             let workers = (0..3)
                 .map(|index| {
                     let tx = tx.clone();
                     thread::spawn(move || {
-                        tx.send(Ok(Vec::new())).unwrap();
+                        tx.send(Ok((Vec::new(), ScanMemory::tracked()))).unwrap();
                         if panics && index == 1 {
                             panic!("injected exchange worker panic");
                         }
@@ -1783,6 +1872,7 @@ mod cursor_terminal_error_tests {
             let mut exchange = ParallelExchangeStream {
                 rx,
                 workers: Some(workers),
+                memory: None,
                 current: Vec::new().into_iter(),
                 consumer_alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 cancellation: crate::engine::cancel::CancellationSnapshot::capture(),

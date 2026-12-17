@@ -720,3 +720,195 @@ fn sorted_exchange_merges_only_matching_orders_and_protects_volatile_input() {
         assert!(stream.next().unwrap().is_none());
     }
 }
+
+#[test]
+fn sql_memory_wide_scans_keep_ownership_and_release_on_close_or_failure() {
+    use crate::engine::executor::mem_budget::*;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = StorageQueryEngine::open_with_storage_config_without_background_workers(
+        dir.path(),
+        crate::engine::executor::tests::memory_test_storage_config(),
+    )
+    .unwrap();
+    engine
+        .execute("CREATE TABLE scan_budget (id INT PRIMARY KEY, v TEXT)")
+        .unwrap();
+    engine.execute("INSERT INTO scan_budget SELECT n, REPEAT('x',4096) FROM GENERATE_SERIES(1,256) AS g(n)").unwrap();
+    let db = engine.db_for_tests();
+    let table = table(db, "scan_budget");
+    let txn = TxnView::read_only(db.visible_scn(), IsolationLevel::ReadCommitted);
+    let budget = Arc::new(MemBudget::new(64));
+    with_query_budget(budget.clone(), || {
+        for projection in [None, Some(&[1usize][..])] {
+            let mut stream = MaterializedStream::from_scan(
+                scan_plan_table_charged(db, txn, &table, &None, &[], projection, false).unwrap(),
+            );
+            assert!(stream.next().unwrap().is_some());
+            assert!(budget.used() >= 256 * 4096);
+            drop(stream);
+            assert_eq!(budget.used(), 0);
+        }
+        let mut stream =
+            super::super::stream::seq_scan_stream(db, txn, &table, &None, &[], Some(&[1]), false)
+                .unwrap();
+        assert!(stream.next().unwrap().is_some());
+        assert!(budget.used() >= 4096);
+        drop(stream);
+        assert_eq!(budget.used(), 0);
+        let mut owner = ScopedCharge::tracked();
+        let rows = db
+            .charged_write_candidates(&table.schema, txn, None, &mut owner)
+            .unwrap();
+        assert_eq!(rows.len(), 256);
+        assert!(budget.used() >= 256 * 4096);
+    });
+    assert_eq!(budget.used(), 0);
+    let before = controlled_memory_snapshot().0;
+    let limit = before.saturating_add(256 * 1024).saturating_mul(5) / 4;
+    let budget = Arc::new(MemBudget::process_tracked_for_test(64));
+    with_test_effective_memory_limit(limit, || {
+        with_query_budget(budget.clone(), || {
+            let mut owner = ScopedCharge::tracked();
+            let err = db
+                .charged_write_candidates(&table.schema, txn, None, &mut owner)
+                .err()
+                .expect("wide rows must be admitted");
+            assert_eq!(err.code(), 1037);
+            assert_eq!(err.sql_state().as_str(), "HY001");
+        });
+    });
+    assert_eq!(budget.used(), 0);
+    engine
+        .execute("UPDATE scan_budget SET v='still usable' WHERE id=1")
+        .unwrap();
+}
+
+#[test]
+fn sql_memory_window_indices_live_until_evaluation_finishes() {
+    use crate::engine::executor::{dispatch::compute_window_partitions, mem_budget::*};
+    let rows = vec![vec![Value::Int(1)]; 1024];
+    let budget = Arc::new(MemBudget::new(32));
+    let partitions = with_query_budget(budget.clone(), || {
+        compute_window_partitions(&[], &rows, &[], &[], None).unwrap()
+    });
+    assert_eq!(partitions.len(), 1);
+    assert!(budget.used() >= rows.len() * std::mem::size_of::<usize>());
+    drop(partitions);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn sql_memory_hard_rejection_is_not_a_null_or_packet_warning() {
+    use crate::engine::executor::mem_budget::*;
+    for sql in [
+        "MASK_INNER(REPEAT('x',65536),1,1,'界')",
+        "REGEXP_REPLACE(REPEAT('a',8192),'a',REPEAT('b',64))",
+        "JSON_ARRAY(REPEAT('a',32768), REPEAT('b',32768), REPEAT('c',32768))",
+        "JSON_LENGTH(CONCAT('[', REPEAT('0,',8191),'0]'),'$[*]')",
+    ] {
+        let expr = crate::parser::parse_expr_fragment(sql).unwrap();
+        let budget = Arc::new(MemBudget::process_tracked_for_test(1024));
+        let limit = controlled_memory_snapshot()
+            .0
+            .saturating_add(128 * 1024)
+            .saturating_mul(5)
+            / 4;
+        let err = with_test_effective_memory_limit(limit, || {
+            with_query_budget(budget.clone(), || crate::engine::expr::eval_const(&expr))
+        })
+        .expect_err(sql);
+        assert_eq!(
+            (err.code(), err.sql_state().as_str()),
+            (1037, "HY001"),
+            "{sql}"
+        );
+        assert_eq!(budget.used(), 0);
+        assert!(!matches!(
+            crate::engine::expr::eval_const(&expr).unwrap(),
+            Value::Null
+        ));
+    }
+}
+
+#[test]
+fn sql_memory_wildcard_matches_hold_their_own_reservation() {
+    use crate::engine::executor::mem_budget::*;
+    use crate::engine::json::{JsonPath, JsonbRef};
+    let bytes =
+        crate::engine::json::parse_text(&format!("[{}0]", "0,".repeat(4095)), 1, "test").unwrap();
+    let root = JsonbRef::new(&bytes).unwrap();
+    let path = JsonPath::parse("$[*]").unwrap();
+    let budget = Arc::new(MemBudget::new(32));
+    let nodes = with_query_budget(budget.clone(), || path.eval(root).unwrap());
+    assert_eq!(nodes.len(), 4096);
+    assert!(budget.used() >= nodes.len() * std::mem::size_of::<JsonbRef>());
+    drop(nodes);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn sql_memory_write_refusal_preserves_transaction_and_connection() {
+    use crate::engine::executor::mem_budget::*;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::engine::executor::tests::memory_test_storage_config();
+    config.buffer_pool_pages = 128;
+    let engine =
+        StorageQueryEngine::open_with_storage_config_without_background_workers(dir.path(), config)
+            .unwrap();
+    engine
+        .execute("CREATE TABLE write_budget(id INT PRIMARY KEY, v TEXT)")
+        .unwrap();
+    engine.execute("INSERT INTO write_budget SELECT n, REPEAT('q',4096) FROM GENERATE_SERIES(1,2048) AS g(n)").unwrap();
+    let mut session = crate::engine::api::SessionContext::default();
+    engine.execute_with_session(&mut session, "BEGIN").unwrap();
+    engine
+        .execute_with_session(&mut session, "UPDATE write_budget SET v='first' WHERE id=1")
+        .unwrap();
+    for sql in [
+        "UPDATE write_budget SET v='b' WHERE LENGTH(v)=0",
+        "DELETE FROM write_budget WHERE LENGTH(v)=0",
+        "SELECT id FROM write_budget ORDER BY -id LIMIT 1 FOR UPDATE",
+    ] {
+        let limit = controlled_memory_snapshot()
+            .0
+            .saturating_add(1024 * 1024)
+            .saturating_mul(5)
+            / 4;
+        let err = with_test_effective_memory_limit(limit, || {
+            engine.execute_with_session(&mut session, sql)
+        })
+        .err()
+        .expect("wide scan must reject");
+        assert_eq!(
+            (err.code(), err.sql_state().as_str()),
+            (1037, "HY001"),
+            "{sql}"
+        );
+        let result = engine
+            .execute_with_session(&mut session, "SELECT v FROM write_budget WHERE id=1")
+            .unwrap()
+            .materialize_preserving_precision()
+            .unwrap();
+        let crate::engine::api::QueryResponse::ResultSet(rs) = result else {
+            panic!("expected rows")
+        };
+        assert_eq!(rs.rows.len(), 1);
+        assert_eq!(crate::engine::expr::string_value(&rs.rows[0][0]), "first");
+    }
+    engine
+        .execute_with_session(&mut session, "ROLLBACK")
+        .unwrap();
+    let result = engine
+        .execute_with_session(
+            &mut session,
+            "SELECT COUNT(*), SUM(LENGTH(v)) FROM write_budget",
+        )
+        .unwrap()
+        .materialize_preserving_precision()
+        .unwrap();
+    let crate::engine::api::QueryResponse::ResultSet(rs) = result else {
+        panic!("expected rows")
+    };
+    assert_eq!(crate::engine::expr::string_value(&rs.rows[0][0]), "2048");
+    assert_eq!(crate::engine::expr::string_value(&rs.rows[0][1]), "8388608");
+}

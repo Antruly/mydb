@@ -3088,7 +3088,7 @@ pub(crate) fn eval_to_column_prepared<'a>(
                     data,
                     nulls.clone(),
                     batch.selection(),
-                ),
+                )?,
                 _ => None,
             };
             if let Some(typed) = typed {
@@ -3397,8 +3397,16 @@ fn regexp_replace_utf8_column(
     input: &[u8],
     nulls: Option<Bitmap>,
     selection: Option<&Selection>,
-) -> Option<ColumnVector> {
-    let rows = offsets.len().checked_sub(1)?;
+) -> Result<Option<ColumnVector>, QueryError> {
+    macro_rules! lane_or_fallback {
+        ($value:expr) => {
+            match $value {
+                Some(value) => value,
+                None => return Ok(None),
+            }
+        };
+    }
+    let rows = lane_or_fallback!(offsets.len().checked_sub(1));
     // ColumnVector::Utf8 construction is the validation boundary (storage
     // decode validates every borrowed payload before the batch sink appends
     // it). Revalidating the concatenated lane here scans the full string input
@@ -3406,7 +3414,7 @@ fn regexp_replace_utf8_column(
     // SAFETY: the Utf8 lane invariant guarantees valid UTF-8 and every stored
     // offset is produced at an original value boundary.
     let input = unsafe { std::str::from_utf8_unchecked(input) };
-    let _memory = regex.search_scope(input).ok()?;
+    let _memory = regex.search_scope(input)?;
     let mut validity = nulls.clone().unwrap_or_else(|| Bitmap::new_all_valid(rows));
     let mut retain_nulls = nulls.is_some();
     if let Some(selection) = selection {
@@ -3417,7 +3425,8 @@ fn regexp_replace_utf8_column(
         validity = validity.and(&visible);
         retain_nulls = true;
     }
-    let mut output = Vec::with_capacity(input.len());
+    let mut output = crate::engine::expr::RegexpOutput::new();
+    output.reserve(input.len())?;
     let mut output_offsets = Vec::with_capacity(offsets.len());
     let single_match =
         !replacement.contains('$') && crate::engine::expr::regexp_replace_has_single_match(regex);
@@ -3425,18 +3434,19 @@ fn regexp_replace_utf8_column(
     let mut previous: Option<(usize, usize, usize, usize)> = None;
     for (row, pair) in offsets.windows(2).enumerate() {
         if !validity.get(row) {
-            output_offsets.push(u32::try_from(output.len()).ok()?);
+            output_offsets.push(lane_or_fallback!(u32::try_from(output.data.len()).ok()));
             continue;
         }
         let start = pair[0] as usize;
         let end = pair[1] as usize;
-        let value = input.get(start..end)?;
-        let output_start = output.len();
+        let value = lane_or_fallback!(input.get(start..end));
+        let output_start = output.data.len();
         if let Some((old_start, old_end, result_start, result_end)) = previous {
-            if input.get(old_start..old_end)? == value {
-                output.extend_from_within(result_start..result_end);
-                output_offsets.push(u32::try_from(output.len()).ok()?);
-                previous = Some((start, end, output_start, output.len()));
+            if lane_or_fallback!(input.get(old_start..old_end)) == value {
+                output.reserve(result_end - result_start)?;
+                output.data.extend_from_within(result_start..result_end);
+                output_offsets.push(lane_or_fallback!(u32::try_from(output.data.len()).ok()));
+                previous = Some((start, end, output_start, output.data.len()));
                 continue;
             }
         }
@@ -3444,23 +3454,23 @@ fn regexp_replace_utf8_column(
             crate::engine::expr::regexp_replace_single_into(regex, value, replacement, &mut output)
         } else {
             crate::engine::expr::regexp_replace_all_into(regex, value, replacement, &mut output)
-        };
+        }?;
         if !success {
-            output.truncate(output_start);
+            output.data.truncate(output_start);
             validity.set(row, false);
             retain_nulls = true;
             previous = None;
-            output_offsets.push(u32::try_from(output.len()).ok()?);
+            output_offsets.push(lane_or_fallback!(u32::try_from(output.data.len()).ok()));
             continue;
         }
-        output_offsets.push(u32::try_from(output.len()).ok()?);
-        previous = Some((start, end, output_start, output.len()));
+        output_offsets.push(lane_or_fallback!(u32::try_from(output.data.len()).ok()));
+        previous = Some((start, end, output_start, output.data.len()));
     }
-    Some(ColumnVector::Utf8 {
+    Ok(Some(ColumnVector::Utf8 {
         offsets: output_offsets,
-        data: output,
+        data: output.data,
         nulls: retain_nulls.then_some(validity),
-    })
+    }))
 }
 
 #[cfg(test)]

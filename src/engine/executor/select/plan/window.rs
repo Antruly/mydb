@@ -996,11 +996,14 @@ pub(super) fn window_group_values_spilled(
         None,
     )?;
 
+    use crate::engine::executor::{mem_budget::ScopedCharge, memory_footprint::AllocatedBytes};
+    let mut memory = ScopedCharge::tracked();
     let mut buf: Vec<PlanRow> = Vec::new();
     let mut buf_key: Option<Vec<ValueKey>> = None;
 
     fn flush_partition(
         buf: &mut Vec<PlanRow>,
+        memory: &mut ScopedCharge,
         idx_pos: usize,
         lite_columns: &[Column],
         leader: &crate::planner::PhysicalWindowSpec,
@@ -1014,20 +1017,27 @@ pub(super) fn window_group_values_spilled(
         if buf.is_empty() {
             return Ok(());
         }
-        let mut part_values: Vec<Vec<Value>> = Vec::with_capacity(buf.len());
-        for (index, row) in buf.iter().enumerate() {
+        memory.add_force(
+            buf.len()
+                .saturating_mul(std::mem::size_of::<(Vec<Value>, usize)>()),
+        )?;
+        let mut part_values = Vec::with_capacity(buf.len());
+        let mut orig_idx = Vec::with_capacity(buf.len());
+        for (index, row) in std::mem::take(buf).into_iter().enumerate() {
             if index % 256 == 0 {
                 crate::engine::cancel::check_cancelled()?;
             }
-            part_values.push(row.fields.iter().map(|field| field.value.clone()).collect());
-        }
-        let orig_idx: Vec<usize> = buf
-            .iter()
-            .map(|r| match &r.fields[idx_pos].value {
+            orig_idx.push(match &row.fields[idx_pos].value {
                 Value::Int(v) => *v as usize,
                 _ => 0,
-            })
-            .collect();
+            });
+            part_values.push(
+                row.fields
+                    .into_iter()
+                    .map(|field| field.value)
+                    .collect::<Vec<_>>(),
+            );
+        }
         // Reuse the in-memory partition + eval on this buffered partition so
         // frame semantics match exactly. `compute_window_partitions` re-derives
         // the order-sorted partition(s) from `part_values`, so even if the
@@ -1057,10 +1067,10 @@ pub(super) fn window_group_values_spilled(
                 evaluate_window_with_partitions(&synth, &partitions, lite_columns, &part_values)?;
             for (pos, val) in vals.into_iter().enumerate() {
                 crate::engine::cancel::check_cancelled()?;
+                charge_transient_materialization(val.allocated_bytes())?;
                 window_values[wi][orig_idx[pos]] = val;
             }
         }
-        buf.clear();
         Ok(())
     }
 
@@ -1075,6 +1085,7 @@ pub(super) fn window_group_values_spilled(
         if !same {
             flush_partition(
                 &mut buf,
+                &mut memory,
                 idx_pos,
                 &lite_columns,
                 leader,
@@ -1082,12 +1093,22 @@ pub(super) fn window_group_values_spilled(
                 windows,
                 window_values,
             )?;
+            memory.release_bytes(memory.charged());
+            memory.add_force(pkey.allocated_bytes())?;
             buf_key = Some(pkey);
         }
-        buf.push(lite_row);
+        let bytes = lite_row.fields.iter().fold(
+            lite_row
+                .fields
+                .capacity()
+                .saturating_mul(std::mem::size_of::<PlanField>() + std::mem::size_of::<Value>()),
+            |sum, f| sum.saturating_add(f.value.allocated_bytes()),
+        );
+        memory.push_owned(&mut buf, lite_row, bytes)?;
     }
     flush_partition(
         &mut buf,
+        &mut memory,
         idx_pos,
         &lite_columns,
         leader,

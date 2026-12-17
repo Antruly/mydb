@@ -5994,10 +5994,10 @@ struct JsonTableParent<'a> {
 impl<'a> JsonTableRows<'a> {
     fn new(source: &'a crate::parser::JsonTableSource) -> Result<Self, QueryError> {
         let value = crate::engine::expr::eval_const(&source.expr)?;
-        let doc = if matches!(value, Value::Null) {
-            Vec::new()
-        } else {
-            json_table_doc_arg(&value)?
+        let doc = match value {
+            Value::Null => Vec::new(),
+            Value::Json(bytes) => bytes,
+            other => json_table_doc_arg(&other)?,
         };
         let mut charge = super::mem_budget::ScopedCharge::new(0);
         charge.add_non_spillable(doc.capacity())?;
@@ -6027,14 +6027,14 @@ impl<'a> JsonTableLevel<'a> {
         } else {
             let root = crate::engine::json::JsonbRef::new(&doc[context])?;
             let path = crate::engine::func_cache::cached_json_path(path)?;
-            let nodes = path.eval(root);
+            let nodes = path.eval(root)?;
             charge.add_non_spillable(
                 nodes
                     .len()
                     .saturating_mul(std::mem::size_of::<std::ops::Range<usize>>()),
             )?;
             nodes
-                .into_iter()
+                .iter()
                 .map(|node| {
                     // Path evaluation only returns borrowed nodes of this document.
                     let start = node.identity() - doc.as_ptr() as usize;
@@ -6168,7 +6168,7 @@ fn json_table_column_value(
     on_error: &JsonTableOnResponse,
 ) -> Result<Value, QueryError> {
     let path = crate::engine::func_cache::cached_json_path(path)?;
-    let matches = path.eval(crate::engine::json::JsonbRef::new(context)?);
+    let matches = path.eval(crate::engine::json::JsonbRef::new(context)?)?;
     if exists {
         return Ok(Value::Int((!matches.is_empty()) as i64));
     }
@@ -6177,8 +6177,9 @@ fn json_table_column_value(
     };
     if matches.len() != 1 {
         if matches!(data_type, crate::parser::DataType::Json) {
-            let values: Vec<_> = matches.iter().map(|node| node.to_owned_bytes()).collect();
-            return Ok(Value::Json(crate::engine::json::build_array(&values)));
+            let mut bytes = Vec::new();
+            crate::engine::json::append_borrowed_array(&matches, &mut bytes)?;
+            return Ok(Value::Json(bytes));
         }
         return json_table_on_response(on_error, data_type, unsigned, false, None);
     }

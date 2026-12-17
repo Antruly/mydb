@@ -29,10 +29,15 @@ struct Encoder {
 
 impl Encoder {
     fn packet(&mut self, session: &SessionContext, payload: Vec<u8>) -> Result<(), QueryError> {
+        self.batch.charge.try_grow(payload.capacity())?;
+        self.enqueue(session, payload)
+    }
+
+    fn enqueue(&mut self, session: &SessionContext, payload: Vec<u8>) -> Result<(), QueryError> {
         session.check_cancelled()?;
         self.batch
             .charge
-            .try_grow(payload.capacity() + std::mem::size_of::<(u8, Vec<u8>)>())?;
+            .try_grow(std::mem::size_of::<(u8, Vec<u8>)>())?;
         let sequence = self.batch.next_sequence;
         let frames = payload.len() / crate::mysql::packet::MAX_PAYLOAD_LEN + 1;
         self.batch.next_sequence = sequence.wrapping_add(frames as u8);
@@ -153,8 +158,15 @@ impl Encoder {
             while let Some(row) = cursor.next_row()? {
                 session.check_cancelled()?;
                 let mut payload = Vec::new();
-                encode_stream_row(&row, &columns, zerofill.as_deref(), encoding, &mut payload);
-                self.packet(session, payload)?;
+                encode_governed_row(
+                    &row,
+                    &columns,
+                    zerofill.as_deref(),
+                    encoding,
+                    &mut payload,
+                    &mut self.batch.charge,
+                )?;
+                self.enqueue(session, payload)?;
                 sent = sent.saturating_add(1);
             }
             session.check_cancelled()

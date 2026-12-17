@@ -7885,11 +7885,20 @@ fn eval_function_inner(
         // MySQL's `mysql.mask_*` family don't have to fall back to
         // hand-rolled CASE expressions. The defaults match MySQL: 'X'
         // is the masking character when one isn't provided.
-        "MASK_INNER" => {
+        "MASK_INNER" | "MASK_OUTER" => {
             expect_arg_range(name, args, 3, 4)?;
             let values = eval_args(args, &mut eval_arg)?;
             null_if_any(values, |values| {
-                let s = string_value(&values[0]);
+                use crate::engine::executor::memory_footprint::AllocatedBytes;
+                let _arguments = string_allocation(values.allocated_bytes())?;
+                let text;
+                let s = match &values[0] {
+                    Value::String(s) => s.as_str(),
+                    v => {
+                        text = string_value(v);
+                        &text
+                    }
+                };
                 let m = int_value(&values[1])?;
                 let n = int_value(&values[2])?;
                 if m < 0 || n < 0 {
@@ -7901,26 +7910,8 @@ fn eval_function_inner(
                     .map(string_value)
                     .and_then(|c| c.chars().next())
                     .unwrap_or('X');
-                Ok(Value::String(mask_inner_core(&s, m, n, masker)))
-            })
-        }
-        "MASK_OUTER" => {
-            expect_arg_range(name, args, 3, 4)?;
-            let values = eval_args(args, &mut eval_arg)?;
-            null_if_any(values, |values| {
-                let s = string_value(&values[0]);
-                let m = int_value(&values[1])?;
-                let n = int_value(&values[2])?;
-                if m < 0 || n < 0 {
-                    return Ok(Value::Null);
-                }
-                let (m, n) = (m as usize, n as usize);
-                let masker = values
-                    .get(3)
-                    .map(string_value)
-                    .and_then(|c| c.chars().next())
-                    .unwrap_or('X');
-                Ok(Value::String(mask_outer_core(&s, m, n, masker)))
+                mask_text(s, m, n, masker, name.eq_ignore_ascii_case("MASK_OUTER"))
+                    .map(Value::String)
             })
         }
         "MASK_PAN" => {
@@ -9726,7 +9717,7 @@ fn eval_function_inner(
                 let path =
                     crate::engine::func_cache::cached_json_path(&json_path_text(&path_val)?)?;
                 let root = crate::engine::json::JsonbRef::new(&doc_bytes)?;
-                let matches = path.eval(root);
+                let matches = path.eval(root)?;
                 if matches.is_empty() {
                     None
                 } else if path.has_wildcard {
@@ -9796,6 +9787,8 @@ fn eval_function_inner(
                     "Incorrect parameter count in the call to native function 'JSON_OBJECT'",
                 ));
             }
+            use crate::engine::executor::memory_footprint::AllocatedBytes;
+            let mut memory = string_allocation(args.len().saturating_mul(80).saturating_add(32))?;
             let mut pairs: Vec<(String, Vec<u8>)> = Vec::with_capacity(args.len() / 2);
             for pair in args.chunks(2) {
                 let key = eval_arg(&pair[0])?;
@@ -9812,7 +9805,15 @@ fn eval_function_inner(
                 if matches!(key, Value::Bytes(_) | Value::Geometry(_)) {
                     return Err(crate::error::catalog::ER_INVALID_JSON_CHARSET.error("Cannot create a JSON member name from a string with CHARACTER SET 'binary'."));
                 }
+                let _key = string_allocation(key.allocated_bytes())?;
                 let val = eval_arg(&pair[1])?;
+                let _val = string_allocation(val.allocated_bytes())?;
+                memory.try_grow(
+                    key.allocated_bytes()
+                        .saturating_add(val.allocated_bytes())
+                        .saturating_mul(2)
+                        .saturating_add(256),
+                )?;
                 let key_str = string_value(&key);
                 pairs.push((
                     key_str,
@@ -9823,9 +9824,17 @@ fn eval_function_inner(
         }
         "__JSON_AGG_VALUE" => eval_one(name, args, &mut eval_arg),
         "JSON_ARRAY" => {
+            use crate::engine::executor::memory_footprint::AllocatedBytes;
+            let mut memory = string_allocation(
+                args.len()
+                    .saturating_mul(std::mem::size_of::<Vec<u8>>())
+                    .saturating_add(32),
+            )?;
             let mut nodes: Vec<Vec<u8>> = Vec::with_capacity(args.len());
             for arg in args {
                 let val = eval_arg(arg)?;
+                let _argument = string_allocation(val.allocated_bytes())?;
+                memory.try_grow(val.allocated_bytes().saturating_mul(2).saturating_add(128))?;
                 nodes.push(value_to_jsonb_typed(&val, expr_is_boolean_typed(arg)));
             }
             checked_json_value(crate::engine::json::build_array(&nodes))
@@ -9851,7 +9860,7 @@ fn eval_function_inner(
                 if path.has_wildcard {
                     return Err(crate::error::catalog::ER_INVALID_JSON_PATH_WILDCARD.error("In this situation, path expressions may not contain the * and ** tokens or an array range."));
                 }
-                path.eval(root).first().copied()
+                path.eval(root)?.first().copied()
             } else {
                 Some(root)
             };
@@ -14135,46 +14144,35 @@ pub(crate) fn eval_repeat_core(value: &Value, n: i64) -> Result<Value, QueryErro
     })
 }
 
-/// P2-B1 — mask_inner(str, m, n[, c]): mask the inner characters of
-/// `str`, leaving the first `m` and last `n` characters intact. Per
-/// MySQL: when `m + n >= len(str)` the whole string is returned
-/// untouched. Callers reject negative margins before entering this core.
-pub(crate) fn mask_inner_core(s: &str, m: usize, n: usize, masker: char) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    let len = chars.len();
-    if m.saturating_add(n) >= len {
-        return s.to_string();
+/// Compute UTF-8 boundaries without expanding the input to a Vec<char>.
+fn mask_text(s: &str, m: usize, n: usize, masker: char, outer: bool) -> Result<String, QueryError> {
+    let len = s.chars().count();
+    let left = m.min(len);
+    let right = len.saturating_sub(n).max(left);
+    let start = s.char_indices().nth(left).map_or(s.len(), |(i, _)| i);
+    let end = s[start..]
+        .char_indices()
+        .nth(right - left)
+        .map_or(s.len(), |(i, _)| start + i);
+    let middle = right - left;
+    let (kept, masked) = if outer {
+        (end - start, len - middle)
+    } else {
+        (s.len() - (end - start), middle)
+    };
+    let bytes = kept.saturating_add(masked.saturating_mul(masker.len_utf8()));
+    let _output = string_allocation(bytes)?;
+    let mut out = String::with_capacity(bytes);
+    if outer {
+        out.extend(std::iter::repeat_n(masker, left));
+        out.push_str(&s[start..end]);
+        out.extend(std::iter::repeat_n(masker, len - right));
+    } else {
+        out.push_str(&s[..start]);
+        out.extend(std::iter::repeat_n(masker, middle));
+        out.push_str(&s[end..]);
     }
-    let mut out = String::with_capacity(s.len());
-    for (i, ch) in chars.iter().enumerate() {
-        if i < m || i >= len - n {
-            out.push(*ch);
-        } else {
-            out.push(masker);
-        }
-    }
-    out
-}
-
-/// P2-B1 — mask_outer(str, m, n[, c]): mask the outer characters of
-/// `str` (the first `m` and last `n`), leaving the middle intact. The
-/// inverse of mask_inner. When `m + n >= len(str)` the entire string
-/// is masked.
-pub(crate) fn mask_outer_core(s: &str, m: usize, n: usize, masker: char) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    let len = chars.len();
-    if m.saturating_add(n) >= len {
-        return masker.to_string().repeat(len);
-    }
-    let mut out = String::with_capacity(s.len());
-    for (i, ch) in chars.iter().enumerate() {
-        if i < m || i >= len - n {
-            out.push(masker);
-        } else {
-            out.push(*ch);
-        }
-    }
-    out
+    Ok(out)
 }
 
 /// P2-B1 — mask_pan / mask_pan_relaxed implementation.
@@ -18402,6 +18400,41 @@ fn mysql_regexp_replacement<'a>(
     Ok(std::borrow::Cow::Owned(out))
 }
 
+/// Shared by scalar, binary and columnar replacement. Packet overflow is
+/// a SQL NULL with warning. Admission failure must propagate as an error.
+pub(crate) struct RegexpOutput {
+    pub(crate) data: Vec<u8>,
+    memory: crate::engine::executor::mem_budget::ScopedCharge,
+}
+
+impl RegexpOutput {
+    pub(crate) fn new() -> Self {
+        Self {
+            data: Vec::new(),
+            memory: crate::engine::executor::mem_budget::ScopedCharge::tracked(),
+        }
+    }
+
+    pub(crate) fn reserve(&mut self, extra: usize) -> Result<(), QueryError> {
+        if extra > self.data.capacity() - self.data.len() {
+            let next = self
+                .data
+                .capacity()
+                .saturating_mul(2)
+                .max(self.data.len().saturating_add(extra))
+                .max(32);
+            let additional = next - self.data.len();
+            crate::engine::executor::mem_budget::try_reserve_vec_hard(
+                &mut self.data,
+                additional,
+                &mut self.memory,
+                "REGEXP_REPLACE",
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Append a replace-all result directly to a caller-owned byte lane.
 ///
 /// The common literal-replacement case avoids constructing one temporary
@@ -18411,33 +18444,36 @@ pub(crate) fn regexp_replace_all_into(
     re: &crate::engine::mysql_regex::Regex,
     input: &str,
     replacement: &str,
-    output: &mut Vec<u8>,
-) -> bool {
-    regexp_replace_all_bounded(re, input, replacement, output, output.len())
+    output: &mut RegexpOutput,
+) -> Result<bool, QueryError> {
+    regexp_replace_all_bounded(re, input, replacement, output, output.data.len())
 }
 
 fn regexp_replace_all_bounded(
     re: &crate::engine::mysql_regex::Regex,
     input: &str,
     replacement: &str,
-    output: &mut Vec<u8>,
+    output: &mut RegexpOutput,
     base: usize,
-) -> bool {
-    if base == output.len() && !replacement.contains('$') && regexp_replace_has_single_match(re) {
+) -> Result<bool, QueryError> {
+    if base == output.data.len()
+        && !replacement.contains('$')
+        && regexp_replace_has_single_match(re)
+    {
         return regexp_replace_single_into(re, input, replacement, output);
     }
     let mut last = 0usize;
     let mut search = 0;
     while let Some(captures) = re.captures_at(input, search) {
         let matched = captures.get(0).expect("capture zero exists");
-        if !regexp_append(output, base, &input.as_bytes()[last..matched.start()])
+        if !regexp_append(output, base, &input.as_bytes()[last..matched.start()])?
             || !(if replacement.contains('$') {
                 regexp_expand(&captures, replacement, output, base)
             } else {
                 regexp_append(output, base, replacement.as_bytes())
-            })
+            })?
         {
-            return false;
+            return Ok(false);
         }
         last = matched.end();
         if matched.is_empty() {
@@ -18453,18 +18489,20 @@ fn regexp_replace_all_bounded(
 }
 
 #[inline]
-fn regexp_append(output: &mut Vec<u8>, base: usize, bytes: &[u8]) -> bool {
+fn regexp_append(output: &mut RegexpOutput, base: usize, bytes: &[u8]) -> Result<bool, QueryError> {
     if string_result_exceeds_packet(
         "regexp_replace",
         output
+            .data
             .len()
             .saturating_sub(base)
             .saturating_add(bytes.len()) as u64,
     ) {
-        return false;
+        return Ok(false);
     }
-    output.extend_from_slice(bytes);
-    true
+    output.reserve(bytes.len())?;
+    output.data.extend_from_slice(bytes);
+    Ok(true)
 }
 
 // mysql_regexp_replacement emits literal $$ and braced capture references.
@@ -18473,9 +18511,9 @@ fn regexp_append(output: &mut Vec<u8>, base: usize, bytes: &[u8]) -> bool {
 fn regexp_expand(
     captures: &crate::engine::mysql_regex::Captures<'_>,
     replacement: &str,
-    output: &mut Vec<u8>,
+    output: &mut RegexpOutput,
     base: usize,
-) -> bool {
+) -> Result<bool, QueryError> {
     let bytes = replacement.as_bytes();
     let mut pos = 0;
     while pos < bytes.len() {
@@ -18483,16 +18521,16 @@ fn regexp_expand(
         while pos < bytes.len() && bytes[pos] != b'$' {
             pos += 1;
         }
-        if !regexp_append(output, base, &bytes[start..pos]) {
-            return false;
+        if !regexp_append(output, base, &bytes[start..pos])? {
+            return Ok(false);
         }
         if pos == bytes.len() {
             break;
         }
         pos += 1;
         if bytes.get(pos) == Some(&b'$') {
-            if !regexp_append(output, base, b"$") {
-                return false;
+            if !regexp_append(output, base, b"$")? {
+                return Ok(false);
             }
             pos += 1;
             continue;
@@ -18512,8 +18550,8 @@ fn regexp_expand(
             pos += 1;
         }
         if pos == start || (braced && bytes.get(pos) != Some(&b'}')) {
-            if !regexp_append(output, base, b"$") {
-                return false;
+            if !regexp_append(output, base, b"$")? {
+                return Ok(false);
             }
             pos = start - usize::from(braced);
             continue;
@@ -18525,15 +18563,15 @@ fn regexp_expand(
             .and_then(|index| captures.get(index))
             .or_else(|| captures.name(name));
         if let Some(matched) = matched {
-            if !regexp_append(output, base, matched.as_str().as_bytes()) {
-                return false;
+            if !regexp_append(output, base, matched.as_str().as_bytes())? {
+                return Ok(false);
             }
         }
         if braced {
             pos += 1;
         }
     }
-    true
+    Ok(true)
 }
 
 #[inline]
@@ -18552,9 +18590,9 @@ pub(crate) fn regexp_replace_single_into(
     re: &crate::engine::mysql_regex::Regex,
     input: &str,
     replacement: &str,
-    output: &mut Vec<u8>,
-) -> bool {
-    let base = output.len();
+    output: &mut RegexpOutput,
+) -> Result<bool, QueryError> {
+    let base = output.data.len();
     if !input.chars().any(|c| {
         matches!(
             c,
@@ -18572,9 +18610,11 @@ pub(crate) fn regexp_replace_single_into(
         );
     }
     if let Some(matched) = re.find(input) {
-        regexp_append(output, base, &input.as_bytes()[..matched.start()])
-            && regexp_append(output, base, replacement.as_bytes())
-            && regexp_append(output, base, &input.as_bytes()[matched.end()..])
+        Ok(
+            regexp_append(output, base, &input.as_bytes()[..matched.start()])?
+                && regexp_append(output, base, replacement.as_bytes())?
+                && regexp_append(output, base, &input.as_bytes()[matched.end()..])?,
+        )
     } else {
         regexp_append(output, base, input.as_bytes())
     }
@@ -18584,6 +18624,8 @@ pub(crate) fn regexp_replace_single_into(
 /// and the compiled expression kernel. Arity is checked by the callers.
 pub(crate) fn eval_regexp_replace_values(values: Vec<Value>) -> Result<Value, QueryError> {
     regexp_null_if_any(values, 5, |values| {
+        use crate::engine::executor::memory_footprint::AllocatedBytes;
+        let _arguments = string_allocation(values.allocated_bytes().saturating_mul(2))?;
         if regexp_binary::binary_operands(&values, 3)? {
             return regexp_binary::evaluate("REGEXP_REPLACE", &values);
         }
@@ -18611,7 +18653,7 @@ pub(crate) fn eval_regexp_replace_values(values: Vec<Value>) -> Result<Value, Qu
         let _memory = re.search_scope(&expr)?;
         let start_byte = regexp_start_byte_allow_end(&expr, pos)?;
         let mut parsed_replacement = None;
-        let mut bytes = Vec::new();
+        let mut bytes = RegexpOutput::new();
         let mut copied = 0;
         let mut search = start_byte;
         let mut seen = 0;
@@ -18623,8 +18665,8 @@ pub(crate) fn eval_regexp_replace_values(values: Vec<Value>) -> Result<Value, Qu
                     parsed_replacement = Some(mysql_regexp_replacement(&re, &repl)?);
                 }
                 let replacement = parsed_replacement.as_ref().unwrap();
-                if !regexp_append(&mut bytes, 0, &expr.as_bytes()[copied..matched.start()])
-                    || !regexp_expand(&captures, replacement, &mut bytes, 0)
+                if !regexp_append(&mut bytes, 0, &expr.as_bytes()[copied..matched.start()])?
+                    || !regexp_expand(&captures, replacement, &mut bytes, 0)?
                 {
                     return Ok(Value::Null);
                 }
@@ -18642,12 +18684,12 @@ pub(crate) fn eval_regexp_replace_values(values: Vec<Value>) -> Result<Value, Qu
                 break;
             }
         }
-        if !regexp_append(&mut bytes, 0, &expr.as_bytes()[copied..]) {
+        if !regexp_append(&mut bytes, 0, &expr.as_bytes()[copied..])? {
             return Ok(Value::Null);
         }
 
         Ok(Value::String(
-            String::from_utf8(bytes).expect("regexp replacement preserves UTF-8"),
+            String::from_utf8(bytes.data).expect("regexp replacement preserves UTF-8"),
         ))
     })
 }
@@ -19351,6 +19393,7 @@ fn json_extract_binary<P: AsRef<str>>(doc_bytes: &[u8], paths: &[P]) -> Result<V
         }
     }
     let mut matched = smallvec::SmallVec::<[JsonbRef<'_>; 8]>::new();
+    let mut match_memory = string_allocation(0)?;
     let mut wrap = paths.len() > 1;
     for p in paths {
         let path = match single.take() {
@@ -19360,7 +19403,13 @@ fn json_extract_binary<P: AsRef<str>>(doc_bytes: &[u8], paths: &[P]) -> Result<V
         if path.has_wildcard {
             wrap = true;
         }
-        for node in path.eval(root) {
+        let nodes = path.eval(root)?;
+        match_memory.try_grow(
+            nodes
+                .len()
+                .saturating_mul(3 * std::mem::size_of::<JsonbRef>()),
+        )?;
+        for &node in nodes.iter() {
             matched.push(node);
         }
     }
@@ -19510,7 +19559,7 @@ where
             return Ok(Value::Null);
         }
         let jp = crate::engine::func_cache::cached_json_path(&json_path_text(path)?)?;
-        if jp.eval(root).is_empty() {
+        if jp.eval(root)?.is_empty() {
             all_hit = false;
             if one {
                 continue;
@@ -19746,6 +19795,7 @@ where
             first
         }
     };
+    let mut scope_memory = string_allocation(0)?;
     let mut scopes = smallvec::SmallVec::<[(usize, usize); 8]>::new();
     if values.len() > 4 {
         for (priority, pv) in values[4..].iter().enumerate() {
@@ -19754,7 +19804,13 @@ where
             }
             let path = crate::engine::func_cache::cached_json_path(&json_path_text(pv)?)?;
             if !null_search {
-                for node in path.eval_without_auto_wrap(root) {
+                let nodes = path.eval_without_auto_wrap(root)?;
+                scope_memory.try_grow(
+                    nodes
+                        .len()
+                        .saturating_mul(3 * std::mem::size_of::<(usize, usize)>()),
+                )?;
+                for node in nodes.iter() {
                     scopes.push((node.identity(), priority));
                 }
             }
@@ -20106,7 +20162,7 @@ where
         }
     };
     let path = crate::engine::func_cache::cached_json_path(&path_text)?;
-    let nodes = path.eval(crate::engine::json::JsonbRef::new(&doc)?);
+    let nodes = path.eval(crate::engine::json::JsonbRef::new(&doc)?)?;
     if nodes.len() > 1 {
         if on_error.eq_ignore_ascii_case("ERROR") {
             return Err(crate::error::catalog::ER_MULTIPLE_JSON_VALUES
@@ -35081,16 +35137,17 @@ fn expr_audit_kernel_throughput() {
         }
         eprintln!("compact_div_ns {}", start.elapsed().as_nanos() / 200_000);
         let re = crate::engine::func_cache::cached_regex("^a.*z$", "").unwrap();
-        let mut out = Vec::with_capacity(128);
+        let mut out = RegexpOutput::new();
         let start = Instant::now();
         for _ in 0..200_000 {
-            out.clear();
+            out.data.clear();
             regexp_replace_all_into(
                 black_box(&re),
                 black_box("abcdefghijklmnopqrstuvwxyz"),
                 "X",
                 &mut out,
-            );
+            )
+            .unwrap();
             black_box(&out);
         }
         eprintln!("regex_replace_ns {}", start.elapsed().as_nanos() / 200_000);
@@ -35265,7 +35322,8 @@ mod json_search_iterator_tests {
                 let scopes = json::JsonPath::parse(scope)
                     .unwrap()
                     .eval(root)
-                    .into_iter()
+                    .unwrap()
+                    .iter()
                     .map(|node| node.identity())
                     .collect::<std::collections::HashSet<_>>();
                 let mut priorities = scopes

@@ -59,6 +59,18 @@ pub(crate) struct JsonPath {
     pub(crate) has_wildcard: bool,
 }
 
+pub(crate) struct PathMatches<'a> {
+    nodes: smallvec::SmallVec<[JsonbRef<'a>; 8]>,
+    _memory: Option<crate::engine::executor::mem_budget::ScopedCharge>,
+}
+
+impl<'a> std::ops::Deref for PathMatches<'a> {
+    type Target = [JsonbRef<'a>];
+    fn deref(&self) -> &Self::Target {
+        &self.nodes
+    }
+}
+
 impl JsonPath {
     /// Parse a MySQL JSON path. Returns error 3143 on malformed input,
     /// matching MySQL's "Invalid JSON path expression" error.
@@ -186,23 +198,26 @@ impl JsonPath {
     }
 
     /// All nodes matching the path under `root`, in document order.
-    pub(crate) fn eval<'a>(&self, root: JsonbRef<'a>) -> smallvec::SmallVec<[JsonbRef<'a>; 8]> {
+    pub(crate) fn eval<'a>(&self, root: JsonbRef<'a>) -> Result<PathMatches<'a>, QueryError> {
         self.eval_mode::<true>(root)
     }
 
     pub(crate) fn eval_without_auto_wrap<'a>(
         &self,
         root: JsonbRef<'a>,
-    ) -> smallvec::SmallVec<[JsonbRef<'a>; 8]> {
+    ) -> Result<PathMatches<'a>, QueryError> {
         self.eval_mode::<false>(root)
     }
 
     fn eval_mode<'a, const AUTO_WRAP: bool>(
         &self,
         root: JsonbRef<'a>,
-    ) -> smallvec::SmallVec<[JsonbRef<'a>; 8]> {
+    ) -> Result<PathMatches<'a>, QueryError> {
         if !self.has_wildcard {
-            return self.eval_one_mode::<AUTO_WRAP>(root).into_iter().collect();
+            return Ok(PathMatches {
+                nodes: self.eval_one_mode::<AUTO_WRAP>(root).into_iter().collect(),
+                _memory: None,
+            });
         }
         self.eval_general::<AUTO_WRAP>(root)
     }
@@ -210,8 +225,10 @@ impl JsonPath {
     fn eval_general<'a, const AUTO_WRAP: bool>(
         &self,
         root: JsonbRef<'a>,
-    ) -> smallvec::SmallVec<[JsonbRef<'a>; 8]> {
-        let mut out = smallvec::SmallVec::new();
+    ) -> Result<PathMatches<'a>, QueryError> {
+        let mut memory = crate::engine::executor::mem_budget::ScopedCharge::tracked();
+        let mut scratch = memory.sibling();
+        let mut out = smallvec::SmallVec::<[JsonbRef<'a>; 8]>::new();
         let deduplicate = self.legs.iter().any(|leg| matches!(leg, Leg::Recursive));
         let mut seen = smallvec::SmallVec::<[usize; 8]>::new();
         let mut overflow: Option<std::collections::HashSet<usize>> = None;
@@ -219,6 +236,16 @@ impl JsonPath {
             smallvec::smallvec![(root, 0usize)];
         while let Some((node, pos)) = stack.pop() {
             let Some(leg) = self.legs.get(pos) else {
+                if out.len() >= 8 && out.len().is_power_of_two() {
+                    let next = out.len().saturating_mul(2);
+                    memory.cover(next.saturating_mul(3 * std::mem::size_of::<JsonbRef>() / 2))?;
+                    if deduplicate {
+                        scratch.cover(
+                            next.saturating_mul(64)
+                                .saturating_add(stack.capacity().saturating_mul(96)),
+                        )?;
+                    }
+                }
                 let unique = if !deduplicate {
                     true
                 } else if let Some(seen) = &mut overflow {
@@ -238,6 +265,24 @@ impl JsonPath {
                 continue;
             };
             let next = pos + 1;
+            // A wide leg may hold a temporary child list and both stack
+            // allocations during growth. A range only visits its own slice.
+            let count = match leg {
+                Leg::Recursive | Leg::IndexWild | Leg::MemberWild => {
+                    node.container_len().unwrap_or(0)
+                }
+                Leg::Range(a, b) => resolve_range(*a, *b, node.container_len().unwrap_or(0))
+                    .map_or(0, |(lo, hi)| hi - lo + 1),
+                _ => 0,
+            };
+            let pending = stack.len().saturating_add(count).saturating_add(1);
+            if pending > 16 {
+                scratch.cover(pending.saturating_mul(128).saturating_add(if deduplicate {
+                    out.capacity().saturating_mul(64)
+                } else {
+                    0
+                }))?;
+            }
             match leg {
                 Leg::Member(key) => {
                     if let Some(child) = node.get(key) {
@@ -296,7 +341,10 @@ impl JsonPath {
                 }
             }
         }
-        out
+        Ok(PathMatches {
+            nodes: out,
+            _memory: Some(memory),
+        })
     }
 
     /// The path as concrete navigation legs, or error 3149 if it contains a
@@ -522,7 +570,8 @@ mod concrete_read_tests {
                 let path = JsonPath::parse(path).unwrap();
                 let expected = path
                     .eval_general::<true>(root)
-                    .into_iter()
+                    .unwrap()
+                    .iter()
                     .map(|v| v.to_owned_bytes())
                     .collect::<Vec<_>>();
                 let actual = path

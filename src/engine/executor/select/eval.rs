@@ -2616,16 +2616,36 @@ fn eval_plan_expr_with_db_inner(
             );
             let collation =
                 crate::engine::expr_type::checked_branch_types(left_type, right_type)?.collation_id;
-            let raw: Vec<Value> = result
-                .rows
-                .into_iter()
-                .filter_map(|row| row.into_iter().next())
-                .collect();
+            use crate::engine::executor::{
+                mem_budget::ScopedCharge, memory_footprint::hash_table_capacity_bytes,
+            };
+            let mut construction = ScopedCharge::tracked();
+            let count = result.rows.len();
+            construction.add_force(count.saturating_mul(std::mem::size_of::<Value>()))?;
+            let mut raw = Vec::with_capacity(count);
+            for row in result.rows {
+                if let Some(value) = row.into_iter().next() {
+                    construction.add_force(value.allocated_bytes())?;
+                    raw.push(value);
+                }
+            }
             let class = common_in_subquery_hash_class(&raw);
-            let keys = raw
-                .iter()
-                .map(|v| ValueKey::from_with_collation(v, collation))
-                .collect();
+            let mut keys = hashbrown::HashSet::with_hasher(ahash::RandomState::new());
+            let mut buckets = construction.sibling();
+            for v in &raw {
+                let k = ValueKey::from_with_collation(v, collation);
+                if keys.len() == keys.capacity() {
+                    buckets.cover(
+                        hash_table_capacity_bytes::<ValueKey>(keys.len().saturating_add(1))
+                            .saturating_mul(2),
+                    )?;
+                }
+                let bytes = k.allocated_bytes();
+                construction.add_force(bytes)?;
+                if !keys.insert(k) {
+                    construction.release_bytes(bytes);
+                }
+            }
             let values = InSubqueryValueSet {
                 keys,
                 values: raw,
@@ -2642,6 +2662,7 @@ fn eval_plan_expr_with_db_inner(
             };
             let result = in_subquery_result_3vl(&values, &value, *negated, expr, subquery)?;
             if use_cache {
+                drop((construction, buckets));
                 eval_ctx
                     .memo_budget
                     .insert(&mut eval_ctx.in_subqueries, key, values, false)?;
