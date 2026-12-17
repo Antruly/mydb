@@ -8352,19 +8352,31 @@ fn wb_memory_advisor_rows(db: &Database) -> Vec<Vec<Value>> {
         "effective_memory_limit_bytes",
         mem_budget::effective_memory_limit_bytes().min(i64::MAX as usize) as i64,
         "bytes",
-        "lower of host RAM and cgroup memory.max",
+        "stable capacity for working-set sizing before the configured SQL ceiling",
+    ));
+    rows.push(row(
+        "memory_limit_configured_bytes",
+        clamp(mem_budget::configured_memory_limit_bytes().unwrap_or(0) as u64),
+        "bytes",
+        "configured ordinary SQL ceiling, or 0 for automatic",
+    ));
+    rows.push(row(
+        "dynamic_memory_capacity_bytes",
+        clamp(mem_budget::dynamic_capacity_bytes() as u64),
+        "bytes",
+        "sampled capacity after host and OS pressure",
     ));
     rows.push(row(
         "sql_memory_hard_limit_bytes",
         mem_budget::operational_memory_limit_bytes().min(i64::MAX as usize) as i64,
         "bytes",
-        "ordinary governed SQL hard limit (80% of effective memory)",
+        "ordinary governed SQL hard limit after configuration and pressure",
     ));
     rows.push(row(
         "process_memory_hard_limit_bytes",
         mem_budget::managed_memory_limit_bytes().min(i64::MAX as usize) as i64,
         "bytes",
-        "critical rollback/process hard limit (90% of effective memory)",
+        "rollback hard limit after configuration and pressure",
     ));
     rows.push(row(
         "executor_memory_target_bytes",

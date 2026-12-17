@@ -7987,14 +7987,7 @@ fn eval_function_inner(
             null_if_any(values, |values| {
                 use crate::engine::executor::memory_footprint::AllocatedBytes;
                 let _arguments = string_allocation(values.allocated_bytes())?;
-                let text;
-                let s = match &values[0] {
-                    Value::String(s) => s.as_str(),
-                    v => {
-                        text = string_value(v);
-                        &text
-                    }
-                };
+                let s = str_value(&values[0]);
                 let m = int_value(&values[1])?;
                 let n = int_value(&values[2])?;
                 if m < 0 || n < 0 {
@@ -8003,11 +7996,22 @@ fn eval_function_inner(
                 let (m, n) = (m as usize, n as usize);
                 let masker = values
                     .get(3)
-                    .map(string_value)
+                    .map(str_value)
                     .and_then(|c| c.chars().next())
                     .unwrap_or('X');
-                mask_text(s, m, n, masker, name.eq_ignore_ascii_case("MASK_OUTER"))
-                    .map(Value::String)
+                let converted = match &s {
+                    std::borrow::Cow::Owned(text) => text.capacity(),
+                    std::borrow::Cow::Borrowed(_) => 0,
+                };
+                mask_text(
+                    &s,
+                    m,
+                    n,
+                    masker,
+                    name.eq_ignore_ascii_case("MASK_OUTER"),
+                    converted,
+                )
+                .map(Value::String)
             })
         }
         "MASK_PAN" => {
@@ -8016,8 +8020,8 @@ fn eval_function_inner(
             expect_arg_count(name, args, 1)?;
             let value = eval_one(name, args, &mut eval_arg)?;
             null_or(value, |value| {
-                let s = string_value(&value);
-                Ok(Value::String(mask_pan_core(&s, false)))
+                let s = str_value(&value);
+                Ok(Value::String(mask_text(&s, 0, 4, 'X', false, s.len())?))
             })
         }
         "MASK_PAN_RELAXED" => {
@@ -8025,8 +8029,8 @@ fn eval_function_inner(
             expect_arg_count(name, args, 1)?;
             let value = eval_one(name, args, &mut eval_arg)?;
             null_or(value, |value| {
-                let s = string_value(&value);
-                Ok(Value::String(mask_pan_core(&s, true)))
+                let s = str_value(&value);
+                Ok(Value::String(mask_text(&s, 6, 4, 'X', false, s.len())?))
             })
         }
         "MASK_SSN" => {
@@ -8034,7 +8038,7 @@ fn eval_function_inner(
             expect_arg_count(name, args, 1)?;
             let value = eval_one(name, args, &mut eval_arg)?;
             null_or(value, |value| {
-                let s = string_value(&value);
+                let s = str_value(&value);
                 if s.chars().count() != 11 {
                     return Err(crate::error::catalog::ER_CANT_INITIALIZE_UDF
                         .error("MASK_SSN requires an eleven-character SSN"));
@@ -9884,20 +9888,27 @@ fn eval_function_inner(
                     return Err(crate::error::catalog::ER_INVALID_JSON_CHARSET.error("Cannot create a JSON member name from a string with CHARACTER SET 'binary'."));
                 }
                 let _key = string_allocation(key.allocated_bytes())?;
-                let val = eval_arg(&pair[1])?;
-                let _val = string_allocation(val.allocated_bytes())?;
-                memory.try_grow(
-                    key.allocated_bytes()
-                        .saturating_add(val.allocated_bytes())
-                        .saturating_mul(2)
-                        .saturating_add(256),
+                let node = charged_json_node(
+                    &eval_arg(&pair[1])?,
+                    expr_is_boolean_typed(&pair[1]),
+                    &mut memory,
                 )?;
+                let key_bytes = crate::engine::executor::mem_budget::estimate_value_bytes(&key);
+                memory.try_grow(key_bytes)?;
                 let key_str = string_value(&key);
-                pairs.push((
-                    key_str,
-                    value_to_jsonb_typed(&val, expr_is_boolean_typed(&pair[1])),
-                ));
+                let retained = key_str.capacity().saturating_add(10);
+                if retained > key_bytes {
+                    memory.try_grow(retained - key_bytes)?;
+                } else {
+                    memory.shrink(key_bytes - retained);
+                }
+                pairs.push((key_str, node));
             }
+            let _output = string_allocation(json_container_scratch(
+                pairs
+                    .iter()
+                    .map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(10)),
+            ))?;
             checked_json_value(crate::engine::json::build_object(&pairs))
         }
         "__JSON_OBJECTAGG_KEY" => json_objectagg_key(eval_one(name, args, &mut eval_arg)?),
@@ -9912,10 +9923,13 @@ fn eval_function_inner(
             let mut nodes: Vec<Vec<u8>> = Vec::with_capacity(args.len());
             for arg in args {
                 let val = eval_arg(arg)?;
-                let _argument = string_allocation(val.allocated_bytes())?;
-                memory.try_grow(val.allocated_bytes().saturating_mul(2).saturating_add(128))?;
-                nodes.push(value_to_jsonb_typed(&val, expr_is_boolean_typed(arg)));
+                nodes.push(charged_json_node(
+                    &val,
+                    expr_is_boolean_typed(arg),
+                    &mut memory,
+                )?);
             }
+            let _output = string_allocation(json_container_scratch(nodes.iter().map(Vec::len)))?;
             checked_json_value(crate::engine::json::build_array(&nodes))
         }
         "JSON_CONTAINS" => {
@@ -14089,6 +14103,32 @@ fn append_repeated_bytes(
     Ok(())
 }
 
+/// The current JSONB builder retains the component nodes while constructing
+/// a growing payload (up to twice its length) and the final encoded value.
+fn json_container_scratch(lengths: impl Iterator<Item = usize>) -> usize {
+    lengths
+        .fold(16usize, usize::saturating_add)
+        .saturating_mul(3)
+}
+
+fn charged_json_node(
+    value: &Value,
+    boolean: bool,
+    memory: &mut crate::engine::executor::mem_budget::ControlledMemoryCharge,
+) -> Result<Vec<u8>, QueryError> {
+    let bytes = crate::engine::executor::mem_budget::estimate_value_bytes(value);
+    // Cover input, scalar conversion and encoding before building the node.
+    let scratch = bytes.saturating_mul(3);
+    memory.try_grow(scratch)?;
+    let node = value_to_jsonb_typed(value, boolean);
+    if node.capacity() > scratch {
+        memory.try_grow(node.capacity() - scratch)?;
+    } else {
+        memory.shrink(scratch - node.capacity());
+    }
+    Ok(node)
+}
+
 fn string_allocation(
     bytes: usize,
 ) -> Result<crate::engine::executor::mem_budget::ControlledMemoryCharge, QueryError> {
@@ -14212,68 +14252,119 @@ pub(crate) fn eval_repeat_core(value: &Value, n: i64) -> Result<Value, QueryErro
     })
 }
 
-/// Compute UTF-8 boundaries without expanding the input to a Vec<char>.
-fn mask_text(s: &str, m: usize, n: usize, masker: char, outer: bool) -> Result<String, QueryError> {
+/// Count Unicode scalar positions without expanding the entire input into
+/// a Vec<char>. Include any input storage not already charged by the caller
+/// alongside the exact UTF-8 output.
+fn mask_text(
+    s: &str,
+    left: usize,
+    right: usize,
+    masker: char,
+    outer: bool,
+    uncharged_input: usize,
+) -> Result<String, QueryError> {
     let len = s.chars().count();
-    let left = m.min(len);
-    let right = len.saturating_sub(n).max(left);
-    let start = s.char_indices().nth(left).map_or(s.len(), |(i, _)| i);
-    let end = s[start..]
-        .char_indices()
-        .nth(right - left)
-        .map_or(s.len(), |(i, _)| start + i);
-    let middle = right - left;
-    let (kept, masked) = if outer {
-        (end - start, len - middle)
+    let left = left.min(len);
+    let right = right.min(len - left);
+    let (start, end) = if len == s.len() {
+        (left, len - right)
     } else {
-        (s.len() - (end - start), middle)
+        // Walk only the margins. Taking them from opposite ends also
+        // handles overlapping windows without splitting a UTF-8 scalar.
+        let mut middle = s.chars();
+        if left != 0 {
+            middle.nth(left - 1);
+        }
+        let start = s.len() - middle.as_str().len();
+        if right != 0 {
+            middle.nth_back(right - 1);
+        }
+        (start, start + middle.as_str().len())
     };
-    let bytes = kept.saturating_add(masked.saturating_mul(masker.len_utf8()));
-    let _output = string_allocation(bytes)?;
-    let mut out = String::with_capacity(bytes);
+    let (kept_bytes, masked_chars) = if outer {
+        (end - start, left + right)
+    } else {
+        (s.len() - (end - start), len - left - right)
+    };
+    let bytes = kept_bytes.saturating_add(masked_chars.saturating_mul(masker.len_utf8()));
+    let _memory = string_allocation(bytes.saturating_add(uncharged_input))?;
+    let mut out = String::new();
+    out.try_reserve_exact(bytes).map_err(|_| {
+        crate::engine::executor::mem_budget::allocation_error("masked string allocation failed")
+    })?;
     if outer {
-        out.extend(std::iter::repeat_n(masker, left));
+        append_mask(&mut out, masker, left)?;
         out.push_str(&s[start..end]);
-        out.extend(std::iter::repeat_n(masker, len - right));
+        append_mask(&mut out, masker, right)?;
     } else {
         out.push_str(&s[..start]);
-        out.extend(std::iter::repeat_n(masker, middle));
+        append_mask(&mut out, masker, masked_chars)?;
         out.push_str(&s[end..]);
     }
+    debug_assert_eq!(out.len(), bytes);
     Ok(out)
 }
 
-/// P2-B1 — mask_pan / mask_pan_relaxed implementation.
-///
-/// PAN = Primary Account Number (credit card). MySQL's reference
-/// behaviour:
-///   mask_pan(s)         → mask everything except the last 4 chars.
-///   mask_pan_relaxed(s) → mask everything except first 6 + last 4.
-/// The masking character is fixed at 'X'. Strings shorter than the
-/// keep window are returned as-is (matches MySQL's lax handling).
-pub(crate) fn mask_pan_core(s: &str, relaxed: bool) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    let len = chars.len();
-    let keep_left = if relaxed { 6 } else { 0 };
-    let keep_right = 4;
-    if keep_left + keep_right >= len {
-        return s.to_string();
+// Double a run of complete scalars within the precharged output. Limit
+// each copy so even a multi-megabyte expansion remains cancellable.
+fn append_mask(out: &mut String, masker: char, count: usize) -> Result<(), QueryError> {
+    if count == 0 {
+        return Ok(());
     }
-    let mut out = String::with_capacity(s.len());
-    for (i, ch) in chars.iter().enumerate() {
-        if i < keep_left || i >= len - keep_right {
-            out.push(*ch);
-        } else {
-            out.push('X');
+    let start = out.len();
+    out.push(masker);
+    let width = masker.len_utf8();
+    let mut written = 1;
+    while written < count {
+        let copy = written.min(count - written).min(65536 / width);
+        if written >= 16384 {
+            crate::engine::cancel::check_cancelled()?;
+        }
+        out.extend_from_within(start..start + copy * width);
+        written += copy;
+    }
+    Ok(())
+}
+
+#[test]
+fn mask_text_matches_scalar_positions_and_utf8_lengths() {
+    let long = "a正🎵".repeat(30000);
+    for input in ["", "abc", "🍐汉á😎", long.as_str()] {
+        let len = input.chars().count();
+        for (left, right) in [(0, 0), (1, 2), (3, 3), (usize::MAX, 1), (1, usize::MAX)] {
+            for mask in ['*', '中', '🟢'] {
+                for outer in [false, true] {
+                    let expected: String = input
+                        .chars()
+                        .enumerate()
+                        .map(|(idx, ch)| {
+                            let margin = idx < left || idx >= len.saturating_sub(right);
+                            if margin == outer {
+                                mask
+                            } else {
+                                ch
+                            }
+                        })
+                        .collect();
+                    assert_eq!(
+                        mask_text(input, left, right, mask, outer, input.len()).unwrap(),
+                        expected
+                    );
+                }
+            }
         }
     }
-    out
 }
 
 /// Mask an eleven-character SSN's area/group fields and preserve its suffix.
 pub(crate) fn mask_ssn_core(s: &str) -> String {
-    let suffix: String = s.chars().skip(7).collect();
-    format!("XXX-XX-{suffix}")
+    let mut chars = s.chars();
+    chars.nth(6);
+    let suffix = chars.as_str();
+    let mut masked = String::with_capacity(7 + suffix.len());
+    masked.push_str("XXX-XX-");
+    masked.push_str(suffix);
+    masked
 }
 
 /// Shared SPACE coercion and diagnostics for interpreted and compiled calls.

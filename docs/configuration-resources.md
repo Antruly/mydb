@@ -334,7 +334,7 @@ epoch; ANALYZE does not.
 `memory_target` / `WB_MEMORY_TARGET` is the working-set target for buffers,
 caches and executor spill. The default is 50% of effective memory rounded down to
 whole MiB, with a 1 GiB fallback when detection fails. An explicit value is
-clamped to effective memory. On Linux, the server resolves the process's memory
+clamped to the stable ordinary ceiling. On Linux, the server resolves the process's memory
 controller in its mount namespace. The smallest visible finite limit among
 the leaf, its ancestors (v2 `memory.max` or v1 `memory.limit_in_bytes`) and
 host RAM sets the effective limit. Pressure checks pair each limit with usage
@@ -347,13 +347,90 @@ in use retain their reservations. Inspect `buffer_pool_pages` in
 `information_schema.WB_MEMORY_ADVISOR` for the open pool's actual capacity.
 MiB values that overflow the internal byte range are rejected.
 
-Ordinary SQL admission stops at 80% of effective memory. Rollback, including
-rollback to a statement or named savepoint, may use up to 90% to complete
-compensation. Necessary page reads can use this margin subject to physical
-headroom and the buffer pool limit. Prefetch and optional cache fills stay
-within ordinary admission. Failed compensation can still stop transaction
-processing to preserve consistency. The last 10% provides room for thread
-stacks, the runtime and the allocator.
+### SQL memory limit
+
+Use startup option `memory_limit` / `WB_MEMORY_LIMIT` to cap the combined
+controlled memory of ordinary SQL, including shared buffer pages. Omit it
+for automatic admission. A bare positive integer means MiB. Binary K/M/G/T
+suffixes must resolve to a positive whole number of MiB. An explicit buffer
+pool must fit both this limit and 80% of stable capacity.
+
+```ini
+[wodenbase]
+memory_target = 8G
+memory_limit = 12G
+```
+
+Here 8 GiB sets the working-set goal and 12 GiB caps ordinary controlled
+memory across the instance. Under pressure the server can admit less.
+The automatic target and buffer pool use stable capacity, so a competing
+process cannot repeatedly resize them.
+
+The governor samples host and process memory every second, independently
+of idle reclamation. A request of at least 64 MiB, an exhausted or expired
+shared allowance, a pressure notification or a reclaim retry can prompt an
+earlier check. Small requests share an allowance of at most 64 MiB across
+the process. Workers can prepay small allocations from this balance in
+32 KiB blocks. Each allocation still checks the current limits and the
+sample's validity. Expiry or invalidation discards unused worker credits.
+Under physical pressure, overlapping ordinary executor and protocol
+requests of at most 8 KiB on the same database can share a completed
+reclaim cycle. Each request still retries admission against current limits.
+Rollback and other critical reservations keep independent retries.
+Startup requires an initial host and process sample. A failed sample cannot
+replenish this allowance. Ordinary allocations that
+need a fresh sample fail with 1037/HY001 if retries fail. Compensation may
+use the last successful host sample, subject to the other checks.
+
+A connection can retain one charged input buffer of at most 256 bytes
+for short SQL commands. Reusing it for a complete buffered command
+requires no additional memory reservation when the worker changes.
+When a statement is rejected, the server can send a 1037 diagnostic
+without allocating an extra output frame. On compressed connections,
+a diagnostic that fits in a single compressed-protocol block is sent
+as a raw block. Under extreme pressure, even a new connection or the
+next command may need memory that is unavailable. Retry after freeing
+capacity.
+
+Dynamic capacity is the smaller of stable capacity and the sum of the
+database footprint and available memory. Including the footprint avoids
+counting the database's own growth twice. The estimates depend on the OS.
+
+- Linux uses `MemAvailable` and anonymous RSS, with a private-footprint
+  fallback. Each visible finite cgroup ancestor retains its own usage check.
+- Windows uses private committed bytes and the smaller of available physical
+  memory and remaining process commit capacity. Visible immediate Job Object
+  limits can further restrict admission. Nested parent limits and job-wide
+  usage may be unavailable.
+- macOS uses `phys_footprint` and free pages plus half the inactive pages,
+  using the system page size. This is a heuristic. A memory pressure warning
+  removes the inactive-page credit. Critical pressure stops ordinary growth
+  until the pressure level changes.
+
+Ordinary admission stops at the smaller of 80% of dynamic capacity and
+`memory_limit`. Rollback and required compensation reads may use up to
+90% of dynamic capacity, capped at 112.5% of the configured limit. In the
+example above this permits up to 13.5 GiB in total during compensation.
+Both paths must also fit their physical headroom after runtime reservations
+and estimated outstanding growth. These ceilings overlap. A shrinking
+ceiling blocks further growth without revoking existing reservations.
+Prefetch and optional cache fills stay within ordinary admission. Failed
+compensation can still stop transaction processing to preserve consistency.
+
+Inspect `effective_memory_limit_bytes` (stable), `dynamic_memory_capacity_bytes`,
+`memory_limit_configured_bytes` (zero for automatic), `sql_memory_hard_limit_bytes`
+and `process_memory_hard_limit_bytes` in `information_schema.WB_MEMORY_ADVISOR`.
+In `information_schema.WB_ENGINE_STATUS`, `memory_limit_source` identifies
+the ordinary ceiling as `memory_limit`, `available_memory` or `stable_capacity`.
+It reports `critical_pressure` when ordinary growth is suspended or
+`sample_expired` when a refresh is required. The same view exposes
+`memory_available_bytes`, `memory_sample_age_ms`, `memory_sample_count`
+(successful samples), `memory_sample_errors`, `memory_pending_growth_bytes`
+and `memory_pressure_critical`.
+Reported limits are ceilings. Category limits and OS pressure can reject
+a request earlier. Leave room for other processes and untracked allocations.
+Use OS isolation for strict enforcement. Sampling cannot prevent a sudden
+external allocation from exhausting host memory.
 
 The limit applies to admitted allocations. It does not cap process RSS.
 For example, a locking read or a write can retain candidate rows before
@@ -393,7 +470,9 @@ this derived value has a floor of 8 MiB; `query_mem_limit_mb` /
 with `WB_MEMORY_TARGET=1G` and the default ratios, the executor budget is about
 307 MiB and the per-query soft watermark is about 129 MiB (42% of 307 MiB).
 
-Governed charges include page frames, storage scratch, undo, executor batches
+Governed charges include page frames, storage scratch, retained DML candidates,
+batch update and delete images, JSON array and object construction scratch,
+masking output, undo, executor batches
 and estimates for selected SQL caches. Materialized rows retain an executor
 charge through delivery. Outgoing row encoding and incoming packet buffers
 use `ProtocolTransient`. Pending binlog images use `BinlogTransient`.
@@ -410,8 +489,7 @@ to construct the result or the total bytes a connection can receive over time.
 
 The executor,
 query, and process work-memory values are soft watermarks for operator spill; the
-`force` path may only cross these soft watermarks, never the SQL hard boundary of
-80% of effective memory. When a non-reclaimable allocation still cannot obtain
+`force` path may only cross these soft watermarks, never the dynamic SQL hard boundary. When a non-reclaimable allocation still cannot obtain
 the total budget after unified reclamation and retries, 1037/HY001 is returned
 and the current SQL is terminated without closing the connection. Parallel
 workers share the same terminal OOM cause, so the other workers of the same SQL
@@ -419,7 +497,7 @@ stop at the next cancellation checkpoint, and the final error is not overridden
 by an ordinary 1317 interruption. Linux admission also keeps actual headroom
 based on the cgroup's current unreclaimable usage; when quota is short, it
 reclaims caches, buffers, and the allocator in order and returns 1037 only if
-still short. An explicit buffer pool may not exceed the SQL hard limit. The
+still short. An explicit buffer pool must fit the stable ordinary ceiling. The
 `controlled_memory_{managed,operational}_limit_bytes` and
 `controlled_memory_performance_schema_limit_bytes` values in
 `information_schema.WB_ENGINE_STATUS` can be used to verify the three boundaries;
@@ -525,7 +603,7 @@ construction graph is admitted; only compressed payloads survive publication. Th
 
 - `WB_HNSW_BULK_MODE=auto|memory|chunked`; `stream` is a compatibility alias
   for `chunked`. `memory` forces the full in-memory graph but still may not cross
-  the SQL hard limit of 80% of effective memory; insufficient budget returns
+  the dynamic SQL hard limit; insufficient budget returns
   1037/HY001.
 - `WB_HNSW_BULK_MEMORY_MB` is the soft ceiling of the build working set; when
   unset it is 80% of the total memory target. It does not enlarge the unified
@@ -592,7 +670,7 @@ construction graph is admitted; only compressed payloads survive publication. Th
   default; the default 60% buffer pool is likewise a soft working-set ratio. The
   lease first shrinks the buffer pool in a bounded way, then requests from the
   unified governor atomically, and the combined actual residency of the two still
-  may not cross the SQL hard limit of 80% of effective memory.
+  may not cross the dynamic SQL hard limit.
 - `WB_HNSW_BUILD_TIMING=1` prints statistics, encoding, linking,
   flush-to-disk, and total durations. The corresponding HNSW lines in
   `information_schema.WB_ENGINE_STATUS` also show the most recent build mode, row count,

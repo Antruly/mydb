@@ -132,7 +132,7 @@ pub(crate) fn linux_cgroup_memory() -> (Option<u64>, Option<u64>) {
 }
 
 #[cfg(target_os = "macos")]
-fn host_memory_bytes() -> Option<u64> {
+pub(crate) fn host_memory_bytes() -> Option<u64> {
     // Darwin's physical RAM size is a host property, not a pressure reading.
     // Statement-boundary governor refreshes must not issue sysctl for the
     // same value on every idle -> active transition. Linux cgroup limits

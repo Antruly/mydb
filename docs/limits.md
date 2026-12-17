@@ -28,7 +28,7 @@ Limits fall into three classes:
 | Identifier length | **64 characters** for validated names; some constraint/partition names use bytes and some names are not checked (see below) | Fixed |
 | Inline encoded row size | **16,347 bytes**, including row metadata (one heap page minus header/slot) | Fixed |
 | Max single LOB value | **4 GiB − 1** (LONGTEXT/LONGBLOB parity) | Fixed |
-| Max memory | No fixed cap; hard admission at **80%** of `min(host, cgroup)` memory | Configurable |
+| Max memory | Ordinary controlled memory capped at **80%** of dynamic capacity and by `WB_MEMORY_LIMIT` when set | Configurable |
 | Buffer pool | Automatic sizing floor **16 MiB** (1024 pages); direct overrides can be smaller; bounded by memory admission | Configurable |
 | Max CPU / cores used | No artificial cap; all sizing derives from available CPU cores | Derived |
 | Max connections | **1,000,000** registered maximum; default 1000 | Configurable |
@@ -311,19 +311,21 @@ shaping uses 1 slot on hosts with at most 2 cores, otherwise
 
 ## Memory
 
-wodenbase has no fixed maximum-memory setting; memory is governed in layers:
+See [SQL memory limit](configuration-resources.md#sql-memory-limit) for platform
+sampling, examples and diagnostics.
 
-1. **Effective limit** = the smallest of physical memory and visible finite
-   Linux cgroup v1/v2 memory limits from the leaf through its ancestors.
-2. **Operational limit** = 80% of effective — hard admission ceiling for
-   ordinary SQL work.
-3. **Managed limit** = 90% — rollback/compensation may use up to this; the
-   last 10% is reserved for stacks, runtime, and allocator.
-4. Performance Schema category: a separate cap of 5% of effective memory,
-   within the managed limits above, not an extra allocation allowance.
-5. `WB_MEMORY_TARGET` (default = 50% of effective, fallback 1 GiB) is the
-   *advisory* sizing anchor for caches and budgets; explicit values are always
-   truncated to the effective limit.
+1. **Stable capacity** is bounded by physical memory and visible finite
+   Linux cgroup v1/v2 limits from the leaf through its ancestors.
+2. **Dynamic capacity** also accounts for available memory and the process
+   footprint. Regular samples are one second apart. Allocation pressure
+   can trigger earlier checks.
+3. **Ordinary SQL** may use up to 80% of dynamic capacity, capped by the
+   optional startup setting `WB_MEMORY_LIMIT`. **Compensation** may use up to
+   90%, capped by 112.5% of that setting. Physical checks can reject earlier.
+4. Performance Schema has a separate 5% cap based on stable capacity within
+   the managed budget.
+5. `WB_MEMORY_TARGET` defaults to 50% of stable capacity, with a 1 GiB sizing
+   fallback. The working-set target is capped at the stable ordinary ceiling.
 
 Key configurable ranges:
 

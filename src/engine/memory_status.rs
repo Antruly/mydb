@@ -766,31 +766,17 @@ fn os_memory() -> OsMemory {
         ) == libc::KERN_SUCCESS)
             .then_some(task.resident_size as u64);
 
-        let mut vm: libc::vm_statistics64 = std::mem::zeroed();
-        let mut vm_count = libc::HOST_VM_INFO64_COUNT;
-        let host_used = (libc::host_statistics64(
-            libc::mach_host_self(),
-            libc::HOST_VM_INFO64,
-            (&mut vm as *mut libc::vm_statistics64).cast(),
-            &mut vm_count,
-        ) == libc::KERN_SUCCESS)
-            .then(|| {
-                let page = libc::sysconf(libc::_SC_PAGESIZE).max(0) as u64;
-                (page > 0)
-                    .then(|| {
-                        host_total.map(|total| {
-                            macos_used_bytes(
-                                total,
-                                page,
-                                vm.active_count as u64,
-                                vm.wire_count as u64,
-                                vm.compressor_page_count as u64,
-                            )
-                        })
-                    })
-                    .flatten()
+        let host_used = crate::platform::memory::vm_statistics().and_then(|(vm, page)| {
+            host_total.map(|total| {
+                macos_used_bytes(
+                    total,
+                    page,
+                    vm.active_count as u64,
+                    vm.wire_count as u64,
+                    vm.compressor_page_count as u64,
+                )
             })
-            .flatten();
+        });
         OsMemory {
             host_used,
             host_total,

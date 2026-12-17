@@ -63,9 +63,15 @@ max_allowed_packet = 128M
 data_dir = /var/lib/wodenbase
 durability = strict
 memory_target = 4G
+memory_limit = 6G
 buffer_pool_small_scan_pct = 20
 general_log = OFF
 ```
+
+In this example, `memory_target` sets a 4 GiB working-set target.
+[`memory_limit`](configuration-resources.md#sql-memory-limit) caps ordinary
+controlled memory across all sessions at 6 GiB. Less may be available when
+other processes are using memory.
 
 - Group names and option names are case-insensitive, and `-` and `_` in option
   names are equivalent.

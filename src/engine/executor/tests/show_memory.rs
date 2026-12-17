@@ -404,3 +404,56 @@ fn memory_governance_materialized_cursor_holds_payload_until_close() {
     drop(cursor);
     assert!(held.saturating_sub(controlled_memory_snapshot().2[2]) >= 1024 * 1024);
 }
+
+#[test]
+fn memory_governance_wide_candidates_and_scalar_scratch_release_after_1037() {
+    use crate::engine::executor::mem_budget;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE admission_rows (id INT PRIMARY KEY, v TEXT)")
+        .unwrap();
+    insert_fixture_rows(
+        &engine,
+        "test.admission_rows",
+        (0..256).map(|i| vec![Value::Int(i), Value::String("x".repeat(4096))]),
+    );
+    // Warm page frames so a raw-page miss cannot be mistaken for rejecting
+    // the unbounded candidate collection itself.
+    let expected = rows(&engine, "SELECT SUM(LENGTH(v)) FROM admission_rows").rows;
+    for sql in [
+        "UPDATE admission_rows SET v='changed' WHERE LENGTH(v)=0",
+        "DELETE FROM admission_rows WHERE LENGTH(v)=0",
+        "SELECT id FROM admission_rows ORDER BY -id LIMIT 1 FOR UPDATE",
+        "SELECT LENGTH(MASK_INNER(REPEAT('x', 131072), 1, 1, '界'))",
+        "SELECT JSON_LENGTH(JSON_ARRAY(REPEAT('x', 131072), REPEAT('y', 131072)))",
+    ] {
+        let before = mem_budget::controlled_memory_snapshot();
+        let cap = (before.0 + 300 * 1024) * 5 / 4;
+        mem_budget::publish_dynamic_capacity(cap);
+        let result = engine.execute(sql);
+        mem_budget::publish_dynamic_capacity(usize::MAX);
+        let error = result.expect_err(sql);
+        assert!(
+            error.is(crate::error::catalog::ER_OUTOFMEMORY),
+            "{sql}: {error:?}"
+        );
+        assert_eq!(error.sql_state().as_str(), "HY001");
+        assert!(
+            mem_budget::controlled_memory_snapshot().2[1] <= before.2[1],
+            "{sql}"
+        );
+        assert_eq!(
+            rows(&engine, "SELECT SUM(LENGTH(v)) FROM admission_rows").rows,
+            expected
+        );
+    }
+    assert_eq!(
+        rows(
+            &engine,
+            "SELECT id FROM admission_rows ORDER BY -id LIMIT 1 FOR UPDATE"
+        )
+        .rows[0][0],
+        Value::Int(255)
+    );
+}

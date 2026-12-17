@@ -595,7 +595,7 @@ struct ParsedStatementMemo {
 }
 
 struct TextStatementMemo {
-    sql: Arc<str>,
+    sql: String,
     parser_mode_bits: u16,
     statement: Arc<Statement>,
     execution_class: Option<crate::engine::cache::SelectExecutionClass>,
@@ -605,6 +605,37 @@ struct TextStatementMemo {
 }
 
 impl TextStatementMemo {
+    // A shape hit has already validated the new bindings. Reuse only the
+    // existing text and value storage, with its original charge still live.
+    // Growth, heap-backed bindings and template changes need fresh admission.
+    fn try_rebind(
+        &mut self,
+        sql: &str,
+        parser_mode_bits: u16,
+        statement: &Arc<Statement>,
+        params: &[crate::types::Value],
+        shape_sql: &Arc<str>,
+    ) -> bool {
+        use crate::engine::executor::memory_footprint::AllocatedBytes;
+        if self.parser_mode_bits != parser_mode_bits
+            || !Arc::ptr_eq(&self.statement, statement)
+            || self.shape_sql != *shape_sql
+            || self.params.len() != params.len()
+            || sql.len() > self.sql.capacity()
+            || sql.len() < self.sql.capacity() / 2
+            || params
+                .iter()
+                .chain(self.params.iter())
+                .any(|v| v.allocated_bytes() != 0)
+        {
+            return false;
+        }
+        self.sql.clear();
+        self.sql.push_str(sql);
+        self.params.clone_from_slice(params);
+        true
+    }
+
     fn try_new(
         sql: &str,
         parser_mode_bits: u16,
@@ -626,7 +657,7 @@ impl TextStatementMemo {
             bytes,
         )?;
         Some(Self {
-            sql: Arc::from(sql),
+            sql: sql.to_owned(),
             parser_mode_bits,
             statement: Arc::clone(statement),
             execution_class,
@@ -2965,6 +2996,7 @@ where
                         1,
                     );
                     self.handle_query(decoded_sql).await?;
+                    self.codec.recycle_sql_command(packet);
                 }
                 COM_STMT_PREPARE => {
                     self.context.refresh_cancel_generations();
@@ -3022,6 +3054,7 @@ where
                         self.refresh_prepared_memory(statement_id);
                     }
                     execute_result?;
+                    self.codec.recycle_sql_command(packet);
                     if let Some(statement_id) = statement_id {
                         self.publish_prepared_statement(statement_id);
                     }
@@ -4611,7 +4644,7 @@ where
                 .as_ref()
                 .filter(|memo| {
                     memo.parser_mode_bits == parser_mode_bits
-                        && memo.sql.as_ref() == sql.as_str()
+                        && memo.sql.as_str() == sql.as_str()
                         && crate::engine::auto_param::AutoParameterizeMode::from_env()
                             != crate::engine::auto_param::AutoParameterizeMode::Off
                 })
@@ -4635,14 +4668,18 @@ where
                             ),
                             _ => None,
                         };
-                        self.text_statement_l0 = TextStatementMemo::try_new(
-                            &sql,
-                            parser_mode_bits,
-                            &parsed,
-                            class,
-                            &params,
-                            &shape_sql,
-                        );
+                        if !self.text_statement_l0.as_mut().is_some_and(|memo| {
+                            memo.try_rebind(&sql, parser_mode_bits, &parsed, &params, &shape_sql)
+                        }) {
+                            self.text_statement_l0 = TextStatementMemo::try_new(
+                                &sql,
+                                parser_mode_bits,
+                                &parsed,
+                                class,
+                                &params,
+                                &shape_sql,
+                            );
+                        }
                         (parsed, class, Some((params, shape_sql)))
                     })
             });
@@ -13809,6 +13846,57 @@ mod tests {
                     }
                 });
         });
+    }
+
+    #[test]
+    fn text_shape_rebind_keeps_storage_and_rejects_new_allocations() {
+        use crate::types::Value;
+        let shape: Arc<str> = Arc::from("SELECT n FROM t WHERE id = ?");
+        let stmt = Arc::new(crate::parser::parse_statement(&shape).unwrap());
+        let mut memo = TextStatementMemo::try_new(
+            "SELECT n FROM t WHERE id = 1234",
+            0,
+            &stmt,
+            None,
+            &[Value::Int(1234)],
+            &shape,
+        )
+        .unwrap();
+        let storage = (
+            memo.sql.as_ptr(),
+            memo.params.as_ptr(),
+            memo._charge.bytes(),
+        );
+        for (literal, binding) in [
+            ("2", Value::Int(2)),
+            ("NULL", Value::Null),
+            ("-67", Value::Int(-67)),
+        ] {
+            let sql = format!("SELECT n FROM t WHERE id = {literal}");
+            assert!(memo.try_rebind(&sql, 0, &stmt, std::slice::from_ref(&binding), &shape));
+            assert_eq!(memo.sql, sql);
+            assert_eq!(&*memo.params, &[binding]);
+            assert_eq!(
+                (
+                    memo.sql.as_ptr(),
+                    memo.params.as_ptr(),
+                    memo._charge.bytes()
+                ),
+                storage
+            );
+        }
+
+        let sql = "SELECT n FROM t WHERE id = 7";
+        let bindings = [Value::Int(7)];
+        let replacement = Arc::new(crate::parser::parse_statement(&shape).unwrap());
+        assert!(!memo.try_rebind(sql, 0, &replacement, &bindings, &shape));
+        assert!(!memo.try_rebind(sql, 1, &stmt, &bindings, &shape));
+        assert!(!memo.try_rebind(sql, 0, &stmt, &bindings, &Arc::from("SELECT ?")));
+        assert!(!memo.try_rebind(sql, 0, &stmt, &[], &shape));
+        assert!(!memo.try_rebind(&sql.repeat(3), 0, &stmt, &bindings, &shape));
+        assert!(!memo.try_rebind(sql, 0, &stmt, &[Value::String("7".into())], &shape));
+        assert_eq!(memo.sql, "SELECT n FROM t WHERE id = -67");
+        assert_eq!(&*memo.params, &[Value::Int(-67)]);
     }
 
     #[test]

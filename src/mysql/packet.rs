@@ -484,6 +484,14 @@ where
     Ok(next)
 }
 
+fn is_memory_error_packet(payload: &[u8]) -> bool {
+    let [lo, hi] = crate::error::catalog::ER_OUTOFMEMORY
+        .code()
+        .get()
+        .to_le_bytes();
+    payload.starts_with(&[0xff, lo, hi])
+}
+
 pub async fn write_packet_unflushed<W>(
     writer: &mut W,
     sequence_id: u8,
@@ -502,6 +510,11 @@ where
         frame[4..4 + payload.len()].copy_from_slice(payload);
         write_all_with_timeout(writer, &frame[..4 + payload.len()]).await?;
         return Ok(sequence_id.wrapping_add(1));
+    }
+    // Long pressure diagnostics must not need another 8 KiB reservation
+    // to report the original rejection. Keep the full message on the wire.
+    if is_memory_error_packet(payload) {
+        return write_packet_direct_unflushed(writer, sequence_id, payload).await;
     }
     // Hot paths that hit this function — handshake OK / ERR / EOF /
     // COM_PING / COM_FIELD_LIST per-column / auth switch — are all
@@ -1225,6 +1238,9 @@ impl CompressionState {
 /// modes. Holds the compression state so the same `Session` reads /
 /// writes packets through a single object regardless of mode.
 pub struct PacketCodec {
+    // Retain at most one already charged, small SQL command buffer across
+    // worker migrations. Large commands still use the bounded worker pool.
+    command_buffer: Option<(Vec<u8>, ProtocolCharge)>,
     packet_limit: Option<usize>,
     compression: Option<CompressionState>,
     status: Option<std::sync::Arc<crate::engine::status_counters::SessionStatus>>,
@@ -1239,6 +1255,7 @@ impl Default for PacketCodec {
 impl PacketCodec {
     pub fn plain() -> Self {
         Self {
+            command_buffer: None,
             packet_limit: None,
             compression: None,
             status: None,
@@ -1249,6 +1266,7 @@ impl PacketCodec {
         status: std::sync::Arc<crate::engine::status_counters::SessionStatus>,
     ) -> Self {
         Self {
+            command_buffer: None,
             packet_limit: None,
             compression: None,
             status: Some(status),
@@ -1332,6 +1350,28 @@ impl PacketCodec {
         }
     }
 
+    pub(crate) fn recycle_sql_command(&mut self, mut packet: Packet) {
+        if self.command_buffer.is_some() || packet.payload.len() > INPUT_PACKET_BUFFER_DEFAULT {
+            return;
+        }
+        if packet.payload.capacity() > INPUT_PACKET_BUFFER_DEFAULT {
+            // A previous large command may have left a much larger worker
+            // buffer. Return it to the pool and try to prepay only the small
+            // size, without failing a completed command under pressure.
+            drop(packet);
+            let mut buf = Vec::new();
+            let mut charge = zero_protocol_charge();
+            if let Ok(true) =
+                reserve_protocol_buffer(&mut buf, &mut charge, INPUT_PACKET_BUFFER_DEFAULT, true)
+            {
+                self.command_buffer = Some((buf, charge));
+            }
+        } else if let Some(charge) = packet._memory_charge.take() {
+            packet.payload.clear();
+            self.command_buffer = Some((std::mem::take(&mut packet.payload), charge));
+        }
+    }
+
     /// Both the TCP buffer and the TLS plaintext reader expose complete
     /// frames without another read. Consume only the first command so
     /// pipelined frames and partial-frame deadlines retain their boundaries.
@@ -1353,7 +1393,12 @@ impl PacketCodec {
                 let limit = self.packet_limit.unwrap_or_else(max_allowed_packet_bytes);
                 if len < MAX_PAYLOAD_LEN && len <= limit && len <= bytes.len() - 4 {
                     let sequence_id = header[3];
-                    let (mut payload, mut charge) = acquire_input_packet_buffer()?;
+                    let (mut payload, mut charge) = match self.command_buffer.as_ref() {
+                        Some((buf, _)) if len <= buf.capacity() => {
+                            self.command_buffer.take().unwrap()
+                        }
+                        _ => acquire_input_packet_buffer()?,
+                    };
                     reserve_packet_payload(&mut payload, &mut charge, len)?;
                     payload.extend_from_slice(&bytes[4..4 + len]);
                     reader.consume(4 + len);
@@ -1766,6 +1811,19 @@ async fn write_packet_compressed_seq<W>(
 where
     W: AsyncWrite + Unpin,
 {
+    // A raw block (uncompressed length zero) is valid for both algorithms.
+    // Write the two headers and existing ERR payload without growing scratch
+    // or charging a compressor and another output buffer under pressure.
+    if is_memory_error_packet(payload) && payload.len() <= MAX_COMPRESSED_PAYLOAD - 4 {
+        let outer = state.next_out_compressed_seq.unwrap_or(sequence_id);
+        let mut header = [0u8; COMPRESSED_HEADER_LEN];
+        encode_payload_len(payload.len() + 4, header.first_chunk_mut().unwrap());
+        header[3] = outer;
+        write_all_with_timeout(writer, &header).await?;
+        let next = write_packet_direct_unflushed(writer, sequence_id, payload).await?;
+        state.next_out_compressed_seq = Some(outer.wrapping_add(1));
+        return Ok(next);
+    }
     // Encode the raw MySQL frame(s) for `payload` into the scratch
     // buffer, then ship the entire scratch as compressed packets.
     state.scratch.clear();
@@ -2323,6 +2381,107 @@ mod tests {
             .unwrap();
         assert_eq!(next, 10);
         assert_eq!(sink, [5, 0, 0, 9, b'h', b'e', b'l', b'l', b'o']);
+    }
+
+    #[test]
+    fn small_sql_command_reuses_its_charge_across_workers() {
+        use crate::engine::executor::mem_budget::*;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut codec = PacketCodec::plain();
+        let first = [2, 0, 0, 0, 3, b'a'];
+        let next = [3, 0, 0, 0, 3, b'b', b'c'];
+        let before = controlled_bytes();
+        let packet = runtime
+            .block_on(codec.read_buffered_command(&mut first.as_slice()))
+            .unwrap()
+            .unwrap();
+        codec.recycle_sql_command(packet);
+        let charged = controlled_bytes();
+        assert_eq!(charged - before, INPUT_PACKET_BUFFER_DEFAULT);
+        // A fresh thread has no pooled input buffer and cannot grow one.
+        std::thread::spawn(move || {
+            with_test_effective_memory_limit(1, || {
+                let packet = runtime
+                    .block_on(codec.read_buffered_command(&mut next.as_slice()))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(packet.payload, [3, b'b', b'c']);
+                assert_eq!(controlled_bytes(), charged);
+                codec.recycle_sql_command(packet);
+            });
+        })
+        .join()
+        .unwrap();
+        assert_eq!(controlled_bytes(), before);
+    }
+
+    #[tokio::test]
+    async fn small_sql_command_does_not_pin_or_depend_on_large_worker_buffer() {
+        let (mut buf, mut charge) = acquire_input_packet_buffer().unwrap();
+        reserve_packet_payload(&mut buf, &mut charge, INPUT_PACKET_BUFFER_MAX).unwrap();
+        release_input_packet_buffer(buf, charge);
+        let mut codec = PacketCodec::plain();
+        let wire = [2, 0, 0, 0, 3, b'a'];
+        let packet = codec
+            .read_buffered_command(&mut wire.as_slice())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(packet.payload.capacity(), INPUT_PACKET_BUFFER_MAX);
+        codec.recycle_sql_command(packet);
+        let (buf, charge) = codec.command_buffer.unwrap();
+        assert_eq!(buf.capacity(), INPUT_PACKET_BUFFER_DEFAULT);
+        assert_eq!(charge.bytes(), buf.capacity());
+    }
+
+    #[test]
+    fn long_memory_rejection_needs_no_second_admission() {
+        let err = crate::error::catalog::ER_OUTOFMEMORY.error("x".repeat(503));
+        let payload = crate::mysql::protocol::err_packet(&err);
+        assert_eq!(payload.len(), 512);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        crate::engine::executor::mem_budget::with_test_effective_memory_limit(1, || {
+            runtime.block_on(async {
+                let mut plain = PacketCodec::plain();
+                let mut compressed = PacketCodec::plain();
+                compressed.enable_zlib_compression();
+                compressed
+                    .compression
+                    .as_mut()
+                    .unwrap()
+                    .next_out_compressed_seq = Some(255);
+                let mut wire = Vec::new();
+                let mut wrapped = Vec::new();
+                assert_eq!(
+                    plain
+                        .write_packet_seq(&mut wire, 9, &payload)
+                        .await
+                        .unwrap(),
+                    10
+                );
+                assert_eq!(&wire[..4], &[0, 2, 0, 9]);
+                assert_eq!(&wire[4..], payload);
+                assert_eq!(
+                    compressed
+                        .write_packet_seq(&mut wrapped, 9, &payload)
+                        .await
+                        .unwrap(),
+                    10
+                );
+                assert_eq!(&wrapped[..7], &[4, 2, 0, 255, 0, 0, 0]);
+                assert_eq!(&wrapped[7..], wire);
+                assert_eq!(
+                    compressed.compression.unwrap().next_out_compressed_seq,
+                    Some(0)
+                );
+            });
+        });
     }
 
     #[test]

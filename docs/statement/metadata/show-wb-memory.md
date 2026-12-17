@@ -89,7 +89,14 @@ Focus on the `idle_memory_reclaim_*` metrics in the output.
 
 `information_schema.WB_MEMORY_ADVISOR` reports `memory_config_version`,
 `memory_target_explicit`, configured and effective target bytes, actual pool
-capacity and `session_result_limit_bytes`. After a recorded admission failure,
+capacity and `session_result_limit_bytes`. Compare `memory_limit_configured_bytes`
+(zero for automatic) with `sql_memory_hard_limit_bytes` for the current ordinary
+ceiling. The server samples [dynamic capacity](../../configuration-resources.md#sql-memory-limit)
+every second and can refresh earlier on demand. Check `memory_sample_age_ms`
+and `memory_sample_errors` in `information_schema.WB_ENGINE_STATUS` if the
+ceiling appears stale.
+
+After a recorded admission failure,
 `last_rejection_requested_bytes`, `last_rejection_used_bytes` and
 `last_rejection_limit_bytes` describe the latest recorded reservation. The
 description identifies the category, boundary and ordinary or critical scope.

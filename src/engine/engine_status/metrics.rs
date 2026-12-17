@@ -88,6 +88,8 @@ pub(super) fn collect(db: &Database) -> Vec<(String, String)> {
             sum.saturating_add(cache.bytes.unwrap_or(0) as u128)
         });
     let admission_reclaim = crate::engine::executor::mem_budget::admission_reclaim_snapshot();
+    let (available, pending, sample_errors, critical) =
+        crate::engine::memory_reclaimer::pressure_status();
     let idle_reclaim = crate::engine::memory_reclaimer::snapshot();
     let controlled_rejections_by_category =
         crate::engine::executor::mem_budget::controlled_memory_rejections_by_category();
@@ -979,6 +981,17 @@ pub(super) fn collect(db: &Database) -> Vec<(String, String)> {
         "memory_target_bytes" => crate::engine::executor::mem_budget::memory_target_bytes().to_string(),
         "memory_soft_target_configured_bytes" =>
             crate::engine::executor::mem_budget::configured_memory_target_bytes() .unwrap_or(0) .to_string(),
+        "memory_limit_configured_bytes" =>
+            crate::engine::executor::mem_budget::configured_memory_limit_bytes().unwrap_or(0).to_string(),
+        "dynamic_memory_capacity_bytes" =>
+            crate::engine::executor::mem_budget::dynamic_capacity_bytes().to_string(),
+        "memory_limit_source" => crate::engine::memory_reclaimer::ordinary_limit_source().to_owned(),
+        "memory_sample_count" => crate::engine::memory_reclaimer::sample_count().to_string(),
+        "memory_sample_age_ms" => crate::engine::memory_reclaimer::sample_age_ms().to_string(),
+        "memory_available_bytes" => available.to_string(),
+        "memory_pending_growth_bytes" => pending.to_string(),
+        "memory_sample_errors" => sample_errors.to_string(),
+        "memory_pressure_critical" => u8::from(critical).to_string(),
         "effective_memory_limit_bytes" =>
             crate::engine::executor::mem_budget::effective_memory_limit_bytes().to_string(),
         "sql_memory_hard_limit_bytes" =>

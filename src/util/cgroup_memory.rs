@@ -26,6 +26,26 @@ impl Level {
         )
     }
 
+    /// A controller root may not expose a limit file. Where a limit exists,
+    /// do not mistake a malformed value or an unreadable usage for headroom.
+    pub fn admission_sample(&self) -> Option<(Option<u64>, Option<u64>)> {
+        let (usage, limit) = self.files();
+        let ceiling = match std::fs::read_to_string(limit) {
+            Ok(value) => value,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some((None, None)),
+            Err(_) => return None,
+        };
+        let used = read(&usage)?;
+        let limit = match ceiling.trim() {
+            "max" if self.unified => None,
+            value => {
+                let n = value.parse::<u64>().ok()?;
+                (self.unified || n < (i64::MAX as u64 - 65535)).then_some(n)
+            }
+        };
+        Some((Some(used), limit))
+    }
+
     pub fn finite_limit(&self) -> Option<u64> {
         read(&self.files().1)
             .filter(|&value| value != 0 && (self.unified || value < (i64::MAX as u64 - 65535)))

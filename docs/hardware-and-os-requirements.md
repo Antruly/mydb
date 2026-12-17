@@ -141,7 +141,9 @@ physical RAM, or the cgroup memory limit when one is lower.
 - **Unified memory governor**: buffer pages, executor memory, SQL caches, undo,
   and vector indexes use controlled reservations. The target sizes caches and
   spill watermarks; ordinary governed SQL admission has a separate hard boundary
-  of 80% of effective memory, with 80–90% reserved for rollback/compensation.
+  of 80% of dynamic capacity, optionally capped by `WB_MEMORY_LIMIT`.
+  [Rollback and compensation](configuration-resources.md#sql-memory-limit)
+  may use up to 90% of dynamic capacity and 112.5% of the configured cap.
   Optional caches can be skipped or evicted, and spillable operators spill at
   their watermarks; unreclaimable admission failure returns 1037 (HY001).
 - **Crash recovery** maps validated WAL segments read-only in 64 MiB windows,
