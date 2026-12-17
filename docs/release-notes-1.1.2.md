@@ -8,6 +8,19 @@ You can now compute continuous percentiles, filter window results with
 as a native Windows service. Review the [upgrade checklist](#moving-from-111-to-112)
 for resource requirements and changes that can affect existing workloads.
 
+## Downloads
+
+| Platform | GitHub | China download acceleration |
+| --- | --- | --- |
+| macOS Apple Silicon | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.2/wodenbase-1.1.2-macos-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.2/wodenbase-1.1.2-macos-arm64.tar.gz) |
+| Linux x86_64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.2/wodenbase-1.1.2-linux-x86_64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.2/wodenbase-1.1.2-linux-x86_64.tar.gz) |
+| Linux ARM64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.2/wodenbase-1.1.2-linux-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.2/wodenbase-1.1.2-linux-arm64.tar.gz) |
+| Windows x64 | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.2/wodenbase-1.1.2-windows-x86_64.zip) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.2/wodenbase-1.1.2-windows-x86_64.zip) |
+| Build information | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.2/wodenbase-1.1.2-build-info.json) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.2/wodenbase-1.1.2-build-info.json) |
+| SHA-256 checksums | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.2/SHA256SUMS) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.2/SHA256SUMS) |
+
+Verify the selected archive against `SHA256SUMS` before extracting it.
+
 ## Moving from 1.1.1 to 1.1.2
 
 The [recorded format versions](storage-format-versions.md) match 1.1.1,
@@ -162,3 +175,19 @@ FROM (SELECT 10 AS amount UNION ALL SELECT 20 UNION ALL SELECT NULL) AS sales;
   defaults to manual startup and leaves the service stopped. Use
   `Restart-Service` in service mode. To use existing data, stop the old
   server and configure the service account's access to the data directory.
+
+## Distribution
+
+All four platform packages use profile-guided optimization (PGO) for the server,
+CLI, backup launcher and their Rust dependencies. Builds use Rust 1.95.0 and
+the existing release profile, with separate training on an isolated SQL workload.
+Each archive contains the server, CLI, backup launcher, runtime README and
+license materials in one top-level directory. Linux packages include the systemd
+installer. Windows packages include the native service installer.
+
+Linux x86_64 and ARM64 packages are built on the designated Ubuntu x86_64
+test server for glibc 2.17 or newer. ARM64 runtime validation uses user-mode
+emulation. macOS Apple Silicon and Windows x64 packages are built and checked
+on their native platforms. Build information records source identity, compiler
+flags, PGO profiles, archive contents and validation results. GitHub and the
+OSS China download links serve identical files.
