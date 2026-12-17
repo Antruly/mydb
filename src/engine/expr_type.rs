@@ -273,6 +273,55 @@ pub(crate) fn typed_constant(value: Expr, kind: ColumnType, source: &ColumnSourc
 }
 
 pub(crate) fn typed_constant_descriptor(args: &[Expr]) -> Option<ExprType> {
+    typed_constant_domain(args).map(|(ty, _)| ty)
+}
+
+// Some computed INT fields use BIGINT packets while retaining their compact
+// stored type. Preserve this distinction across the constant-folding boundary.
+pub(crate) fn computed_int_uses_bigint_wire(expr: &Expr) -> bool {
+    if let Expr::Binary { left, op, right } = expr {
+        return narrow_hex_arithmetic(left, *op, right);
+    }
+    let Expr::Function { name, args, .. } = expr else {
+        return false;
+    };
+    match crate::engine::sys_schema::NormalizedFuncName::new(name).as_str() {
+        "YEAR" | "DATEDIFF" | "DAYOFWEEK" | "DAYOFMONTH" | "DAYOFYEAR" | "QUARTER" | "MONTH"
+        | "WEEKDAY" | "WEEK" | "YEARWEEK" | "WEEKOFYEAR" | "ASCII" | "STRCMP" | "CHAR_LENGTH"
+        | "CHARACTER_LENGTH" | "CRC32" => true,
+        "__TYPED_CONST" => matches!(typed_constant_domain(args), Some((_, Some(8)))),
+        _ => false,
+    }
+}
+
+/// Retain presentation overrides even when folding erases the call.
+/// The physical type used for CTAS is independent of the packet family.
+pub(crate) fn string_wire_override(expr: &Expr, kind: ColumnType) -> Option<(u8, Option<u32>)> {
+    let Expr::Function { name, args, .. } = expr else {
+        return None;
+    };
+    match crate::engine::sys_schema::NormalizedFuncName::new(name).as_str() {
+        "DATE_ADD" | "DATE_SUB" | "ADDDATE" | "SUBDATE" if kind == ColumnType::VarString => Some((
+            254,
+            Some(29 * u32::from(crate::engine::expr::connection_charset_max_len())),
+        )),
+        "REGEXP_REPLACE" => Some((
+            251,
+            Some(
+                crate::engine::sysvar::builtin::connection::max_allowed_packet_bytes()
+                    .min(u32::MAX as u64) as u32,
+            ),
+        )),
+        "WEIGHT_STRING" | "WEIGHT_STRING_TYPED" | "ST_GEOMETRYTYPE" => Some((253, None)),
+        "__TYPED_CONST" if matches!(kind, ColumnType::VarString | ColumnType::Blob) => {
+            let (ty, wire) = typed_constant_domain(args)?;
+            Some((wire?, ty.max_octets))
+        }
+        _ => None,
+    }
+}
+
+fn typed_constant_domain(args: &[Expr]) -> Option<(ExprType, Option<u8>)> {
     let [_, Expr::Literal(Literal::String(domain))] = args else {
         return None;
     };
@@ -282,6 +331,7 @@ pub(crate) fn typed_constant_descriptor(args: &[Expr]) -> Option<ExprType> {
     struct CachedDomain {
         key: Box<str>,
         descriptor: ExprType,
+        wire_type: Option<u8>,
         _charge: crate::engine::executor::mem_budget::ControlledMemoryCharge,
     }
     thread_local! {
@@ -295,7 +345,7 @@ pub(crate) fn typed_constant_descriptor(args: &[Expr]) -> Option<ExprType> {
             .iter()
             .flatten()
             .find(|entry| entry.key.as_ref() == domain)
-            .map(|entry| entry.descriptor)
+            .map(|entry| (entry.descriptor, entry.wire_type))
     }) {
         return Some(descriptor);
     }
@@ -338,13 +388,14 @@ pub(crate) fn typed_constant_descriptor(args: &[Expr]) -> Option<ExprType> {
                 cache.0[index] = Some(CachedDomain {
                     key: domain.clone().into_boxed_str(),
                     descriptor,
+                    wire_type,
                     _charge: charge,
                 });
                 cache.1 = (index + 1) % cache.0.len();
             });
         }
     }
-    Some(descriptor)
+    Some((descriptor, wire_type))
 }
 
 pub(crate) fn typed_constant_payload(args: &[Expr]) -> Result<&Expr, crate::types::QueryError> {
@@ -1331,6 +1382,9 @@ fn bound_value_type(value: &Value, context: &TypeContext<'_>) -> ExprType {
                 *unsigned = true;
             }
         }
+        // A folded DOUBLE has the same display width as the unfurled
+        // arithmetic expression. Base-table display widths stay catalog-bound.
+        Value::Double(_) => result.max_octets = Some(23),
         Value::String(value) => {
             result.max_octets = Some(
                 u32::try_from(value.chars().count())
@@ -1478,6 +1532,97 @@ fn numeric_decimal_spec(ty: ExprType) -> Option<crate::util::decimal::DecimalRes
     }
 }
 
+// The magnitude 2^63 itself negates to BIGINT MIN. Larger unsigned
+// literals, or a second negation of that minimum, require exact decimal.
+pub(crate) fn negation_requires_decimal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(Literal::Int(n)) => *n < 0,
+        Expr::Literal(Literal::UInt(n)) => *n > i64::MIN.unsigned_abs(),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => {
+            matches!(
+                expr.as_ref(),
+                Expr::Literal(Literal::Int(_) | Literal::UInt(_))
+            )
+        }
+        _ => false,
+    }
+}
+
+// Only the literal changes domain. A text, floating or exact decimal
+// neighbour must still participate in the ordinary arithmetic type algebra.
+fn arithmetic_operand_type(expr: &Expr, ty: ExprType) -> ExprType {
+    if !crate::engine::expr::expr_is_numeric_hexbit_literal(expr) {
+        return ty;
+    }
+    let bytes = ty.max_octets.unwrap_or(8).min(8);
+    let digits = (bytes * 8 * 30103).div_ceil(100000).max(1);
+    integer_result(IntegerWidth::Big, true, ty.nullable, Some(digits))
+}
+
+// Preserve the compact unsigned representation for small literal-only
+// computations, but never advertise LONG for a result that needs BIGINT.
+fn narrow_hex_arithmetic(left: &Expr, op: BinaryOp, right: &Expr) -> bool {
+    let small = |expr: &Expr| match expr {
+        Expr::Literal(Literal::HexBytes(v) | Literal::BitBytes(v)) if v.len() <= 4 => {
+            Some(v.iter().fold(0u32, |acc, &b| (acc << 8) | u32::from(b)))
+        }
+        Expr::Literal(Literal::Int(v)) => u32::try_from(*v).ok(),
+        _ => None,
+    };
+    if !matches!(
+        left,
+        Expr::Literal(Literal::HexBytes(_) | Literal::BitBytes(_))
+    ) && !matches!(
+        right,
+        Expr::Literal(Literal::HexBytes(_) | Literal::BitBytes(_))
+    ) {
+        return false;
+    }
+    let (Some(l), Some(r)) = (small(left), small(right)) else {
+        return false;
+    };
+    match op {
+        BinaryOp::Add => l.checked_add(r).is_some(),
+        BinaryOp::Mul => l.checked_mul(r).is_some(),
+        BinaryOp::Sub => l.checked_sub(r).is_some(),
+        BinaryOp::Mod => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn bit_aggregate_binary_width(ty: ExprType) -> Option<usize> {
+    if matches!(
+        ty.kind,
+        ExprTypeKind::String {
+            kind: StringKind::Binary | StringKind::Blob
+        }
+    ) {
+        ty.max_octets.map(|n| n as usize)
+    } else {
+        None
+    }
+}
+
+fn bit_aggregate_type(
+    name: &str,
+    args: &[Expr],
+    argument: Option<ExprType>,
+    context: &TypeContext<'_>,
+) -> ExprType {
+    let argument = argument.filter(|_| {
+        !matches!(
+            args.first(),
+            Some(Expr::Literal(Literal::HexBytes(_) | Literal::BitBytes(_)))
+        )
+    });
+    let mut result = aggregate_result_type(name, argument, context);
+    result.nullable = false;
+    result
+}
+
 fn binary_type(
     op: BinaryOp,
     mut left: ExprType,
@@ -1539,8 +1684,9 @@ fn binary_type(
                     }
                 )
             };
-            if binary(&left)
-                && (matches!(op, BinaryOp::ShiftLeft | BinaryOp::ShiftRight) || binary(&right))
+            let shift = matches!(op, BinaryOp::ShiftLeft | BinaryOp::ShiftRight);
+            if (binary(&left) && (shift || binary(&right) || matches!(right.kind, Null)))
+                || (!shift && matches!(left.kind, Null) && binary(&right))
             {
                 let mut result = ExprType::new(
                     String {
@@ -1560,17 +1706,16 @@ fn binary_type(
             matches!(left.kind, Integer { unsigned: true, .. })
                 || matches!(right.kind, Integer { unsigned: true, .. }),
             true,
+            // DIV has the dividend's integer digits plus a possible sign.
             Some(
                 left.max_octets
                     .or_else(|| display_octet_bound(&left))
                     .unwrap_or(20)
-                    .max(
-                        right
-                            .max_octets
-                            .or_else(|| display_octet_bound(&right))
-                            .unwrap_or(20),
-                    )
-                    .saturating_add(1),
+                    .saturating_add(u32::from(!matches!(
+                        left.kind,
+                        Integer { unsigned: true, .. }
+                    )))
+                    .min(21),
             ),
         ),
         BinaryOp::Arrow => ExprType::new(Json, true),
@@ -1938,16 +2083,15 @@ pub(crate) fn aggregate_result_type(
                 }
             }
         }
-        "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP" | "VAR_SAMP" => {
-            ExprType::new(
-                ExprTypeKind::Float {
-                    single: false,
-                    precision: None,
-                    scale: None,
-                },
-                true,
-            )
-        }
+        "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "PERCENTILE_CONT"
+        | "VAR_POP" | "VAR_SAMP" => ExprType::new(
+            ExprTypeKind::Float {
+                single: false,
+                precision: None,
+                scale: None,
+            },
+            true,
+        ),
         "GROUP_CONCAT" => {
             let binary = argument.is_some_and(|argument| {
                 matches!(
@@ -2201,18 +2345,20 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                 {
                     input
                 }
-                UnaryOp::BitNot => ExprType::new(
-                    Integer {
-                        width: IntegerWidth::Big,
-                        unsigned: true,
-                    },
-                    input.nullable,
-                ),
+                UnaryOp::BitNot => {
+                    integer_result(IntegerWidth::Big, true, input.nullable, Some(21))
+                }
                 UnaryOp::Neg => {
-                    if matches!(expr.as_ref(), Expr::Literal(Literal::Int(i64::MIN)))
-                        || matches!(expr.as_ref(), Expr::Unary {op: UnaryOp::Neg,expr}
-                            if matches!(expr.as_ref(),Expr::Literal(Literal::UInt(v)) if *v==(i64::MAX as u64)+1))
+                    if matches!(input.kind, Null)
+                        || crate::engine::expr::negated_hex_real(expr).is_some()
+                        || crate::engine::expr::expr_is_numeric_hexbit_literal(expr)
                     {
+                        return ExprType::from_column_type(
+                            ColumnType::Double,
+                            &ColumnSource::default(),
+                        );
+                    }
+                    if negation_requires_decimal(expr) {
                         return ExprType::new(
                             Decimal {
                                 precision: 20,
@@ -2252,8 +2398,11 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
         }
         Expr::Binary { left, op, right } => {
             if (matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor)
-                && crate::engine::expr::expr_is_numeric_hexbit_literal(left)
-                && crate::engine::expr::expr_is_numeric_hexbit_literal(right))
+                && ((crate::engine::expr::expr_is_numeric_hexbit_literal(left)
+                    && (crate::engine::expr::expr_is_numeric_hexbit_literal(right)
+                        || matches!(right.as_ref(), Expr::Literal(Literal::Null))))
+                    || (matches!(left.as_ref(), Expr::Literal(Literal::Null))
+                        && crate::engine::expr::expr_is_numeric_hexbit_literal(right))))
                 || (matches!(op, BinaryOp::ShiftLeft | BinaryOp::ShiftRight)
                     && crate::engine::expr::expr_is_numeric_hexbit_literal(left))
             {
@@ -2275,41 +2424,55 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                     return binary_type(
                         *op,
                         l.map(|value| infer_expr_type(&Expr::BoundValue(value), context))
-                            .unwrap_or_else(|| infer_expr_type(left, context)),
+                            .unwrap_or_else(|| {
+                                arithmetic_operand_type(left, infer_expr_type(left, context))
+                            }),
                         r.map(|value| infer_expr_type(&Expr::BoundValue(value), context))
-                            .unwrap_or_else(|| infer_expr_type(right, context)),
+                            .unwrap_or_else(|| {
+                                arithmetic_operand_type(right, infer_expr_type(right, context))
+                            }),
                         context,
                     );
                 }
             }
 
-            // Hex/bit literals have a binary-string domain normally, but in
-            // arithmetic MySQL binds them as the smallest unsigned integer
-            // family that can contain their bytes.  Reuse the canonical
-            // classifier so `0x9999 + 0` remains INT UNSIGNED, not DOUBLE.
-            if matches!(
-                *op,
-                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Mod
-            ) && (crate::engine::expr::expr_is_numeric_hexbit_literal(left)
-                || crate::engine::expr::expr_is_numeric_hexbit_literal(right))
-            {
-                let mut source = ColumnSource::default();
-                if crate::engine::expr::expr_result_unsigned(expr, &|_| None) {
-                    source.flags |= crate::mysql::protocol::UNSIGNED_FLAG;
-                }
-                let mut result =
-                    ExprType::from_column_type(column_type::expr_result_type(expr), &source);
-                result.nullable = infer_expr_type(left, context).nullable
-                    || infer_expr_type(right, context).nullable;
-                result
-            } else {
-                binary_type(
-                    *op,
-                    infer_expr_type(left, context),
-                    infer_expr_type(right, context),
-                    context,
-                )
+            let mut lhs = infer_expr_type(left, context);
+            let mut rhs = infer_expr_type(right, context);
+            let arithmetic = matches!(
+                op,
+                BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Mod
+                    | BinaryOp::IntDiv
+            );
+            if arithmetic {
+                lhs = arithmetic_operand_type(left, lhs);
+                rhs = arithmetic_operand_type(right, rhs);
             }
+            let mut result = binary_type(*op, lhs, rhs, context);
+            // The inner quotient already includes its sign position.
+            if *op == BinaryOp::IntDiv
+                && matches!(
+                    left.as_ref(),
+                    Expr::Binary {
+                        op: BinaryOp::IntDiv,
+                        ..
+                    }
+                )
+            {
+                result.max_octets = lhs.max_octets;
+            }
+            if arithmetic
+                && !matches!(op, BinaryOp::IntDiv)
+                && narrow_hex_arithmetic(left, *op, right)
+            {
+                if let Integer { width, .. } = &mut result.kind {
+                    *width = IntegerWidth::Int;
+                }
+            }
+            result
         }
         Expr::Case {
             results,
@@ -2358,6 +2521,12 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
             let normalized = crate::engine::sys_schema::NormalizedFuncName::new(name);
             if normalized.as_str() == "FROM_UNIXTIME" && args.len() == 2 {
                 return fixed_string_result(None, true);
+            }
+            if normalized.as_str() == "REGEXP_LIKE" {
+                return boolean_result(
+                    args.iter()
+                        .any(|arg| infer_expr_type(arg, context).nullable),
+                );
             }
             if normalized.as_str() == "__LIKE_DYNAMIC_ESCAPE" {
                 return boolean_result(true);
@@ -2440,6 +2609,9 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
             }
             match normalized.as_str() {
                 "JSON_UNQUOTE" if args.len() == 1 => json_unquote_result_type(),
+                // The key guard checks the charset before CAST AS CHAR.
+                // Preserve temporal FSP, decimal scale and other source metadata.
+                "__JSON_OBJECTAGG_KEY" if args.len() == 1 => infer_expr_type(&args[0], context),
                 "__JSON_AGG_VALUE" if args.len() == 1 => {
                     let input = infer_expr_type(&args[0], context);
                     if crate::engine::json::SqlScalarSource::for_type(&input).is_some() {
@@ -2889,6 +3061,7 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                 | "CONCAT_WS"
                 | "SUBSTRING"
                 | "SUBSTR"
+                | "MID"
                 | "LEFT"
                 | "RIGHT"
                 | "LOWER"
@@ -3044,6 +3217,74 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                         }
                         _ => widths.first().copied().unwrap_or(0),
                     });
+                    match normalized.as_str() {
+                        "LEFT" | "RIGHT" | "SUBSTR" | "SUBSTRING" | "MID" if args.len() >= 2 => {
+                            // MySQL marks string function results nullable in
+                            // strict mode even for non-null literal inputs.
+                            result.nullable = crate::engine::expr::strict_sql_mode()
+                                || operands[0].nullable
+                                || args[1..]
+                                    .iter()
+                                    .any(|arg| infer_expr_type(arg, context).nullable);
+                            // Only immutable lengths may narrow the declared
+                            // result. Parameters can be rebound to longer slices.
+                            let substring =
+                                matches!(normalized.as_str(), "SUBSTRING" | "SUBSTR" | "MID");
+                            let len =
+                                args.get(if substring { 2 } else { 1 })
+                                    .and_then(|arg| match arg {
+                                        Expr::Literal(Literal::Int(n)) => {
+                                            u32::try_from((*n).max(0)).ok()
+                                        }
+                                        Expr::Literal(Literal::UInt(n)) => u32::try_from(*n).ok(),
+                                        _ => None,
+                                    });
+                            if binary && substring {
+                                if let Expr::Literal(Literal::Int(start)) = &args[1] {
+                                    result.max_octets =
+                                        result.max_octets.map(|width| match start.cmp(&0) {
+                                            std::cmp::Ordering::Greater => width.saturating_sub(
+                                                u32::try_from(*start - 1).unwrap_or(u32::MAX),
+                                            ),
+                                            std::cmp::Ordering::Equal => 0,
+                                            std::cmp::Ordering::Less => {
+                                                u32::try_from(start.unsigned_abs())
+                                                    .ok()
+                                                    .filter(|n| *n <= width)
+                                                    .unwrap_or(0)
+                                            }
+                                        });
+                                }
+                            }
+                            if let Some(len) = len {
+                                let unit = if binary {
+                                    1
+                                } else {
+                                    result
+                                        .collation_id
+                                        .and_then(crate::charset::resolve_collation_id)
+                                        .and_then(|info| {
+                                            crate::charset::resolve_charset(info.charset).ok()
+                                        })
+                                        .map_or(context.connection_mbmaxlen, |charset| {
+                                            charset.max_len
+                                        })
+                                };
+                                let cap = len.saturating_mul(u32::from(unit));
+                                result.max_octets =
+                                    Some(result.max_octets.map_or(cap, |n| n.min(cap)));
+                            }
+                        }
+                        "CONCAT" | "CONCAT_WS" => {
+                            let nullable = if normalized.as_str() == "CONCAT_WS" {
+                                operands.first().is_none_or(|ty| ty.nullable)
+                            } else {
+                                operands.iter().any(|ty| ty.nullable)
+                            };
+                            result.nullable = nullable || crate::engine::expr::strict_sql_mode() || result.max_octets.is_none_or(|width| u64::from(width) > crate::engine::sysvar::builtin::connection::max_allowed_packet_bytes());
+                        }
+                        _ => {}
+                    }
                     result
                 }
                 "REPLACE" if args.len() == 3 => {
@@ -3133,7 +3374,10 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                         n.saturating_mul(2)
                             .saturating_mul(u32::from(context.connection_mbmaxlen))
                     });
-                    let mut result = fixed_string_result(width, input.nullable);
+                    let mut result = fixed_string_result(
+                        width,
+                        input.nullable || crate::engine::expr::strict_sql_mode(),
+                    );
                     result.collation_id = Some(context.connection_collation_id);
                     result
                 }
@@ -3259,6 +3503,9 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                             .saturating_add(2 * u32::from(context.connection_mbmaxlen))
                     });
                     result
+                }
+                "JSON_VALUE" if crate::engine::expr::expression_metadata_length(expr).is_some() => {
+                    fixed_string_result(crate::engine::expr::expression_metadata_length(expr), true)
                 }
                 "JSON_VALUE"
                     if matches!(args.get(2), Some(Expr::Literal(Literal::String(target)))
@@ -3398,26 +3645,12 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                     },
                     true,
                 ),
-                "BIT_AND" | "BIT_OR" | "BIT_XOR" => {
-                    let binary = args
-                        .first()
-                        .map(|arg| infer_expr_type(arg, context))
-                        .filter(|arg| {
-                            matches!(
-                                arg.kind,
-                                String {
-                                    kind: StringKind::Binary | StringKind::Blob
-                                }
-                            )
-                        })
-                        .filter(|_| {
-                            !matches!(
-                                args.first(),
-                                Some(Expr::Literal(Literal::HexBytes(_) | Literal::BitBytes(_)))
-                            )
-                        });
-                    binary.unwrap_or_else(|| fixed_integer_result(IntegerWidth::Big, true, false))
-                }
+                "BIT_AND" | "BIT_OR" | "BIT_XOR" => bit_aggregate_type(
+                    name,
+                    args,
+                    args.first().map(|arg| infer_expr_type(arg, context)),
+                    context,
+                ),
                 "ADDTIME" | "SUBTIME" => {
                     let input = args
                         .first()
@@ -3653,6 +3886,15 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                         name.to_ascii_uppercase().as_str(),
                         "ABS" | "CEIL" | "CEILING" | "FLOOR" | "ROUND" | "TRUNCATE"
                     ) {
+                        if args
+                            .first()
+                            .is_some_and(crate::engine::expr::expr_is_numeric_hexbit_literal)
+                        {
+                            result = ExprType::from_column_type(
+                                ColumnType::Double,
+                                &ColumnSource::default(),
+                            );
+                        }
                         result.nullable = first.is_none_or(|input| input.nullable)
                             || args
                                 .get(1)
@@ -3695,6 +3937,7 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                 | "STDDEV_POP"
                 | "STDDEV_SAMP"
                 | "VARIANCE"
+                | "PERCENTILE_CONT"
                 | "VAR_POP"
                 | "VAR_SAMP" => aggregate_result_type(
                     name,
@@ -3836,7 +4079,7 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                     result
                 }
                 "PERCENT_RANK" | "CUME_DIST" | "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP"
-                | "VARIANCE" | "VAR_POP" | "VAR_SAMP" => ExprType::new(
+                | "VARIANCE" | "PERCENTILE_CONT" | "VAR_POP" | "VAR_SAMP" => ExprType::new(
                     Float {
                         single: false,
                         precision: None,
@@ -3845,7 +4088,7 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                     !matches!(normalized.as_str(), "PERCENT_RANK" | "CUME_DIST"),
                 ),
                 "BIT_AND" | "BIT_OR" | "BIT_XOR" => {
-                    fixed_integer_result(IntegerWidth::Big, false, true)
+                    bit_aggregate_type(name, args, argument, context)
                 }
                 _ => ExprType::new(Unknown, true),
             }

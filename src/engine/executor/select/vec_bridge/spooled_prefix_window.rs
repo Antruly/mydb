@@ -16,7 +16,7 @@ pub(super) fn supported(
         && first.partition_by.iter().all(|expr| expr_column_index_in_template(expr, template).is_some())
         && first.order_by.iter().all(|order| expr_column_index_in_template(&order.expr, template).is_some())
         && windows.iter().all(|window| {
-            window.partition_by == first.partition_by && window.order_by == first.order_by
+            window.modifier.is_none() && window.partition_by == first.partition_by && window.order_by == first.order_by
                 && window.frame.as_ref().is_some_and(|frame| {
                     matches!(frame.units, WindowFrameUnits::Rows)
                         && matches!(frame.start, WindowFrameBound::UnboundedPreceding)
@@ -877,6 +877,7 @@ mod tests {
             .enumerate()
         {
             windows.push(crate::planner::PhysicalWindowSpec {
+                modifier: None,
                 name: name.into(),
                 args: vec![if index == 5 {
                     Expr::Wildcard

@@ -22,7 +22,7 @@ Grants object or administrative privileges, or grants roles to accounts.
 ## Behavior and Limitations
 
 - Privilege names, object types, and grantor privileges are strictly validated; unknown privileges are not recorded as strings.
-- Role grants maintain the closure and prevent cycles; WITH ADMIN OPTION controls further granting of roles.
+- Role grants maintain the closure and prevent cycles. Only `WITH ADMIN OPTION` applies to roles. Use `WITH GRANT OPTION` for privileges. Mixing the two forms returns a syntax error.
 - Object grants and role edges are written atomically to the data dictionary; current and new sessions resolve them according to role activation rules.
 
 ## Privileges and Scope

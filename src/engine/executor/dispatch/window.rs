@@ -2,6 +2,7 @@
 use super::*;
 
 mod aggregate;
+mod modifiers;
 mod page;
 use aggregate::PartitionInput;
 use aggregate::WindowAggregate;
@@ -109,6 +110,7 @@ fn materialize_window_sources(
     registry: &SessionRegistry,
 ) -> Result<HashMap<String, Arc<crate::engine::api::CteResult>>, QueryError> {
     use crate::engine::api::CteResult;
+    crate::engine::executor::select::prune_grouped_derived_order(db, stmt)?;
     // Scalar decorrelation adds JOIN-position derived sources. Run it before
     // those sources are spooled; the later inner-SELECT preparation would
     // otherwise create derived joins that nothing materializes.
@@ -1061,6 +1063,9 @@ fn prepare_window_execution(
         if matches!(
             name.to_ascii_uppercase().as_str(),
             "BIT_AND" | "BIT_OR" | "BIT_XOR"
+        ) && matches!(
+            descriptor.kind,
+            crate::engine::expr_type::ExprTypeKind::Integer { .. }
         ) {
             output_source.flags |= crate::mysql::protocol::UNSIGNED_FLAG;
         }
@@ -1071,6 +1076,7 @@ fn prepare_window_execution(
             .then_some(*k)
         });
         window_phys_specs.push(crate::planner::PhysicalWindowSpec {
+            modifier: spec.modifier,
             name: name.clone(),
             args: args.clone(),
             partition_by: partition_by.clone(),
@@ -2164,7 +2170,7 @@ fn finish_window_plan_result(
     let mut all_rows = all_rows;
     let mut page_selected = match (&order, page_window) {
         (Some(order), Some(window)) => {
-            order.select_before_projection(&mut all_rows, &final_cols, window)
+            order.select_before_projection(&mut all_rows, &final_cols, window)?
         }
         _ => false,
     };
@@ -2203,7 +2209,7 @@ fn finish_window_plan_result(
         let order = order.get_or_insert_with(|| {
             page::Order::bind(&final_columns, &original_order_by, &order_key_map)
         });
-        order.apply(&mut final_rows, page_window);
+        order.apply(&mut final_rows, page_window)?;
         page_selected = page_window.is_some();
     }
     let visible = final_columns.len().saturating_sub(final_options.hidden);
@@ -2212,17 +2218,30 @@ fn finish_window_plan_result(
         row.truncate(visible);
     }
     if final_options.distinct {
+        use crate::engine::executor::memory_footprint::AllocatedBytes;
         let mut seen = std::collections::HashSet::new();
-        final_rows.retain(|row| {
-            seen.insert(
-                row.iter()
-                    .zip(&final_columns)
-                    .map(|(v, c)| {
-                        crate::engine::expr::ValueKey::from_with_collation(v, c.source.collation_id)
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        });
+        let mut charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+        let mut keep = 0;
+        for i in 0..final_rows.len() {
+            if i % 1024 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
+            let key = final_rows[i]
+                .iter()
+                .zip(&final_columns)
+                .map(|(v, c)| {
+                    crate::engine::expr::ValueKey::from_with_collation(v, c.source.collation_id)
+                })
+                .collect::<Vec<_>>();
+            if !seen.contains(&key) {
+                charge
+                    .add_non_spillable(key.allocated_bytes() + std::mem::size_of_val(&key) + 16)?;
+                seen.insert(key);
+                final_rows.swap(i, keep);
+                keep += 1;
+            }
+        }
+        final_rows.truncate(keep);
     }
     // Resolve LIMIT/OFFSET through the shared helpers so an auto-parameterized
     // `LimitValue::Placeholder` (auto-param folds literal LIMIT/OFFSET) binds
@@ -3672,36 +3691,44 @@ fn evaluate_window_per_partition_inner(
     let crate::parser::WindowSpec { order_by, .. } = spec.as_ref();
 
     let upper = name.to_ascii_uppercase();
-    if let Some(out) = try_whole_partition_window_fast_path(
-        &upper,
-        args,
-        effective_frame,
-        order_by,
-        partitions,
-        columns,
-        rows,
-    )? {
-        return Ok(out);
-    }
-    // P1-4: vec fast path. The vec engine (`vec::window::run_window_partition`)
-    // handles ROW_NUMBER / RANK / DENSE_RANK + ROWS-frame SUM/COUNT/AVG/MIN/MAX
-    // with NoOthers exclusion in incremental O(N) using a sliding window or
-    // monotonic deque, instead of the legacy O(N·frame_len) per-partition
-    // rescan. The shape gate is intentionally narrow — anything outside
-    // (RANGE/GROUPS frames, EXCLUDE CURRENT/GROUP/TIES, complex bound
-    // expressions, exotic functions like NTILE/LAG/LEAD/PERCENT_RANK/
-    // CUME_DIST/FIRST_VALUE/LAST_VALUE/NTH_VALUE) falls through to the
-    // legacy match below, which is the correctness owner.
-    if let Some(out) = try_vec_window_fast_path(
-        &upper,
-        args,
-        effective_frame,
-        order_by,
-        partitions,
-        columns,
-        rows,
-    )? {
-        return Ok(out);
+    // Speculative vector evaluation can replay diagnostic-producing
+    // expressions on fallback. Materialize computed operands exactly once.
+    let cached = matches!(upper.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX")
+        && args.first().is_some_and(|arg| {
+            !matches!(arg, Expr::Wildcard) && expr_column_position(arg, columns).is_none()
+        });
+    if spec.modifier.is_none() && !cached {
+        if let Some(out) = try_whole_partition_window_fast_path(
+            &upper,
+            args,
+            effective_frame,
+            order_by,
+            partitions,
+            columns,
+            rows,
+        )? {
+            return Ok(out);
+        }
+        // P1-4: vec fast path. The vec engine (`vec::window::run_window_partition`)
+        // handles ROW_NUMBER / RANK / DENSE_RANK + ROWS-frame SUM/COUNT/AVG/MIN/MAX
+        // with NoOthers exclusion in incremental O(N) using a sliding window or
+        // monotonic deque, instead of the legacy O(N·frame_len) per-partition
+        // rescan. The shape gate is intentionally narrow — anything outside
+        // (RANGE/GROUPS frames, EXCLUDE CURRENT/GROUP/TIES, complex bound
+        // expressions, exotic functions like NTILE/LAG/LEAD/PERCENT_RANK/
+        // CUME_DIST/FIRST_VALUE/LAST_VALUE/NTH_VALUE) falls through to the
+        // legacy match below, which is the correctness owner.
+        if let Some(out) = try_vec_window_fast_path(
+            &upper,
+            args,
+            effective_frame,
+            order_by,
+            partitions,
+            columns,
+            rows,
+        )? {
+            return Ok(out);
+        }
     }
     let mut result_charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
     result_charge.add_non_spillable(rows.len().saturating_mul(std::mem::size_of::<Value>()))?;
@@ -3722,6 +3749,21 @@ fn evaluate_window_per_partition_inner(
             | "LAG"
             | "LEAD"
     );
+    let bit_width = if matches!(upper.as_str(), "BIT_AND" | "BIT_OR" | "BIT_XOR") {
+        let schema = synthetic_set_op_schema(columns);
+        let ty = crate::engine::expr_type::infer_expr_type_in_table(expr, &schema);
+        let width = crate::engine::expr_type::bit_aggregate_binary_width(ty);
+        if width.is_some_and(|n| n > 511) {
+            return Err(
+                crate::error::catalog::ER_INVALID_BITWISE_AGGREGATE_OPERANDS_SIZE.error(
+                    "Binary operands of bitwise aggregate functions must not exceed 511 bytes",
+                ),
+            );
+        }
+        width
+    } else {
+        None
+    };
     for partition in partitions.iter() {
         crate::engine::cancel::check_cancelled()?;
         // Pre-compute per-row frame [start, end] within the partition for
@@ -3731,6 +3773,40 @@ fn evaluate_window_per_partition_inner(
         } else {
             compute_frame_ranges(partition, effective_frame, order_by, columns, rows)?
         };
+        if spec.modifier.is_some() || cached {
+            let input = PartitionInput {
+                partition,
+                columns,
+                rows,
+            };
+            if spec.modifier == Some(crate::parser::WindowModifier::IgnoreNulls) {
+                input.navigate(
+                    &upper,
+                    args,
+                    &frame_ranges,
+                    &mut result,
+                    &mut value_payload_charge,
+                )?;
+            } else {
+                let arg = args.first().ok_or_else(|| {
+                    crate::error::catalog::ER_WRONG_ARGUMENTS.error("Missing window argument")
+                })?;
+                if !matches!(upper.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX") {
+                    return Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
+                        .error("Unsupported DISTINCT window"));
+                }
+                with_window_aggregate!(upper.as_str(), false, State, {
+                    input.cached_frames::<State>(
+                        arg,
+                        &frame_ranges,
+                        &mut result,
+                        &mut value_payload_charge,
+                        spec.modifier.is_some(),
+                    )
+                })?;
+            }
+            continue;
+        }
         // Prefix frames advance only at peer boundaries. Reuse the ordinary
         // aggregate state to preserve exact DECIMAL arithmetic and NULL rules.
         if matches!(upper.as_str(), "SUM" | "AVG" | "COUNT" | "MIN" | "MAX")
@@ -3829,10 +3905,8 @@ fn evaluate_window_per_partition_inner(
                     upper.as_str(),
                     "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP"
                 );
-                // Evaluate the argument once per partition row, then
-                // answer every frame from prefix sums of (count, Σx, Σx²)
-                // — O(1) per row instead of O(frame). Frame exclusions
-                // fall back to the per-frame loop.
+                // Evaluate each input once. Prefixes and small frames use
+                // ordered Welford updates. Wide sliding frames use a tree.
                 let vals: Vec<Option<f64>> = partition
                     .iter()
                     .map(
@@ -3880,7 +3954,38 @@ fn evaluate_window_per_partition_inner(
                     effective_frame.exclusion,
                     crate::parser::WindowFrameExclusion::NoOthers
                 );
-                if no_exclusion {
+                let step = |state: &mut Moments, value: Option<f64>| {
+                    if let Some(x) = value {
+                        state.0 += 1;
+                        let delta = x - state.1;
+                        state.1 += delta / state.0 as f64;
+                        state.2 = delta.mul_add(x - state.1, state.2);
+                    }
+                };
+                if no_exclusion
+                    && frame_ranges.iter().all(|r| r.start == 0)
+                    && frame_ranges.windows(2).all(|r| r[0].end <= r[1].end)
+                {
+                    let mut state = (0, 0.0, 0.0);
+                    let mut cursor = 0;
+                    for (pos, &idx) in partition.iter().enumerate() {
+                        if pos % 256 == 0 {
+                            crate::engine::cancel::check_cancelled()?;
+                        }
+                        while cursor <= frame_ranges[pos].end {
+                            if cursor % 256 == 0 {
+                                crate::engine::cancel::check_cancelled()?;
+                            }
+                            step(&mut state, vals[cursor]);
+                            cursor += 1;
+                        }
+                        result[idx] = finish(state)?;
+                    }
+                } else if no_exclusion
+                    && frame_ranges
+                        .iter()
+                        .any(|r| r.end.saturating_sub(r.start) >= 32)
+                {
                     let n = vals.len().next_power_of_two();
                     let _charge = crate::engine::executor::mem_budget::force_charge_scoped(
                         n.saturating_mul(2)
@@ -3929,7 +4034,7 @@ fn evaluate_window_per_partition_inner(
                                     crate::engine::cancel::check_cancelled()?;
                                 }
                                 if !frame_position_excluded(&range, frame_pos) {
-                                    state = merge(state, leaf(vals[frame_pos]));
+                                    step(&mut state, vals[frame_pos]);
                                 }
                             }
                         }
@@ -3944,33 +4049,92 @@ fn evaluate_window_per_partition_inner(
                         format!("{name} requires an argument"),
                     )
                 })?;
-                let vals: Vec<Value> = partition
-                    .iter()
-                    .map(|&i| eval_expr_against_columns(arg, columns, &rows[i]))
-                    .collect::<Result<_, QueryError>>()?;
                 let mode = match upper.as_str() {
                     "BIT_AND" => "BIT_AND",
                     "BIT_OR" => "BIT_OR",
                     _ => "BIT_XOR",
                 };
+                // Evaluate the argument exactly once per row, including in
+                // the general frame path. Preserve the original error order.
+                let mut charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+                charge.add_non_spillable(
+                    partition.len().saturating_mul(std::mem::size_of::<Value>()),
+                )?;
+                let mut vals = Vec::with_capacity(partition.len());
+                for (pos, &index) in partition.iter().enumerate() {
+                    if pos % 256 == 0 {
+                        crate::engine::cancel::check_cancelled()?;
+                    }
+                    let value = eval_expr_against_columns(arg, columns, &rows[index])?;
+                    let value = if matches!(
+                        arg,
+                        Expr::Literal(
+                            crate::parser::Literal::HexBytes(_)
+                                | crate::parser::Literal::BitBytes(_)
+                        )
+                    ) {
+                        crate::engine::expr::coerce_hex_bytes_to_uint(value)
+                    } else {
+                        value
+                    };
+                    charge.add_with_workspace(value.allocated_bytes())?;
+                    vals.push(value);
+                }
+
+                if aggregate::sliding_bits(
+                    mode,
+                    bit_width,
+                    &mut vals,
+                    &frame_ranges,
+                    |pos, value| {
+                        value_payload_charge.add_with_workspace(value.allocated_bytes())?;
+                        result[partition[pos]] = value;
+                        Ok(())
+                    },
+                )? {
+                    continue;
+                }
+
+                // Prefixes and whole partitions touch each input only once.
+                // Peer rows can share the state, but own their output bytes.
+                let new_state = || {
+                    crate::engine::expr::BitAggregateState::new_with_binary_width(mode, bit_width)
+                };
+                let mut state = new_state();
+                let mut next = 0;
                 for (pos, &row_idx) in partition.iter().enumerate() {
                     if pos % 256 == 0 {
                         crate::engine::cancel::check_cancelled()?;
                     }
                     let range = frame_ranges[pos];
-                    let mut state = crate::engine::expr::BitAggregateState::new(mode);
-                    if range.end >= range.start {
-                        for frame_pos in range.start..=range.end {
-                            if frame_pos % 256 == 0 {
-                                crate::engine::cancel::check_cancelled()?;
-                            }
-                            if frame_position_excluded(&range, frame_pos) {
-                                continue;
-                            }
+                    let prefix = range.start == 0
+                        && matches!(range.exclusion, WindowFrameExclusion::NoOthers);
+                    let end = if range.start > range.end {
+                        0
+                    } else {
+                        range.end + 1
+                    };
+                    if !prefix || next > end {
+                        state = new_state();
+                        next = range.start;
+                    }
+                    for frame_pos in next..end {
+                        if frame_pos % 256 == 0 {
+                            crate::engine::cancel::check_cancelled()?;
+                        }
+                        if !frame_position_excluded(&range, frame_pos) {
                             state.update(&vals[frame_pos])?;
                         }
                     }
-                    result[row_idx] = state.finish()?;
+                    let value = if prefix {
+                        next = end;
+                        state.clone().finish()?
+                    } else {
+                        next = 0;
+                        std::mem::replace(&mut state, new_state()).finish()?
+                    };
+                    value_payload_charge.add_with_workspace(value.allocated_bytes())?;
+                    result[row_idx] = value;
                 }
             }
             "JSON_ARRAYAGG" => {
@@ -4442,7 +4606,18 @@ pub(super) fn eval_expr_against_columns(
         // window-input columns. Without this the partition/order key collapses
         // to NULL for every row and all rows fall into one partition.
         other => {
-            let schema = synthetic_set_op_schema(columns);
+            let mut schema = synthetic_set_op_schema(columns);
+            // The generic materialization schema maps VARCHAR to TEXT. Keep
+            // field conversion warnings for non-LOB window expressions.
+            for (field, column) in schema.columns.iter_mut().zip(columns) {
+                if matches!(column.column_type, crate::types::ColumnType::VarString)
+                    && matches!(field.data_type, crate::storage::DataTypeKind::Text { .. })
+                {
+                    field.data_type = crate::storage::DataTypeKind::VarChar {
+                        len: column.source.length.map(|n| n as usize),
+                    };
+                }
+            }
             crate::engine::expr::eval_expr(other, &schema, row)
         }
     }

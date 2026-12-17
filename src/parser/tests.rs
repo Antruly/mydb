@@ -284,11 +284,12 @@ fn scalar_ast_layout_and_window_serialization_remain_compact() {
 }
 
 #[test]
-fn distinct_window_aggregate_is_rejected_explicitly() {
-    let err = parse_statement("SELECT SUM(DISTINCT k) OVER (ORDER BY id) FROM t")
-        .expect_err("MySQL 8.0 rejects DISTINCT window aggregates");
+fn distinct_window_aggregate_is_checked_explicitly() {
+    parse_statement("SELECT SUM(DISTINCT k) OVER (ORDER BY id) FROM t").unwrap();
+    let err = parse_statement("SELECT COUNT(DISTINCT k,id) OVER (ORDER BY id) FROM t")
+        .expect_err("Multi-argument DISTINCT windows must not be silently reduced");
     assert!(
-        err.to_string().contains("SUM(DISTINCT ...) OVER"),
+        err.to_string().contains("COUNT(DISTINCT ...) OVER"),
         "unexpected error: {err}"
     );
 }

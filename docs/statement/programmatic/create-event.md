@@ -21,12 +21,13 @@ Creates a one-time or recurring scheduled event with its SQL routine body.
 
 ## Behavior and Limitations
 
+- Workers recheck the definition, scheduler state and recurring end time before starting a queued body. DROP, DISABLE and scheduler OFF do not undo work that already started. A re-enabled scheduler can still run an eligible pending occurrence.
 - AT/STARTS/ENDS are evaluated as runtime constants; time zones follow session/event-definition semantics. Numeric time expressions return an explicit error — convert Unix seconds with `FROM_UNIXTIME()`; compact numeric date literals are not supported.
 - The EVERY interval must be positive, with no single component exceeding 2147483647; compound units such as `YEAR_MONTH` and `DAY_SECOND` are supported.
 - The routine body supports a single SQL statement as well as `BEGIN … END`, reusing stored program local variables, branches, loops, and exception handling.
 - The event scheduler executes the routine body according to its state; execution privileges are checked as the definer.
 - ON COMPLETION controls whether the definition is kept after a one-time event finishes; with PRESERVE the definition is kept after completion and marked DISABLED.
-- An already expired one-time event is never executed by CREATE. NOT PRESERVE returns note 1588 without retaining the event; PRESERVE retains a disabled definition. CURRENT_TIMESTAMP is evaluated at the schedule's time precision.
+- A past AT or an expired recurring ENDS never executes the body during CREATE. NOT PRESERVE returns note 1588 without retaining the event. PRESERVE retains a disabled definition with note 1544. ENDS must be later than STARTS (1543). CURRENT_TIMESTAMP is evaluated at the schedule's time precision.
 
 ## Context, Errors, and Lifecycle
 

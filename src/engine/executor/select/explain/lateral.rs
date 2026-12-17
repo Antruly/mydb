@@ -26,7 +26,7 @@ pub(super) fn in_statement(statement: &Statement) -> bool {
 
 pub(super) fn analyze_error() -> QueryError {
     crate::error::catalog::ER_NOT_SUPPORTED_YET
-        .error("EXPLAIN ANALYZE for LATERAL derived joins is not supported; use static EXPLAIN")
+        .error("EXPLAIN ANALYZE for this LATERAL shape is not supported; use static EXPLAIN")
 }
 
 /// The runtime binds and plans the complete query separately for every outer
@@ -165,14 +165,65 @@ pub(super) fn result(mut rows: Vec<planner::ExplainRow>, format: ExplainFormat) 
     })
 }
 
-/// A dependent series has no single fixed child plan. Execute once with
-/// the real outer bindings, measuring generated rows before ON filtering.
-pub(super) fn analyze_series(
+/// Only one dependent input may contribute to this counter. Keep complex
+/// sources and observable expressions on the static diagnostics path.
+pub(super) fn can_measure_derived(db: &Database, select: &Select) -> bool {
+    let [join] = select.joins.as_slice() else {
+        return false;
+    };
+    if !join.lateral
+        || !matches!(
+            join.join_type,
+            crate::parser::JoinType::Inner
+                | crate::parser::JoinType::Left
+                | crate::parser::JoinType::Cross
+        )
+        || select.derived.is_some()
+        || select.from.len() != 1
+        || db.table(&select.from[0].name).is_err()
+    {
+        return false;
+    }
+    let Some(body) = join.derived.as_ref().and_then(|d| d.as_select()) else {
+        return false;
+    };
+    if !body.joins.is_empty()
+        || body.from.len() > 1
+        || body.from.iter().any(|t| db.table(&t.name).is_err())
+    {
+        return false;
+    }
+    #[derive(Default)]
+    struct Check {
+        blocks: usize,
+        unsupported: bool,
+    }
+    impl crate::parser::visit::AstVisitor for Check {
+        fn enter_select(&mut self, q: &Select) {
+            self.blocks += 1;
+            self.unsupported |= q.for_update || q.json_table.is_some() || q.derived.is_some();
+        }
+        fn enter_expr(&mut self, e: &Expr) {
+            if let Expr::Function { name, .. } = e {
+                self.unsupported |= super::super::expr_has_observable_side_effect(e)
+                    || !planner::expr_is_deterministic(e)
+                    || !crate::engine::cbo::function_cost::is_known_builtin_function(name);
+            }
+        }
+    }
+    let mut check = Check::default();
+    crate::parser::visit::visit_select(&mut check, select);
+    check.blocks == 2 && !check.unsupported
+}
+
+/// Execute once with real bindings and count RHS rows before ON filtering.
+pub(super) fn analyze_bindings(
     db: &Arc<Database>,
     session: &mut SessionContext,
     registry: &SessionRegistry,
     select: Select,
     format: ExplainFormat,
+    series: bool,
 ) -> Result<QueryResponse, QueryError> {
     let (txn, _guard) = read_view_for_analyze(db, session)?;
     let started = std::time::Instant::now();
@@ -181,12 +232,21 @@ pub(super) fn analyze_series(
         count_response_rows(response)
     })?;
     let ms = started.elapsed().as_secs_f64() * 1000.0;
+    let (kind, key, label) = if series {
+        (
+            "lateral_generate_series",
+            "dependent_series",
+            "generate_series",
+        )
+    } else {
+        ("lateral_derived", "dependent_derived", "derived table")
+    };
     let plan=match format {
         ExplainFormat::Json=>serde_json::json!({"query_block":{
-            "plan_kind":"lateral_generate_series","actual_rows":returned,"actual_time_ms":ms,
-            "dependent_series":{"loops":stats.loops,"rows_consumed":stats.rows,"max_rows_per_loop":stats.maximum}
+            "plan_kind":kind,"actual_rows":returned,"actual_time_ms":ms,
+            (key):{"loops":stats.loops,"rows_consumed":stats.rows,"max_rows_per_loop":stats.maximum}
         }}).to_string(),
-        _=>format!("-> LATERAL join (actual time={ms:.3} rows={returned} loops=1)\n    -> Dependent generate_series (rows_consumed={} loops={} max_rows_per_loop={})",stats.rows,stats.loops,stats.maximum)
+        _=>format!("-> LATERAL join (actual time={ms:.3} rows={returned} loops=1)\n    -> Dependent {label} (rows_consumed={} loops={} max_rows_per_loop={})",stats.rows,stats.loops,stats.maximum)
     };
     Ok(QueryResponse::ResultSet(ResultSet {
         memory: Default::default(),

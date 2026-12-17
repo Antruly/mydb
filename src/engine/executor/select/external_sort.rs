@@ -2329,3 +2329,86 @@ mod tests {
         assert!(!path.exists());
     }
 }
+
+/// Bind the outer expression even on an empty input. Names in nested
+/// SELECTs belong to the subquery binder.
+pub(in crate::engine::executor) fn validate_set_order<'a>(
+    expr: &crate::parser::Expr,
+    index: usize,
+    names: impl Iterator<Item = &'a str> + Clone,
+) -> Result<(), QueryError> {
+    use crate::{error::catalog::*, parser::Expr, storage::error};
+    crate::parser::visit::try_inspect_value_expr(expr, |node| {
+        match node{
+            Expr::Function{name,..} if crate::planner::is_aggregate_function(name)=>return Err(error(ER_AGGREGATE_ORDER_FOR_UNION,format!("Expression #{} of ORDER BY contains aggregate function and applies to a UNION",index+1))),
+            Expr::Identifier(name)=>{
+                let mut matches=names.clone().filter(|col|col.eq_ignore_ascii_case(name));
+                if matches.next().is_none(){
+                    return Err(error(ER_BAD_FIELD_ERROR,format!("Unknown column '{name}' in 'order clause'")));
+                }
+                if matches.next().is_some(){
+                    return Err(error(ER_NON_UNIQ_ERROR,format!("Column '{name}' in order clause is ambiguous")));
+                }
+            }
+            Expr::CompoundIdentifier(parts)=>{
+                let table=parts.first().map(String::as_str).unwrap_or("");
+                return Err(error(ER_TABLENAME_NOT_ALLOWED_HERE,format!("Table '{table}' from one of the SELECTs cannot be used in global ORDER BY")));
+            }
+            _=>{}
+        }
+        Ok(true)
+    })
+}
+
+/// Use the ordinary fallible run builder. The builder owns evaluated keys,
+/// so encoding rejection and spill never re-evaluate a user expression.
+pub(in crate::engine::executor) fn sort_set_rows(
+    data_dir: &Path,
+    columns: &[crate::types::Column],
+    rows: Vec<Vec<Value>>,
+    order_by: &[OrderBy],
+) -> Result<Vec<Vec<Value>>, QueryError> {
+    use super::plan::{intern_col_meta, ColMeta, ColMetaRef, PlanField, PlanStream};
+    struct Input {
+        rows: std::vec::IntoIter<Vec<Value>>,
+        metas: Vec<ColMetaRef>,
+    }
+    impl PlanStream for Input {
+        fn next(&mut self) -> Result<Option<PlanRow>, QueryError> {
+            Ok(self.rows.next().map(|values| {
+                PlanRow::from_fields(
+                    self.metas
+                        .iter()
+                        .cloned()
+                        .zip(values)
+                        .map(|(meta, value)| PlanField { meta, value })
+                        .collect(),
+                )
+            }))
+        }
+    }
+    let metas = columns
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| {
+            intern_col_meta(ColMeta {
+                table: format!("__set_{idx}"),
+                alias: None,
+                invisible: false,
+                column: c.name.clone(),
+                column_type: c.column_type,
+                source: c.source.clone(),
+            })
+        })
+        .collect();
+    let input = Input {
+        rows: rows.into_iter(),
+        metas,
+    };
+    let mut sorted = sort_plan_input_stream(data_dir, Box::new(input), order_by, None)?;
+    let mut result = Vec::new();
+    while let Some(row) = sorted.next()? {
+        result.push(row.fields.into_iter().map(|field| field.value).collect());
+    }
+    Ok(result)
+}

@@ -25,7 +25,17 @@ pub(super) fn execute_mdl_protected_statement(
     if is_call {
         session.routine_mdl_depth += 1;
     }
-    let result = execute_qualified_statement(db, session, statement, registry);
+    let result = {
+        let _trigger_lists = matches!(
+            &statement,
+            Statement::Insert(_)
+                | Statement::Update(_)
+                | Statement::Delete(_)
+                | Statement::LoadData(_)
+        )
+        .then(crate::engine::executor::triggers::TriggerStatement::enter);
+        execute_qualified_statement(db, session, statement, registry)
+    };
     if is_call {
         session.routine_mdl_depth -= 1;
     }
@@ -132,7 +142,7 @@ fn collect_table_view_ref(
 
 pub(super) fn statement_invokes_trigger(db: &Database, statement: &Statement) -> bool {
     use crate::storage::TriggerEventSchema;
-    if db.catalog().triggers.is_empty() {
+    if !db.has_triggers() {
         return false;
     }
     let mut events = Vec::new();

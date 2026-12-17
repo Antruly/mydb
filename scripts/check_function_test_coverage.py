@@ -13,7 +13,7 @@ DOC_ROOT = ROOT / "docs/function"
 TEST_ROOT = ROOT / "src/engine/executor/tests/function_compat"
 FIXTURE_ROOT = ROOT / "tests/fixtures/function-compat"
 INTERNAL_SCALAR_NAMES = {"CHAR_USING", "EXTRACT_COMPOUND", "WEIGHT_STRING_TYPED"}
-UNSUPPORTED_SPATIAL = {
+CONSTRUCTIVE_SPATIAL = {
     "ST_BUFFER",
     "ST_UNION",
     "ST_INTERSECTION",
@@ -37,6 +37,8 @@ WINDOW_NAMES = {
 # Extensions with dedicated SQL integration suites rather than oracle fixtures.
 # Keep these explicit so a newly registered function still requires coverage.
 INTEGRATION_SUITES = {
+    "expression_contract.rs": CONSTRUCTIVE_SPATIAL,
+    "sort_group_contract.rs": {"PERCENTILE_CONT"},
     "mysql80_compat_binlog_multi.rs": {"WAIT_FOR_EXECUTED_GTID_SET", "SOURCE_POS_WAIT", "MASTER_POS_WAIT"},
     "sm_crypto.rs": {'SM4_GCM_DECRYPT', 'SM2_DECRYPT', 'SM4_DECRYPT', 'SM2_SIGN', 'SM3', 'SM4_GCM_ENCRYPT', 'SM2_ENCRYPT', 'SM2_VERIFY', 'SM4_ENCRYPT'},
     "prime_functions.rs": {"IS_PRIME", "PRIME", "PRIME_FACTORS"},
@@ -84,7 +86,6 @@ def registered_names() -> set[str]:
     if geo_match is None:
         raise ValueError("missing spatial_functions registry invocation")
     geo = set(re.findall(r'"([A-Z0-9_]+)"', geo_match.group(1)))
-    geo -= UNSUPPORTED_SPATIAL
     vector = names_from_const(ROOT / "src/engine/vector/sql.rs", "VEC_FUNCTIONS")
 
     convert = (ROOT / "src/parser/convert.rs").read_text()
@@ -244,6 +245,14 @@ def main() -> int:
         for case in cases:
             if case.get("expected", {}).get("status") == "uncaptured":
                 errors.append(f"{name}/{case.get('id')}: oracle outcome is uncaptured")
+            for probe in ("mysql_probe", "wb_probe"):
+                if case.get(probe, {}).get("status") not in {"ok", "error"}:
+                    errors.append(f"{name}/{case.get('id')}: missing {probe} outcome")
+            if "table_input" in case.get("tags", []):
+                if not case.get("setup") or not case.get("cleanup"):
+                    errors.append(f"{name}/{case.get('id')}: table case lacks setup or cleanup")
+                if not case.get("expected", {}).get("column_types"):
+                    errors.append(f"{name}/{case.get('id')}: table case lacks internal result types")
             comparison = case.get("comparison", "exact")
             if comparison != "exact" and not case.get("difference_reason"):
                 errors.append(

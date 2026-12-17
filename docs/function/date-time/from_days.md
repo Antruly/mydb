@@ -18,9 +18,10 @@ FROM_DAYS(day_number)
 
 ## Return Value
 
-Returns a DATE derived from the MySQL day number. Day numbers at or below 365
-return `0000-00-00`; 366 returns `0001-01-01`. Out-of-calendar-range results
-return NULL with the applicable diagnostic. This is not a Unix epoch day count.
+Returns a DATE derived from the MySQL day number. Day numbers from 366 through
+3,652,424 map to `0001-01-01` through `9999-12-31`. From 3,652,425 through
+3,652,499 the function returns NULL with warning 1441. Inputs at or below
+365 or at least 3,652,500 map to the zero date `0000-00-00`.
 SQL NULL in a required input returns NULL.
 
 ## Examples

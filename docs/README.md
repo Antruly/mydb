@@ -23,6 +23,7 @@ the matching Git tag's documentation. For upgrades, follow
 | [MySQL 8.0 Compatibility](mysql80-compatibility.md) | Supported behavior, intentional differences, and migration boundaries |
 | [wodenbase CLI](wodenbase-cli.md) | Interactive SQL, scripts, output, TLS, and client settings |
 | [Startup Configuration](configuration.md) | Configuration files, CLI, environment variables, system variables, and precedence |
+| [Windows service](windows-service.md) | Install and manage a native Windows service with PowerShell |
 | [Linux systemd Installation](systemd.md) | Install a downloaded binary as a service and manage startup, shutdown, and logs |
 | [Hardware and OS Requirements](hardware-and-os-requirements.md) | Platforms, toolchains, memory, storage, and sizing |
 | [Docker](docker.md) | Image build, deployment, and container management |
@@ -41,6 +42,7 @@ the matching Git tag's documentation. For upgrades, follow
 | [Hints](hints.md) | Index, join, parallelism, and query hints |
 | [DML RETURNING](dml-returning.md) | OLD/NEW row images and result-set semantics |
 | [Sequences](sequences.md) | Counters, caching, durability, and replication |
+| [Analytical queries](analytical-queries.md) | Grouping extensions, ordered aggregates, window filtering and pagination |
 | [SQL ROWID](rowid.md) | Physical addresses, direct access, lifetime, and reuse |
 | [generate_series](generate-series.md) | Table function syntax, types, and boundaries |
 | [JSON_TABLE](json-table.md) | Row sources from JSON arrays, nesting, and column mapping |

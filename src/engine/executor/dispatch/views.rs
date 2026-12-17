@@ -1355,7 +1355,22 @@ pub(super) fn validate_view_definition(
     //    direct column references — expressions get `data_type = None`
     //    and the result-set type at execution time wins, matching MySQL.
     let mut columns: Vec<ViewColumnDef> = Vec::new();
-    derive_view_output_columns(db, &session.current_database, &select, &mut columns)?;
+    crate::engine::expr::with_function_description(|| {
+        for dep in &routine_deps {
+            if let Some(routine) =
+                db.routine_definition(&dep.database, RoutineKindSchema::Function, &dep.name)
+            {
+                let program = super::super::routines::compile_routine(&routine)?;
+                let name = if dep.database.eq_ignore_ascii_case(&session.current_database) {
+                    dep.name.clone()
+                } else {
+                    format!("{}.{}", dep.database, dep.name)
+                };
+                crate::engine::expr::register_resolved_stored_function(&name, routine, program);
+            }
+        }
+        derive_view_output_columns(db, &session.current_database, &select, &mut columns)
+    })?;
     if !explicit_columns.is_empty() {
         if explicit_columns.len() != columns.len() {
             return Err(error(
@@ -2177,6 +2192,7 @@ fn infer_view_expr_type(
                     | "STDDEV_POP"
                     | "STDDEV_SAMP"
                     | "VARIANCE"
+                    | "PERCENTILE_CONT"
                     | "VAR_POP"
                     | "VAR_SAMP"
                     | "GROUP_CONCAT"
@@ -2187,11 +2203,13 @@ fn infer_view_expr_type(
                 "COUNT" | "BIT_AND" | "BIT_OR" | "BIT_XOR" => {
                     crate::storage::schema::DataTypeKind::BigInt
                 }
-                "AVG" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP"
-                | "VAR_SAMP" => crate::storage::schema::DataTypeKind::Double {
-                    precision: None,
-                    scale: None,
-                },
+                "AVG" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE"
+                | "PERCENTILE_CONT" | "VAR_POP" | "VAR_SAMP" => {
+                    crate::storage::schema::DataTypeKind::Double {
+                        precision: None,
+                        scale: None,
+                    }
+                }
                 "GROUP_CONCAT" => crate::storage::schema::DataTypeKind::Text {
                     max_len: crate::storage::schema::DEFAULT_LOB_MAX,
                 },
@@ -2399,6 +2417,8 @@ pub(super) fn warn_if_view_definer_missing(
 ///   name — i.e. no expression columns, no rename mismatch
 /// - the view must not be invalid (1356 takes precedence)
 struct UpdatablePlan {
+    // Already remapped to the final base-table namespace.
+    order_by: Vec<crate::parser::OrderBy>,
     /// Qualified base table name as the parser/planner expect it
     /// (`database.table`).
     base_qualified: String,
@@ -2469,6 +2489,32 @@ fn resolve_updatable_view_schema(
     }
     let mut body = stored_view_query(&view)?;
     bind_view_ai_calls(&mut body, &view.database, &effective_account)?;
+    if !view.routine_dependencies.is_empty() {
+        let mut context = session.clone();
+        context.current_database = view.database.clone();
+        context.authenticated_as = effective_account.authenticated_as.clone();
+        context.active_roles = effective_account.active_roles.clone();
+        super::super::routines::bind_view_stored_functions(db, &context, &mut body)?;
+    }
+    crate::planner::resolve_order_by_output_refs(db, &mut body)?;
+    for item in &mut body.order_by {
+        let position = match &item.expr {
+            Expr::Literal(Literal::Int(i)) => usize::try_from(*i).ok(),
+            Expr::Literal(Literal::UInt(i)) => usize::try_from(*i).ok(),
+            _ => None,
+        };
+        if let Some(i) = position {
+            let Some(SelectItem::Expr { expr, .. }) =
+                i.checked_sub(1).and_then(|idx| body.projection.get(idx))
+            else {
+                return Err(error(
+                    crate::error::catalog::ER_BAD_FIELD_ERROR,
+                    format!("Unknown column '{i}' in 'order clause'"),
+                ));
+            };
+            item.expr = expr.clone();
+        }
+    }
     bind_view_current_user(
         &mut body,
         &effective_account.authenticated_as.current_user_value(),
@@ -2538,6 +2584,17 @@ fn resolve_updatable_view_schema(
             insert_columns.push(base_name.clone());
             returning_columns.push((visible_name, base_name));
         }
+        if body.order_by.is_empty() {
+            body.order_by = inner.order_by;
+        } else {
+            for order in &mut body.order_by {
+                remap_view_read_expression(
+                    &mut order.expr,
+                    &inner.column_map,
+                    &inner.read_expressions,
+                )?;
+            }
+        }
         let mut current_predicate = body.selection.clone();
         if let Some(predicate) = &mut current_predicate {
             if super::super::prepared_dml::expr_contains_subquery(predicate) {
@@ -2562,6 +2619,7 @@ fn resolve_updatable_view_schema(
             None => inner.check_predicate.clone(),
         };
         return Ok(UpdatablePlan {
+            order_by: body.order_by,
             intermediate_access: inner.intermediate_access,
             base_qualified: inner.base_qualified,
             column_map,
@@ -2610,6 +2668,7 @@ fn resolve_updatable_view_schema(
         .as_ref()
         .and_then(|_| body.selection.clone());
     Ok(UpdatablePlan {
+        order_by: body.order_by,
         intermediate_access: Vec::new(),
         base_qualified,
         column_map,
@@ -2903,6 +2962,7 @@ fn resolve_insert_view(
         )
     };
     Ok(Some(UpdatablePlan {
+        order_by: Vec::new(),
         intermediate_access,
         base_qualified,
         column_map,
@@ -3250,6 +3310,12 @@ impl crate::parser::visit::AstVisitorMut for ViewDmlRewriter<'_> {
 }
 
 fn qualify_view_predicate(predicate: &mut Option<Expr>, alias: &str) {
+    if let Some(expr) = predicate {
+        qualify_view_expr(expr, alias);
+    }
+}
+
+fn qualify_view_expr(expr: &mut Expr, alias: &str) {
     struct Qualify<'a>(&'a str, usize);
     impl crate::parser::visit::AstVisitorMut for Qualify<'_> {
         fn enter_select(&mut self, _: &mut Select) {
@@ -3278,9 +3344,7 @@ fn qualify_view_predicate(predicate: &mut Option<Expr>, alias: &str) {
             }
         }
     }
-    if let Some(expr) = predicate {
-        crate::parser::visit::visit_expr_mut(&mut Qualify(alias, 0), expr);
-    }
+    crate::parser::visit::visit_expr_mut(&mut Qualify(alias, 0), expr);
 }
 
 fn rewrite_view_update_delete(
@@ -3431,6 +3495,19 @@ fn rewrite_view_update_delete(
             continue;
         };
         let alias = rewriter.scopes[0][index].alias.clone();
+        if index == 0 && !plan.order_by.is_empty() {
+            let target_order = match &mut statement {
+                Statement::Update(s) if s.joins.is_empty() => Some(&mut s.order_by),
+                Statement::Delete(s) if s.joins.is_empty() => Some(&mut s.order_by),
+                _ => None,
+            };
+            if let Some(order) = target_order.filter(|order| order.is_empty()) {
+                for item in &mut plan.order_by {
+                    qualify_view_expr(&mut item.expr, &alias);
+                }
+                *order = std::mem::take(&mut plan.order_by);
+            }
+        }
         qualify_view_predicate(&mut plan.view_predicate, &alias);
         // Correlated checks keep their private lexical outer-row name;
         // selection predicates instead bind to the statement's table alias.
@@ -3590,6 +3667,7 @@ fn rewrite_join_view_update(
     context.authenticated_as = account.authenticated_as.clone();
     context.active_roles = account.active_roles.clone();
     context.view_security_overrides.clear();
+    super::super::routines::bind_view_stored_functions(db, &context, &mut body)?;
     let security_error = |err: QueryError| {
         if view.security_type == RoutineSecuritySchema::Definer
             && (err.is(crate::error::catalog::ER_TABLEACCESS_DENIED_ERROR)

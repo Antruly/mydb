@@ -25,9 +25,11 @@ pub(crate) enum SortKeySource {
     },
 }
 
-struct SortRow {
+mod deferred;
+
+struct SortRow<P = Vec<Value>> {
     keys: SortKeyValues,
-    payload: Vec<Value>,
+    payload: P,
     ordinal: u64,
 }
 
@@ -117,11 +119,19 @@ fn sort_rows(
     fields: &[crate::engine::executor::sort::SortField],
     payload_ties: bool,
 ) -> Result<(), QueryError> {
-    crate::engine::perf_events::record_physical_sort(rows.len());
     if payload_ties {
+        crate::engine::perf_events::record_physical_sort(rows.len());
         rows.sort_unstable_by(|left, right| compare_rows(left, right, fields, true));
         return Ok(());
     }
+    sort_by_keys(rows, fields)
+}
+
+fn sort_by_keys<P>(
+    rows: &mut Vec<SortRow<P>>,
+    fields: &[crate::engine::executor::sort::SortField],
+) -> Result<(), QueryError> {
+    crate::engine::perf_events::record_physical_sort(rows.len());
     let directions = fields
         .iter()
         .map(|field| field.ascending)
@@ -145,7 +155,14 @@ fn sort_rows(
     {
         return Ok(());
     }
-    rows.sort_unstable_by(|left, right| compare_rows(left, right, fields, false));
+    rows.sort_unstable_by(|left, right| {
+        crate::engine::executor::sort::compare_sort_keys(
+            fields,
+            left.keys.as_slice(),
+            right.keys.as_slice(),
+        )
+        .then_with(|| left.ordinal.cmp(&right.ordinal))
+    });
     Ok(())
 }
 
@@ -186,6 +203,9 @@ struct RunGeneration<'a> {
     schema: Arc<BatchSchema>,
     limit: usize,
     rows: Vec<SortRow>,
+    deferred: Option<Box<deferred::DeferredRun>>,
+    deferred_rows: u64,
+    payload_sources: &'a [Option<usize>],
     bytes: usize,
     peak_bytes: usize,
     charge: crate::engine::executor::mem_budget::ScopedCharge,
@@ -217,6 +237,9 @@ impl<'a> RunGeneration<'a> {
             schema,
             limit,
             rows: Vec::new(),
+            deferred: None,
+            deferred_rows: 0,
+            payload_sources: &[],
             bytes: 0,
             peak_bytes: 0,
             charge: crate::engine::executor::mem_budget::ScopedCharge::new(0),
@@ -241,8 +264,17 @@ impl<'a> RunGeneration<'a> {
                 )?,
             ),
         };
-        if !self.rows.is_empty() {
-            let index = self.run_offset + self.runs.len() * self.run_stride;
+        let index = self.run_offset + self.runs.len() * self.run_stride;
+        if let Some(run) = self.deferred.take() {
+            debug_assert!(self.rows.is_empty());
+            self.runs.push(run.write(
+                directory,
+                self.fields,
+                self.schema.clone(),
+                index,
+                self.payload_sources,
+            )?);
+        } else if !self.rows.is_empty() {
             self.runs.push(flush_run(
                 directory,
                 &mut self.rows,
@@ -353,13 +385,14 @@ fn push_column_key_rows(
     generation: &mut RunGeneration<'_>,
     batch: &Batch,
     base_ordinal: u64,
+    indices: impl Iterator<Item = usize>,
     key_columns: &[usize],
     payload_key_sources: &[Option<usize>],
     output_len: usize,
 ) -> Result<(), QueryError> {
     let value_slot = std::mem::size_of::<Value>();
     let key_only = |column: usize| payload_key_sources.get(column).is_some_and(Option::is_some);
-    for (offset, row_index) in batch.visible_indices().enumerate() {
+    for (offset, row_index) in indices.enumerate() {
         let mut predicted = batch.columns()[..output_len].iter().enumerate().fold(
             0usize,
             |bytes, (index, column)| {
@@ -528,6 +561,18 @@ fn spill_schema(payload: &BatchSchema, key_count: usize) -> Arc<BatchSchema> {
     Arc::new(BatchSchema::new(fields))
 }
 
+fn column_from_values(values: Vec<Value>) -> ColumnVector {
+    // F64 lanes promote Value::Float, which changes a dynamic
+    // payload's runtime domain depending on spill block boundaries.
+    // Ordinary typed scan FLOAT lanes already arrive as F64; keep
+    // explicitly retained Float values exact in generic payloads.
+    if values.iter().any(|value| matches!(value, Value::Float(_))) {
+        ColumnVector::Generic { values }
+    } else {
+        ColumnVector::from_values(values)
+    }
+}
+
 fn batch_from_rows<R: IntoIterator<Item = Value>>(
     schema: Arc<BatchSchema>,
     rows: impl ExactSizeIterator<Item = R>,
@@ -545,20 +590,7 @@ fn batch_from_rows<R: IntoIterator<Item = Value>>(
     }
     Batch::with_row_count(
         schema,
-        columns
-            .into_iter()
-            .map(|values| {
-                // F64 lanes promote Value::Float, which changes a dynamic
-                // payload's runtime domain depending on spill block boundaries.
-                // Ordinary typed scan FLOAT lanes already arrive as F64; keep
-                // explicitly retained Float values exact in generic payloads.
-                if values.iter().any(|value| matches!(value, Value::Float(_))) {
-                    ColumnVector::Generic { values }
-                } else {
-                    ColumnVector::from_values(values)
-                }
-            })
-            .collect(),
+        columns.into_iter().map(column_from_values).collect(),
         row_count,
     )
 }
@@ -1157,6 +1189,7 @@ fn merge_runs_to_run(
 }
 
 enum OutputState {
+    Deferred(Box<deferred::DeferredRun>),
     Memory(std::vec::IntoIter<SortRow>),
     Spill(MergeState),
     /// The final merge runs on its own thread, overlapping the consumer.
@@ -1167,6 +1200,96 @@ enum OutputState {
         charge: crate::engine::executor::mem_budget::ScopedCharge,
     },
     Empty,
+}
+
+/// The first row of the next group stays in its original batch. Only a
+/// non-dense selection needs a mapping of logical to physical positions.
+struct PrefixCursor {
+    columns: Vec<usize>,
+    fields: Vec<crate::engine::executor::sort::SortField>,
+    suffix: Vec<usize>,
+    batch: Option<Batch>,
+    selected: Vec<usize>,
+    pos: usize,
+    spill_schema: Arc<BatchSchema>,
+    limit: usize,
+}
+
+impl PrefixCursor {
+    fn fill(
+        &mut self,
+        input: &mut dyn BatchOperator,
+        run: &mut RunGeneration<'_>,
+        payload_keys: &[Option<usize>],
+        width: usize,
+    ) -> Result<u64, QueryError> {
+        let mut first: Option<SortKeyValues> = None;
+        let mut count = 0u64;
+        loop {
+            crate::engine::cancel::check_cancelled()?;
+            if self.batch.is_none() {
+                let Some(batch) = input.next_batch()? else {
+                    break;
+                };
+                self.selected.clear();
+                if let Some(sel) = batch.selection() {
+                    self.selected.extend(sel.iter());
+                }
+                self.batch = Some(batch);
+                self.pos = 0;
+            }
+            let batch = self.batch.as_ref().unwrap();
+            let selected = &self.selected;
+            let physical = |i: usize| selected.get(i).copied().unwrap_or(i);
+            let end = if batch.selection().is_some() {
+                selected.len()
+            } else {
+                batch.num_rows()
+            };
+            let start = self.pos;
+            while self.pos < end {
+                let idx = physical(self.pos);
+                let keys = SortKeyValues::try_collect(
+                    self.columns
+                        .iter()
+                        .map(|&col| batch.columns()[col].try_value_at(idx)),
+                )?;
+                if let Some(prefix) = first.as_ref() {
+                    if crate::engine::executor::sort::compare_sort_keys(
+                        &self.fields,
+                        prefix.as_slice(),
+                        keys.as_slice(),
+                    ) != Ordering::Equal
+                    {
+                        break;
+                    }
+                } else {
+                    first = Some(keys);
+                }
+                self.pos += 1;
+            }
+            let next = count
+                .checked_add((self.pos - start) as u64)
+                .ok_or_else(|| {
+                    crate::error::catalog::ER_UNKNOWN_ERROR.error("sort ordinal overflow")
+                })?;
+            push_column_key_rows(
+                run,
+                batch,
+                count,
+                (start..self.pos).map(physical),
+                &self.suffix,
+                payload_keys,
+                width,
+            )?;
+            count = next;
+            if self.pos < end {
+                break;
+            }
+            self.batch = None;
+        }
+        Ok(count)
+    }
 }
 
 /// Deferred external sort. Capability discovery and child construction happen
@@ -1195,6 +1318,7 @@ pub(crate) struct ExternalSortBatchOperator<'a> {
     input_ordinal_column: Option<usize>,
     /// Worker count for parallel run generation (1 = serial).
     parallel_runs: usize,
+    prefix: Option<PrefixCursor>,
 }
 
 impl<'a> ExternalSortBatchOperator<'a> {
@@ -1267,7 +1391,102 @@ impl<'a> ExternalSortBatchOperator<'a> {
             payload_key_sources: Vec::new(),
             input_ordinal_column: None,
             parallel_runs: 1,
+            prefix: None,
         }
+    }
+
+    /// Restrict segmenting to keys that can be read directly. Expressions
+    /// retain the full sort's ordered, once-only evaluation contract.
+    pub(crate) fn with_prefix(mut self, n: usize) -> Self {
+        if n == 0 || n >= self.fields.len() {
+            return self;
+        }
+        let Some(columns) = self
+            .sources
+            .iter()
+            .map(|s| match s {
+                SortKeySource::Column(i) => Some(*i),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return self;
+        };
+        self.sources.drain(..n);
+        self.prefix = Some(PrefixCursor {
+            columns: columns[..n].to_vec(),
+            suffix: columns[n..].to_vec(),
+            fields: self.fields[..n].to_vec(),
+            batch: None,
+            selected: Vec::new(),
+            pos: 0,
+            spill_schema: spill_schema(&self.output_schema, self.sources.len()),
+            limit: run_bytes(),
+        });
+        self.fields = self.fields[n..].into();
+        self
+    }
+
+    fn next_segment(&mut self) -> Result<(), QueryError> {
+        let cursor = self.prefix.as_mut().expect("incremental cursor");
+        let schema = cursor.spill_schema.clone();
+        let mut run = RunGeneration::new(
+            &self.data_dir,
+            &self.fields,
+            false,
+            schema.clone(),
+            cursor.limit,
+        );
+        let count = cursor.fill(
+            self.upstream.as_mut().unwrap().as_mut(),
+            &mut run,
+            &self.payload_key_sources,
+            self.output_schema.len(),
+        )?;
+        if count == 0 {
+            self.upstream = None;
+            self.prefix = None;
+            self.output = Some(OutputState::Empty);
+            return Ok(());
+        }
+        let RunGeneration {
+            mut rows,
+            peak_bytes,
+            charge,
+            capacity_charge,
+            tmp,
+            mut runs,
+            ..
+        } = run;
+        if let Some(plan) = self.plan {
+            crate::engine::executor::select::analyze_stats::add_sort_segment(plan, count);
+            crate::engine::executor::select::analyze_stats::add_peak_memory(
+                plan,
+                peak_bytes as u64,
+            );
+        }
+        if let Some(directory) = tmp {
+            if !rows.is_empty() {
+                runs.push(flush_run(
+                    &directory,
+                    &mut rows,
+                    &self.fields,
+                    false,
+                    schema.clone(),
+                    runs.len(),
+                )?);
+            }
+            drop((rows, capacity_charge, charge));
+            self.open_spilled_output(directory, runs, schema)?;
+        } else {
+            if rows.len() > 1 {
+                sort_rows(&mut rows, &self.fields, false)?;
+            }
+            self.memory_charge = Some(charge);
+            self.capacity_charge = Some(capacity_charge);
+            self.output = Some(OutputState::Memory(rows.into_iter()));
+        }
+        Ok(())
     }
 
     /// Generate sorted runs on `workers` threads. Applies to full sorts on
@@ -1345,6 +1564,9 @@ impl<'a> ExternalSortBatchOperator<'a> {
                 }
             }
         }
+        if self.prefix.is_some() {
+            return self.next_segment();
+        }
         let input = self.upstream.take().expect("batch sort initialized once");
         if self.parallel_runs > 1
             && self.topn.is_none()
@@ -1394,6 +1616,7 @@ impl<'a> ExternalSortBatchOperator<'a> {
             spill_schema.clone(),
             limit,
         );
+        generation.payload_sources = &self.payload_key_sources;
         let mut topk = self
             .topn
             .map(|k| crate::engine::executor::sort::BoundedTopK::new(&self.fields, k))
@@ -1464,6 +1687,35 @@ impl<'a> ExternalSortBatchOperator<'a> {
                     })
                     .collect::<Result<Vec<_>, QueryError>>()?
             };
+            if topk.is_none()
+                && !self.row_major_keys
+                && !self.payload_ties
+                && self.input_ordinal_column.is_none()
+                && !self.payload_key_sources.is_empty()
+                && (generation.deferred.is_some()
+                    || batch.memory_bytes() >= batch.num_rows().saturating_mul(256))
+            {
+                let columns = self
+                    .sources
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| match s {
+                        SortKeySource::Column(column) => &batch.columns()[*column],
+                        _ if precomputed => &batch.columns()[upstream.computed_columns[i].unwrap()],
+                        _ => evaluated[i].as_ref().unwrap(),
+                    })
+                    .collect::<Vec<_>>();
+                if generation.defer(&batch, ordinal, &columns)? {
+                    let count = batch.visible_rows() as u64;
+                    ordinal = ordinal.checked_add(count).ok_or_else(|| {
+                        crate::error::catalog::ER_UNKNOWN_ERROR.error("sort input ordinal overflow")
+                    })?;
+                    if let Some(progress) = process_progress.as_mut() {
+                        progress.advance(count);
+                    }
+                    continue;
+                }
+            }
             // A computed fixed-width key has no temporary heap payload.
             // Reject known losers before reserving their unread row payload;
             // accepted rows retain the ordinary admission/spill contract.
@@ -1715,6 +1967,27 @@ impl<'a> ExternalSortBatchOperator<'a> {
                 progress.advance(batch.visible_rows() as u64);
             }
         }
+        if let Some(plan) = self.plan {
+            crate::engine::executor::select::analyze_stats::add_deferred_sort_rows(
+                plan,
+                generation.deferred_rows,
+            );
+        }
+        if generation.deferred.is_some() && generation.tmp.is_some() {
+            generation.flush()?;
+        }
+        if let Some(mut run) = generation.deferred.take() {
+            if let Some(plan) = self.plan {
+                crate::engine::executor::select::analyze_stats::add_peak_memory(
+                    plan,
+                    generation.peak_bytes as u64,
+                );
+            }
+            run.sort(&self.fields)?;
+            run.page(self.output_offset, self.output_remaining);
+            self.output = Some(OutputState::Deferred(run));
+            return Ok(());
+        }
         let RunGeneration {
             mut rows,
             peak_bytes,
@@ -1864,7 +2137,7 @@ impl<'a> ExternalSortBatchOperator<'a> {
                 / workers)
                 .max(2);
 
-        type WorkerOutput = Result<(Vec<Run>, usize), QueryError>;
+        type WorkerOutput = Result<(Vec<Run>, usize, u64), QueryError>;
         let (dispatched, outputs) = crate::util::thread_spawn::scope(|scope| {
             let mut senders = Vec::with_capacity(workers);
             let mut handles = Vec::with_capacity(workers);
@@ -1883,14 +2156,23 @@ impl<'a> ExternalSortBatchOperator<'a> {
                         let mut generation =
                             RunGeneration::new(data_dir, fields, false, spill_schema, limit);
                         generation.shared_tmp = Some(directory_ref);
+                        generation.payload_sources = payload_key_sources;
                         generation.run_offset = worker;
                         generation.run_stride = workers;
                         for (batch, base_ordinal) in receiver {
                             crate::engine::cancel::check_cancelled()?;
+                            let keys = key_columns
+                                .iter()
+                                .map(|&i| &batch.columns()[i])
+                                .collect::<Vec<_>>();
+                            if generation.defer(&batch, base_ordinal, &keys)? {
+                                continue;
+                            }
                             push_column_key_rows(
                                 &mut generation,
                                 &batch,
                                 base_ordinal,
+                                batch.visible_indices(),
                                 key_columns,
                                 payload_key_sources,
                                 output_len,
@@ -1898,6 +2180,7 @@ impl<'a> ExternalSortBatchOperator<'a> {
                         }
                         generation.flush()?;
                         let peak_bytes = generation.peak_bytes;
+                        let deferred_rows = generation.deferred_rows;
                         let mut runs = std::mem::take(&mut generation.runs);
                         drop(generation);
                         // Merge this worker's runs down to one while the other
@@ -1920,7 +2203,7 @@ impl<'a> ExternalSortBatchOperator<'a> {
                             runs = next;
                             pass += 1;
                         }
-                        Ok((runs, peak_bytes))
+                        Ok((runs, peak_bytes, deferred_rows))
                     };
                     let budgeted = || match budget.clone() {
                         Some(budget) => {
@@ -1977,13 +2260,19 @@ impl<'a> ExternalSortBatchOperator<'a> {
         });
         let mut runs = Vec::new();
         let mut peak_bytes = 0usize;
+        let mut deferred_rows = 0u64;
         for output in outputs {
-            let (worker_runs, worker_peak) = output?;
+            let (worker_runs, worker_peak, worker_deferred) = output?;
+            deferred_rows = deferred_rows.saturating_add(worker_deferred);
             runs.extend(worker_runs);
             peak_bytes = peak_bytes.saturating_add(worker_peak);
         }
         dispatched?;
         if let Some(plan) = self.plan {
+            crate::engine::executor::select::analyze_stats::add_deferred_sort_rows(
+                plan,
+                deferred_rows,
+            );
             crate::engine::executor::select::analyze_stats::add_peak_memory(
                 plan,
                 peak_bytes as u64,
@@ -2010,6 +2299,10 @@ impl<'a> ExternalSortBatchOperator<'a> {
             self.output_offset -= 1;
         }
         let mut row = self.next_owned_row_unlimited()?;
+        while row.is_none() && self.prefix.is_some() {
+            self.next_segment()?;
+            row = self.next_owned_row_unlimited()?;
+        }
         if let Some(owned) = row.as_mut() {
             for (column, key) in self.payload_key_sources.iter().enumerate() {
                 if let Some(key) = key {
@@ -2041,6 +2334,7 @@ impl<'a> ExternalSortBatchOperator<'a> {
                 }
                 None => Ok(None),
             },
+            OutputState::Deferred(_) => unreachable!("deferred output gathers directly"),
             OutputState::Spill(merge) => merge.next_row(),
             OutputState::Pipelined(merge) => merge.next_row(),
             OutputState::TopK(candidates) => Ok(candidates.next().map(|candidate| {
@@ -2082,6 +2376,13 @@ impl<'a> ExternalSortBatchOperator<'a> {
     /// columnar batch here would immediately copy every value back out again.
     pub(crate) fn next_values(&mut self) -> Result<Option<Vec<Value>>, QueryError> {
         self.initialize()?;
+        if let Some(OutputState::Deferred(run)) = &mut self.output {
+            let output = run.next_values(self.output_schema.len())?;
+            if output.is_none() {
+                self.output = Some(OutputState::Empty);
+            }
+            return Ok(output);
+        }
         Ok(self.next_owned_row()?.map(|owned| owned.row.payload))
     }
 }
@@ -2097,6 +2398,13 @@ impl BatchOperator for ExternalSortBatchOperator<'_> {
 
     fn next_batch(&mut self) -> Result<Option<Batch>, QueryError> {
         self.initialize()?;
+        if let Some(OutputState::Deferred(run)) = &mut self.output {
+            let output = run.gather(self.output_schema.clone(), None)?;
+            if output.is_none() {
+                self.output = Some(OutputState::Empty);
+            }
+            return Ok(output);
+        }
         let mut rows = Vec::new();
         let mut charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
         let mut capacity = crate::engine::executor::mem_budget::ScopedCharge::new(0);
@@ -2382,6 +2690,263 @@ mod tests {
             }
         });
         assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn incremental_selected_segments_cross_batches_and_spill() {
+        use super::super::batch::Selection;
+        use crate::engine::executor::mem_budget::{with_query_budget, MemBudget};
+        for limit in [512, 1024 * 1024] {
+            let budget = Arc::new(MemBudget::new(8 * 1024 * 1024));
+            let dir = tempfile::tempdir().unwrap();
+            with_query_budget(budget.clone(), || {
+                let schema = schema();
+                let prefix = |i: i64| {
+                    if i < 2 {
+                        Value::Null
+                    } else if i < 98 {
+                        Value::Int(1)
+                    } else {
+                        Value::Int(2)
+                    }
+                };
+                let batches = (0..4)
+                    .map(|b| {
+                        let range = b * 30..(b + 1) * 30;
+                        Batch::new(
+                            schema.clone(),
+                            vec![
+                                ColumnVector::from_values(range.clone().map(prefix).collect()),
+                                ColumnVector::from_values(
+                                    range.map(|i| Value::String(format!("{i:03}"))).collect(),
+                                ),
+                            ],
+                        )
+                        .with_selection(Selection::Indices(
+                            (0..30).filter(|i| i % 3 != 2).collect(),
+                        ))
+                    })
+                    .collect();
+                let input =
+                    super::super::stream::MaterializedBatchOperator::new(schema.clone(), batches);
+                let mut tuning = crate::engine::executor::tuning::current_or_capture();
+                tuning.sort_run_bytes = Some(limit);
+                tuning.sort_merge_fanin = Some(2);
+                let _tuning = crate::engine::executor::tuning::enter(tuning);
+                let mut sort = ExternalSortBatchOperator::new(
+                    None,
+                    Box::new(input),
+                    schema,
+                    BatchProperties {
+                        ordering: BatchOrdering::Ordered(vec![]),
+                        partitioning: BatchPartitioning::Single,
+                    },
+                    vec![SortKeySource::Column(0), SortKeySource::Column(1)],
+                    [true, false]
+                        .into_iter()
+                        .map(|ascending| crate::engine::executor::sort::SortField {
+                            ascending,
+                            nulls_first: true,
+                            collation_id: None,
+                        })
+                        .collect(),
+                    dir.path(),
+                )
+                .with_prefix(1);
+                let mut peak_spill = 0;
+                for segment in [0..2, 2..98, 98..120] {
+                    for i in segment.rev().filter(|i| i % 3 != 2) {
+                        assert_eq!(
+                            sort.next_values().unwrap(),
+                            Some(vec![prefix(i), Value::String(format!("{i:03}"))])
+                        );
+                        peak_spill = peak_spill.max(budget.spill_bytes());
+                    }
+                }
+                assert!(sort.next_values().unwrap().is_none());
+                assert_eq!(peak_spill > 0, limit == 512);
+                assert_eq!(budget.spill_bytes(), 0);
+            });
+            assert_eq!(budget.used(), 0);
+            // The system tmp parent persists for subsequent operators.
+            let tmp = crate::storage::naming::system_tmp_dir(dir.path());
+            if limit == 512 {
+                assert!(std::fs::read_dir(tmp).unwrap().next().is_none());
+            } else {
+                assert!(!tmp.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_input_spills_one_indexed_run_and_drops_its_reference() {
+        use crate::engine::executor::mem_budget::{with_query_budget, MemBudget};
+        let budget = Arc::new(MemBudget::new(8 << 20));
+        with_query_budget(budget.clone(), || {
+            let dir = tempfile::tempdir().unwrap();
+            let fields: Arc<[_]> = vec![crate::engine::executor::sort::SortField {
+                ascending: true,
+                nulls_first: true,
+                collation_id: None,
+            }]
+            .into();
+            let spill = spill_schema(&schema(), 1);
+            let mut generation = RunGeneration::new(dir.path(), &fields, false, spill.clone(), 1);
+            generation.payload_sources = &[Some(0), None];
+            let input = Batch::new(
+                schema(),
+                vec![
+                    ColumnVector::from_values((0..128).map(|i| Value::Int(i % 3)).collect()),
+                    ColumnVector::from_values(
+                        (0..128)
+                            .map(|i| Value::String(format!("{i}{}", "a".repeat(4096))))
+                            .collect(),
+                    ),
+                ],
+            );
+            let keys = [&input.columns()[0]];
+            assert!(!generation.defer(&input, 20, &keys).unwrap());
+            assert!(generation.runs.is_empty());
+            generation.limit = 32 << 10;
+            assert!(input.resident_bytes() > generation.limit);
+            assert!(generation.defer(&input, 20, &keys).unwrap());
+            assert_eq!(Arc::strong_count(&input.columns), 1);
+            assert!(generation.deferred.is_none());
+            assert_eq!(generation.runs.len(), 1);
+            assert!(generation.peak_bytes <= generation.limit);
+            let mut merge = RunMerger::open(
+                generation.tmp.as_ref().unwrap(),
+                &generation.runs,
+                spill,
+                1,
+                fields.clone(),
+                false,
+            )
+            .unwrap();
+            let mut expected: Vec<usize> = (0..128).collect();
+            expected.sort_by_key(|i| i % 3);
+            for i in expected {
+                let row = merge.next_sort_row().unwrap().unwrap().row;
+                assert_eq!(row.ordinal, 20 + i as u64);
+                assert_eq!(row.payload[1], input.columns()[1].value_at(i));
+            }
+            assert!(merge.next_sort_row().unwrap().is_none());
+        });
+        assert_eq!(budget.used(), 0);
+        assert_eq!(budget.spill_bytes(), 0);
+    }
+
+    #[test]
+    fn deferred_payload_keeps_stable_ordinals_and_releases_batches() {
+        use super::super::batch::Selection;
+        use crate::engine::executor::mem_budget::{with_query_budget, MemBudget};
+        let schema = schema();
+        let dir = tempfile::tempdir().unwrap();
+        for (limit, workers, page, sparse) in [
+            (1 << 20, 1, false, false),
+            (1 << 20, 1, true, false),
+            (1 << 20, 1, false, true),
+            (64 << 10, 1, false, false),
+            (64 << 10, 1, true, false),
+            (1 << 20, 3, false, false),
+        ] {
+            let budget = Arc::new(MemBudget::new(16 << 20));
+            with_query_budget(budget.clone(), || {
+                let mut tuning = crate::engine::executor::tuning::current_or_capture();
+                tuning.sort_run_bytes = Some(limit);
+                tuning.sort_merge_fanin = Some(2);
+                let _tuning = crate::engine::executor::tuning::enter(tuning);
+                let mut expected = Vec::new();
+                let mut batches = Vec::new();
+                for b in 0..9 {
+                    let mut keys = Vec::new();
+                    let mut payloads = Vec::new();
+                    let mut visible = Vec::new();
+                    for r in 0..40 {
+                        let i = b * 40 + r;
+                        let key = (i % 19 != 0).then_some(i % 11);
+                        let payload = if i % 23 == 0 {
+                            Value::Null
+                        } else {
+                            Value::String(format!("{i}{}", "汉".repeat(290)))
+                        };
+                        let selected = if sparse { r % 9 == 0 } else { r % 5 != 0 };
+                        if selected {
+                            expected.push((key, payload.clone()));
+                            visible.push(r as u32);
+                        }
+                        keys.push(key.map_or(Value::Null, Value::Int));
+                        payloads.push(payload);
+                    }
+                    // Simulate a scan returning a short page with capacity
+                    // for a full morsel. Nine buffers cannot fit the 1 MiB
+                    // run until the unused capacity is removed.
+                    let mut lane = ColumnVector::from_values(payloads);
+                    if let ColumnVector::Utf8 { data, .. } = &mut lane {
+                        data.reserve_exact(256 << 10);
+                    } else {
+                        panic!("expected a typed string lane");
+                    }
+                    batches.push(
+                        Batch::new(schema.clone(), vec![ColumnVector::from_values(keys), lane])
+                            .with_selection(Selection::Indices(visible)),
+                    );
+                }
+                expected.sort_by_key(|(key, _)| *key);
+                let build = || {
+                    let input = super::super::stream::MaterializedBatchOperator::new(
+                        schema.clone(),
+                        batches.clone(),
+                    );
+                    let sort = ExternalSortBatchOperator::new(
+                        None,
+                        Box::new(input),
+                        schema.clone(),
+                        BatchProperties::UNORDERED_SINGLE,
+                        vec![SortKeySource::Column(0)],
+                        vec![crate::engine::executor::sort::SortField {
+                            ascending: true,
+                            nulls_first: true,
+                            collation_id: None,
+                        }],
+                        dir.path(),
+                    )
+                    .with_parallel_run_generation(workers);
+                    if page {
+                        sort.with_topn_candidates(129, 91)
+                    } else {
+                        sort
+                    }
+                };
+                if page {
+                    expected = expected[91..129].to_vec();
+                }
+                let mut sort = build();
+                sort.initialize().unwrap();
+                let spills = limit == 64 << 10 || workers > 1;
+                assert_eq!(budget.spill_bytes() > 0, spills);
+                assert_eq!(
+                    matches!(&sort.output, Some(OutputState::Deferred(_))),
+                    !spills && !sparse
+                );
+                let mut actual = vec![sort.next_values().unwrap().unwrap()];
+                while let Some(batch) = sort.next_batch().unwrap() {
+                    actual.extend(batch.visible_indices().map(|i| batch.row(i)));
+                }
+                let expected = expected
+                    .into_iter()
+                    .map(|(key, payload)| vec![key.map_or(Value::Null, Value::Int), payload])
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected);
+                drop(sort);
+                assert_eq!(budget.used(), 0);
+                let mut early = build();
+                assert_eq!(early.next_values().unwrap().unwrap(), expected[0]);
+                drop(early);
+            });
+            assert_eq!(budget.used(), 0);
+            assert_eq!(budget.spill_bytes(), 0);
+        }
     }
 
     #[test]

@@ -103,7 +103,7 @@ fn empty_user(account: AccountIdent, current_user: bool, if_exists: bool) -> Alt
     }
 }
 
-// Explicit masks preserve CREATE's last-account statement policy. DEFAULT is
+// Shared policies follow the final account in CREATE and ALTER. DEFAULT is
 // an explicit change even when its resulting CREATE field is None.
 const LOCK: u16 = 1 << 0;
 const EXPIRE: u16 = 1 << 1;
@@ -359,11 +359,17 @@ pub(in crate::parser) fn parse_user_statement(sql: &str) -> Result<Option<Statem
     cursor.finish()?;
     if users.len() > 1 {
         let last = users.len() - 1;
-        if !create && masks[..last].iter().any(|&mask| mask != 0) {
-            return Err(cursor.expected("statement-wide policies after the final account"));
-        }
         let policy = users[last].clone();
-        for user in &mut users[..last] {
+        for (user, &mask) in users[..last].iter_mut().zip(&masks) {
+            // Accept repeated identical CREATE options from older scripts,
+            // but never overwrite a different or non-shared policy.
+            if mask != 0 {
+                let mut shared = user.clone();
+                copy_policy(&mut shared, &policy, mask);
+                if !create || mask & !masks[last] != 0 || shared != *user {
+                    return Err(cursor.expected("statement-wide policies after the final account"));
+                }
+            }
             copy_policy(user, &policy, masks[last]);
         }
     }

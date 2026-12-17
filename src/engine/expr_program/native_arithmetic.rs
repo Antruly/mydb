@@ -289,11 +289,15 @@ impl NativeArithmetic {
                 Add => binary!(checked_add),
                 Subtract => binary!(checked_sub),
                 Multiply => binary!(checked_mul),
+                // The Rust quotient fits but MySQL reports signed DIV
+                // overflow. Let the scalar evaluator select the diagnostic.
+                Divide if stack[depth - 2] == i64::MIN && stack[depth - 1] == 1 => return None,
                 Divide => binary!(checked_div),
                 Remainder => binary!(checked_rem),
                 AddConstant(right) => immediate!(checked_add, right),
                 SubtractConstant(right) => immediate!(checked_sub, right),
                 MultiplyConstant(right) => immediate!(checked_mul, right),
+                DivideConstant(1) if stack[depth - 1] == i64::MIN => return None,
                 DivideConstant(right) => immediate!(checked_div, right),
                 RemainderConstant(right) => immediate!(checked_rem, right),
             };

@@ -246,7 +246,16 @@ fn warn_statement_digest_charset_conversion(sql: &str) {
                     matches!(
                         token,
                         Token::Word(word)
-                            if word.value.chars().any(|ch| u32::from(ch) > 0xFFFF)
+                            if digest_text_may_contain_supplementary(&word.value)
+                               // Decoding introduced literals can synthesize a
+                               // quoted projection label containing the original
+                               // expression. Its literals are not identifiers.
+                               && !(word.quote_style == Some('`')
+                                   && word.value.contains('\'')
+                                   && Tokenizer::new(&MySqlDialect {}, &word.value)
+                                        .tokenize().is_ok_and(|inner| inner.iter().any(|t|
+                                            matches!(t,Token::SingleQuotedString(v) if digest_text_may_contain_supplementary(v)))
+                                            && !inner.iter().any(|t| matches!(t,Token::Word(w) if digest_text_may_contain_supplementary(&w.value)))))
                     )
                 })
             });
@@ -1265,7 +1274,7 @@ fn ddl_binlog_source_sql(sql: &str, statement: &Statement, account: &AccountKey)
                 return format!(
                     "{}{}{}",
                     &sql[..token.span.start],
-                    account.display(),
+                    account.sql_literal(),
                     &sql[end..]
                 );
             }
@@ -1277,7 +1286,7 @@ fn ddl_binlog_source_sql(sql: &str, statement: &Statement, account: &AccountKey)
                 return format!(
                     "{}DEFINER={} {}",
                     &sql[..token.span.start],
-                    account.display(),
+                    account.sql_literal(),
                     &sql[token.span.start..]
                 );
             }
@@ -1368,7 +1377,7 @@ fn bind_binlog_account_targets(
             token.span.end
         };
         result.push_str(&sql[copied..token.span.start]);
-        result.push_str(&account.display());
+        result.push_str(&account.sql_literal());
         copied = end;
         bound += 1;
     }
@@ -1458,7 +1467,19 @@ pub(crate) fn credential_safe_binlog_sql_from_catalog(
                 .map(|spec| account_sql(&AccountKey::new(&spec.account.user, &spec.account.host)))
                 .collect::<Result<Vec<_>, _>>()?;
             if rendered.len() == 1 {
-                let sql = rendered.remove(0);
+                let mut sql = rendered.remove(0);
+                // SHOW omits assignments. Replay only roles specified by this
+                // statement, including when IF NOT EXISTS skipped the account.
+                if !create.default_roles.is_empty() {
+                    let roles = create
+                        .default_roles
+                        .iter()
+                        .map(|r| AccountKey::new(&r.user, &r.host).role_sql_name())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let at = "CREATE USER ".len() + auth_account_prefix(&sql)?.len();
+                    sql.insert_str(at, &format!(" DEFAULT ROLE {roles}"));
+                }
                 return Ok(if create.if_not_exists {
                     sql.replacen("CREATE USER", "CREATE USER IF NOT EXISTS", 1)
                 } else {
@@ -1501,11 +1522,11 @@ pub(crate) fn credential_safe_binlog_sql_from_catalog(
                 {
                     match account_sql(&account) {
                         Ok(value) => auth_account_prefix(&value)?,
-                        Err(_) if alter.if_exists => account.display(),
+                        Err(_) if alter.if_exists => account.sql_literal(),
                         Err(err) => return Err(err),
                     }
                 } else {
-                    account.display()
+                    account.sql_literal()
                 };
                 if alter.retain_current_password {
                     rendered.push_str(" RETAIN CURRENT PASSWORD");
@@ -1545,7 +1566,7 @@ pub(crate) fn credential_safe_binlog_sql_from_catalog(
                         {
                             prefix
                         } else {
-                            account.display()
+                            account.sql_literal()
                         }
                     );
                     // RETAIN/DISCARD belong to the authentication production,
@@ -1560,7 +1581,7 @@ pub(crate) fn credential_safe_binlog_sql_from_catalog(
                     Ok(rendered)
                 }
                 Err(_) if alter.if_exists => {
-                    Ok(format!("ALTER USER IF EXISTS {}", account.display()))
+                    Ok(format!("ALTER USER IF EXISTS {}", account.sql_literal()))
                 }
                 Err(err) => Err(err),
             }
@@ -4426,8 +4447,9 @@ impl QueryEngine for StorageQueryEngine {
         plaintext: &str,
         request: &AuthRequest<'_>,
     ) -> Result<AuthOutcome, QueryError> {
-        let login = login::LoginAccount::load(&self.db, username, host)?;
-        let account = &login.account;
+        let catalog = self.db.auth_catalog();
+        let login = login::LoginAccount::load(&catalog, username, host)?;
+        let account = login.account;
 
         let primary_ok = verify_plaintext_auth_string(
             &account.plugin,
@@ -4448,10 +4470,10 @@ impl QueryEngine for StorageQueryEngine {
                 account.password_lock_time_days,
                 current_time_ms(),
             );
-            if let Some(until) = crate::engine::auth::active_login_lock(&account, current_time_ms())
+            if let Some(until) = crate::engine::auth::active_login_lock(account, current_time_ms())
             {
                 return Err(crate::engine::auth::temporary_login_lock_error(
-                    &account, until,
+                    account, until,
                 ));
             }
             return Err(access_denied(username, host));
@@ -4494,8 +4516,9 @@ impl QueryEngine for StorageQueryEngine {
         crate::engine::access_keys::is_valid(&self.db, id, owner)
     }
     fn authenticate_request(&self, request: AuthRequest<'_>) -> Result<AuthOutcome, QueryError> {
-        let login = login::LoginAccount::load(&self.db, request.username, request.host)?;
-        let account = &login.account;
+        let catalog = self.db.auth_catalog();
+        let login = login::LoginAccount::load(&catalog, request.username, request.host)?;
+        let account = login.account;
 
         let plugin = request.auth_plugin.unwrap_or(account.plugin.as_str());
         if plugin != account.plugin {
@@ -4509,7 +4532,7 @@ impl QueryEngine for StorageQueryEngine {
             && (request.auth_response == [1]
                 || (!request.tls_established && !matches!(request.auth_response, [] | [0])));
         let fast_cache_complete = account.plugin != "caching_sha2_password"
-            || self.is_in_auth_cache(request.username, request.host);
+            || crate::engine::auth::auth_cache_complete_for_account(account);
         let primary_ok = if sha256_negotiation {
             false
         } else if empty_caching_sha2 {
@@ -4579,7 +4602,7 @@ impl QueryEngine for StorageQueryEngine {
                     current_time_ms(),
                 );
                 if let Some(until) =
-                    crate::engine::auth::active_login_lock(&account, current_time_ms())
+                    crate::engine::auth::active_login_lock(account, current_time_ms())
                 {
                     return Err(crate::engine::auth::temporary_login_lock_error(
                         &account, until,
@@ -5186,21 +5209,19 @@ impl QueryEngine for StorageQueryEngine {
                 // The full dispatcher charges the account itself.
                 if !session.internal_system_session && !full_dispatch {
                     let limits = &session.account_limits;
-                    if let Err(err) = crate::engine::auth::charge_question(
-                        &session.authenticated_as,
-                        limits.max_questions,
-                    ) {
-                        return Some(Err(err));
-                    }
-                    if limits.max_updates != 0
+                    let updates = if limits.max_updates != 0
                         && crate::replication::is_replica_write_statement(&statement)
                     {
-                        if let Err(err) = crate::engine::auth::charge_update(
-                            &session.authenticated_as,
-                            limits.max_updates,
-                        ) {
-                            return Some(Err(err));
-                        }
+                        limits.max_updates
+                    } else {
+                        0
+                    };
+                    if let Err(err) = crate::engine::auth::charge_statement(
+                        &session.authenticated_as,
+                        limits.max_questions,
+                        updates,
+                    ) {
+                        return Some(Err(err));
                     }
                 }
                 let preserve_warnings = begin_statement_diagnostics(&self.db, session, sql);

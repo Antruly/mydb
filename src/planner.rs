@@ -1444,6 +1444,7 @@ pub enum IndexAggOp {
 
 #[derive(Debug, Clone)]
 pub struct PhysicalWindowSpec {
+    pub modifier: Option<crate::parser::WindowModifier>,
     pub name: String,
     pub args: Vec<Expr>,
     pub partition_by: Vec<Expr>,
@@ -1881,13 +1882,14 @@ fn plan_query_physical_checked(
             if let Some(limit) = limit.filter(|_| ordered_window) {
                 let rows = estimated_rows(&plan);
                 let output_rows = (rows - offset as f64).max(0.0).min(limit as f64);
-                let cost = crate::engine::cbo::operator_cost::top_window(
+                let cost = crate::engine::cbo::operator_cost::top_window_with_keys(
+                    &crate::engine::cbo::CboContext::from_db(db),
                     &plan_cost(&plan),
                     rows,
                     limit as f64,
                     offset as f64,
                     plan_output_width(&plan),
-                    set.order_by.len(),
+                    sort_keys_in_plan(&plan, &set.order_by),
                 );
                 plan = PhysicalPlan::TopWindow {
                     input: Box::new(plan),
@@ -1900,9 +1902,14 @@ fn plan_query_physical_checked(
                 };
             } else if !set.order_by.is_empty() {
                 let rows = estimated_rows(&plan);
-                let mut sort_cost =
-                    plan_cost(&plan).with_added_total(rows.max(2.0) * rows.max(2.0).log2() * 0.01);
-                sort_cost.startup = sort_cost.total;
+                let sort_cost = crate::engine::cbo::operator_cost::ordered_sort(
+                    &crate::engine::cbo::CboContext::from_db(db),
+                    &plan_cost(&plan),
+                    rows,
+                    plan_output_width(&plan),
+                    sort_keys_in_plan(&plan, &set.order_by),
+                    None,
+                );
                 plan = PhysicalPlan::Sort {
                     input: Box::new(plan),
                     order_by: set.order_by.clone(),
@@ -4119,6 +4126,7 @@ fn bind_rollup_expr(
                 order_by,
                 frame,
                 inherits,
+                modifier,
                 direct_reference,
             } = *spec;
             Expr::WindowFunction {
@@ -4161,6 +4169,7 @@ fn bind_rollup_expr(
                         })
                         .transpose()?,
                     inherits,
+                    modifier,
                     direct_reference,
                 }),
             }
@@ -6708,6 +6717,7 @@ fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<Physica
         return finish_plan(db, &cbo_ctx, select, scan);
     }
     if let Some(source) = &select.json_table {
+        crate::engine::executor::select::validate_json_table_paths(&source.path, &source.columns)?;
         let columns = crate::engine::executor::select::json_table_columns(source);
         let mut seen = std::collections::HashSet::new();
         if let Some(duplicate) = columns
@@ -8056,7 +8066,7 @@ fn add_base_predicate(base_predicates: &mut [Option<Expr>], idx: usize, predicat
     base_predicates[idx] = combine_optional(base_predicates[idx].take(), predicate);
 }
 
-fn where_pushdown_safe_tables(select: &Select, table_count: usize) -> Vec<bool> {
+pub(crate) fn where_pushdown_safe_tables(select: &Select, table_count: usize) -> Vec<bool> {
     let mut safe = vec![false; table_count];
     if table_count == 0 {
         return safe;
@@ -8557,7 +8567,14 @@ fn finish_plan(
             if k <= topk_max_heap_from_env() {
                 let rows = estimated_rows(&plan);
                 let width = plan_output_width(&plan);
-                let cost = operator_cost::top_k(&plan_cost(&plan), rows, k as f64, width);
+                let cost = operator_cost::top_k_with_keys(
+                    ctx,
+                    &plan_cost(&plan),
+                    rows,
+                    k as f64,
+                    width,
+                    sort_keys_in_plan(&plan, &select.order_by),
+                );
                 plan = PhysicalPlan::TopK {
                     input: Box::new(plan),
                     order_by: select.order_by.clone(),
@@ -8574,6 +8591,7 @@ fn finish_plan(
     if !select.order_by.is_empty() && !plan_satisfies_order_by(&plan, &select.order_by) {
         let rows = estimated_rows(&plan);
         let width = plan_output_width(&plan);
+        let keys = sort_keys_in_plan(&plan, &select.order_by);
         // Phase B: when ORDER BY is paired with a concrete LIMIT and
         // there's no DISTINCT in the way, choose between a small TopK
         // heap and a deep-page TopWindow quickselect. TopWindow emits
@@ -8586,14 +8604,16 @@ fn finish_plan(
         if let Some(limit_count) = limit_val.filter(|_| !select.distinct || bounded_distinct) {
             let k = offset_val.saturating_add(limit_count);
             let input_cost = plan_cost(&plan);
-            let topk_cost = operator_cost::top_k(&input_cost, rows, k as f64, width);
-            let window_cost = operator_cost::top_window(
+            let topk_cost =
+                operator_cost::top_k_with_keys(ctx, &input_cost, rows, k as f64, width, keys);
+            let window_cost = operator_cost::top_window_with_keys(
+                ctx,
                 &input_cost,
                 rows,
                 limit_count as f64,
                 offset_val as f64,
                 width,
-                select.order_by.len(),
+                keys,
             );
             let topk_allowed = k <= topk_max;
             let want_top_window = !bounded_distinct
@@ -8634,14 +8654,9 @@ fn finish_plan(
         if !ordered_limit_planned {
             let presorted_prefix = provided_order_prefix_len(&plan, &select.order_by);
             if presorted_prefix > 0 && presorted_prefix < select.order_by.len() {
-                let cost = operator_cost::incremental_sort(
-                    ctx,
-                    &plan_cost(&plan),
-                    rows,
-                    width,
-                    presorted_prefix,
-                    select.order_by.len(),
-                );
+                let stats = prefix_distribution(&plan, &select.order_by[..presorted_prefix]);
+                let cost =
+                    operator_cost::ordered_sort(ctx, &plan_cost(&plan), rows, width, keys, stats);
                 plan = PhysicalPlan::IncrementalSort {
                     input: Box::new(plan),
                     order_by: select.order_by.clone(),
@@ -8650,7 +8665,8 @@ fn finish_plan(
                     cost,
                 };
             } else {
-                let sort_cost = operator_cost::sort(ctx, &plan_cost(&plan), rows, width);
+                let sort_cost =
+                    operator_cost::ordered_sort(ctx, &plan_cost(&plan), rows, width, keys, None);
                 plan = PhysicalPlan::Sort {
                     input: Box::new(plan),
                     order_by: select.order_by.clone(),
@@ -11001,43 +11017,44 @@ fn cte_scan_selectivity(
         } => {
             cte_scan_selectivity(stats, columns, left) * cte_scan_selectivity(stats, columns, right)
         }
+        _ => measured_cte_selectivity(stats, columns, predicate).unwrap_or(1.0),
+    }
+}
+
+/// An absent or capped distinct count carries no evidence about an equality.
+/// Keep this distinct from a measured single-value column (selectivity 1).
+fn measured_cte_selectivity(
+    stats: &crate::engine::api::CteStats,
+    columns: &[Column],
+    predicate: &Expr,
+) -> Option<f64> {
+    let (idx, count) = match predicate {
         Expr::Binary {
             op: BinaryOp::Eq,
             left,
             right,
         } => {
-            // col = const (column on either side, constant on the other).
             let idx = match (cte_col_index(left, columns), cte_col_index(right, columns)) {
-                (Some(i), None) if !expr_is_column(right) => Some(i),
-                (None, Some(i)) if !expr_is_column(left) => Some(i),
-                _ => None,
+                (Some(i), None) if !expr_is_column(right) => i,
+                (None, Some(i)) if !expr_is_column(left) => i,
+                _ => return None,
             };
-            idx.map(|i| cte_col_eq_selectivity(stats, i)).unwrap_or(1.0)
+            (idx, 1)
         }
         Expr::InList {
             expr,
             list,
             negated: false,
-        } => {
-            if let Some(i) = cte_col_index(expr, columns) {
-                let k = list.len().max(1) as f64;
-                (k * cte_col_eq_selectivity(stats, i)).min(1.0)
-            } else {
-                1.0
-            }
-        }
-        _ => 1.0,
+        } => (cte_col_index(expr, columns)?, list.len().max(1)),
+        _ => return None,
+    };
+    let column = stats.columns.get(idx)?;
+    let ndv = column.ndv?;
+    if ndv == 0 || stats.rows == 0 {
+        return None;
     }
-}
-
-/// Equality selectivity for CTE column `idx`: `1/NDV` when the NDV is known
-/// (≤ cap), else 1.0 (high-cardinality / unknown — stay conservative and do
-/// not reduce).
-fn cte_col_eq_selectivity(stats: &crate::engine::api::CteStats, idx: usize) -> f64 {
-    match stats.columns.get(idx).and_then(|c| c.ndv) {
-        Some(ndv) if ndv > 0 => 1.0 / ndv as f64,
-        _ => 1.0,
-    }
+    let non_null = column.non_null.min(stats.rows) as f64 / stats.rows as f64;
+    Some(non_null * (count as f64 / ndv as f64).min(1.0))
 }
 
 fn expr_is_column(expr: &Expr) -> bool {
@@ -13285,6 +13302,8 @@ fn choose_scan_for_source(
     }
     if let Some(mut scan) = try_plan_cte_scan(source) {
         if let PhysicalPlan::CteScan {
+            name,
+            columns,
             filter: scan_filter,
             estimated_rows,
             cost,
@@ -13293,7 +13312,17 @@ fn choose_scan_for_source(
         {
             if let Some(predicate) = filter {
                 let total_rows = (*estimated_rows).max(1.0);
-                let output_rows = estimate_filter_rows(&table.schema, &predicate, total_rows);
+                // Use a measured NDV only when it describes the predicate.
+                // A blanket floor for large spools turns selective lookups
+                // into full hash builds, especially across LIMIT barriers.
+                let output_rows = crate::engine::executor::cte::lookup_cte(name)
+                    .and_then(|cte| {
+                        cte.stats
+                            .as_ref()
+                            .and_then(|stats| measured_cte_selectivity(stats, columns, &predicate))
+                    })
+                    .map(|sel| (total_rows * sel).max(1.0))
+                    .unwrap_or_else(|| estimate_filter_rows(&table.schema, &predicate, total_rows));
                 *scan_filter = Some(predicate);
                 *estimated_rows = output_rows;
                 *cost = crate::engine::cbo::Cost::scalar(total_rows);
@@ -14629,6 +14658,7 @@ fn choose_scan_checked(
                 seq_output_rows,
                 row_width,
                 ordered_limit,
+                hints.order_by.len(),
             )
             .weighted_total();
             let force_order = hints.index_hints.iter().any(|hint| {
@@ -14673,6 +14703,11 @@ fn choose_scan_checked(
             hints,
         ));
     };
+    // Identifier-only walks miss normalized expression and ARRAY keys.
+    let mut possible_keys = possible_keys;
+    if !possible_keys.contains(&choice.index.name) {
+        possible_keys.push(choice.index.name.clone());
+    }
     let height = index_cost_height(&table.schema, &choice.index, total_rows);
     // Compute the order-preserving-LIMIT signal before `filter` and
     // `expr` are consumed by the IndexAccessKind branches below. Used
@@ -14987,6 +15022,7 @@ fn choose_scan_checked(
                 estimated_rows(&index_plan),
                 row_width,
                 row_goal,
+                hints.order_by.len(),
             )
             .weighted_total();
             let ordered_cost = plan_cost(&ordered).weighted_total();
@@ -15064,6 +15100,7 @@ fn choose_scan_checked(
                         seq_output_rows,
                         row_width,
                         limit,
+                        hints.order_by.len(),
                     )
                 })
                 .unwrap_or(scan_cost)
@@ -15232,13 +15269,15 @@ fn anticipated_ordered_limit_cost(
     input_rows: f64,
     row_width: f64,
     row_goal: usize,
+    key_count: usize,
 ) -> crate::engine::cbo::Cost {
     use crate::engine::cbo::operator_cost;
+    let keys = operator_cost::SortKeys::fixed(key_count);
 
     if row_goal <= topk_max_heap_from_env() {
-        operator_cost::top_k(&input, input_rows, row_goal as f64, row_width)
+        operator_cost::top_k_with_keys(ctx, &input, input_rows, row_goal as f64, row_width, keys)
     } else {
-        operator_cost::sort(ctx, &input, input_rows, row_width)
+        operator_cost::ordered_sort(ctx, &input, input_rows, row_width, keys, None)
     }
 }
 
@@ -16085,6 +16124,15 @@ pub(crate) fn filter_rows_source(
     expr: &Expr,
 ) -> crate::engine::cbo::SelectivitySource {
     use crate::engine::cbo::SelectivitySource as S;
+    let null_source = |e: &Expr| {
+        if expr_column_name(e)
+            .is_some_and(|c| table.stats.columns.contains_key(&normalize_expr_column(c)))
+        {
+            S::Ndv
+        } else {
+            S::Default
+        }
+    };
     match expr {
         Expr::Binary { left, op, right } if *op == BinaryOp::And || *op == BinaryOp::Or => {
             worst_selectivity_source(
@@ -16110,13 +16158,12 @@ pub(crate) fn filter_rows_source(
             Some(column) => classify_column_source(table, column, BinaryOp::Gt, &Value::Null),
             None => S::Default,
         },
-        Expr::IsNull(e) | Expr::IsNotNull(e) => match expr_column_name(e)
-            .and_then(|c| table.stats.columns.get(&normalize_expr_column(c)))
-        {
-            // Null counts come straight from ColumnStats when present.
-            Some(_) => S::Ndv,
-            None => S::Default,
-        },
+        Expr::Function {
+            name,
+            args,
+            distinct: false,
+        } if name.eq_ignore_ascii_case("ISNULL") && args.len() == 1 => null_source(&args[0]),
+        Expr::IsNull(e) | Expr::IsNotNull(e) => null_source(e),
         Expr::InList { expr, list, .. } => {
             let Some(column) = expr_column_name(expr) else {
                 return S::Default;
@@ -16938,20 +16985,32 @@ fn aggregate_state_bytes_per_group_for_plan(
         else {
             continue;
         };
-        let direct_column = args.first().and_then(expr_column_name);
-        let argument_ndv = direct_column
-            .and_then(|column| ndv_in_plan(plan, column))
-            .map(|ndv| ndv as f64)
-            // Unknown expression NDV: reserve for a meaningful fraction of
-            // input rather than pretending the set has only one member. The
-            // runtime governor remains the hard bound and can spill sooner.
-            .unwrap_or_else(|| (input_rows * 0.10).max(1.0));
-        let total_entries = input_rows.max(0.0).min(argument_ndv.max(1.0) * groups);
+        // COUNT(DISTINCT a,b,...) stores the complete tuple. Bound the
+        // independence estimate by input cardinality and do not multiply
+        // repeated arguments. GROUP_CONCAT's separator is not a key.
+        let inputs = if name.eq_ignore_ascii_case("COUNT") {
+            args.as_slice()
+        } else {
+            &args[..args.len().min(1)]
+        };
+        let mut width = 0.0;
+        let mut argument_ndv = 1.0;
+        for (idx, arg) in inputs.iter().enumerate() {
+            let column = expr_column_name(arg);
+            width += column
+                .and_then(|c| average_column_width_in_plan(plan, c))
+                .unwrap_or(32.0)
+                .clamp(1.0, 4096.0);
+            if !inputs[..idx].contains(arg) {
+                let ndv = column
+                    .and_then(|c| ndv_in_plan(plan, c))
+                    .map(|n| n as f64)
+                    .unwrap_or(input_rows * 0.10);
+                argument_ndv = (argument_ndv * ndv.max(1.0)).min(input_rows.max(1.0));
+            }
+        }
+        let total_entries = input_rows.max(0.0).min(argument_ndv * groups);
         let entries_per_group = total_entries / groups;
-        let width = direct_column
-            .and_then(|column| average_column_width_in_plan(plan, column))
-            .unwrap_or(32.0)
-            .clamp(1.0, 4096.0);
         // hashbrown control bytes/alignment + the concrete key/value headers.
         // COUNT DISTINCT's compact state stores only its canonical key;
         // SUM/AVG DISTINCT retain both key and representative value.
@@ -18770,6 +18829,25 @@ fn multi_valued_index_access(
     if prefix.len() != multi_pos {
         return None;
     }
+    // Text keys cannot cover all JSON-equal numeric spellings. A deferred
+    // parameter can also change domain on the next execution.
+    if matches!(
+        expr_part.data_type,
+        DataTypeKind::VarChar { .. } | DataTypeKind::VarBinary { .. }
+    ) && !values.iter().all(|v| match v {
+        PlanConstraintValue::Concrete(Value::String(_) | Value::SmallString(_)) => true,
+        PlanConstraintValue::Concrete(Value::Json(bytes)) => {
+            crate::engine::json::JsonbRef::new(bytes).is_ok_and(|n| {
+                matches!(
+                    n.json_type(),
+                    crate::engine::json::JsonType::String | crate::engine::json::JsonType::Boolean
+                )
+            })
+        }
+        _ => false,
+    }) {
+        return None;
+    }
     let mut keys = Vec::with_capacity(values.len());
     for value in values {
         let part = match value {
@@ -20000,18 +20078,62 @@ fn collect_multi_valued_index_constraints(
             collect_multi_valued_index_constraints(left, values_by_expr);
             collect_multi_valued_index_constraints(right, values_by_expr);
         }
+        Expr::Binary {
+            op: BinaryOp::Or, ..
+        } => {
+            // A union is complete only when every arm has a necessary
+            // probe on the same indexed source.
+            let mut pending = vec![expr];
+            let mut union = Vec::new();
+            let mut source = None;
+            while let Some(arm) = pending.pop() {
+                if let Expr::Binary {
+                    left,
+                    op: BinaryOp::Or,
+                    right,
+                } = arm
+                {
+                    pending.push(right);
+                    pending.push(left);
+                    continue;
+                }
+                if !matches!(arm, Expr::Function { .. }) {
+                    return;
+                }
+                let mut probes = HashMap::new();
+                collect_multi_valued_index_constraints(arm, &mut probes);
+                let Some((fp, values)) = probes.into_iter().next() else {
+                    return;
+                };
+                if values.is_empty() || source.is_some_and(|old| old != fp) {
+                    return;
+                }
+                source = Some(fp);
+                union.extend(values);
+            }
+            if let Some(fp) = source {
+                values_by_expr.entry(fp).or_insert(union);
+            }
+        }
         Expr::Function { name, args, .. }
             if name.eq_ignore_ascii_case("__MEMBER_OF") && args.len() == 2 =>
         {
-            let Some(value) = expr_to_plan_constraint(&args[0]) else {
+            let Some(mut value) = expr_to_plan_constraint(&args[0]) else {
                 return;
             };
+            if crate::engine::expr::expr_is_boolean_typed(&args[0]) {
+                if let PlanConstraintValue::Concrete(v @ (Value::Int(_) | Value::UInt(_))) =
+                    &mut value
+                {
+                    *v = Value::Json(crate::engine::expr::value_to_jsonb_typed(v, true));
+                }
+            }
             if matches!(&value,PlanConstraintValue::Concrete(Value::Json(bytes)) if crate::engine::json::JsonbRef::new(bytes).is_ok_and(|node|node.is_null()||node.is_array()||node.is_object()))
             {
                 return;
             }
             let fp = crate::engine::expr_program::unqualified_expr_fingerprint(&args[1]);
-            values_by_expr.entry(fp).or_default().push(value);
+            values_by_expr.entry(fp).or_insert_with(|| vec![value]);
         }
         Expr::Function { name, args, .. }
             if name.eq_ignore_ascii_case("JSON_CONTAINS") && args.len() >= 2 =>
@@ -20022,18 +20144,18 @@ fn collect_multi_valued_index_constraints(
                 let Some(source) = json_extract_expr(&args[0], &args[2]) else {
                     return;
                 };
-                let Some(value) = expr_to_single_json_array_candidate(&args[1]) else {
+                let Some(value) = expr_to_required_json_candidate(&args[1]) else {
                     return;
                 };
                 let fp = crate::engine::expr_program::unqualified_expr_fingerprint(&source);
-                values_by_expr.entry(fp).or_default().push(value);
+                values_by_expr.entry(fp).or_insert_with(|| vec![value]);
                 return;
             };
-            let Some(value) = expr_to_single_json_array_candidate(value) else {
+            let Some(value) = expr_to_required_json_candidate(value) else {
                 return;
             };
             let fp = crate::engine::expr_program::unqualified_expr_fingerprint(source);
-            values_by_expr.entry(fp).or_default().push(value);
+            values_by_expr.entry(fp).or_insert_with(|| vec![value]);
         }
         Expr::Function { name, args, .. }
             if name.eq_ignore_ascii_case("JSON_OVERLAPS") && args.len() == 2 =>
@@ -20046,84 +20168,59 @@ fn collect_multi_valued_index_constraints(
                 return;
             };
             let fp = crate::engine::expr_program::unqualified_expr_fingerprint(source);
-            values_by_expr.entry(fp).or_default().extend(values);
+            if !values.is_empty() {
+                values_by_expr.entry(fp).or_insert(values);
+            }
         }
         _ => {}
     }
 }
 
-fn expr_to_single_json_array_candidate(expr: &Expr) -> Option<PlanConstraintValue> {
-    expr_to_json_array_candidates(expr).and_then(|mut values| {
-        if values.len() == 1 {
-            Some(values.remove(0))
-        } else {
-            None
-        }
-    })
+// Any element is necessary for containment. The original predicate
+// still verifies the entire document, including all other candidates.
+fn expr_to_required_json_candidate(expr: &Expr) -> Option<PlanConstraintValue> {
+    expr_to_json_array_candidates(expr)?.into_iter().next()
 }
 
 fn expr_to_json_array_candidates(expr: &Expr) -> Option<Vec<PlanConstraintValue>> {
-    match expr_literal_value(expr)? {
-        Value::Json(bytes) => json_array_values_to_plan_constraints(&bytes),
-        Value::String(text) | Value::Decimal(text) => crate::engine::json::parse_text_opt(&text)
-            .and_then(|bytes| json_array_values_to_plan_constraints(&bytes)),
-        Value::Bytes(bytes) => {
-            let text = String::from_utf8_lossy(&bytes);
-            crate::engine::json::parse_text_opt(&text)
-                .and_then(|bytes| json_array_values_to_plan_constraints(&bytes))
-        }
-        other => Some(vec![PlanConstraintValue::Concrete(other)]),
-    }
-}
-
-fn json_array_values_to_plan_constraints(bytes: &[u8]) -> Option<Vec<PlanConstraintValue>> {
-    let dom = crate::engine::json::to_serde(bytes).ok()?;
-    let serde_json::Value::Array(items) = dom else {
-        // Scalar candidate: single-element candidate list (treat like an
-        // array with one element per MySQL semantics for JSON_CONTAINS).
-        // Non-scalar (array/object) as the whole candidate is rejected —
-        // MVI keys are scalars only.
-        return match dom {
-            serde_json::Value::Null
-            | serde_json::Value::Object(_)
-            | serde_json::Value::Array(_) => None,
-            _ => Some(vec![PlanConstraintValue::Concrete(Value::Json(
-                bytes.to_vec(),
-            ))]),
-        };
+    use crate::engine::json::{parse_text_opt, JsonbRef};
+    let bytes = match expr_literal_value(expr)? {
+        Value::Json(bytes) => bytes,
+        Value::String(text) => parse_text_opt(&text)?,
+        Value::SmallString(text) => parse_text_opt(std::str::from_utf8(text.as_slice()).ok()?)?,
+        // Do not hide an invalid document diagnostic behind an empty probe.
+        _ => return None,
     };
-    let mut values = Vec::with_capacity(items.len());
-    for item in items {
-        if item.is_null() {
-            return None;
-        }
-        // M2/C4 (fixes P2-9): if ANY element in the candidate array is
-        // itself non-scalar (nested array or object), the MVI fast path
-        // is unsound — an MVI stores CAST(... AS <scalar type> ARRAY)
-        // entries, and cast_multi_valued_index_element rejects non-scalar
-        // elements with 3903. Without this bail-out the planner would
-        // silently coerce nested items to 0 and produce false positives.
-        // Falling back to the general row-eval path is always correct.
-        if item.is_object() || item.is_array() {
-            return None;
-        }
-        values.push(PlanConstraintValue::Concrete(Value::Json(
-            crate::engine::json::from_serde(&item),
-        )));
+    let root = JsonbRef::new(&bytes).ok()?;
+    if !root.is_array() {
+        return (!root.is_null() && !root.is_object())
+            .then(|| vec![PlanConstraintValue::Concrete(Value::Json(bytes))]);
     }
-    Some(values)
+    // Keep native decimal and temporal tags. Never probe a subset of an
+    // OVERLAPS disjunction when any candidate is unsupported.
+    root.array_iter()
+        .map(|node| {
+            if node.is_null() || node.is_array() || node.is_object() {
+                return None;
+            }
+            Some(PlanConstraintValue::Concrete(Value::Json(
+                node.to_owned_bytes(),
+            )))
+        })
+        .collect()
 }
 
 fn json_extract_expr(doc: &Expr, path: &Expr) -> Option<Expr> {
     let path_value = expr_literal_value(path)?;
     let path = match path_value {
-        Value::String(s) | Value::Decimal(s) => s,
-        Value::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
-        other => other.to_display_string(),
+        Value::String(s) => s,
+        Value::SmallString(s) => std::str::from_utf8(&s).ok()?.to_owned(),
+        _ => return None,
     };
-    if path.is_empty() {
-        return None;
-    }
+    crate::engine::json::JsonPath::parse(&path)
+        .ok()?
+        .concrete_legs()
+        .ok()?;
     Some(Expr::Binary {
         left: Box::new(doc.clone()),
         op: BinaryOp::Arrow,
@@ -20544,10 +20641,10 @@ pub(crate) fn choose_join_with_hints(
             )
         });
 
-    let hj_candidate = if matches!(
-        join_hint,
-        JoinHintPref::NoHash | JoinHintPref::ForceNl | JoinHintPref::ForceIndexNlj
-    ) {
+    // An inapplicable index hint must not exclude a valid hash alternative.
+    let hj_candidate = if matches!(join_hint, JoinHintPref::NoHash | JoinHintPref::ForceNl)
+        || (matches!(join_hint, JoinHintPref::ForceIndexNlj) && inlj_data.is_some())
+    {
         None
     } else if matches!(
         join_type,
@@ -22207,6 +22304,78 @@ fn ndv_in_plan(plan: &PhysicalPlan, col: &str) -> Option<u64> {
     walk(plan, col)
 }
 
+fn sort_keys_in_plan(
+    plan: &PhysicalPlan,
+    order: &[OrderBy],
+) -> crate::engine::cbo::operator_cost::SortKeys {
+    let bytes = order
+        .iter()
+        .map(|key| {
+            expr_column_name(&key.expr)
+                .and_then(|name| average_column_width_in_plan(plan, name))
+                .unwrap_or(8.)
+        })
+        .sum();
+    crate::engine::cbo::operator_cost::SortKeys {
+        count: order.len(),
+        bytes,
+    }
+}
+
+/// A composite prefix needs a joint NDV. Do not assign a leading column's
+/// frequency to a tuple or borrow statistics from the inner side of a join.
+fn prefix_distribution(
+    mut plan: &PhysicalPlan,
+    order: &[OrderBy],
+) -> Option<crate::engine::cbo::operator_cost::PrefixDistribution> {
+    use crate::engine::cbo::operator_cost::PrefixDistribution;
+    while let PhysicalPlan::Filter { input, .. }
+    | PhysicalPlan::Limit { input, .. }
+    | PhysicalPlan::Projection {
+        input,
+        distinct: false,
+        ..
+    } = plan
+    {
+        plan = input;
+    }
+    if order.len() > 1 {
+        let keys = order.iter().map(|k| k.expr.clone()).collect::<Vec<_>>();
+        let groups =
+            composite_ndv_in_plan(plan, &keys).or_else(|| multi_column_ndv_in_plan(plan, &keys))?;
+        return Some(PrefixDistribution {
+            groups: groups as f64,
+            hot_fractions: Vec::new(),
+        });
+    }
+    if matches!(plan, PhysicalPlan::IndexNestedLoopJoin { .. }) {
+        return None;
+    }
+    let schema = plan_table_stats(plan)?;
+    let name = normalize_expr_column(expr_column_name(&order.first()?.expr)?);
+    let stats = schema.stats.columns.get(&name);
+    let nulls = stats.map_or(0, |s| s.null_count);
+    let groups = ndv_for_column(schema, &name)
+        .unwrap_or(0)
+        .saturating_add(u64::from(nulls > 0));
+    if groups == 0 {
+        return None;
+    }
+    let rows = schema.stats.row_count.max(1) as f64;
+    let mut hot_fractions = stats
+        .into_iter()
+        .flat_map(|s| s.top_values.iter().map(|v| v.count))
+        .chain(std::iter::once(nulls))
+        .map(|count| count as f64 / rows)
+        .filter(|f| *f > 1. / groups as f64)
+        .collect::<Vec<_>>();
+    hot_fractions.sort_unstable_by(|a, b| b.total_cmp(a));
+    Some(PrefixDistribution {
+        groups: groups as f64,
+        hot_fractions,
+    })
+}
+
 fn average_column_width_in_plan(plan: &PhysicalPlan, col: &str) -> Option<f64> {
     fn walk(plan: &PhysicalPlan, col: &str) -> Option<f64> {
         if let Some(schema) = plan_table_stats(plan) {
@@ -23237,6 +23406,17 @@ fn equality_between_index_part_and_left_plan(
             | crate::storage::ParamTarget::CollatedCharString { .. }
             | crate::storage::ParamTarget::Bytes
     ) && !matches!(outer_type, ExprTypeKind::String { .. } | ExprTypeKind::Null)
+    {
+        return None;
+    }
+    // A scaled DECIMAL converted by the index codec may round twice
+    // (mantissa -> f64, then division). SQL promotes the entire operand.
+    // A residual cannot recover a missing key, so keep this on a comparison
+    // path until the lookup can prove it covers the SQL domain.
+    if matches!(
+        target,
+        crate::storage::ParamTarget::Float32 | crate::storage::ParamTarget::Float64
+    ) && matches!(outer_type, ExprTypeKind::Decimal { .. })
     {
         return None;
     }
@@ -24942,16 +25122,14 @@ pub(crate) fn expr_is_deterministic(expr: &Expr) -> bool {
                 {
                     return Err(());
                 }
-                let upper = name.to_ascii_uppercase();
+                let upper = crate::engine::sys_schema::NormalizedFuncName::uppercase(name);
                 if crate::storage::schema::is_nondeterministic_function(name)
                     || matches!(
-                        crate::engine::cbo::function_cost::function_class(
-                            &name.to_ascii_lowercase()
-                        ),
+                        crate::engine::cbo::function_cost::function_class(upper.as_str()),
                         crate::engine::builtin_catalog::CostClass::Volatile
                     )
                     || name.contains('.')
-                    || !(crate::engine::cbo::function_cost::is_known_builtin_function(name)
+                    || !(crate::engine::cbo::function_cost::known_uppercase_builtin(upper.as_str())
                         || crate::parser::is_aggregate_function(name)
                         || crate::parser::IntrinsicFunction::from_name(name).is_some())
                     || matches!(
@@ -25239,7 +25417,7 @@ fn split_conjuncts(expr: &Expr, out: &mut Vec<Expr>) {
     }
 }
 
-fn expr_has_volatile_evaluation(expr: &Expr) -> bool {
+pub(crate) fn expr_has_volatile_evaluation(expr: &Expr) -> bool {
     // Volatility is query-block scoped: an uncorrelated scalar subquery is
     // materialized once, even when its body uses RAND. Do not disable the
     // outer ordered range lookup for that statement-scoped value.
@@ -26783,6 +26961,22 @@ pub(crate) fn check_only_full_group_by(db: &Database, select: &Select) -> Result
             allowed.insert(name);
         }
     }
+    // A subtotal replaces absent grouping columns with NULL. MySQL does
+    // not propagate ordinary functional dependencies across WITH ROLLUP.
+    // For explicit sets only common determinants survive every level.
+    let direct_keys = (select.group_by_modifier == GroupByModifier::Rollup
+        || !select.grouping_sets.is_empty())
+    .then(|| allowed.clone());
+    if !select.grouping_sets.is_empty() {
+        allowed.clear();
+        for (index, group) in select.group_by.iter().enumerate() {
+            if select.grouping_sets.iter().all(|set| set.contains(&index)) {
+                if let Some(name) = column_key(group) {
+                    allowed.insert(name);
+                }
+            }
+        }
+    }
     // WHERE equalities (col = col) and constants (col = literal).
     let mut equalities: Vec<(String, String)> = Vec::new();
     if let Some(selection) = &select.selection {
@@ -26893,6 +27087,13 @@ pub(crate) fn check_only_full_group_by(db: &Database, select: &Select) -> Result
         }
         if allowed.len() == before {
             break;
+        }
+    }
+    if let Some(direct_keys) = direct_keys {
+        if select.group_by_modifier == GroupByModifier::Rollup {
+            allowed = direct_keys;
+        } else {
+            allowed.extend(direct_keys);
         }
     }
     // Flag the first hidden column not covered by the closure. Columns whose

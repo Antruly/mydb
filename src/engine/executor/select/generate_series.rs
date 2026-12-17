@@ -197,6 +197,15 @@ thread_local! {
     static LATERAL_STATS:std::cell::Cell<Option<InvocationStats>>=const {std::cell::Cell::new(None)};
 }
 
+pub(super) fn record_invocation(consumed: u64) {
+    if let Some(mut stats) = LATERAL_STATS.get() {
+        stats.loops += 1;
+        stats.rows = stats.rows.saturating_add(consumed);
+        stats.maximum = stats.maximum.max(consumed);
+        LATERAL_STATS.set(Some(stats));
+    }
+}
+
 pub(super) fn measure_invocations<T>(
     run: impl FnOnce() -> Result<T, QueryError>,
 ) -> Result<(T, InvocationStats), QueryError> {
@@ -282,20 +291,15 @@ pub(super) fn lateral_join(
             rows: SourceRows::Owned(values),
             ..metadata
         };
-        // This compatibility path materializes a Cartesian upper bound. Refuse
-        // before allocating it if there is no governed work area for the join.
-        let width = left_rows
-            .first()
-            .map_or(64, |row| plan::estimate_row_bytes(row) as usize)
-            .saturating_add(columns.len().saturating_mul(64));
-        charge.add(
-            left_rows
-                .len()
-                .saturating_add(1)
-                .saturating_mul(source.rows.len().saturating_add(1))
-                .saturating_mul(width),
+        // The common materializer charges actual output including padding.
+        let joined = nested_loop_join(
+            charge,
+            left_rows,
+            left_sources,
+            &source,
+            join_type,
+            condition,
         )?;
-        let joined = nested_loop_join(left_rows, left_sources, &source, join_type, condition)?;
         return Ok((joined, source));
     }
     let mut out = Vec::new();
@@ -342,12 +346,7 @@ pub(super) fn lateral_join(
                 }
             }
         }
-        if let Some(mut stats) = LATERAL_STATS.get() {
-            stats.loops += 1;
-            stats.rows = stats.rows.saturating_add(consumed);
-            stats.maximum = stats.maximum.max(consumed);
-            LATERAL_STATS.set(Some(stats));
-        }
+        record_invocation(consumed);
         if (join_type == JoinType::Left && !matched)
             || (join_type == JoinType::Semi && matched)
             || (join_type == JoinType::Anti && !matched)

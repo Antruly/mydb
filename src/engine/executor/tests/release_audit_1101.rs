@@ -418,7 +418,7 @@ fn regex_preserves_binary_and_matches_sql_search_regions() {
         ("SELECT HEX(REGEXP_REPLACE(0xE28080,0x80,0x41))", "E24141"),
         ("SELECT REGEXP_REPLACE('abc','b*','-')", "-a--c-"),
         ("SELECT REGEXP_REPLACE('aba','a*','-')", "--b--"),
-        ("SELECT REGEXP_REPLACE('','a*','-')", "-"),
+        ("SELECT REGEXP_REPLACE('','a*','-')", ""),
         ("SELECT REGEXP_REPLACE('abc','^b','X',2)", "abc"),
         ("SELECT REGEXP_REPLACE('aaa','a*','-',1,2)", "aaa-"),
         ("SELECT REGEXP_REPLACE('abc','$','X',4)", "abcX"),

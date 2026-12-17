@@ -2,7 +2,7 @@
 
 ## Description
 
-Constructs a MySQL-compatible buffer strategy token, kept for tooling compatibility. `ST_BUFFER` itself is unsupported, so the token has no consumer in this release.
+Constructs a 12-byte token for [ST_BUFFER](st_buffer.md).
 
 ## Syntax
 
@@ -15,7 +15,7 @@ ST_BUFFER_STRATEGY(strategy [, parameter])
 | Parameter | Required | Accepted Types | Description |
 | --- | --- | --- | --- |
 | `strategy` | Yes | Strategy name | The buffer join or end-point strategy |
-| `parameter` | Depends on strategy | Positive finite number | Required for end_round, join_round, point_circle, or join_miter; omitted for end_flat |
+| `parameter` | Depends on strategy | Positive finite number | Required for end_round, join_round, point_circle, or join_miter; omitted for end_flat or point_square |
 
 ## Return Value
 
@@ -35,7 +35,7 @@ Result:
 
 ## Notes
 
-- `end_flat` accepts exactly one argument; `end_round`, `join_round`, `point_circle`, and `join_miter` accept exactly two. No form accepts both a circle parameter and a miter limit. The token validates strategy syntax only; buffer computation remains unsupported.
+- `end_flat` and `point_square` accept exactly one argument. `end_round`, `join_round`, `point_circle`, and `join_miter` accept exactly two. No form accepts both a circle parameter and a miter limit. ST_BUFFER checks the geometry type and rejects duplicate strategies.
 
 ## Related Functions
 

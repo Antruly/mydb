@@ -2,6 +2,30 @@
 
 use super::*;
 
+/// Aggregate recursive partition writes and every replay on behalf of the
+/// root join. Workers share only their parent's counters. Restore the caller
+/// on cancellation, early return, or an independent nested join.
+#[derive(Default)]
+struct ReplayIo {
+    written: std::sync::atomic::AtomicU64,
+    read: std::sync::atomic::AtomicU64,
+    partitions: std::sync::atomic::AtomicU64,
+}
+thread_local! {
+    static REPLAY_IO:std::cell::RefCell<Option<Arc<ReplayIo>>>=const {std::cell::RefCell::new(None)};
+}
+struct ReplayScope(Option<Arc<ReplayIo>>);
+impl ReplayScope {
+    fn enter(io: Option<Arc<ReplayIo>>) -> Self {
+        Self(REPLAY_IO.replace(io))
+    }
+}
+impl Drop for ReplayScope {
+    fn drop(&mut self) {
+        REPLAY_IO.replace(self.0.take());
+    }
+}
+
 /// Incremental replay of value rows or columnar partition blocks. Small blocks
 /// are coalesced into bounded, capacity-tight typed morsels.
 pub(super) struct VecJoinSpillBatchStream {
@@ -11,7 +35,28 @@ pub(super) struct VecJoinSpillBatchStream {
     columnar_reader: Option<crate::engine::executor::spill_quota::TrackedSpillReader>,
 }
 
+impl Drop for VecJoinSpillBatchStream {
+    fn drop(&mut self) {
+        self.close_columnar_reader();
+    }
+}
+
 impl VecJoinSpillBatchStream {
+    // Count partition replay, including early close and repeated hot-key
+    // passes. Output spool I/O belongs to the downstream consumer.
+    fn close_columnar_reader(&mut self) {
+        if let Some(reader) = self.columnar_reader.take() {
+            REPLAY_IO.with_borrow(|io| {
+                if let Some(io) = io {
+                    io.read
+                        .fetch_add(reader.bytes_read(), std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            crate::engine::executor::select::plan::HASH_JOIN_SPILL_READ_BYTES
+                .fetch_add(reader.bytes_read(), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     fn open_columnar(
         path: &std::path::Path,
         schema: Arc<BatchSchema>,
@@ -86,7 +131,7 @@ impl BatchOperator for VecJoinSpillBatchStream {
             let Some(first) =
                 crate::engine::executor::vec::spill::read_owned_batch(reader, self.schema.clone())?
             else {
-                self.columnar_reader = None;
+                self.close_columnar_reader();
                 return Ok(None);
             };
             let target_bytes = reader.decode_limit();
@@ -150,7 +195,7 @@ impl BatchOperator for VecJoinSpillBatchStream {
                 charge.release_bytes(charge.charged().saturating_sub(resident));
             }
             if exhausted {
-                self.columnar_reader = None;
+                self.close_columnar_reader();
             }
             // Vec growth can leave nearly twice the visible payload live.
             // A replay build is admitted by capacity, so retaining that slack
@@ -979,6 +1024,7 @@ pub(super) fn run_vec_hot_build_chunk(
     semi_out_schema: Arc<BatchSchema>,
     semi_residual: Option<(&expr_batch::BatchExprProgram, Arc<BatchSchema>)>,
     build_cap: vec_hash_join::BuildCap,
+    record: &mut dyn FnMut(usize, usize) -> Result<(), QueryError>,
     emit: &mut dyn FnMut(Batch) -> Result<(), QueryError>,
 ) -> Result<(), QueryError> {
     let build_batches = value_row_slice_to_batches(build_schema.clone(), rows);
@@ -989,7 +1035,7 @@ pub(super) fn run_vec_hot_build_chunk(
         crate::parser::JoinType::Semi | crate::parser::JoinType::Anti
     ) {
         vec_hash_join::with_vec_build_cap(build_cap, || {
-            vec_hash_join::run_semi_anti_hash_join_into(
+            vec_hash_join::run_semi_anti_hash_join_into_tracked(
                 &mut build,
                 &mut probe,
                 build_keys,
@@ -1000,6 +1046,22 @@ pub(super) fn run_vec_hot_build_chunk(
                 semi_out_schema.clone(),
                 semi_residual.clone(),
                 emit,
+                Some(record),
+            )
+        })
+    } else if join_type != crate::parser::JoinType::Inner {
+        // Track accepted ordinals in the kernel, before any output gathering.
+        // Both null extensions are deferred until every chunk has run.
+        vec_hash_join::with_vec_build_cap(build_cap, || {
+            vec_hash_join::run_outer_hash_join_into_tracked(
+                &mut build,
+                &mut probe,
+                spec.expect("outer hot partition spec"),
+                false,
+                false,
+                DEFAULT_BATCH_ROWS.min(1024),
+                emit,
+                Some(record),
             )
         })
     } else {
@@ -1015,27 +1077,31 @@ pub(super) fn run_vec_hot_build_chunk(
     }
 }
 
-pub(super) fn hot_row_identity(row: &[Value]) -> Result<Vec<u8>, QueryError> {
-    let mut key = Vec::new();
-    for value in row {
-        crate::engine::executor::select::grace::write_value(&mut key, value).map_err(|e| {
-            crate::storage::error(crate::error::catalog::ER_UNKNOWN_ERROR, e.to_string())
-        })?;
+/// Visible row order is stable when a completed columnar spill is reopened.
+/// Equal values may have different residual outcomes; track row instances.
+#[derive(Default)]
+struct HotMatches(Vec<u64>);
+impl HotMatches {
+    fn mark(
+        &mut self,
+        index: usize,
+        charge: &mut mem_budget::ScopedCharge,
+    ) -> Result<(), QueryError> {
+        let word = index / 64;
+        if word >= self.0.len() {
+            let new_len = (word + 1).next_power_of_two();
+            charge.add_non_spillable((new_len - self.0.len()) * 8)?;
+            self.0.reserve_exact(new_len - self.0.len());
+            self.0.resize(new_len, 0);
+        }
+        self.0[word] |= 1u64 << (index % 64);
+        Ok(())
     }
-    Ok(key)
-}
-
-pub(super) fn insert_hot_match(
-    set: &mut std::collections::HashSet<Vec<u8>>,
-    row: &[Value],
-    charge: &mut mem_budget::ScopedCharge,
-) -> Result<(), QueryError> {
-    let key = hot_row_identity(row)?;
-    if !set.contains(&key) {
-        charge.add(key.capacity().saturating_add(64))?;
-        set.insert(key);
+    fn contains(&self, index: usize) -> bool {
+        self.0
+            .get(index / 64)
+            .is_some_and(|word| word & (1u64 << (index % 64)) != 0)
     }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1056,7 +1122,7 @@ pub(super) fn run_vec_hot_partition_chunked(
     build_cap: vec_hash_join::BuildCap,
     emit: &mut dyn FnMut(Batch) -> Result<(), QueryError>,
 ) -> Result<(), QueryError> {
-    use std::collections::HashSet;
+    let mut build_base = 0usize;
 
     let build_cols_first = spec.is_some_and(|spec| spec.build_cols_first);
     let preserve_build = join_type == crate::parser::JoinType::Full
@@ -1081,12 +1147,12 @@ pub(super) fn run_vec_hot_partition_chunked(
     let mut pending = Vec::<Vec<Value>>::new();
     let mut pending_bytes = 0u64;
     let mut ledger_charge = mem_budget::ScopedCharge::new(0);
-    let mut matched_probe_rows = HashSet::<Vec<u8>>::new();
-    let mut matched_build_rows = HashSet::<Vec<u8>>::new();
+    let mut matched_probe_rows = HotMatches::default();
+    let mut matched_build_rows = HotMatches::default();
 
     let mut process = |pending: &mut Vec<Vec<Value>>,
-                       matched_probe_rows: &mut HashSet<Vec<u8>>,
-                       matched_build_rows: &mut HashSet<Vec<u8>>|
+                       matched_probe_rows: &mut HotMatches,
+                       matched_build_rows: &mut HotMatches|
      -> Result<(), QueryError> {
         if pending.is_empty() {
             return Ok(());
@@ -1095,45 +1161,19 @@ pub(super) fn run_vec_hot_partition_chunked(
         while let Some((start, end)) = ranges.pop() {
             crate::engine::executor::select::plan::HASH_JOIN_SKEW_CHUNKS
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let mut consume = |batch: Batch| -> Result<(), QueryError> {
-                if matches!(
-                    join_type,
-                    crate::parser::JoinType::Semi | crate::parser::JoinType::Anti
-                ) {
-                    for row_idx in batch.visible_indices() {
-                        insert_hot_match(
-                            matched_probe_rows,
-                            &batch.row(row_idx),
-                            &mut ledger_charge,
-                        )?;
-                    }
-                    return Ok(());
+            let mut record = |probe: usize, build: usize| {
+                if preserve_probe
+                    || matches!(
+                        join_type,
+                        crate::parser::JoinType::Semi | crate::parser::JoinType::Anti
+                    )
+                {
+                    matched_probe_rows.mark(probe, &mut ledger_charge)?;
                 }
-                if preserve_build || preserve_probe {
-                    let build_cols = build_schema.len();
-                    let probe_cols = probe_schema.len();
-                    for row_idx in batch.visible_indices() {
-                        let row = batch.row(row_idx);
-                        let (build, probe) = if build_cols_first {
-                            (
-                                &row[..build_cols],
-                                &row[build_cols..build_cols + probe_cols],
-                            )
-                        } else {
-                            (
-                                &row[probe_cols..probe_cols + build_cols],
-                                &row[..probe_cols],
-                            )
-                        };
-                        if preserve_probe {
-                            insert_hot_match(matched_probe_rows, probe, &mut ledger_charge)?;
-                        }
-                        if preserve_build {
-                            insert_hot_match(matched_build_rows, build, &mut ledger_charge)?;
-                        }
-                    }
+                if preserve_build {
+                    matched_build_rows.mark(build_base + start + build, &mut ledger_charge)?;
                 }
-                emit(batch)
+                Ok(())
             };
             let matched = run_vec_hot_build_chunk(
                 &pending[start..end],
@@ -1150,7 +1190,8 @@ pub(super) fn run_vec_hot_partition_chunked(
                 semi_out_schema.clone(),
                 semi_residual.clone(),
                 build_cap,
-                &mut consume,
+                &mut record,
+                emit,
             );
             match matched {
                 Ok(()) => (),
@@ -1173,6 +1214,7 @@ pub(super) fn run_vec_hot_partition_chunked(
                 Err(error) => return Err(error),
             };
         }
+        build_base += pending.len();
         pending.clear();
         Ok(())
     };
@@ -1212,47 +1254,60 @@ pub(super) fn run_vec_hot_partition_chunked(
         _ => spec.expect("outer hot partition spec").out_schema.clone(),
     };
     let mut final_rows = Vec::new();
-    let mut probe =
-        VecJoinSpillBatchStream::open_columnar(probe_path, probe_schema.clone(), charger.clone())?;
-    while let Some(batch) = probe.next_batch()? {
-        for row_idx in batch.visible_indices() {
-            crate::engine::cancel::check_cancelled()?;
-            let probe_row = batch.row(row_idx);
-            let matched = matched_probe_rows.contains(&hot_row_identity(&probe_row)?);
-            match join_type {
-                crate::parser::JoinType::Semi if matched => final_rows.push(probe_row),
-                crate::parser::JoinType::Anti if !matched => final_rows.push(probe_row),
-                crate::parser::JoinType::Left
-                | crate::parser::JoinType::Right
-                | crate::parser::JoinType::Full
-                    if preserve_probe && !matched =>
-                {
-                    let join_spec = spec.expect("outer hot partition spec");
-                    let null_build = vec![Value::Null; build_schema.fields().len()];
-                    let mut row = Vec::with_capacity(
-                        build_schema.fields().len() + probe_schema.fields().len(),
-                    );
-                    if join_spec.build_cols_first {
-                        row.extend(null_build);
-                        row.extend(probe_row);
-                    } else {
-                        row.extend(probe_row);
-                        row.extend(null_build);
+    if preserve_probe
+        || matches!(
+            join_type,
+            crate::parser::JoinType::Semi | crate::parser::JoinType::Anti
+        )
+    {
+        let mut ordinal = 0usize;
+        let mut probe = VecJoinSpillBatchStream::open_columnar(
+            probe_path,
+            probe_schema.clone(),
+            charger.clone(),
+        )?;
+        while let Some(batch) = probe.next_batch()? {
+            for row_idx in batch.visible_indices() {
+                crate::engine::cancel::check_cancelled()?;
+                let probe_row = batch.row(row_idx);
+                let matched = matched_probe_rows.contains(ordinal);
+                ordinal += 1;
+                match join_type {
+                    crate::parser::JoinType::Semi if matched => final_rows.push(probe_row),
+                    crate::parser::JoinType::Anti if !matched => final_rows.push(probe_row),
+                    crate::parser::JoinType::Left
+                    | crate::parser::JoinType::Right
+                    | crate::parser::JoinType::Full
+                        if preserve_probe && !matched =>
+                    {
+                        let join_spec = spec.expect("outer hot partition spec");
+                        let null_build = vec![Value::Null; build_schema.fields().len()];
+                        let mut row = Vec::with_capacity(
+                            build_schema.fields().len() + probe_schema.fields().len(),
+                        );
+                        if join_spec.build_cols_first {
+                            row.extend(null_build);
+                            row.extend(probe_row);
+                        } else {
+                            row.extend(probe_row);
+                            row.extend(null_build);
+                        }
+                        final_rows.push(row);
                     }
-                    final_rows.push(row);
+                    _ => {}
                 }
-                _ => {}
-            }
-            if final_rows.len() >= 1024 {
-                for batch in
-                    value_rows_to_batches(final_schema.clone(), std::mem::take(&mut final_rows))
-                {
-                    emit(batch)?;
+                if final_rows.len() >= 1024 {
+                    for batch in
+                        value_rows_to_batches(final_schema.clone(), std::mem::take(&mut final_rows))
+                    {
+                        emit(batch)?;
+                    }
                 }
             }
         }
     }
     if preserve_build {
+        let mut ordinal = 0usize;
         let join_spec = spec.expect("build-preserved hot partition spec");
         let null_probe = vec![Value::Null; probe_schema.fields().len()];
         let mut build =
@@ -1260,7 +1315,9 @@ pub(super) fn run_vec_hot_partition_chunked(
         while let Some(batch) = build.next_batch()? {
             for row_idx in batch.visible_indices() {
                 let build_row = batch.row(row_idx);
-                if matched_build_rows.contains(&hot_row_identity(&build_row)?) {
+                let matched = matched_build_rows.contains(ordinal);
+                ordinal += 1;
+                if matched {
                     continue;
                 }
                 let mut row =
@@ -2132,8 +2189,24 @@ pub(super) fn run_vec_grace_hash_join_stream(
     }
     let spill_bytes = build_spill_bytes.saturating_add(probe_writers.finish()?);
     drop(probe_progress);
+    use crate::engine::executor::select::plan::{
+        HASH_JOIN_GRACE_PARTITIONS, HASH_JOIN_SPILL_BYTES,
+    };
+    HASH_JOIN_GRACE_PARTITIONS.fetch_add(partitions as u64, std::sync::atomic::Ordering::Relaxed);
+    HASH_JOIN_SPILL_BYTES.fetch_add(spill_bytes, std::sync::atomic::Ordering::Relaxed);
     VEC_HASH_JOIN_SPILL_BYTES.fetch_add(spill_bytes, std::sync::atomic::Ordering::Relaxed);
-    analyze_stats::add_pending_hash_join_spill(spill_bytes, partitions as u64);
+    let io = if depth == 0 {
+        analyze_stats::is_recording().then(|| Arc::new(ReplayIo::default()))
+    } else {
+        REPLAY_IO.with_borrow(Clone::clone)
+    };
+    let _scope = ReplayScope::enter(io.clone());
+    if let Some(io) = &io {
+        io.written
+            .fetch_add(spill_bytes, std::sync::atomic::Ordering::Relaxed);
+        io.partitions
+            .fetch_add(partitions as u64, std::sync::atomic::Ordering::Relaxed);
+    }
     if bloom_filtered > 0 {
         crate::engine::executor::select::plan::record_hash_join_bloom_filtered_n(bloom_filtered);
         analyze_stats::add_pending_runtime_filter_rejected(bloom_filtered);
@@ -2239,6 +2312,7 @@ pub(super) fn run_vec_grace_hash_join_stream(
             let mut handles = Vec::with_capacity(workers);
             for _ in 0..workers {
                 let worker_context = execution_context.clone();
+                let worker_io = io.clone();
                 let cursor = &cursor;
                 let charger = tmp.charger();
                 let tmp_path = tmp.path().to_path_buf();
@@ -2252,6 +2326,7 @@ pub(super) fn run_vec_grace_hash_join_stream(
                 handles.push(scope.spawn(
                     move || -> Result<Vec<(usize, GraceJoinOutput)>, QueryError> {
                         let run = move || -> Result<Vec<(usize, GraceJoinOutput)>, QueryError> {
+                            let _scope = ReplayScope::enter(worker_io);
                             let mut local = Vec::new();
                             loop {
                                 let partition =
@@ -2324,6 +2399,16 @@ pub(super) fn run_vec_grace_hash_join_stream(
                 ));
             };
             output.append(batches);
+        }
+    }
+    if depth == 0 {
+        if let Some(io) = io {
+            use std::sync::atomic::Ordering::Relaxed;
+            analyze_stats::add_pending_hash_join_spill(
+                io.written.load(Relaxed),
+                io.partitions.load(Relaxed),
+                io.read.load(Relaxed),
+            );
         }
     }
     Ok(output)

@@ -23,6 +23,7 @@ mod compare;
 mod jsonb;
 pub(crate) mod mysql_binary;
 mod path;
+pub(crate) mod schema_numbers;
 
 #[cfg(test)]
 mod tests;
@@ -30,7 +31,7 @@ mod tests;
 pub(crate) use compare::{compare, compare_nodes, equality_key};
 pub(crate) use jsonb::write_json_string as append_quoted_text;
 pub(crate) use jsonb::{
-    build_array, build_object, encode_charged, ArrayIter, JsonType, JsonbRef, ObjectIter,
+    build_array, build_object, encode_charged, key_order, ArrayIter, JsonType, JsonbRef, ObjectIter,
 };
 
 pub(crate) fn quote_text(text: &str) -> String {
@@ -196,48 +197,55 @@ fn read_uvarint_slow(b: &[u8], pos: &mut usize) -> Result<u64, QueryError> {
 /// `error 3141` (mentioning `func` / `arg_pos`) on invalid input.
 pub(crate) fn parse_text(text: &str, arg_pos: usize, func: &str) -> Result<Vec<u8>, QueryError> {
     let dom = parse_dom(text, |_| invalid_json_text(arg_pos, func))?;
+    if func.eq_ignore_ascii_case("cast") && crate::engine::expr::mysql80_expression_compat() {
+        return Ok(jsonb::encode_text_dom(&dom));
+    }
     encode_document(text, &dom)
+}
+
+fn has_wide_integer(text: &str) -> bool {
+    if text.len() < 20 {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let (mut i, mut quoted, mut escaped) = (0, false, false);
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = false;
+            }
+        } else if byte == b'"' {
+            quoted = true;
+        } else if byte == b'-' || byte.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && matches!(bytes[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+            {
+                i += 1;
+            }
+            let token = &text[start..i];
+            if !token.contains(['.', 'e', 'E'])
+                && token.parse::<i64>().is_err()
+                && token.parse::<u64>().is_err()
+            {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Keep wide integer tokens exact instead of staging them through serde's
 /// f64 fallback. Ordinary JSON keeps the existing single-parse fast path.
 fn encode_document(text: &str, dom: &serde_json::Value) -> Result<Vec<u8>, QueryError> {
-    fn has_wide_integer(text: &str) -> bool {
-        let bytes = text.as_bytes();
-        let (mut i, mut quoted, mut escaped) = (0, false, false);
-        while i < bytes.len() {
-            let byte = bytes[i];
-            if quoted {
-                if escaped {
-                    escaped = false;
-                } else if byte == b'\\' {
-                    escaped = true;
-                } else if byte == b'"' {
-                    quoted = false;
-                }
-            } else if byte == b'"' {
-                quoted = true;
-            } else if byte == b'-' || byte.is_ascii_digit() {
-                let start = i;
-                i += 1;
-                while i < bytes.len()
-                    && matches!(bytes[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
-                {
-                    i += 1;
-                }
-                let token = &text[start..i];
-                if !token.contains(['.', 'e', 'E'])
-                    && token.parse::<i64>().is_err()
-                    && token.parse::<u64>().is_err()
-                {
-                    return true;
-                }
-                continue;
-            }
-            i += 1;
-        }
-        false
-    }
     fn encode_raw(text: &str) -> Result<Vec<u8>, QueryError> {
         let text = text.trim();
         let invalid = |_| invalid_json_text(1, "JSON");
@@ -357,6 +365,31 @@ pub(crate) fn binary_charset_error() -> QueryError {
         .error("Cannot create a JSON value from a string with CHARACTER SET 'binary'.")
 }
 
+/// Only writes require MySQL-compatible key widths. Keep historical
+/// documents readable even if they cannot be encoded in a row event.
+pub(crate) fn validate_column_keys(bytes: &[u8]) -> Result<(), QueryError> {
+    if bytes.len() <= usize::from(u16::MAX) {
+        return Ok(());
+    }
+    fn visit(node: JsonbRef<'_>) -> Result<(), QueryError> {
+        if node.as_bytes().len() <= usize::from(u16::MAX) {
+            return Ok(());
+        }
+        for (key, child) in node.object_iter() {
+            if key.len() > usize::from(u16::MAX) {
+                return Err(crate::error::catalog::ER_JSON_KEY_TOO_BIG
+                    .error("The JSON object contains a key name that is too long."));
+            }
+            visit(child)?;
+        }
+        for child in node.array_iter() {
+            visit(child)?;
+        }
+        Ok(())
+    }
+    visit(JsonbRef::new(bytes)?)
+}
+
 /// Shared by assignment and direct row encoding, including bulk import.
 /// Already encoded JSON is borrowed without allocating or reparsing.
 pub(crate) fn column_value<'a>(
@@ -366,7 +399,10 @@ pub(crate) fn column_value<'a>(
     use crate::types::Value;
     use std::borrow::Cow;
     let text = match value {
-        Value::Json(bytes) => return Ok(Cow::Borrowed(bytes)),
+        Value::Json(bytes) => {
+            validate_column_keys(bytes)?;
+            return Ok(Cow::Borrowed(bytes));
+        }
         Value::String(text) => text.as_str(),
         Value::SmallString(text) => {
             std::str::from_utf8(text).map_err(|_| binary_charset_error())?
@@ -383,15 +419,12 @@ pub(crate) fn column_value<'a>(
             "Invalid JSON text: {err} in value for column '{column}'"
         ))
     })?;
-    Ok(Cow::Owned(encode_document(text, &dom)?))
+    let encoded = encode_document(text, &dom)?;
+    validate_column_keys(&encoded)?;
+    Ok(Cow::Owned(encoded))
 }
 
-/// Parse JSON text, returning `None` (rather than an error) on invalid
-/// input. Used by the `->` / `->>` operators, which yield SQL NULL instead
-/// of raising when the left operand is not valid JSON. Documents deeper
-/// than [`MAX_JSON_DEPTH`] are treated as invalid (yielding `None`) so a
-/// runaway path expression cannot silently accept a document a plain
-/// [`parse_text`] would have rejected.
+/// Speculative parser for optimizations. SQL evaluation still reports errors.
 pub(crate) fn parse_text_opt(text: &str) -> Option<Vec<u8>> {
     parse_text(text, 1, "JSON path").ok()
 }
@@ -401,8 +434,7 @@ pub(crate) fn from_serde(value: &serde_json::Value) -> Vec<u8> {
     jsonb::encode(value)
 }
 
-/// Decode `jsonb` bytes into a [`serde_json::Value`] DOM. Used by the
-/// structural mutators that are easier to express on a tree.
+/// Decode a JSONB document for consumers requiring a serde DOM.
 pub(crate) fn to_serde(jsonb: &[u8]) -> Result<serde_json::Value, QueryError> {
     JsonbRef::new(jsonb)?.to_serde()
 }
@@ -698,6 +730,7 @@ pub(crate) fn scalar_from_typed_value(
 /// Compact bound conversion carried by compiled JSON value arguments.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum SqlScalarSource {
+    Boolean,
     Bit(u8),
     Binary(u8),
 }
@@ -727,6 +760,7 @@ impl SqlScalarSource {
             _ => {}
         }
         match self {
+            Self::Boolean => crate::engine::expr::value_to_jsonb_typed(&value, true),
             Self::Bit(bits) => {
                 let source = crate::engine::expr_type::ExprType::new(
                     crate::engine::expr_type::ExprTypeKind::Bit { bits },

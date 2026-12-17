@@ -695,7 +695,7 @@ fn execute_explain_inner(
         if select.for_update {
             return Err(lateral::analyze_error());
         }
-        return lateral::analyze_series(db, session, registry, select, format);
+        return lateral::analyze_bindings(db, session, registry, select, format, true);
     }
     if !analyze && session.sysvars.sql_notes {
         crate::engine::api::push_statement_warning(
@@ -712,6 +712,9 @@ fn execute_explain_inner(
         );
     }
     if lateral::in_select(&select) {
+        if analyze && lateral::can_measure_derived(db, &select) {
+            return lateral::analyze_bindings(db, session, registry, select, format, false);
+        }
         if analyze {
             return Err(lateral::analyze_error());
         }
@@ -3683,6 +3686,7 @@ fn plan_select_with_inline_derived_for_explain(
     use std::sync::Arc;
 
     crate::planner_decorrelate::derived::pushdown_derived_predicates_with_db(db, select);
+    super::prune_grouped_derived_order(db, select)?;
 
     let stub_inner = |alias: String,
                       sub: &crate::parser::SubQuery|
@@ -5848,6 +5852,9 @@ fn json_close_node_with_actual(out: &mut String, indent: &str, actual: Option<No
                 ", \"runtime_filter_rejected\": {}",
                 s.runtime_filter_rejected
             ));
+        }
+        if s.join_leaf_pairs > 0 {
+            extra.push_str(&format!(", \"actual_leaf_pairs\": {}", s.join_leaf_pairs));
         }
         if s.build_rows > 0 || s.probe_rows > 0 || s.match_rows > 0 {
             extra.push_str(&format!(

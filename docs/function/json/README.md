@@ -81,3 +81,38 @@ it does not measure reusable storage. JSON schemas use the Draft 4 subset suppor
 by the validator; see the two schema-function pages for success/failure forms.
 
 JSON_TABLE is a table function, not a scalar function: see [JSON_TABLE](../../json-table.md) for row paths, typed columns, lateral input and nested expansion.
+
+## Choosing an access path
+
+Use `j->'$.key'` to keep a JSON result or `j->>'$.key'` for unquoted text.
+Use `value MEMBER OF(j->'$.tags')` to test a scalar against array elements.
+JSON booleans and numbers are distinct. For example,
+`JSON_ARRAY(2 > 1, 1)` returns `[true, 1]`. Older materialized expressions
+may contain numeric 0 or 1. Recompute them from the original predicates
+only when the application expects booleans.
+
+See [JSON index selection](../../statement/ddl/create-index.md#json-index-selection),
+[JSON_ARRAYAGG](../aggregate-window/json_arrayagg.md) and
+[JSON_OBJECTAGG](../aggregate-window/json_objectagg.md).
+
+## Column writes and upgrades
+
+Each object key in a JSON column, including nested objects, is limited to
+65,535 UTF-8 bytes. New writes exceeding this limit fail with error 3151
+even when binary logging is disabled. Existing documents remain readable.
+Before enabling ROW logging, check older tables for oversized keys. Such
+keys can prevent encoding the before-image of an update or delete.
+
+With PyMySQL installed and `WB_PASSWORD` supplied by the environment, run
+the following from the source tree for each JSON column. Use a read-only
+account and a unique row identifier. Schedule the scan for a quiet period.
+
+```sh
+python3 scripts/check_json_keys.py --user reader --id id app events payload
+```
+
+The script streams one table column and its identifier, reporting one
+offending key length per affected row. Exit 0 means the scan completed
+without a finding. Review any listed rows against the original source data
+before changing keys. The scan does not modify data or check other
+binary-log size limits.

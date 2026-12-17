@@ -483,28 +483,29 @@ pub(crate) fn binding(
         if !crate::engine::expr::row_security_enabled() {
             return Err(violation("row_security=OFF cannot bypass row security"));
         }
-        let roles = auth.effective_roles(&ctx);
-        for policy in &security.policies {
-            if policy.command != Command::All && policy.command != command {
-                continue;
-            }
-            if !policy.public
-                && !policy
-                    .roles
-                    .iter()
-                    .any(|r| r == &ctx.authenticated_as || roles.contains(r))
-            {
-                continue;
-            }
-            for (id, name) in &policy.table_dependencies {
-                if !db.table(name).is_ok_and(|table| table.object_id == *id) {
-                    return Err(violation(
-                        "Row security policy dependency changed or disappeared",
-                    ));
+        let expression = auth.with_effective_roles(&ctx, |roles| {
+            for policy in &security.policies {
+                if policy.command != Command::All && policy.command != command {
+                    continue;
+                }
+                if !policy.public
+                    && !policy
+                        .roles
+                        .iter()
+                        .any(|r| r == &ctx.authenticated_as || roles.contains(r))
+                {
+                    continue;
+                }
+                for (id, name) in &policy.table_dependencies {
+                    if !db.table(name).is_ok_and(|table| table.object_id == *id) {
+                        return Err(violation(
+                            "Row security policy dependency changed or disappeared",
+                        ));
+                    }
                 }
             }
-        }
-        let expression = predicate(&auth, &ctx, table, &security, command, check)?;
+            predicate_for_roles(roles, &ctx, table, &security, command, check)
+        })?;
         crate::engine::executor::rls::authorize_policy_dependencies(
             db,
             &auth,
@@ -1374,7 +1375,19 @@ pub fn predicate(
     command: Command,
     check: bool,
 ) -> Result<Expr, QueryError> {
-    let roles = auth.effective_roles(ctx);
+    auth.with_effective_roles(ctx, |roles| {
+        predicate_for_roles(roles, ctx, table, security, command, check)
+    })
+}
+
+fn predicate_for_roles(
+    roles: &std::collections::BTreeSet<crate::engine::auth::AccountKey>,
+    ctx: &AuthorizationContext,
+    table: &TableSchema,
+    security: &RowSecurity,
+    command: Command,
+    check: bool,
+) -> Result<Expr, QueryError> {
     let mut allow = None;
     let mut restrict = None;
     for policy in &security.policies {

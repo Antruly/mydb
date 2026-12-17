@@ -160,7 +160,7 @@ pub(crate) fn register(reg: &mut Registry) {
     ));
 
     // mandatory_roles (MySQL 8.0) — roles implicitly granted to every account.
-    // Stored as the raw sysvar string; parsed on demand into role keys.
+    // Validate once and publish the original spelling and role keys together.
     reg.register(SysVar::settable(
         SysVarDef::new(
             "mandatory_roles",
@@ -172,8 +172,8 @@ pub(crate) fn register(reg: &mut Registry) {
         |_ctx| SysVarValue::String(crate::engine::auth::mandatory_roles_raw()),
         |ctx: &mut WriteCtx<'_>, v: SysVarValue| -> Result<(), QueryError> {
             let raw = v.to_display_string();
+            let roles = crate::engine::auth::checked_mandatory_roles(&raw)?;
             if let Some(db) = ctx.db {
-                let roles = crate::engine::auth::parse_mandatory_roles(&raw);
                 let contains_system_user = db.with_auth_catalog(|auth| {
                     roles.iter().any(|role| auth.account_is_system_user(role))
                 })?;
@@ -184,7 +184,7 @@ pub(crate) fn register(reg: &mut Registry) {
                     ));
                 }
             }
-            crate::engine::auth::set_mandatory_roles_raw(&raw);
+            crate::engine::auth::publish_mandatory_roles(raw, roles);
             Ok(())
         },
     ));

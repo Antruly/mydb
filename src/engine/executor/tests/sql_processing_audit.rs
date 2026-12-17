@@ -189,7 +189,7 @@ fn sqlproc_date_values_and_unsigned_materialization_match_metadata() {
 #[test]
 fn sqlproc_field_uses_string_integer_and_mixed_numeric_domains() {
     let (_dir, e) = fixture(&[]);
-    assert_eq!(rows(&e,"SELECT FIELD(1,'1.0'),FIELD('1.0',1),FIELD('a','A'),FIELD(NULL,NULL),FIELD(9007199254740993,9007199254740992),FIELD(1.0,1),FIELD(-1,CAST(18446744073709551615 AS UNSIGNED))"),vec![vec!["1","1","1","0","0","1","0"]]);
+    assert_eq!(rows(&e,"SELECT FIELD(1,'1.0'),FIELD('1.0',1),FIELD('a','A'),FIELD(NULL,NULL),FIELD(9007199254740993,9007199254740992),FIELD(1.0,1),FIELD(-1,CAST(18446744073709551615 AS UNSIGNED)),FIELD(-1,CAST(18446744073709551615 AS DECIMAL(20,0)))"),vec![vec!["1","1","1","0","0","1","1","0"]]);
 }
 
 #[test]
@@ -284,7 +284,7 @@ fn sqlproc_unsupported_clauses_error_without_side_effects() {
     let (_dir, e) = fixture(&["CREATE TABLE t(a INT,b INT)", "INSERT INTO t VALUES(1,2)"]);
     for sql in [
         "SELECT SUM(a) WITHIN GROUP(ORDER BY b) FROM t",
-        "SELECT FIRST_VALUE(a) IGNORE NULLS OVER(ORDER BY b) FROM t",
+        "SELECT SUM(a) IGNORE NULLS OVER(ORDER BY b) FROM t",
     ] {
         assert_eq!(e.execute(sql).unwrap_err().code(), 1235);
     }

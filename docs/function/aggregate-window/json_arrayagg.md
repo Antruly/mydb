@@ -8,6 +8,7 @@ Aggregates values in the group into a JSON array; also usable as a window aggreg
 
 ```sql
 JSON_ARRAYAGG(expr)
+JSON_ARRAYAGG(expr) WITHIN GROUP (ORDER BY sort_key [ASC | DESC] [, ...])
 JSON_ARRAYAGG(expr) OVER (window_spec)
 ```
 
@@ -16,6 +17,7 @@ JSON_ARRAYAGG(expr) OVER (window_spec)
 | Parameter | Required | Accepted Types | Description |
 | --- | --- | --- | --- |
 | `expr` | Yes | Any SQL expression | Expression to evaluate. |
+| `sort_key` | No | SQL expression | Use a unique final key for deterministic ordering of ties. |
 
 ## Return Value
 

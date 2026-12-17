@@ -414,6 +414,17 @@ def build_cases():
                 comparison="numeric",
             )
         )
+    cases.append(
+        dict(
+            id="percentile_cont",
+            name="PERCENTILE_CONT",
+            category="aggregate-window",
+            sql="SELECT id%1024 AS k,PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY n) AS result FROM bench GROUP BY id%1024",
+            comparison="numeric",
+            oracle_class="wb_extension",
+            mysql_unavailable="wb_extension",
+        )
+    )
     extra_aggregate = {
         "GROUP_CONCAT": "SELECT id%1024 AS k,GROUP_CONCAT(s ORDER BY id SEPARATOR ':') AS result FROM bench GROUP BY id%1024",
         "GROUPING": "SELECT id%1024 AS k,GROUPING(id%1024) AS result FROM bench GROUP BY id%1024 WITH ROLLUP",
@@ -696,6 +707,24 @@ def build_cases():
             workload_note="Non-NULL constructor arguments; the separate nullable constructor case remains a semantic differential test.",
         )
     )
+    # Compare areas independently of ring orientation and vertex order.
+    # The rectangle overlaps both benchmark polygons without crossing their holes.
+    rectangle = "ST_GEOMFROMTEXT('POLYGON((4 4,12 4,12 12,4 12,4 4))')"
+    for name, operands in {
+        "ST_BUFFER": "gp,1+id%3,ST_BUFFER_STRATEGY('point_square')",
+        "ST_UNION": f"poly,{rectangle}",
+        "ST_INTERSECTION": f"poly,{rectangle}",
+        "ST_DIFFERENCE": f"poly,{rectangle}",
+        "ST_SYMDIFFERENCE": f"poly,{rectangle}",
+    }.items():
+        case = make_case(
+            name,
+            "spatial",
+            f"ST_AREA({name}({operands}))",
+            oracle_class="mysql80_community",
+        )
+        case["comparison"] = "numeric"
+        cases.append(case)
     additional_types = {
         "TYPE_UNSIGNED_HIGH_ADD": "CAST(u+9223372036854775808 AS UNSIGNED)+7",
         "TYPE_UNSIGNED_HIGH_COMPARE": "CAST(u+9223372036854775808 AS UNSIGNED)>9223372036855275808",

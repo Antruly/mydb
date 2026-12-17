@@ -6952,3 +6952,115 @@ fn canonical_like_bounds_keep_text_histogram_rank_and_null_cardinality() {
         engine.execute("DROP TABLE rank_bounds").unwrap();
     }
 }
+
+#[test]
+fn derived_inputs_keep_only_live_columns_and_push_bound_filters() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE products (id INT, units INT, active INT, payload TEXT, secret INT INVISIBLE)").unwrap();
+    engine
+        .execute("CREATE TABLE labels (pid INT, label VARCHAR(12), payload TEXT)")
+        .unwrap();
+    let db = engine.db_for_tests();
+    let Statement::Select(mut select) = crate::parser::parse_statement(
+        "SELECT d.units, l.label FROM (SELECT p.* FROM products p) d
+         LEFT JOIN (SELECT pid, label, payload FROM labels) l ON d.id=l.pid
+         WHERE active=1 AND l.label IS NULL ORDER BY d.units",
+    )
+    .unwrap() else {
+        unreachable!()
+    };
+    let pushed =
+        crate::planner_decorrelate::derived::pushdown_derived_predicates_with_db(db, &mut select);
+    assert_eq!(pushed, 1);
+    let left = select.derived.as_ref().unwrap().as_select().unwrap();
+    let right = select.joins[0]
+        .derived
+        .as_ref()
+        .unwrap()
+        .as_select()
+        .unwrap();
+    assert_eq!(
+        query_output_column_names(db, left).unwrap(),
+        ["id", "units"]
+    );
+    assert_eq!(
+        query_output_column_names(db, right).unwrap(),
+        ["pid", "label"]
+    );
+    assert!(left.selection.is_some());
+    assert!(right.selection.is_none());
+    assert!(matches!(select.selection, Some(Expr::IsNull(_))));
+}
+
+#[test]
+fn derived_input_null_function_uses_column_statistics() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE nullable_counts (n INT)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO nullable_counts VALUES (NULL),(NULL),(NULL),(0)")
+        .unwrap();
+    engine.execute("ANALYZE TABLE nullable_counts").unwrap();
+    let schema = engine.db_for_tests().table("nullable_counts").unwrap();
+    for (predicate, expected) in [("ISNULL(n)", 3.0), ("NOT ISNULL(n)", 1.0)] {
+        let filter = parsed_filter(&format!("SELECT * FROM nullable_counts WHERE {predicate}"));
+        assert_eq!(estimate_filter_rows(&schema, &filter, 4.0), expected);
+    }
+}
+
+#[test]
+fn derived_input_join_estimates_preserve_selective_lookups_without_ndv() {
+    use crate::engine::api::{CteColumnStats, CteResult, CteStats};
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    let db = engine.db_for_tests();
+    let Statement::Select(select) = parse_statement("SELECT flag FROM spool WHERE flag=1").unwrap()
+    else {
+        unreachable!()
+    };
+    let source = &select.from[0];
+    let columns = vec![Column {
+        name: "flag".into(),
+        column_type: ColumnType::Long,
+        source: Default::default(),
+    }];
+    let estimate = |stats: Option<CteStats>| {
+        let spool =
+            CteResult::stub_for_explain(columns.clone(), 80_000.0).with_stats(stats.map(Arc::new));
+        crate::engine::executor::cte::with_cte_registry(
+            HashMap::from([("spool".into(), Arc::new(spool))]),
+            || {
+                let table = plan_table(db, source).unwrap();
+                let scan = choose_scan_for_source(
+                    db,
+                    source,
+                    &table,
+                    select.selection.clone(),
+                    &ScanHints::none(),
+                )
+                .unwrap();
+                estimated_rows(&scan)
+            },
+        )
+    };
+    let measured = CteStats {
+        rows: 80_000,
+        columns: vec![CteColumnStats {
+            non_null: 80_000,
+            ndv: Some(2),
+        }],
+    };
+    assert_eq!(estimate(Some(measured.clone())), 40_000.0);
+    let mut nullable = measured.clone();
+    nullable.columns[0].non_null = 40_000;
+    assert_eq!(estimate(Some(nullable)), 20_000.0);
+    // Without a measured NDV, retain the ordinary equality estimate. A
+    // 25% floor would price an 80k-row key lookup as 20k probes.
+    let mut capped = measured;
+    capped.columns[0].ndv = None;
+    assert_eq!(estimate(Some(capped)), default_eq_rows(80_000.0));
+    assert_eq!(estimate(None), default_eq_rows(80_000.0));
+}

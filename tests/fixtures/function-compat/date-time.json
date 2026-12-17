@@ -1285,6 +1285,82 @@
             "errno": 1582,
             "sqlstate": "42000"
           }
+        },
+        {
+          "id": "table_input",
+          "tags": [
+            "column",
+            "table_input",
+            "null",
+            "boundary"
+          ],
+          "setup": [
+            "CREATE TEMPORARY TABLE typed_input(i INT PRIMARY KEY,v VARCHAR(40))",
+            "INSERT INTO typed_input VALUES (1,'2024-02-29 23:59:59.9999999'),(2,NULL),(3,'2024-02-29 23:59:59.9999994'),(4,'2024-02-29 23:59:59.9999999'),(5,'bad')"
+          ],
+          "sql": "SELECT DATE(v) FROM typed_input WHERE i<5 ORDER BY i",
+          "cleanup": [
+            "DROP TEMPORARY TABLE typed_input"
+          ],
+          "expected": {
+            "status": "ok",
+            "rows": [
+              [
+                "2024-03-01"
+              ],
+              [
+                "NULL"
+              ],
+              [
+                "2024-02-29"
+              ],
+              [
+                "2024-03-01"
+              ]
+            ],
+            "warning_codes": [],
+            "column_types": [
+              "Date"
+            ]
+          },
+          "mysql_probe": {
+            "status": "ok",
+            "rows": [
+              [
+                "2024-03-01"
+              ],
+              [
+                "NULL"
+              ],
+              [
+                "2024-02-29"
+              ],
+              [
+                "2024-03-01"
+              ]
+            ],
+            "warning_codes": [],
+            "columns": []
+          },
+          "wb_probe": {
+            "status": "ok",
+            "rows": [
+              [
+                "2024-03-01"
+              ],
+              [
+                "NULL"
+              ],
+              [
+                "2024-02-29"
+              ],
+              [
+                "2024-03-01"
+              ]
+            ],
+            "warning_codes": [],
+            "columns": []
+          }
         }
       ]
     },

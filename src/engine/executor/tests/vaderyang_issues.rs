@@ -147,7 +147,7 @@ fn issue_28_binary_string_rounding() {
     }
     assert_eq!(
         result(&engine, "SELECT ROUND(X'3132'),TRUNCATE(X'3132',0)").rows,
-        vec![vec![Value::UInt(12594), Value::UInt(12594)]]
+        vec![vec![Value::Double(12594.0), Value::Double(12594.0)]]
     );
     for (sql, expected) in [
         (

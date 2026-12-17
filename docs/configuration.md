@@ -85,6 +85,13 @@ eases incremental migration of existing configurations. Test, benchmark,
 crash-injection, and debug environment switches cannot be written into the config
 file.
 
+## Logical imports
+
+`ENGINE=MyISAM` declarations in logical SQL imports are converted to native
+transactional storage by default with SQL warning 1235; no startup switch is
+required. Metadata and binlog DDL report `InnoDB`. See [engine conversion and
+semantic differences](statement/ddl/create-table.md#engine-conversion-for-logical-imports).
+
 ## Logical replication credentials and write protection
 
 Configuring a MySQL replication channel enables `wb_replica_read_only` by
@@ -358,8 +365,8 @@ can close immediately.
   arguments, working directory, environment, and standard streams after the
   graceful shutdown sequence. The replacement has a new PID and waits for the
   old process to release the data-directory lock. Set `WB_RESTART_DISABLE=1`
-  when an external supervisor owns process replacement. Native Windows Service
-  registration and SCM lifecycle handling are not implemented.
+  when an external supervisor owns process replacement. The [Windows service](windows-service.md)
+  leaves restart to SCM. SQL `RESTART` returns error 3707 in service mode.
 - By default, startup is refused when the middle of the WAL is corrupted but
   record frames remain beyond it; the original is not truncated. Explicitly
   setting `WB_WAL_FORCE_RECOVER=1` allows lossy recovery, saving
@@ -687,3 +694,19 @@ on effective memory/CPU. Inspect SHOW GLOBAL VARIABLES for registered SQL values
 - [Operations and backup settings](configuration-operations.md)
 - [AI HTTP and REST settings](configuration-services.md)
 - [Precedence](#precedence-and-when-settings-take-effect) and [persistence](#system-variable-scope-and-persistence-protection)
+
+## MySQL 8.0 expression compatibility
+
+Set `mysql80_expression_compat=ON` in the startup configuration or use
+`WB_MYSQL80_EXPRESSION_COMPAT=ON` before starting the server. The default is
+OFF. The setting is process-wide and requires a restart. It changes the
+following expression results to follow MySQL 8.0.46 on 64-bit platforms.
+
+* `UNIX_TIMESTAMP(value)` returns zero beyond 3001-01-18 23:59:59 UTC (epoch second 32536771199). The default supports timestamps through year 9999.
+* A JSON text cast converts integer tokens beyond signed and unsigned 64-bit range to double precision. This can round large integers. The default preserves the digits.
+* An integer branch of a decimal conditional can display without fractional padding.
+* In non-strict floating-point arithmetic, a VARCHAR field with exactly two unparsed bytes after its numeric prefix can convert without warning 1292. Literal and strict conversion diagnostics are unchanged.
+
+The option does not change the storage format or rewrite existing rows. Keep
+it consistent across nodes. Before switching, check generated columns,
+expression indexes and materialized values for dependencies on these rules.

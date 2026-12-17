@@ -888,7 +888,7 @@ pub(crate) fn update_variance(target: &mut ExtraAggregateState, value: f64) {
     let delta = value - target.var_mean;
     target.var_mean += delta / target.var_n as f64;
     let delta_after = value - target.var_mean;
-    target.var_m2 += delta * delta_after;
+    target.var_m2 = delta.mul_add(delta_after, target.var_m2);
 }
 
 fn finalize_distinct(distinct: Option<&DistinctState>, kind: AggregateKind) -> Value {

@@ -6,14 +6,16 @@ from pymysql.constants import COMMAND, FIELD_TYPE, FLAG
 from pymysql.protocol import FieldDescriptorPacket
 
 
-def prepared(cn, sql):
+def prepared(cn, sql, *, stable_types=False):
     cn._execute_command(COMMAND.COM_STMT_PREPARE, sql)
     response = cn._read_packet().get_all_data()
     require(response[0] == 0, response)
     statement, count, parameters = struct.unpack_from("<IHH", response, 1)
     require(parameters == 0, 'acceptance check failed: parameters == 0')
-    for _ in range(count):
-        cn._read_packet()
+    prepared_types = [
+        FieldDescriptorPacket(cn._read_packet().get_all_data(), "utf8").type_code
+        for _ in range(count)
+    ]
     if count:
         require(cn._read_packet().is_eof_packet(), 'acceptance check failed: cn._read_packet().is_eof_packet()')
     try:
@@ -39,12 +41,19 @@ def prepared(cn, sql):
                         "<Q" if field.flags & FLAG.UNSIGNED else "<q", row.read(8)
                     )[0]
                 )
+            elif field.type_code == FIELD_TYPE.DOUBLE:
+                values.append(struct.unpack("<d", row.read(8))[0])
+            elif field.type_code in (FIELD_TYPE.VAR_STRING, FIELD_TYPE.LONG_BLOB, 242):
+                values.append(row.read_length_coded_string())
             elif field.type_code in (FIELD_TYPE.DECIMAL, FIELD_TYPE.NEWDECIMAL):
                 values.append(row.read_length_coded_string().decode("ascii"))
             else:
                 raise AssertionError(("unexpected wire type", field.type_code))
         require(row._position == len(row.get_all_data()), "binary row has trailing bytes")
         require(cn._read_packet().is_eof_packet(), 'acceptance check failed: cn._read_packet().is_eof_packet()')
+        if stable_types:
+            executed_types = [f.type_code for f in fields]
+            require(prepared_types == executed_types, (sql, prepared_types, executed_types))
         return dict(
             types=[f.type_code for f in fields],
             scales=[f.scale for f in fields],

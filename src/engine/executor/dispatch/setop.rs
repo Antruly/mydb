@@ -218,15 +218,15 @@ fn execute_set_operation_unlimited(
     // SELECT that the table-oriented transaction router does not classify.
     // Always attempt to lower the complete query graph; unsupported leaves
     // return `None` before opening a source and continue to the scalar lane.
+    let (txn, _snapshot_guard) = if read_only {
+        let (txn, guard) = tx::autocommit_read_only_view_with_guard(db, session);
+        (txn, Some(guard))
+    } else if session.current_txn.is_none() {
+        tx::lazy_read_only_transaction_view_with_guard(db, session)
+    } else {
+        tx::current_transaction_read_select_view(db, session)?
+    };
     {
-        let (txn, _snapshot_guard) = if read_only {
-            let (txn, guard) = tx::autocommit_read_only_view_with_guard(db, session);
-            (txn, Some(guard))
-        } else if session.current_txn.is_none() {
-            tx::lazy_read_only_transaction_view_with_guard(db, session)
-        } else {
-            tx::current_transaction_read_select_view(db, session)?
-        };
         let mut inline_ctes = std::collections::HashMap::new();
         materialize_setop_inline_derived(
             db,
@@ -307,7 +307,9 @@ fn execute_set_operation_unlimited(
             "set operation requires SELECT result on the right",
         ));
     };
-    combine_set_operation_results(op, all, left, right, order_by, limit, offset, db.data_dir())
+    crate::engine::executor::select::eval::with_subquery_context(db, txn, || {
+        combine_set_operation_results(op, all, left, right, order_by, limit, offset, db.data_dir())
+    })
 }
 
 /// Combine two already-materialised set-operation branches into the final
@@ -3214,100 +3216,30 @@ pub(in crate::engine::executor) fn combine_set_operation_results(
         data_dir,
     )?;
     if !order_by.is_empty() {
-        // Resolve each ORDER BY item against the set operation's output
-        // columns. MySQL semantics: bare column names and ordinals bind
-        // to the first SELECT's result columns; arbitrary expressions
-        // over those columns are allowed; table-qualified names are
-        // rejected (1250) and aggregates are rejected (3028).
-        enum SetOpOrderKey {
-            Column(usize),
-            Expr(Expr),
-        }
-        let mut keys: Vec<SetOpOrderKey> = Vec::with_capacity(order_by.len());
-        let mut needs_expr_eval = false;
-        for (n, item) in order_by.iter().enumerate() {
-            let key = match &item.expr {
-                Expr::Identifier(name) => SetOpOrderKey::Column(
-                    columns
-                        .iter()
-                        .position(|c| c.name.eq_ignore_ascii_case(name))
-                        .ok_or_else(|| {
-                            error(
-                                crate::error::catalog::ER_BAD_FIELD_ERROR,
-                                format!("Unknown column '{name}' in 'order clause'"),
-                            )
-                        })?,
-                ),
-                // `ORDER BY N` on a set operation refers to the N-th output
-                // column. The parser leaves the literal in place here (a set
-                // operation's select list is not visible at that point), so
-                // resolve it against the materialized columns.
-                Expr::Literal(crate::parser::Literal::Int(pos)) if *pos >= 0 => {
-                    SetOpOrderKey::Column(set_operation_order_index(*pos as u64, columns.len())?)
-                }
-                Expr::Literal(crate::parser::Literal::UInt(pos)) => {
-                    SetOpOrderKey::Column(set_operation_order_index(*pos, columns.len())?)
-                }
-                Expr::CompoundIdentifier(parts) => {
-                    let table = parts.first().map(String::as_str).unwrap_or("");
-                    return Err(error(
-                        crate::error::catalog::ER_TABLENAME_NOT_ALLOWED_HERE,
-                        format!(
-                            "Table '{table}' from one of the SELECTs cannot be used in \
-                             global ORDER BY"
-                        ),
-                    ));
-                }
-                expr => {
-                    if crate::engine::executor::select::expr_has_aggregate(expr) {
-                        return Err(error(
-                            crate::error::catalog::ER_AGGREGATE_ORDER_FOR_UNION,
-                            format!(
-                                "Expression #{} of ORDER BY contains aggregate function and \
-                                 applies to a UNION",
-                                n + 1
-                            ),
-                        ));
-                    }
-                    needs_expr_eval = true;
-                    SetOpOrderKey::Expr(expr.clone())
-                }
+        let mut order_by = order_by;
+        for (n, item) in order_by.iter_mut().enumerate() {
+            crate::engine::executor::select::external_sort::validate_set_order(
+                &item.expr,
+                n,
+                columns.iter().map(|c| c.name.as_str()),
+            )?;
+            let ordinal = match &item.expr {
+                Expr::Literal(crate::parser::Literal::Int(pos)) if *pos >= 0 => Some(*pos as u64),
+                Expr::Literal(crate::parser::Literal::UInt(pos)) => Some(*pos),
+                _ => None,
             };
-            keys.push(key);
+            if let Some(pos) = ordinal {
+                let idx = set_operation_order_index(pos, columns.len())?;
+                // Only ordinals can refer to a duplicate output name.
+                item.expr = Expr::CompoundIdentifier(vec![
+                    format!("__set_{idx}"),
+                    columns[idx].name.clone(),
+                ]);
+            }
         }
-        // Expression keys evaluate through the legacy evaluator against a
-        // synthetic single-table view of the output columns. Built once;
-        // `column_index` falls back to a linear name scan over `columns`,
-        // whose order matches the row value layout.
-        let synth = needs_expr_eval.then(|| synthetic_set_op_schema(&columns));
-        let mut fields = crate::engine::executor::sort::fields_from_order_by(&order_by);
-        let sort_schema = synthetic_set_op_schema(&columns);
-        for (field, key) in fields.iter_mut().zip(&keys) {
-            let expr = match key {
-                SetOpOrderKey::Column(i) => Expr::Identifier(columns[*i].name.clone()),
-                SetOpOrderKey::Expr(expr) => expr.clone(),
-            };
-            field.collation_id = crate::engine::expr::expr_collation(&expr, &sort_schema)
-                .map(|info| info.collation_id);
-        }
-        let key_fn = |row: &Vec<Value>| -> Vec<Value> {
-            keys.iter()
-                .map(|key| match key {
-                    SetOpOrderKey::Column(i) => row.get(*i).cloned().unwrap_or(Value::Null),
-                    SetOpOrderKey::Expr(expr) => synth
-                        .as_ref()
-                        .and_then(|schema| crate::engine::expr::eval_expr(expr, schema, row).ok())
-                        .unwrap_or(Value::Null),
-                })
-                .collect()
-        };
-        if !(crate::engine::executor::sort::key_encode::sort_key_encode_enabled()
-            && crate::engine::executor::sort::key_encode::try_sort_by_encoded_keys(
-                &mut rows, &fields, key_fn,
-            ))
-        {
-            crate::engine::executor::sort::sort_by_cached_keys(&mut rows, &fields, key_fn);
-        }
+        rows = crate::engine::executor::select::external_sort::sort_set_rows(
+            data_dir, &columns, rows, &order_by,
+        )?;
     }
     // Honor auto-parameterized LIMIT/OFFSET (`LimitValue::Placeholder`) by
     // resolving through the shared helpers rather than dropping non-`Rows`.
@@ -3383,7 +3315,9 @@ pub(in crate::engine::executor) fn execute_set_operation_rows(
         return chained_union_all(left, right);
     }
     let (left, right) = execute_set_op_branches_maybe_parallel(db, txn, left, right, registry)?;
-    combine_set_operation_results(op, all, left, right, order_by, limit, offset, db.data_dir())
+    crate::engine::executor::select::eval::with_subquery_context(db, txn, || {
+        combine_set_operation_results(op, all, left, right, order_by, limit, offset, db.data_dir())
+    })
 }
 
 /// Lower inline-derived relations inside a session-free set-operation graph to
@@ -3420,6 +3354,7 @@ fn materialize_setop_inline_derived<'q>(
     match statement {
         crate::parser::QueryMut::Select(select) => {
             crate::planner::normalize_select_predicates(db, select);
+            crate::engine::executor::select::prune_grouped_derived_order(db, select)?;
             if let Some(derived) = select.derived.take() {
                 let alias = select
                     .from

@@ -23,7 +23,7 @@ use super::json_err;
 use super::jsonb::JsonbRef;
 use crate::types::QueryError;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Leg {
     Member(String),
     MemberWild,
@@ -33,7 +33,7 @@ enum Leg {
     Recursive,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IdxSpec {
     FromStart(usize),
     FromLast(usize),
@@ -44,9 +44,9 @@ enum IdxSpec {
 /// and JSON_VALUE require a path that addresses at most one location; MySQL
 /// rejects `*` / `**` / `[*]` there with error 3149.
 #[derive(Debug, Clone)]
-pub(crate) enum ConcreteLeg {
+pub(crate) enum ConcreteLeg<'a> {
     /// `.key` / `."quoted key"`.
-    Member(String),
+    Member(&'a str),
     /// `[N]` counted from the start of the array.
     Index(usize),
     /// `[last]` (offset 0) / `[last - N]` counted from the end.
@@ -92,7 +92,12 @@ impl JsonPath {
                         legs.push(Leg::Member(key));
                     } else {
                         let start = i;
-                        while i < n && !matches!(bytes[i], b'.' | b'[' | b'*' | b' ' | b'\t') {
+                        while i < n
+                            && !matches!(
+                                bytes[i],
+                                b'.' | b'[' | b'*' | b' ' | b'\t' | b'\n' | b'\r'
+                            )
+                        {
                             i += 1;
                         }
                         if i == start {
@@ -123,6 +128,11 @@ impl JsonPath {
                         let first = parse_index_spec(bytes, &mut i, path)?;
                         skip_ws(bytes, &mut i);
                         if consume_keyword(bytes, &mut i, b"to") {
+                            if !bytes[i - 3].is_ascii_whitespace()
+                                || !bytes.get(i).is_some_and(u8::is_ascii_whitespace)
+                            {
+                                return Err(invalid_path_at(path, i));
+                            }
                             skip_ws(bytes, &mut i);
                             let last = parse_index_spec(bytes, &mut i, path)?;
                             skip_ws(bytes, &mut i);
@@ -140,7 +150,7 @@ impl JsonPath {
                 }
                 b'*' => {
                     // `**` recursive descent.
-                    if i + 1 < n && bytes[i + 1] == b'*' {
+                    if i + 1 < n && bytes[i + 1] == b'*' && bytes.get(i + 2) != Some(&b'*') {
                         legs.push(Leg::Recursive);
                         has_wildcard = true;
                         i += 2;
@@ -171,11 +181,15 @@ impl JsonPath {
         self.eval_one_mode::<false>(node)
     }
 
-    fn eval_one_mode<'a, const AUTO_WRAP: bool>(
-        &self,
+    fn eval_one_mode<'a, const AUTO_WRAP: bool>(&self, node: JsonbRef<'a>) -> Option<JsonbRef<'a>> {
+        Self::navigate::<AUTO_WRAP>(node, &self.legs)
+    }
+
+    fn navigate<'a, const AUTO_WRAP: bool>(
         mut node: JsonbRef<'a>,
+        legs: &[Leg],
     ) -> Option<JsonbRef<'a>> {
-        for leg in &self.legs {
+        for leg in legs {
             node = match leg {
                 Leg::Member(key) => node.get(key)?,
                 Leg::Index(spec) => resolve_index::<AUTO_WRAP>(node, *spec)?,
@@ -183,6 +197,48 @@ impl JsonPath {
             };
         }
         Some(node)
+    }
+
+    // Each concrete path can reuse the parent (including a missing
+    // parent) of the preceding sibling. The cache lives for one document.
+    pub(crate) fn eval_sibling<'a>(
+        &self,
+        root: JsonbRef<'a>,
+        previous: Option<(&Self, Option<JsonbRef<'a>>)>,
+    ) -> (Option<JsonbRef<'a>>, Option<JsonbRef<'a>>) {
+        debug_assert!(!self.has_wildcard);
+        let Some((last, prefix)) = self.legs.split_last() else {
+            return (None, Some(root));
+        };
+        let parent = match previous {
+            _ if prefix.is_empty() => Some(root),
+            Some((path, parent)) if path.legs.split_last().is_some_and(|(_, p)| p == prefix) => {
+                parent
+            }
+            _ => Self::navigate::<true>(root, prefix),
+        };
+        (
+            parent,
+            parent.and_then(|node| Self::navigate::<true>(node, std::slice::from_ref(last))),
+        )
+    }
+
+    pub(crate) fn array_wildcard(&self) -> bool {
+        matches!(self.legs.as_slice(), [Leg::IndexWild])
+    }
+
+    pub(crate) fn first_matches<'a>(
+        &self,
+        root: JsonbRef<'a>,
+        limit: usize,
+    ) -> smallvec::SmallVec<[JsonbRef<'a>; 8]> {
+        if !self.has_wildcard {
+            return self.eval_one(root).into_iter().collect();
+        }
+        if self.array_wildcard() {
+            return root.array_iter().take(limit).collect();
+        }
+        self.eval_general_limited::<true>(root, limit)
     }
 
     /// All nodes matching the path under `root`, in document order.
@@ -211,6 +267,13 @@ impl JsonPath {
         &self,
         root: JsonbRef<'a>,
     ) -> smallvec::SmallVec<[JsonbRef<'a>; 8]> {
+        self.eval_general_limited::<AUTO_WRAP>(root, usize::MAX)
+    }
+    fn eval_general_limited<'a, const AUTO_WRAP: bool>(
+        &self,
+        root: JsonbRef<'a>,
+        limit: usize,
+    ) -> smallvec::SmallVec<[JsonbRef<'a>; 8]> {
         let mut out = smallvec::SmallVec::new();
         let deduplicate = self.legs.iter().any(|leg| matches!(leg, Leg::Recursive));
         let mut seen = smallvec::SmallVec::<[usize; 8]>::new();
@@ -234,6 +297,9 @@ impl JsonPath {
                 };
                 if unique {
                     out.push(node);
+                    if out.len() == limit {
+                        break;
+                    }
                 }
                 continue;
             };
@@ -303,11 +369,13 @@ impl JsonPath {
     /// wildcard / recursive-descent token. Used by the single-location
     /// operations (mutators, JSON_CONTAINS, JSON_VALUE) that MySQL forbids
     /// from using `*`, `**`, or `[*]`.
-    pub(crate) fn concrete_legs(&self) -> Result<Vec<ConcreteLeg>, QueryError> {
-        let mut out = Vec::with_capacity(self.legs.len());
+    pub(crate) fn concrete_legs(
+        &self,
+    ) -> Result<smallvec::SmallVec<[ConcreteLeg<'_>; 8]>, QueryError> {
+        let mut out = smallvec::SmallVec::with_capacity(self.legs.len());
         for leg in &self.legs {
             out.push(match leg {
-                Leg::Member(key) => ConcreteLeg::Member(key.clone()),
+                Leg::Member(key) => ConcreteLeg::Member(key),
                 Leg::Index(IdxSpec::FromStart(i)) => ConcreteLeg::Index(*i),
                 Leg::Index(IdxSpec::FromLast(off)) => ConcreteLeg::IndexFromLast(*off),
                 Leg::MemberWild | Leg::IndexWild | Leg::Range(_, _) | Leg::Recursive => {
@@ -371,7 +439,7 @@ fn parse_quoted_key(bytes: &[u8], i: &mut usize, path: &str) -> Result<String, Q
 fn parse_index_spec(bytes: &[u8], i: &mut usize, path: &str) -> Result<IdxSpec, QueryError> {
     skip_ws(bytes, i);
     // Optional `last` keyword.
-    if bytes[*i..].len() >= 4 && bytes[*i..*i + 4].eq_ignore_ascii_case(b"last") {
+    if bytes[*i..].len() >= 4 && &bytes[*i..*i + 4] == b"last" {
         *i += 4;
         skip_ws(bytes, i);
         let mut off = 0usize;
@@ -389,7 +457,7 @@ fn parse_index_spec(bytes: &[u8], i: &mut usize, path: &str) -> Result<IdxSpec, 
 
 fn consume_keyword(bytes: &[u8], i: &mut usize, keyword: &[u8]) -> bool {
     let end = (*i).saturating_add(keyword.len());
-    if end <= bytes.len() && bytes[*i..end].eq_ignore_ascii_case(keyword) {
+    if end <= bytes.len() && &bytes[*i..end] == keyword {
         *i = end;
         true
     } else {
@@ -405,7 +473,13 @@ fn valid_unquoted_member(value: &str) -> bool {
     if !(first == '_' || first == '$' || first.is_alphabetic()) {
         return false;
     }
-    chars.all(|ch| ch == '_' || ch == '$' || ch.is_alphanumeric())
+    chars.all(|ch| {
+        ch == '_'
+            || ch == '$'
+            || ch.is_alphanumeric()
+            || unicode_normalization::char::is_combining_mark(ch)
+            || matches!(ch, '\u{200c}' | '\u{200d}')
+    })
 }
 
 fn range_is_statically_descending(first: IdxSpec, last: IdxSpec) -> bool {
@@ -444,7 +518,8 @@ fn parse_uint(bytes: &[u8], i: &mut usize, path: &str) -> Result<usize, QueryErr
     }
     std::str::from_utf8(&bytes[start..*i])
         .ok()
-        .and_then(|s| s.parse::<usize>().ok())
+        .and_then(|s| s.parse::<u32>().ok())
+        .map(|n| n as usize)
         .ok_or_else(|| invalid_path(path))
 }
 

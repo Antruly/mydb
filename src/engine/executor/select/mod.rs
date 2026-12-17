@@ -294,12 +294,39 @@ fn expression_column_source_for_expr(
             width: crate::engine::expr_type::IntegerWidth::Int,
             ..
         }
-    ) && matches!(expr,Expr::Function { name,.. } if matches!(crate::engine::sys_schema::NormalizedFuncName::new(name).as_str(),
-        "YEAR" | "DATEDIFF" | "DAYOFWEEK" | "DAYOFMONTH" | "DAYOFYEAR" | "QUARTER"
-        | "MONTH" | "WEEKDAY" | "WEEK" | "WEEKOFYEAR" | "ASCII" | "STRCMP"
-        | "CHAR_LENGTH" | "CHARACTER_LENGTH" | "CRC32"))
+    ) && crate::engine::expr_type::computed_int_uses_bigint_wire(expr)
     {
         source.wire_type = Some(8);
+    }
+    // Protocol string families may differ from the in-memory value or
+    // from the compact type chosen when materializing a table.
+    if let Some((wire, length)) =
+        crate::engine::expr_type::string_wire_override(expr, descriptor.column_type())
+    {
+        source.wire_type = Some(wire);
+        source.length = length.or(source.length);
+    }
+    match expr {
+        Expr::Function { name, .. }
+            if name.eq_ignore_ascii_case("GROUP_CONCAT")
+                && self::aggregate::group_concat_max_len() > 512 =>
+        {
+            source.wire_type = Some(251)
+        }
+        Expr::Binary {
+            op: crate::parser::BinaryOp::LongArrow,
+            ..
+        } => source.wire_type = Some(251),
+        Expr::Case { .. }
+            if matches!(
+                descriptor.kind,
+                crate::engine::expr_type::ExprTypeKind::Temporal { .. }
+            ) =>
+        {
+            source.flags &=
+                !(crate::mysql::protocol::BINARY_FLAG | crate::mysql::protocol::UNSIGNED_FLAG);
+        }
+        _ => {}
     }
     source.dynamic_parameter |= crate::engine::expr::xml::parameter_dependent_result(expr);
     source
@@ -360,7 +387,7 @@ fn execute_select_with_cte_joins_inner(
     stmt: Select,
     registry: &SessionRegistry,
 ) -> Result<QueryResponse, QueryError> {
-    let mut lateral_series_charge = super::mem_budget::ScopedCharge::new(0);
+    let mut join_charge = super::mem_budget::ScopedCharge::new(0);
     // Materialise FROM[0] and each join target, then evaluate the joins.
     // When every join is a plain comma/CROSS join (no ON, not lateral) and a
     // WHERE clause is present, route through the equi-join-aware greedy path:
@@ -397,6 +424,8 @@ fn execute_select_with_cte_joins_inner(
             let mut current_rows = source_to_plan_rows(&primary_source)?;
             let mut all_sources: Vec<MaterializedSource> = vec![primary_source];
             for join in &stmt.joins {
+                let _previous_charge =
+                    std::mem::replace(&mut join_charge, super::mem_budget::ScopedCharge::new(0));
                 if join.lateral {
                     let derived = match join.derived.as_ref() {
                         Some(derived) => derived,
@@ -417,7 +446,7 @@ fn execute_select_with_cte_joins_inner(
                         join.condition.as_ref(),
                         registry,
                         &all_sources,
-                        &mut lateral_series_charge,
+                        &mut join_charge,
                     )?;
                     current_rows = joined_rows;
                     all_sources.push(right_source);
@@ -431,6 +460,7 @@ fn execute_select_with_cte_joins_inner(
                     registry,
                 )?;
                 current_rows = nested_loop_join(
+                    &mut join_charge,
                     current_rows,
                     &all_sources,
                     &right_source,
@@ -603,7 +633,10 @@ fn execute_select_with_cte_joins_inner(
         }
         let aggregate_calls = planner::collect_aggregate_calls_scoped(db, &stmt);
         slot_exprs.extend(aggregate_calls.iter());
-        let slots: Vec<AggregateSlot> = collect_aggregate_slots(&slot_exprs);
+        let mut slots: Vec<AggregateSlot> = collect_aggregate_slots(&slot_exprs);
+        for slot in &mut slots {
+            slot.bind_input_domain(|expr| infer_expr_descriptor(expr, &all_sources));
+        }
 
         struct GroupBucket {
             keys: Vec<Value>,
@@ -1395,7 +1428,7 @@ fn nested_loop_lateral_join(
     condition: Option<&Expr>,
     registry: &SessionRegistry,
     left_sources: &[MaterializedSource],
-    series_charge: &mut super::mem_budget::ScopedCharge,
+    output_charge: &mut super::mem_budget::ScopedCharge,
 ) -> Result<(Vec<self::plan::PlanRow>, MaterializedSource), QueryError> {
     use crate::parser::JoinType;
     if generate_series::source(derived).is_some() {
@@ -1408,13 +1441,13 @@ fn nested_loop_lateral_join(
             join_type,
             condition,
             left_sources,
-            series_charge,
+            output_charge,
         );
     }
-    if matches!(join_type, JoinType::Right) {
+    if matches!(join_type, JoinType::Right | JoinType::Full) {
         return Err(error(
             crate::error::catalog::ER_NOT_SUPPORTED_YET,
-            "RIGHT LATERAL join cannot preserve a row that depends on its NULL-extended left side",
+            "RIGHT or FULL LATERAL join cannot preserve a row that depends on its NULL-extended left side",
         ));
     }
     let alias = table_ref
@@ -1423,15 +1456,16 @@ fn nested_loop_lateral_join(
         .unwrap_or_else(|| table_ref.name.clone());
     if left_rows.is_empty() {
         let null_left = null_plan_row_for_sources(left_sources);
-        let source = materialize_lateral_join_source_for_row(
-            db, txn, table_ref, derived, &null_left, registry,
-        )?;
+        // Bind types and names only. A synthetic NULL row is not an invocation.
+        let bound = eval::bind_correlated_subquery_tree(db, derived, &null_left);
+        let mut columns = describe_subquery_columns(db, &bound)?;
+        planner::apply_derived_column_aliases(table_ref, columns.iter_mut().map(|c| &mut c.name))?;
         return Ok((
             Vec::new(),
             MaterializedSource {
                 alias: alias.clone(),
                 table_name: alias,
-                columns: source.columns,
+                columns,
                 rows: SourceRows::Owned(Vec::new()),
             },
         ));
@@ -1449,6 +1483,7 @@ fn nested_loop_lateral_join(
     let mut right_columns: Option<Vec<Column>> = None;
     let mut compiled_right_metas = None;
     for left in &left_rows {
+        crate::engine::cancel::check_cancelled()?;
         let right_source = if let Some((columns, program)) = &scalar_projection {
             let values = program.project_row_values(left)?;
             MaterializedSource {
@@ -1517,8 +1552,12 @@ fn nested_loop_lateral_join(
         } else {
             source_to_plan_rows(&right_source)?
         };
+        generate_series::record_invocation(right_rows.len() as u64);
         let mut left_matched = false;
-        for right_row in &right_rows {
+        for (offset, right_row) in right_rows.iter().enumerate() {
+            if offset % 1024 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
             let mut fields = left.fields.clone();
             fields.extend(right_row.fields.iter().cloned());
             let joined = self::plan::PlanRow {
@@ -1535,16 +1574,16 @@ fn nested_loop_lateral_join(
                 left_matched = true;
                 match join_type {
                     JoinType::Semi => {
-                        out.push(left.clone());
+                        push_join_row(output_charge, &mut out, left.clone())?;
                         break;
                     }
                     JoinType::Anti => break,
-                    _ => out.push(joined),
+                    _ => push_join_row(output_charge, &mut out, joined)?,
                 }
             }
         }
         if matches!(join_type, JoinType::Anti) && !left_matched {
-            out.push(left.clone());
+            push_join_row(output_charge, &mut out, left.clone())?;
         }
         if matches!(join_type, JoinType::Left) && !left_matched {
             let right_null_source = MaterializedSource {
@@ -1555,12 +1594,16 @@ fn nested_loop_lateral_join(
             };
             let mut fields = left.fields.clone();
             fields.extend(null_right_fields(&right_null_source));
-            out.push(self::plan::PlanRow {
-                fields,
-                group: None,
-                agg_values: None,
-                schema: PlanRow::empty_schema(),
-            });
+            push_join_row(
+                output_charge,
+                &mut out,
+                self::plan::PlanRow {
+                    fields,
+                    group: None,
+                    agg_values: None,
+                    schema: PlanRow::empty_schema(),
+                },
+            )?;
         }
     }
 
@@ -1718,6 +1761,16 @@ fn build_right_plan_row_from_store(
     }
 }
 
+fn push_join_row(
+    charge: &mut super::mem_budget::ScopedCharge,
+    out: &mut Vec<PlanRow>,
+    row: PlanRow,
+) -> Result<(), QueryError> {
+    charge.add_non_spillable(plan::materialized_plan_row_charge(&row))?;
+    out.push(row);
+    Ok(())
+}
+
 /// Attempt a hash-based equi-join when the condition decomposes into one
 /// or more equi-conjuncts whose two sides cleanly partition between the
 /// left and right inputs. Uses a sample row from each side to decide
@@ -1738,6 +1791,7 @@ fn build_right_plan_row_from_store(
 /// extracted (so the hash path is profitable); `Ok(None)` otherwise so
 /// the caller falls through to the original NLJ.
 fn try_hash_join(
+    output_charge: &mut super::mem_budget::ScopedCharge,
     left_rows: &[self::plan::PlanRow],
     right_rows: &[self::plan::PlanRow],
     right_source: &MaterializedSource,
@@ -1761,13 +1815,33 @@ fn try_hash_join(
     let mut left_keys: Vec<Expr> = Vec::new();
     let mut right_keys: Vec<Expr> = Vec::new();
     let mut residuals: Vec<&Expr> = Vec::new();
+    // Bind names without evaluating expressions on a real input row.
+    let belongs = |expr: &Expr, sample: &PlanRow| {
+        use crate::parser::visit::{try_inspect_value_expr, value_expr_contains_subquery};
+        if !crate::planner::expr_is_deterministic(expr) || value_expr_contains_subquery(expr) {
+            return false;
+        }
+        let mut seen = false;
+        let valid = try_inspect_value_expr(expr, |node| {
+            let (qualifier, name) = match node {
+                Expr::Identifier(name) => (None, name),
+                Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+                    (Some(parts[parts.len() - 2].as_str()), parts.last().unwrap())
+                }
+                _ => return Ok(true),
+            };
+            seen = true;
+            self::eval::resolve_plan_field(sample, qualifier, name).map(|_| true)
+        });
+        seen && valid.is_ok()
+    };
     for c in &conjuncts {
         if let Expr::Binary { left, op, right } = c {
             if matches!(*op, BinaryOp::Eq) {
-                let l_in_left = self::eval::eval_plan_expr(left, left_sample).is_ok();
-                let l_in_right = self::eval::eval_plan_expr(left, right_sample).is_ok();
-                let r_in_left = self::eval::eval_plan_expr(right, left_sample).is_ok();
-                let r_in_right = self::eval::eval_plan_expr(right, right_sample).is_ok();
+                let l_in_left = belongs(left, left_sample);
+                let l_in_right = belongs(left, right_sample);
+                let r_in_left = belongs(right, left_sample);
+                let r_in_right = belongs(right, right_sample);
                 if l_in_left && !l_in_right && r_in_right && !r_in_left {
                     left_keys.push((**left).clone());
                     right_keys.push((**right).clone());
@@ -1852,15 +1926,17 @@ fn try_hash_join(
             .map(|k| self::eval::CompiledPlanExpr::compile_once(k, &schema))
             .collect()
     };
-    let key_collations: Vec<_> = left_keys
-        .iter()
-        .zip(&right_keys)
-        .map(|(left, right)| {
-            self::eval::plan_expr_collation(left, left_sample)
-                .map(|c| c.id)
-                .or_else(|| self::eval::plan_expr_collation(right, right_sample).map(|c| c.id))
-        })
-        .collect();
+    let mut key_collations = Vec::with_capacity(left_keys.len());
+    let mut left_domains = Vec::with_capacity(left_keys.len());
+    let mut right_domains = Vec::with_capacity(right_keys.len());
+    for (left, right) in left_keys.iter().zip(&right_keys) {
+        let a = descriptor(left, left_sample);
+        let b = descriptor(right, right_sample);
+        left_domains.push(a.collation_id);
+        right_domains.push(b.collation_id);
+        key_collations.push(plan::hash_comparison_collation(a, b)?);
+    }
+    let mut build_charge = super::mem_budget::ScopedCharge::new(0);
     // **P0-B**: try cross-reference hash-build sharing when the right side
     // is a CTE source and every right key is a simple column reference.
     // Cache lives on `CteStore.builds`, keyed by the column positions in the
@@ -1930,6 +2006,9 @@ fn try_hash_join(
                 let mut b: hashbrown::HashMap<Vec<ValueKey>, Vec<u32>, ahash::RandomState> =
                     hashbrown::HashMap::with_hasher(ahash::RandomState::new());
                 for (i, row) in store_rows.iter().enumerate() {
+                    if i % 1024 == 0 {
+                        crate::engine::cancel::check_cancelled()?;
+                    }
                     let mut key = Vec::with_capacity(positions_for_build.len());
                     let mut has_null = false;
                     for (&p, collation) in positions_for_build.iter().zip(&key_collations) {
@@ -1963,18 +2042,55 @@ fn try_hash_join(
         // composite `Vec<ValueKey>` key hashes far cheaper, and a near-distinct
         // join (q97) probes the map once per build+probe row.
         for (i, row) in right_rows.iter().enumerate() {
+            if i % 1024 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
             let mut key = Vec::with_capacity(right_key_compiled.len());
             let mut has_null = false;
-            for (k, collation) in right_key_compiled.iter().zip(&key_collations) {
+            for ((k, collation), source) in right_key_compiled
+                .iter()
+                .zip(&key_collations)
+                .zip(&right_domains)
+            {
                 let v = k.eval(row)?;
                 if matches!(v, crate::types::Value::Null) {
                     has_null = true;
                     break;
                 }
-                key.push(ValueKey::from_with_collation(&v, *collation));
+                key.push(ValueKey::from_with_source_collation(
+                    &v, *collation, *source,
+                )?);
             }
             if !has_null {
-                buckets.entry(key).or_default().push(i);
+                use crate::engine::executor::memory_footprint::{
+                    hash_table_capacity_bytes, AllocatedBytes,
+                };
+                use hashbrown::hash_map::Entry;
+                // Account for retained keys and ordinal vector capacity only.
+                // The source already owns the row payload. Charge map growth
+                // once per resize, including control bytes and empty slots.
+                let capacity = buckets.capacity();
+                let entry = buckets.entry(key);
+                let hits = match entry {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        build_charge.add_non_spillable(entry.key().allocated_bytes())?;
+                        entry.insert(Vec::new())
+                    }
+                };
+                let old = hits.capacity();
+                hits.push(i);
+                if hits.capacity() != old {
+                    build_charge.add_non_spillable(
+                        (hits.capacity() - old) * std::mem::size_of::<usize>(),
+                    )?;
+                }
+                if capacity != buckets.capacity() {
+                    let bytes = hash_table_capacity_bytes::<(Vec<ValueKey>, Vec<usize>)>;
+                    build_charge.add_non_spillable(
+                        bytes(buckets.capacity()).saturating_sub(bytes(capacity)),
+                    )?;
+                }
             }
             // A right row whose key is NULL can never match, so for RIGHT/FULL it
             // stays unmatched and is emitted NULL-left below (left in `right_matched`
@@ -2023,22 +2139,32 @@ fn try_hash_join(
         Vec::new()
     };
     for left in left_rows {
+        crate::engine::cancel::check_cancelled()?;
         let mut key = Vec::with_capacity(left_key_compiled.len());
         let mut has_null = false;
-        for (k, collation) in left_key_compiled.iter().zip(&key_collations) {
+        for ((k, collation), source) in left_key_compiled
+            .iter()
+            .zip(&key_collations)
+            .zip(&left_domains)
+        {
             let v = k.eval(left)?;
             if matches!(v, crate::types::Value::Null) {
                 has_null = true;
                 break;
             }
-            key.push(ValueKey::from_with_collation(&v, *collation));
+            key.push(ValueKey::from_with_source_collation(
+                &v, *collation, *source,
+            )?);
         }
         let mut left_matched = false;
         if !has_null {
             if let Some(cached) = &cached_build {
                 if let Some(matches) = cached.buckets.get(&key) {
                     let store_rows = right_store_rows.expect("cached path implies CTE store");
-                    for &store_idx in matches {
+                    for (offset, &store_idx) in matches.iter().enumerate() {
+                        if offset % 1024 == 0 {
+                            crate::engine::cancel::check_cancelled()?;
+                        }
                         if let Some(bs) = &selection_bitset {
                             if !bs.get(store_idx as usize).copied().unwrap_or(false) {
                                 continue;
@@ -2065,13 +2191,16 @@ fn try_hash_join(
                                 },
                             )?
                         {
-                            out.push(joined);
+                            push_join_row(output_charge, &mut out, joined)?;
                             left_matched = true;
                         }
                     }
                 }
             } else if let Some(matches) = buckets.get(&key) {
-                for &ri in matches {
+                for (offset, &ri) in matches.iter().enumerate() {
+                    if offset % 1024 == 0 {
+                        crate::engine::cancel::check_cancelled()?;
+                    }
                     let right_row = &right_rows[ri];
                     let mut fields = left.fields.clone();
                     fields.extend(right_row.fields.iter().cloned());
@@ -2089,7 +2218,7 @@ fn try_hash_join(
                             },
                         )?
                     {
-                        out.push(joined);
+                        push_join_row(output_charge, &mut out, joined)?;
                         left_matched = true;
                         if preserve_right {
                             right_matched[ri] = true;
@@ -2101,12 +2230,16 @@ fn try_hash_join(
         if preserve_left && !left_matched {
             let mut fields = left.fields.clone();
             fields.extend(null_right.iter().cloned());
-            out.push(self::plan::PlanRow {
-                fields,
-                group: None,
-                agg_values: None,
-                schema: PlanRow::empty_schema(),
-            });
+            push_join_row(
+                output_charge,
+                &mut out,
+                self::plan::PlanRow {
+                    fields,
+                    group: None,
+                    agg_values: None,
+                    schema: PlanRow::empty_schema(),
+                },
+            )?;
         }
     }
     if preserve_right {
@@ -2134,15 +2267,22 @@ fn try_hash_join(
             })
             .unwrap_or_default();
         for (j, matched) in right_matched.iter().enumerate() {
+            if j % 1024 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
             if !*matched {
                 let mut fields = null_left_template.clone();
                 fields.extend(right_rows[j].fields.iter().cloned());
-                out.push(self::plan::PlanRow {
-                    fields,
-                    group: None,
-                    agg_values: None,
-                    schema: PlanRow::empty_schema(),
-                });
+                push_join_row(
+                    output_charge,
+                    &mut out,
+                    self::plan::PlanRow {
+                        fields,
+                        group: None,
+                        agg_values: None,
+                        schema: PlanRow::empty_schema(),
+                    },
+                )?;
             }
         }
     }
@@ -2160,6 +2300,7 @@ fn collect_top_level_and<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
 }
 
 fn nested_loop_join(
+    output_charge: &mut super::mem_budget::ScopedCharge,
     left_rows: Vec<self::plan::PlanRow>,
     left_sources: &[MaterializedSource],
     right: &MaterializedSource,
@@ -2185,6 +2326,7 @@ fn nested_loop_join(
     {
         if let Some(cond) = condition {
             if let Some(rows) = try_hash_join(
+                output_charge,
                 &left_rows,
                 &right_rows,
                 right,
@@ -2197,12 +2339,16 @@ fn nested_loop_join(
             }
         }
     }
-    let mut out: Vec<self::plan::PlanRow> = Vec::new();
+    let mut out = Vec::new();
     let mut right_matched = vec![false; right_rows.len()];
     let semi_or_anti = matches!(join_type, JoinType::Semi | JoinType::Anti);
     for left in &left_rows {
+        crate::engine::cancel::check_cancelled()?;
         let mut left_matched = false;
         for (j, right_row) in right_rows.iter().enumerate() {
+            if j % 1024 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
             let mut fields = left.fields.clone();
             fields.extend(right_row.fields.iter().cloned());
             let joined = self::plan::PlanRow {
@@ -2219,16 +2365,20 @@ fn nested_loop_join(
                 left_matched = true;
                 right_matched[j] = true;
                 if !semi_or_anti {
-                    out.push(joined);
+                    push_join_row(output_charge, &mut out, joined)?;
                 } else if matches!(join_type, JoinType::Semi) {
                     // Semi-join: emit the LEFT row exactly once, then
                     // stop probing right.
-                    out.push(self::plan::PlanRow {
-                        fields: left.fields.clone(),
-                        group: None,
-                        agg_values: None,
-                        schema: PlanRow::empty_schema(),
-                    });
+                    push_join_row(
+                        output_charge,
+                        &mut out,
+                        self::plan::PlanRow {
+                            fields: left.fields.clone(),
+                            group: None,
+                            agg_values: None,
+                            schema: PlanRow::empty_schema(),
+                        },
+                    )?;
                     break;
                 }
             }
@@ -2240,22 +2390,30 @@ fn nested_loop_join(
                 if !left_matched {
                     let mut fields = left.fields.clone();
                     fields.extend(null_right_fields(right));
-                    out.push(self::plan::PlanRow {
-                        fields,
-                        group: None,
-                        agg_values: None,
-                        schema: PlanRow::empty_schema(),
-                    });
+                    push_join_row(
+                        output_charge,
+                        &mut out,
+                        self::plan::PlanRow {
+                            fields,
+                            group: None,
+                            agg_values: None,
+                            schema: PlanRow::empty_schema(),
+                        },
+                    )?;
                 }
             }
             JoinType::Anti => {
                 if !left_matched {
-                    out.push(self::plan::PlanRow {
-                        fields: left.fields.clone(),
-                        group: None,
-                        agg_values: None,
-                        schema: PlanRow::empty_schema(),
-                    });
+                    push_join_row(
+                        output_charge,
+                        &mut out,
+                        self::plan::PlanRow {
+                            fields: left.fields.clone(),
+                            group: None,
+                            agg_values: None,
+                            schema: PlanRow::empty_schema(),
+                        },
+                    )?;
                 }
             }
             JoinType::Inner | JoinType::Cross | JoinType::Right | JoinType::Semi => {}
@@ -2285,15 +2443,22 @@ fn nested_loop_join(
                 null_plan_row_for_sources(left_sources).fields
             };
         for (j, matched) in right_matched.iter().enumerate() {
+            if j % 1024 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
             if !*matched {
                 let mut fields = null_left_template.clone();
                 fields.extend(right_rows[j].fields.iter().cloned());
-                out.push(self::plan::PlanRow {
-                    fields,
-                    group: None,
-                    agg_values: None,
-                    schema: PlanRow::empty_schema(),
-                });
+                push_join_row(
+                    output_charge,
+                    &mut out,
+                    self::plan::PlanRow {
+                        fields,
+                        group: None,
+                        agg_values: None,
+                        schema: PlanRow::empty_schema(),
+                    },
+                )?;
             }
         }
     }
@@ -2466,7 +2631,10 @@ fn try_greedy_equi_join(
     let mut order: Vec<usize> = vec![0];
     let mut current_rows = source_to_plan_rows(&sources[0])?;
 
+    let mut join_charge = super::mem_budget::ScopedCharge::new(0);
     while joined_mask != full_mask {
+        let _previous_charge =
+            std::mem::replace(&mut join_charge, super::mem_budget::ScopedCharge::new(0));
         // Prefer a source connected to the joined set by an equi-predicate (so
         // the hash-join fast path fires); else any source with a resolvable
         // predicate involving it; else (disconnected graph) the lowest-indexed
@@ -2514,6 +2682,7 @@ fn try_greedy_equi_join(
         }
         let cond = and_combine(&cond_parts);
         current_rows = nested_loop_join(
+            &mut join_charge,
             current_rows,
             &[], // This path only performs INNER/CROSS joins.
             &sources[chosen],
@@ -3169,7 +3338,95 @@ fn validate_bit_aggregate_operand_widths(
                 "Binary operands of bitwise aggregate functions must not exceed 511 bytes",
             ));
         }
-        self::aggregate::register_bit_aggregate_width_hint(slot.key, declared_max);
+    }
+    Ok(())
+}
+
+fn validate_nonaggregate_order(db: &Database, stmt: &Select) -> Result<(), QueryError> {
+    if planner::select_order_has_aggregate(db, stmt) {
+        return Err(error(
+            crate::error::catalog::ER_AGGREGATE_ORDER_NON_AGG_QUERY,
+            "Expression in ORDER BY contains aggregate function and applies to a non-aggregated query",
+        ));
+    }
+    Ok(())
+}
+
+/// MySQL 8 ignores the output sort of a mergeable derived table feeding a
+/// grouped block. Otherwise materializing the sort first also changes which
+/// row supplies permissive GROUP BY's nonaggregated columns (issue #362).
+pub(super) fn prune_grouped_derived_order(
+    db: &Database,
+    select: &mut Select,
+) -> Result<(), QueryError> {
+    fn grouped(db: &Database, s: &Select) -> bool {
+        !s.group_by.is_empty()
+            || !s.grouping_sets.is_empty()
+            || s.group_by_modifier != crate::parser::GroupByModifier::None
+            || planner::select_has_aggregate(db, s)
+    }
+
+    fn prune_inputs(db: &Database, owner: &mut Select) -> Result<(), QueryError> {
+        if let (Some(table), Some(query)) = (owner.from.first(), &mut owner.derived) {
+            if !table.has_no_merge_hint(&owner.query_hints) {
+                prune_source(db, query)?;
+            }
+        }
+        for join in &mut owner.joins {
+            if let Some(query) = &mut join.derived {
+                if !join.lateral && !join.table.has_no_merge_hint(&owner.query_hints) {
+                    prune_source(db, query)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn prune_source(db: &Database, query: &mut SubQuery) -> Result<(), QueryError> {
+        let inner = match query {
+            SubQuery::Select(inner) => inner,
+            SubQuery::WithCte(with) => {
+                let stubs = super::cte::describe_definitions(&with.ctes, |query| {
+                    describe_subquery_columns(db, query)
+                })?;
+                return super::cte::with_cte_registry_extended(stubs, || {
+                    prune_source(db, &mut with.body)
+                });
+            }
+            SubQuery::SetOp(_) | SubQuery::Rrf(_) => return Ok(()),
+        };
+        // LIMIT selects rows. Other nonmergeable blocks have their own
+        // materialization boundary, including a window's input ordering.
+        if inner.limit.is_some()
+            || inner.offset.is_some()
+            || inner.no_merge
+            || inner.distinct
+            || inner.having.is_some()
+            || inner.for_update
+            || inner.lock_clause.is_some()
+            || grouped(db, inner)
+            || super::dispatch::select_has_window_functions(inner)
+            || inner.projection.iter().any(select_item_has_subquery)
+        {
+            return Ok(());
+        }
+        if !inner.order_by.is_empty() {
+            // CTE, window and set-operation paths can detach a source before
+            // normal SELECT preparation. Bind sort keys before discarding them.
+            planner::resolve_wildcard_order_ordinals(db, inner)?;
+            validate_nonaggregate_order(db, inner)?;
+            planner::validate_select_column_references(db, inner)?;
+            validate_select_static_collations(inner)?;
+            inner.order_by.clear();
+        }
+        // A plain projection can pass through order from another derived table.
+        prune_inputs(db, inner)
+    }
+
+    if (select.derived.is_some() || select.joins.iter().any(|j| j.derived.is_some()))
+        && grouped(db, select)
+    {
+        prune_inputs(db, select)?;
     }
     Ok(())
 }
@@ -3218,6 +3475,28 @@ pub(super) fn prepare_select_for_planning(
             order.nulls_first = Some(order.nulls_first_effective());
         }
     }
+    for join in &mut stmt.joins {
+        if !join.lateral || join.join_type != crate::parser::JoinType::Full {
+            continue;
+        }
+        let Some(derived) = join.derived.as_ref() else {
+            continue;
+        };
+        if generate_series::source(derived).is_some() {
+            continue;
+        }
+        // An independent SELECT has its own unmatched rows. Never run a
+        // dependent FULL as a per-left-row loop: there is no independent RHS.
+        if derived.as_select().is_some_and(|body| {
+            body.json_table.is_none()
+                && planner::validate_select_column_references(db, body).is_ok()
+        }) {
+            join.lateral = false;
+        } else {
+            return Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
+                .error("FULL JOIN LATERAL requires an independent SELECT on the right"));
+        }
+    }
     planner::resolve_wildcard_order_ordinals(db, stmt)?;
     planner::resolve_join_using_natural(db, stmt)?;
     // GROUP BY alias references must be substituted on the executed
@@ -3240,25 +3519,14 @@ pub(super) fn prepare_select_for_planning(
     // single projected column instead of raising 1052.
     planner::resolve_order_by_output_refs(db, stmt)?;
     planner::resolve_having_aliases(stmt);
-    if stmt.group_by.is_empty()
-        && stmt.grouping_sets.is_empty()
-        && !planner::select_has_aggregate(db, &stmt)
-        && planner::select_order_has_aggregate(db, stmt)
-    {
-        return Err(error(
-            crate::error::catalog::ER_AGGREGATE_ORDER_NON_AGG_QUERY,
-            "Expression in ORDER BY contains aggregate function and applies to a non-aggregated query",
-        ));
-    }
-    if stmt.group_by.is_empty()
-        && stmt.grouping_sets.is_empty()
-        && planner::select_has_aggregate(db, &stmt)
-    {
-        // The query produces exactly one aggregate row. ORDER BY cannot alter
-        // that row's position, and retaining a base-column sort key until
-        // after aggregation incorrectly tries to resolve a column that is no
-        // longer present (`SELECT BIT_AND(c.pk) ... ORDER BY c.pk`).
-        stmt.order_by.clear();
+    if stmt.group_by.is_empty() && stmt.grouping_sets.is_empty() {
+        if planner::select_has_aggregate(db, stmt) {
+            // An implicit group has one row. Its input columns need not
+            // survive aggregation merely to sort that row.
+            stmt.order_by.clear();
+        } else {
+            validate_nonaggregate_order(db, stmt)?;
+        }
     }
     planner::bind_rollup_select_for_execution(db, stmt)?;
     // Enforce grouping legality before generic column validation. MySQL gives
@@ -3332,6 +3600,7 @@ pub(super) fn prepare_select_for_planning(
             "Invalid use of group function",
         ));
     }
+    prune_grouped_derived_order(db, stmt)?;
     fold_select_constants(stmt);
     if let Some(mut flattened) = try_flatten_locking_derived_select(db, stmt)
         .or_else(|| try_flatten_simple_derived_select(stmt))
@@ -3424,7 +3693,6 @@ pub(super) fn validate_cached_temporal_literals(
 }
 
 fn validate_single_base_select_exprs(db: &Database, stmt: &Select) -> Result<(), QueryError> {
-    self::aggregate::clear_bit_aggregate_width_hints();
     if !stmt.joins.is_empty() || stmt.derived.is_some() {
         return validate_scoped_temporal_literals(db, stmt);
     }
@@ -5489,6 +5757,7 @@ fn describe_bound_select_columns(db: &Database, stmt: &Select) -> Result<Vec<Col
         return describe_values_select_columns(stmt);
     }
     if let Some(source) = &stmt.json_table {
+        validate_json_table_paths(&source.path, &source.columns)?;
         return Ok(json_table_columns(source));
     }
     if stmt
@@ -5904,6 +6173,44 @@ fn describe_values_select_columns(stmt: &Select) -> Result<Vec<Column>, QueryErr
         .collect())
 }
 
+pub(crate) fn validate_json_table_paths(
+    path: &str,
+    columns: &[JsonTableColumnDef],
+) -> Result<(), QueryError> {
+    use crate::parser::DataType;
+    crate::engine::func_cache::cached_json_path(path)?;
+    for col in columns {
+        match col {
+            JsonTableColumnDef::Nested { path, columns } => {
+                validate_json_table_paths(path, columns)?
+            }
+            JsonTableColumnDef::Named {
+                path, data_type, ..
+            } => {
+                crate::engine::func_cache::cached_json_path(path)?;
+                if matches!(data_type, DataType::Binary(Some(n)) | DataType::Char(Some(n)) if *n>255)
+                {
+                    return Err(crate::error::catalog::ER_TOO_BIG_FIELDLENGTH
+                        .error("JSON_TABLE fixed column length exceeds 255"));
+                }
+                if matches!(
+                    data_type,
+                    DataType::Geometry(..)
+                        | DataType::Vector(..)
+                        | DataType::Bit(_)
+                        | DataType::EnumSetLiterals { .. }
+                        | DataType::TextLength(_)
+                ) {
+                    return Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
+                        .error("Unsupported JSON_TABLE column type"));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn json_table_columns(source: &JsonTableSource) -> Vec<Column> {
     let mut columns = Vec::new();
     push_json_table_columns(&source.columns, &mut columns);
@@ -5916,6 +6223,7 @@ fn push_json_table_columns(columns: &[JsonTableColumnDef], out: &mut Vec<Column>
             JsonTableColumnDef::Ordinality { name } => out.push(Column {
                 source: crate::types::ColumnSource {
                     flags: crate::mysql::protocol::UNSIGNED_FLAG,
+                    length: Some(10),
                     ..Default::default()
                 },
                 name: name.clone(),
@@ -5928,13 +6236,25 @@ fn push_json_table_columns(columns: &[JsonTableColumnDef], out: &mut Vec<Column>
                 exists,
                 ..
             } => {
-                let column_type = if *exists {
+                let length = match data_type {
+                    crate::parser::DataType::Char(Some(n))
+                    | crate::parser::DataType::VarChar(Some(n)) => {
+                        Some(n.saturating_mul(4).min(u32::MAX as usize) as u32)
+                    }
+                    crate::parser::DataType::Binary(Some(n))
+                    | crate::parser::DataType::VarBinary(Some(n)) => {
+                        Some((*n).min(u32::MAX as usize) as u32)
+                    }
+                    _ => None,
+                };
+                let column_type = if *exists && length.is_none() {
                     ColumnType::LongLong
                 } else {
                     crate::storage::schema::DataTypeKind::from(data_type.clone()).column_type()
                 };
                 out.push(Column {
                     source: crate::types::ColumnSource {
+                        length,
                         flags: if *unsigned {
                             crate::mysql::protocol::UNSIGNED_FLAG
                         } else {
@@ -5980,6 +6300,8 @@ type JsonNested<'a> = (usize, usize, &'a str, &'a [JsonTableColumnDef]);
 struct JsonTableLevel<'a> {
     columns: &'a [JsonTableColumnDef],
     matches: std::vec::IntoIter<std::ops::Range<usize>>,
+    // A wildcard over an array can stream without retaining one range per row.
+    payload: std::ops::Range<usize>,
     ordinal: u64,
     parent: Option<JsonTableParent<'a>>,
     _charge: super::mem_budget::ScopedCharge,
@@ -5997,10 +6319,10 @@ struct JsonTableParent<'a> {
 impl<'a> JsonTableRows<'a> {
     fn new(source: &'a crate::parser::JsonTableSource) -> Result<Self, QueryError> {
         let value = crate::engine::expr::eval_const(&source.expr)?;
-        let doc = if matches!(value, Value::Null) {
-            Vec::new()
-        } else {
-            json_table_doc_arg(&value)?
+        let doc = match value {
+            Value::Null => Vec::new(),
+            Value::Json(bytes) => bytes,
+            value => json_table_doc_arg(&value)?,
         };
         let mut charge = super::mem_budget::ScopedCharge::new(0);
         charge.add_non_spillable(doc.capacity())?;
@@ -6025,28 +6347,36 @@ impl<'a> JsonTableLevel<'a> {
         columns: &'a [JsonTableColumnDef],
     ) -> Result<Self, QueryError> {
         let mut charge = super::mem_budget::ScopedCharge::new(0);
+        let mut payload = 0..0;
         let matches = if doc.is_empty() {
             Vec::new()
         } else {
-            let root = crate::engine::json::JsonbRef::new(&doc[context])?;
+            let root = crate::engine::json::JsonbRef::new(&doc[context.clone()])?;
             let path = crate::engine::func_cache::cached_json_path(path)?;
-            let nodes = path.eval(root);
-            charge.add_non_spillable(
+            if path.array_wildcard() {
+                let range = root.array_payload();
+                payload = context.start + range.start..context.start + range.end;
+                Vec::new()
+            } else {
+                let nodes = path.eval(root);
+                charge.add_non_spillable(
+                    nodes
+                        .len()
+                        .saturating_mul(std::mem::size_of::<std::ops::Range<usize>>()),
+                )?;
                 nodes
-                    .len()
-                    .saturating_mul(std::mem::size_of::<std::ops::Range<usize>>()),
-            )?;
-            nodes
-                .into_iter()
-                .map(|node| {
-                    // Path evaluation only returns borrowed nodes of this document.
-                    let start = node.identity() - doc.as_ptr() as usize;
-                    start..start + node.as_bytes().len()
-                })
-                .collect()
+                    .into_iter()
+                    .map(|node| {
+                        // Path evaluation only returns borrowed nodes of this document.
+                        let start = node.identity() - doc.as_ptr() as usize;
+                        start..start + node.as_bytes().len()
+                    })
+                    .collect()
+            }
         };
         Ok(Self {
             columns,
+            payload,
             matches: matches.into_iter(),
             ordinal: 0,
             parent: None,
@@ -6058,7 +6388,14 @@ impl<'a> JsonTableLevel<'a> {
         loop {
             crate::engine::cancel::check_cancelled()?;
             if self.parent.is_none() {
-                let Some(context) = self.matches.next() else {
+                let context = if !self.payload.is_empty() {
+                    let start = self.payload.start;
+                    self.payload.start +=
+                        crate::engine::json::JsonbRef::node_len(&doc[self.payload.clone()])?;
+                    start..self.payload.start
+                } else if let Some(range) = self.matches.next() {
+                    range
+                } else {
                     return Ok(None);
                 };
                 self.ordinal += 1;
@@ -6171,19 +6508,37 @@ fn json_table_column_value(
     on_error: &JsonTableOnResponse,
 ) -> Result<Value, QueryError> {
     let path = crate::engine::func_cache::cached_json_path(path)?;
-    let matches = path.eval(crate::engine::json::JsonbRef::new(context)?);
+    let root = crate::engine::json::JsonbRef::new(context)?;
+    let matches = if !exists && matches!(data_type, crate::parser::DataType::Json) {
+        path.eval(root)
+    } else {
+        path.first_matches(root, if exists { 1 } else { 2 })
+    };
     if exists {
-        return Ok(Value::Int((!matches.is_empty()) as i64));
+        let present = i64::from(!matches.is_empty());
+        return match data_type {
+            crate::parser::DataType::Char(_) | crate::parser::DataType::VarChar(_) => {
+                Ok(Value::String(present.to_string()))
+            }
+            crate::parser::DataType::Binary(_) | crate::parser::DataType::VarBinary(_) => {
+                Ok(Value::Bytes(present.to_string().into_bytes()))
+            }
+            _ => Ok(Value::Int(present)),
+        };
     }
     let Some(first) = matches.first() else {
         return json_table_on_response(on_empty, data_type, unsigned, true, None);
     };
     if matches.len() != 1 {
         if matches!(data_type, crate::parser::DataType::Json) {
-            let values: Vec<_> = matches.iter().map(|node| node.to_owned_bytes()).collect();
-            return Ok(Value::Json(crate::engine::json::build_array(&values)));
+            let mut out = Vec::new();
+            crate::engine::json::append_borrowed_array(&matches, &mut out)?;
+            return crate::engine::expr::checked_json_value(out);
         }
         return json_table_on_response(on_error, data_type, unsigned, false, None);
+    }
+    if first.is_null() {
+        return Ok(Value::Null);
     }
     match json_table_jsonb_to_value(first.as_bytes(), data_type, unsigned) {
         Ok(value) => Ok(value),
@@ -6268,8 +6623,41 @@ fn json_table_jsonb_to_value(
     if matches!(data_type, DataType::Json) {
         return Ok(Value::Json(jsonb.to_vec()));
     }
+    if node.json_type() == JsonType::String
+        && matches!(
+            data_type,
+            DataType::TinyInt
+                | DataType::SmallInt
+                | DataType::MediumInt
+                | DataType::Int
+                | DataType::BigInt
+                | DataType::Year
+                | DataType::Bool
+        )
+    {
+        let s = node.as_str().unwrap_or_default().trim();
+        if s.parse::<i64>().is_err() && s.parse::<u64>().is_err() {
+            return Err(json_table_out_of_range());
+        }
+    }
     let scalar = match node.json_type() {
         JsonType::Null => return Ok(Value::Null),
+        JsonType::Boolean if matches!(data_type, DataType::Time { .. }) => {
+            return Err(json_table_out_of_range())
+        }
+        JsonType::Double
+            if matches!(
+                data_type,
+                DataType::Char(_)
+                    | DataType::VarChar(_)
+                    | DataType::Text(_)
+                    | DataType::Binary(_)
+                    | DataType::VarBinary(_)
+                    | DataType::Blob(_)
+            ) =>
+        {
+            Value::String(crate::engine::json::to_text(jsonb))
+        }
         JsonType::Boolean
             if matches!(
                 data_type,
@@ -6373,16 +6761,56 @@ fn json_table_jsonb_to_value(
             }
             Ok(Value::String(text))
         }
-        DataType::Text(_) | DataType::Enum(_) | DataType::Set(_) => {
-            Ok(Value::String(crate::engine::expr::string_value(&scalar)))
+        DataType::Text(limit) => {
+            let s = crate::engine::expr::string_value(&scalar);
+            if s.len() > *limit as usize {
+                return Err(json_table_out_of_range());
+            }
+            Ok(Value::String(s))
         }
-        DataType::Binary(_) | DataType::VarBinary(_) | DataType::Blob(_) => Ok(Value::Bytes(
-            crate::engine::expr::string_value(&scalar).into_bytes(),
-        )),
+        DataType::Enum(values) | DataType::Set(values) => {
+            let text = crate::engine::expr::string_value(&scalar);
+            if matches!(data_type, DataType::Enum(_)) {
+                if !values.contains(&text) {
+                    return Err(json_table_out_of_range());
+                }
+                Ok(Value::String(text))
+            } else {
+                if text.is_empty() {
+                    return Ok(Value::String(text));
+                }
+                let parts: std::collections::HashSet<_> = text.split(',').collect();
+                if parts.iter().any(|part| !values.iter().any(|v| v == part)) {
+                    return Err(json_table_out_of_range());
+                }
+                Ok(Value::String(
+                    values
+                        .iter()
+                        .filter(|v| parts.contains(v.as_str()))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ))
+            }
+        }
+        DataType::Binary(_) | DataType::VarBinary(_) | DataType::Blob(_) => {
+            let mut bytes = crate::engine::expr::string_value(&scalar).into_bytes();
+            let limit = match data_type {
+                DataType::Blob(n) => Some(*n as usize),
+                DataType::Binary(n) | DataType::VarBinary(n) => *n,
+                _ => None,
+            };
+            if limit.is_some_and(|n| bytes.len() > n) {
+                return Err(json_table_out_of_range());
+            }
+            if let DataType::Binary(Some(n)) = data_type {
+                bytes.resize(*n, 0);
+            }
+            Ok(Value::Bytes(bytes))
+        }
         _ => {
-            let mut text = String::new();
-            node.write_text(&mut text);
-            Ok(Value::String(text))
+            Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
+                .error("Unsupported JSON_TABLE column type"))
         }
     }
 }
@@ -7841,7 +8269,15 @@ fn execute_const_aggregate_select(
     }
     let owned = planner::collect_aggregate_calls_scoped(db, &stmt);
     slot_exprs.extend(owned.iter());
-    let slots = collect_aggregate_slots(&slot_exprs);
+    let mut slots = collect_aggregate_slots(&slot_exprs);
+    for slot in &mut slots {
+        slot.bind_input_domain(|expr| {
+            crate::engine::expr_type::infer_expr_type(
+                expr,
+                &crate::engine::expr_type::TypeContext::context_free(&|_| None, &|_| None),
+            )
+        });
+    }
 
     // Feed the single implicit input row into every accumulator.
     let implicit_row = PlanRow::default();
@@ -8691,4 +9127,22 @@ mod derived_frequency_tests {
             "AST shape was not recognized: {outer:#?}"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn materialized_join_rejects_over_budget_output_and_releases_prior_rows() {
+    use super::mem_budget::{with_query_budget, MemBudget, ScopedCharge};
+    let budget = Arc::new(MemBudget::new(plan::materialized_plan_row_charge(
+        &PlanRow::default(),
+    )));
+    with_query_budget(budget.clone(), || {
+        let mut rows = Vec::new();
+        let mut charge = ScopedCharge::new(0);
+        push_join_row(&mut charge, &mut rows, PlanRow::default()).unwrap();
+        let err = push_join_row(&mut charge, &mut rows, PlanRow::default()).unwrap_err();
+        assert_eq!(err.code(), 1037);
+        assert_eq!(rows.len(), 1);
+    });
+    assert_eq!(budget.used(), 0);
 }

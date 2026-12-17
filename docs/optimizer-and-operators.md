@@ -208,6 +208,29 @@ prefix is provided, IncrementalSort can be used. Sort expressions are
 evaluated once per row and the keys are saved; comparators must not re-execute
 expressions that could error, produce warnings, or call stored functions.
 
+For wide input, the batch sort can retain immutable column buffers and order
+compact row positions alongside the evaluated keys and stable ordinal.
+The operator gathers payloads when emitting a page or writing a spill block.
+It can trim unused buffer capacity before retaining a batch. If an input
+batch exceeds the run limit but its keys and row positions fit, the operator
+can write it as one run before requesting the next batch. The query budget
+still covers the input. The sort run peak excludes transient producer
+buffers. Sparse selections, oversized keys, row-ordered evaluation, payload
+tie breakers and bounded heaps can use ordinary row admission. In
+`EXPLAIN ANALYZE`, `deferred_sort_rows` counts rows admitted by reference,
+including rows subsequently written to runs. It does not count saved bytes.
+
+The optimizer estimates resident state separately from bytes written over
+merge passes. For sorts, `est_spill` estimates cumulative logical writes
+before compression. Actual `spill_bytes` depend on encoding and compression.
+The optimizer uses the planning memory baseline, configured run and fan-in
+limits, and available key widths. For incremental sorts it can use joint
+prefix cardinality or single-column frequencies including NULL. A missing
+prefix estimate falls back to full-sort costing. A large prefix group may
+spill independently. TopK prices retained candidates and TopWindow prices
+key storage and payload spooling. These estimates are approximate. Live
+memory grants, file limits and actual input widths determine runtime spill.
+
 ### Projection, Filter, and Window
 
 | Operator | Purpose |
@@ -266,6 +289,17 @@ and ordered LIMIT block parallel scans that would destroy the order. At
 execution time, only morsels and batches can be adjusted within the
 established topology; an Exchange must not be added or removed because of the
 current load.
+
+During vectorized parallel hash aggregation, finalizers claim whole
+partitions in descending order of estimated work. Weights include live
+partial states and estimated expansion of spilled data. The replay degree
+accounts for the largest partitions that could run simultaneously.
+The parallel ROLLUP merge balances owned partitions across workers and
+restores partition order before deriving subtotals. These choices preserve
+the merge order of partials within a group. They do not split a single group.
+`EXPLAIN ANALYZE` reports `finalize_workers` and `weighted_partitions` on
+these paths. The latter counts partitions with a positive scheduling
+estimate and can differ from the number of partitions written to disk.
 
 ## Reusable Plans and the Plan Cache
 

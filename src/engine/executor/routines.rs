@@ -25,12 +25,14 @@ use crate::storage::{
 };
 use crate::types::{QueryError, Value};
 
+mod limits;
 pub(crate) mod result_sink;
 
 pub(crate) const PREPARED_CALL_OUT_MARKER: &str = "__wb_ps_out_params";
 
 #[derive(Debug)]
 pub(crate) struct RoutineProgram {
+    pub(crate) return_domain: Option<crate::engine::expr_type::ExprType>,
     body: RoutineBody,
     /// Static SQL is parsed and placeholder-numbered once per routine schema
     /// version. Invocation still clones the AST because local binding is
@@ -45,6 +47,7 @@ pub(crate) struct RoutineProgram {
 
 #[derive(Debug, Clone)]
 struct CompiledStaticStatement {
+    limit_slots: Vec<String>,
     statement: Arc<crate::parser::Statement>,
     identifiers: Arc<[String]>,
 }
@@ -397,8 +400,8 @@ pub(super) fn execute_call(
     if let Some(result) = crate::engine::sys_schema::execute_call(db, session, &call, registry) {
         return result;
     }
-    let mut caller_locals = None;
-    let result = execute_procedure_call(db, session, call, registry, caller_locals.as_mut(), None);
+    let mut caller_frame = None;
+    let result = execute_procedure_call(db, session, call, registry, caller_frame.as_mut(), None);
     let affected_rows = session.last_row_count.max(0) as u64;
     // CALL has its own status, without an inner DML statement's info trailer.
     crate::engine::api::clear_statement_matched_rows();
@@ -447,7 +450,39 @@ pub(super) fn resolve_stored_functions(
     }
     let mut resolution = StoredFunctionResolution::default();
     let policy_expressions = super::rls::policy_function_expressions(db, session, statement);
-    resolve_statement_functions(db, session, statement, registry, &mut resolution)?;
+    resolve_statement_functions(db, session, &mut *statement, registry, &mut resolution)?;
+    // Target views are rewritten only after MDL. Include functions from
+    // their saved definitions in the owning statement's dependency batch.
+    if matches!(
+        statement,
+        crate::parser::Statement::Insert(_)
+            | crate::parser::Statement::Update(_)
+            | crate::parser::Statement::Delete(_)
+    ) {
+        let mut visited = BTreeSet::new();
+        for usage in super::dispatch::collect_statement_table_uses(&*statement) {
+            if session.has_temp_table(&usage.table) {
+                continue;
+            }
+            let Some(view) = db.view_definition(&session.current_database, &usage.table) else {
+                continue;
+            };
+            for dep in &view.routine_dependencies {
+                if let Some(routine) =
+                    db.routine_definition(&dep.database, RoutineKindSchema::Function, &dep.name)
+                {
+                    resolution.needs_serial = true;
+                    collect_static_routine_calls(
+                        db,
+                        &routine,
+                        &mut resolution,
+                        &mut visited,
+                        true,
+                    )?;
+                }
+            }
+        }
+    }
     for mut expression in policy_expressions {
         let mut policy_resolution = StoredFunctionResolution::default();
         resolve_expr_functions(
@@ -774,7 +809,19 @@ fn validate_routine_def(def: &RoutineDef) -> Result<(), QueryError> {
             .collect(),
         &BTreeSet::new(),
     )?;
-    compile_static_statements(&def.body, def.kind == crate::parser::RoutineKind::Procedure)?;
+    compile_static_statements(
+        &def.body,
+        def.kind == crate::parser::RoutineKind::Procedure,
+        def.params
+            .iter()
+            .map(|p| {
+                (
+                    normalize_local(&p.name),
+                    DataTypeKind::from(p.data_type.clone()).is_integer(),
+                )
+            })
+            .collect(),
+    )?;
     if def.kind == RoutineKind::Function {
         if def.return_type.is_none() {
             return Err(error(
@@ -1309,7 +1356,7 @@ fn routine_stmt_has_return(stmt: &RoutineStmt) -> bool {
 fn validate_function_stmt(stmt: &RoutineStmt) -> Result<(), QueryError> {
     match stmt {
         RoutineStmt::Sql(sql) => {
-            let statement = parse_statement(sql).map_err(|err| err.spec.error(err.message))?;
+            let (statement, _) = limits::parse(sql)?;
             let mut body = &statement;
             while let crate::parser::Statement::WithCte(with) = body {
                 body = &with.body;
@@ -1391,16 +1438,31 @@ fn validate_function_stmt(stmt: &RoutineStmt) -> Result<(), QueryError> {
 
 /// Events share stored-program control flow, but have no CALL parameters or
 /// EXECUTE privilege requirement. Their caller already established the definer.
+pub(super) fn validate_anonymous_program(body: &RoutineBody) -> Result<(), QueryError> {
+    validate_routine_structure(&body.statements, &mut Vec::new(), &BTreeMap::new())?;
+    validate_cursor_bindings(&body.statements, &BTreeSet::new(), &BTreeSet::new())
+}
+
+pub(super) fn validate_trigger_program(body: &RoutineBody) -> Result<(), QueryError> {
+    validate_anonymous_program(body)?;
+    compile_static_statements(body, true, BTreeMap::new())?;
+    Ok(())
+}
+
+pub(super) fn parse_static_sql(sql: &str) -> Result<crate::parser::Statement, QueryError> {
+    limits::parse(sql).map(|(statement, _)| statement)
+}
+
 pub(super) fn validate_event_body(sql: &str) -> Result<(), QueryError> {
     let body = parse_routine_body_sql(sql).map_err(|err| err.spec.error(format!("{err}")))?;
-    validate_routine_structure(&body.statements, &mut Vec::new(), &BTreeMap::new())?;
+    validate_anonymous_program(&body)?;
     if body.statements.iter().any(routine_stmt_has_return) {
         return Err(error(
             crate::error::catalog::ER_SP_BADRETURN,
             "RETURN is only allowed in a FUNCTION",
         ));
     }
-    compile_static_statements(&body, false)?;
+    compile_static_statements(&body, false, BTreeMap::new())?;
     Ok(())
 }
 
@@ -1520,6 +1582,15 @@ fn compile_routine_in_namespace(
         )
     })?;
     validate_routine_structure(&body.statements, &mut Vec::new(), &BTreeMap::new())?;
+    validate_cursor_bindings(
+        &body.statements,
+        &routine
+            .params
+            .iter()
+            .map(|p| normalize_local(&p.name))
+            .collect(),
+        &BTreeSet::new(),
+    )?;
     if routine.kind == RoutineKindSchema::Function {
         for stmt in &body.statements {
             validate_function_stmt(stmt)?;
@@ -1533,6 +1604,11 @@ fn compile_routine_in_namespace(
     let static_statements = Arc::new(compile_static_statements(
         &body,
         routine.kind == RoutineKindSchema::Procedure && namespace != "event",
+        routine
+            .params
+            .iter()
+            .map(|p| (normalize_local(&p.name), p.data_type.is_integer()))
+            .collect(),
     )?);
     let initial_scope = routine
         .params
@@ -1548,6 +1624,7 @@ fn compile_routine_in_namespace(
         body,
         static_statements,
         parameterized_statements,
+        return_domain: crate::engine::expr::stored_function_domain(routine),
         _memory_charge: memory_charge,
     });
     if let Ok(mut cache) = cache.lock() {
@@ -1622,12 +1699,13 @@ fn compile_trigger(
             crate::storage::TriggerTimingSchema::After => crate::parser::TriggerTiming::After,
         },
     )?;
-    validate_routine_structure(&body.statements, &mut Vec::new(), &BTreeMap::new())?;
-    let static_statements = Arc::new(compile_static_statements(&body, true)?);
+    validate_anonymous_program(&body)?;
+    let static_statements = Arc::new(compile_static_statements(&body, true, BTreeMap::new())?);
     let program = Arc::new(RoutineProgram {
         body,
         static_statements,
         parameterized_statements: Arc::new(HashMap::new()),
+        return_domain: None,
         _memory_charge: memory_charge,
     });
     if let Ok(mut cache) = cache.lock() {
@@ -1645,11 +1723,15 @@ fn stable_sql_hash(sql: &str) -> u64 {
 fn routine_program_hash(routine: &RoutineSchema) -> u64 {
     let mut hasher = DefaultHasher::new();
     routine.body_sql.hash(&mut hasher);
+    routine.return_type_sql.hash(&mut hasher);
+    routine.return_unsigned.hash(&mut hasher);
+    routine.database_collation.hash(&mut hasher);
     // Parameter names determine whether static SQL references a local slot
     // or a table column, even if the body and schema version are identical
     // (for example, after a failed catalog publication followed by a retry).
     for param in &routine.params {
         param.name.hash(&mut hasher);
+        param.data_type.is_integer().hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -1657,9 +1739,10 @@ fn routine_program_hash(routine: &RoutineSchema) -> u64 {
 fn compile_static_statements(
     body: &RoutineBody,
     allow_ai: bool,
+    parameters: BTreeMap<String, bool>,
 ) -> Result<HashMap<String, CompiledStaticStatement>, QueryError> {
     let mut statements = HashMap::new();
-    collect_static_statements(&body.statements, &mut statements)?;
+    collect_static_statements(&body.statements, &mut statements, &parameters)?;
     if !allow_ai
         && (crate::parser::collect_routine_expression_function_names(&body.statements)
             .iter()
@@ -1679,9 +1762,17 @@ fn compile_static_statements(
 fn collect_static_statements(
     body: &[RoutineStmt],
     compiled: &mut HashMap<String, CompiledStaticStatement>,
+    inherited: &BTreeMap<String, bool>,
 ) -> Result<(), QueryError> {
+    let mut scope = inherited.clone();
     for stmt in body {
         match stmt {
+            RoutineStmt::DeclareVar {
+                names, data_type, ..
+            } => {
+                let integer = DataTypeKind::from(data_type.clone()).is_integer();
+                scope.extend(names.iter().map(|name| (normalize_local(name), integer)));
+            }
             RoutineStmt::Sql(sql)
             | RoutineStmt::SelectInto {
                 select_sql: sql, ..
@@ -1689,11 +1780,12 @@ fn collect_static_statements(
             | RoutineStmt::DeclareCursor {
                 select_sql: sql, ..
             } => {
-                if compiled.contains_key(sql) {
+                if let Some(cached) = compiled.get(sql) {
+                    limits::validate(&cached.limit_slots, &scope)?;
                     continue;
                 }
-                let mut statement =
-                    parse_statement(sql).map_err(|err| err.spec.error(err.message))?;
+                let (mut statement, limit_slots) = limits::parse(sql)?;
+                limits::validate(&limit_slots, &scope)?;
                 if let crate::parser::Statement::Unsupported { kind, .. } = &statement {
                     return Err(error(
                         crate::error::catalog::ER_NOT_SUPPORTED_YET,
@@ -1708,7 +1800,7 @@ fn collect_static_statements(
                 }
                 let mut next_placeholder = 0;
                 crate::parser::number_statement_placeholders(&mut statement, &mut next_placeholder);
-                if next_placeholder != 0 {
+                if next_placeholder != limit_slots.len() {
                     return Err(error(
                         crate::error::catalog::ER_PARSE_ERROR,
                         "parameter markers are only allowed in dynamically prepared routine SQL",
@@ -1721,17 +1813,22 @@ fn collect_static_statements(
                     CompiledStaticStatement {
                         statement: Arc::new(statement),
                         identifiers,
+                        limit_slots,
                     },
                 );
             }
             RoutineStmt::DeclareHandler { statement, .. } => {
-                collect_static_statements(std::slice::from_ref(statement.as_ref()), compiled)?;
+                collect_static_statements(
+                    std::slice::from_ref(statement.as_ref()),
+                    compiled,
+                    &scope,
+                )?;
             }
             RoutineStmt::Block { statements, .. }
             | RoutineStmt::Loop { statements, .. }
             | RoutineStmt::While { statements, .. }
             | RoutineStmt::Repeat { statements, .. } => {
-                collect_static_statements(statements, compiled)?;
+                collect_static_statements(statements, compiled, &scope)?;
             }
             RoutineStmt::If {
                 branches,
@@ -1743,9 +1840,9 @@ fn collect_static_statements(
                 ..
             } => {
                 for (_, branch) in branches {
-                    collect_static_statements(branch, compiled)?;
+                    collect_static_statements(branch, compiled, &scope)?;
                 }
-                collect_static_statements(else_branch, compiled)?;
+                collect_static_statements(else_branch, compiled, &scope)?;
             }
             _ => {}
         }
@@ -2008,7 +2105,7 @@ struct RoutineFrame {
     // request until the body explicitly assigns this column.
     trigger_pending_auto_increment: Option<String>,
     /// Normalized `new.<col>` keys that are generated columns (B4): readable
-    /// in the body but assignment is rejected with 3105.
+    /// in the body. BEFORE assignment is ignored and storage recomputes the value.
     trigger_generated_new_keys: BTreeSet<String>,
     trigger_old_keys: BTreeSet<String>,
     trigger_new_writable: bool,
@@ -2036,6 +2133,7 @@ impl RoutineCapabilities {
 
 #[derive(Debug)]
 struct CursorState {
+    declaration_depth: usize,
     select_sql: String,
     cursor: Option<Box<dyn crate::engine::api::ResultCursor>>,
     column_count: usize,
@@ -2155,6 +2253,26 @@ impl RoutineLexicalScope {
 }
 
 impl RoutineFrame {
+    fn assign(
+        &mut self,
+        session: &mut SessionContext,
+        target: &RoutineTarget,
+        value: Value,
+    ) -> Result<(), RoutineExecError> {
+        assign_target(
+            session,
+            &mut self.locals,
+            &self.local_types,
+            &self.trigger_new_keys,
+            &mut self.trigger_pending_auto_increment,
+            &self.trigger_generated_new_keys,
+            &self.trigger_old_keys,
+            self.trigger_new_writable,
+            target,
+            value,
+        )
+    }
+
     fn mark_handled_warnings(&mut self, mut start: usize, mut end: usize) {
         if start >= end {
             return;
@@ -2228,7 +2346,7 @@ fn execute_procedure_call(
     session: &mut SessionContext,
     call: RoutineCall,
     registry: &SessionRegistry,
-    mut caller_locals: Option<&mut RoutineLocals>,
+    mut caller_frame: Option<&mut RoutineFrame>,
     inherited_capabilities: Option<RoutineCapabilities>,
 ) -> Result<RoutineResult, QueryError> {
     let routine = db
@@ -2257,7 +2375,7 @@ fn execute_procedure_call(
         &routine,
         call.args,
         registry,
-        caller_locals.as_deref_mut(),
+        caller_frame.as_deref_mut(),
         inherited_capabilities,
         None,
     )
@@ -2561,7 +2679,7 @@ fn execute_routine(
     routine: &RoutineSchema,
     args: Vec<Expr>,
     registry: &SessionRegistry,
-    caller_locals: Option<&mut RoutineLocals>,
+    caller_frame: Option<&mut RoutineFrame>,
     inherited_capabilities: Option<RoutineCapabilities>,
     program: Option<&Arc<RoutineProgram>>,
 ) -> Result<RoutineResult, QueryError> {
@@ -2582,7 +2700,7 @@ fn execute_routine(
                 routine,
                 args,
                 registry,
-                caller_locals,
+                caller_frame,
                 inherited_capabilities,
                 program,
             )
@@ -2600,7 +2718,7 @@ fn execute_routine_checked(
     routine: &RoutineSchema,
     args: Vec<Expr>,
     registry: &SessionRegistry,
-    mut caller_locals: Option<&mut RoutineLocals>,
+    mut caller_frame: Option<&mut RoutineFrame>,
     inherited_capabilities: Option<RoutineCapabilities>,
     program: Option<&Arc<RoutineProgram>>,
 ) -> Result<RoutineResult, QueryError> {
@@ -2659,7 +2777,7 @@ fn execute_routine_checked(
             routine,
             args,
             registry,
-            caller_locals.as_deref_mut(),
+            caller_frame.as_deref_mut(),
             inherited_capabilities,
             program,
         )
@@ -2766,7 +2884,7 @@ fn execute_routine_inner(
     routine: &RoutineSchema,
     args: Vec<Expr>,
     registry: &SessionRegistry,
-    mut caller_locals: Option<&mut RoutineLocals>,
+    mut caller_frame: Option<&mut RoutineFrame>,
     inherited_capabilities: Option<RoutineCapabilities>,
     program: Option<&Arc<RoutineProgram>>,
 ) -> Result<RoutineResult, QueryError> {
@@ -2848,7 +2966,9 @@ fn execute_routine_inner(
     for (param, arg) in routine.params.iter().zip(args.iter()) {
         let prepared = match param.mode {
             RoutineParamModeSchema::In => {
-                let locals = caller_locals.as_deref().unwrap_or(&frame.locals);
+                let locals = caller_frame
+                    .as_deref()
+                    .map_or(&frame.locals, |caller| &caller.locals);
                 let value = if routine_expr_contains_subquery(arg) {
                     let (txn, _snapshot_guard) =
                         super::tx::prepared_select_read_view(db, session, false)?;
@@ -2861,12 +2981,12 @@ fn execute_routine_inner(
                 (Some(value), None)
             }
             RoutineParamModeSchema::Out => {
-                let binding = out_binding_from_expr(arg, caller_locals.as_deref())?;
+                let binding = out_binding_from_expr(arg, caller_frame.as_deref())?;
                 (None, Some(binding))
             }
             RoutineParamModeSchema::InOut => {
-                let binding = out_binding_from_expr(arg, caller_locals.as_deref())?;
-                let value = binding.read(session, caller_locals.as_deref())?;
+                let binding = out_binding_from_expr(arg, caller_frame.as_deref())?;
+                let value = binding.read(session, caller_frame.as_deref())?;
                 (Some(value), Some(binding))
             }
         };
@@ -2976,7 +3096,7 @@ fn execute_routine_inner(
                 .unwrap_or(crate::types::ColumnType::VarString);
             prepared_out_params.push((param_name, column_type, value));
         } else {
-            binding.write(session, caller_locals.as_deref_mut(), value)?;
+            binding.write(session, caller_frame.as_deref_mut(), value)?;
         }
     }
     if !frame.handled_warning_ranges.is_empty() {
@@ -3221,7 +3341,7 @@ fn execute_trigger_body_inner(
             ));
         }
     }
-    if new_row.is_some() {
+    if new_writable && new_row.is_some() {
         Ok(Some(extract_trigger_new_row(&frame, table)?))
     } else {
         Ok(None)
@@ -3241,10 +3361,8 @@ fn populate_trigger_row_locals(
         if column.state == crate::storage::ColumnState::Dropped || idx >= row.len() {
             continue;
         }
-        // B4 — generated columns are readable in OLD/NEW (the row already
-        // carries their computed value), but assignment to a generated NEW
-        // column is rejected (3105). Record them so assign_target can tell a
-        // generated column apart from a plain writable one.
+        // BEFORE assignments to generated fields are ignored. AFTER
+        // triggers all read the same final materialized image.
         let generated = column.generated_expr.is_some();
         let key = normalize_local(&format!("{qualifier}.{}", column.name));
         frame.locals.insert(key.clone(), row[idx].clone());
@@ -3349,7 +3467,7 @@ impl OutBinding {
     fn read(
         &self,
         session: &SessionContext,
-        caller_locals: Option<&RoutineLocals>,
+        caller_frame: Option<&RoutineFrame>,
     ) -> Result<Value, QueryError> {
         match self {
             OutBinding::UserVariable(name) => {
@@ -3360,14 +3478,17 @@ impl OutBinding {
                 }
                 Ok(session.user_variable(name).cloned().unwrap_or(Value::Null))
             }
-            OutBinding::Local(name) => caller_locals
-                .and_then(|locals| locals.get(&normalize_local(name)).cloned())
-                .ok_or_else(|| {
-                    error(
-                        crate::error::catalog::ER_SP_UNDECLARED_VAR,
-                        format!("Undeclared variable {name}"),
-                    )
-                }),
+            OutBinding::Local(name) => {
+                check_trigger_column(name, Privilege::Select)?;
+                caller_frame
+                    .and_then(|frame| frame.locals.get(name).cloned())
+                    .ok_or_else(|| {
+                        error(
+                            crate::error::catalog::ER_SP_UNDECLARED_VAR,
+                            format!("Undeclared variable {name}"),
+                        )
+                    })
+            }
             OutBinding::PreparedParameter(index) => {
                 params::current_param(*index).ok_or_else(|| {
                     error(
@@ -3382,7 +3503,7 @@ impl OutBinding {
     fn write(
         &self,
         session: &mut SessionContext,
-        caller_locals: Option<&mut RoutineLocals>,
+        caller_frame: Option<&mut RoutineFrame>,
         value: Value,
     ) -> Result<(), QueryError> {
         match self {
@@ -3396,14 +3517,15 @@ impl OutBinding {
                 Ok(())
             }
             OutBinding::Local(name) => {
-                let Some(locals) = caller_locals else {
+                let Some(frame) = caller_frame else {
                     return Err(error(
                         crate::error::catalog::ER_SP_NOT_VAR_ARG,
                         "OUT or INOUT argument must be a variable",
                     ));
                 };
-                locals.insert(normalize_local(name), value);
-                Ok(())
+                frame
+                    .assign(session, &RoutineTarget::Local(name.clone()), value)
+                    .map_err(|err| err.query_error())
             }
             OutBinding::PreparedParameter(_) => Ok(()),
         }
@@ -3412,11 +3534,48 @@ impl OutBinding {
 
 fn out_binding_from_expr(
     expr: &Expr,
-    caller_locals: Option<&RoutineLocals>,
+    caller_frame: Option<&RoutineFrame>,
 ) -> Result<OutBinding, QueryError> {
     match expr {
         Expr::UserVariable(name) => Ok(OutBinding::UserVariable(name.clone())),
-        Expr::Identifier(name) if caller_locals.is_some() => Ok(OutBinding::Local(name.clone())),
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) if caller_frame.is_some() => {
+            let frame = caller_frame.unwrap();
+            let key = match expr {
+                Expr::Identifier(name) => normalize_local(name),
+                Expr::CompoundIdentifier(parts)
+                    if parts.len() == 2
+                        && (parts[0].eq_ignore_ascii_case("new")
+                            || parts[0].eq_ignore_ascii_case("old")) =>
+                {
+                    check_trigger_row_qualifier(&parts[0])?;
+                    normalize_local(&parts.join("."))
+                }
+                _ => {
+                    return Err(error(
+                        crate::error::catalog::ER_SP_NOT_VAR_ARG,
+                        "OUT or INOUT argument must be a variable",
+                    ))
+                }
+            };
+            if !frame.locals.contains_key(&key) {
+                return Err(error(
+                    crate::error::catalog::ER_BAD_FIELD_ERROR,
+                    format!("Unknown column '{key}' in 'field list'"),
+                ));
+            }
+            if frame.trigger_old_keys.contains(&key)
+                || (frame.trigger_new_keys.contains(&key) && !frame.trigger_new_writable)
+            {
+                return Err(error(
+                    crate::error::catalog::ER_TRG_CANT_CHANGE_ROW,
+                    format!("Updating of {key} is not allowed in trigger"),
+                ));
+            }
+            if frame.trigger_new_keys.contains(&key) {
+                check_trigger_column(&key, Privilege::Update)?;
+            }
+            Ok(OutBinding::Local(key))
+        }
         Expr::Placeholder(index) if params::has_active_param(*index) => {
             Ok(OutBinding::PreparedParameter(*index))
         }
@@ -3926,6 +4085,7 @@ fn exec_stmt(
             frame.cursors.insert(
                 normalize_local(name),
                 CursorState {
+                    declaration_depth: frame.lexical_scopes.len(),
                     select_sql: select_sql.clone(),
                     cursor: None,
                     column_count: 0,
@@ -4022,34 +4182,22 @@ fn exec_stmt(
                 frame.forbid_transaction_control,
                 frame.trigger_table.as_deref(),
             )?;
-            let row = match select_into_single_row(response, targets.len()) {
-                Ok(row) => row,
-                Err(err) => {
-                    session.last_row_count = if err
-                        .query_error()
-                        .is(crate::error::catalog::ER_SP_FETCH_NO_DATA)
-                    {
-                        0
-                    } else {
-                        -1
-                    };
-                    frame.diag_row_count = session.last_row_count;
-                    return Err(err);
+            super::dispatch::validate_into_column_count(&response, targets.len())?;
+            let assigned = super::dispatch::map_single_into_row(response, |row| {
+                for (target, value) in targets.iter().zip(row) {
+                    frame
+                        .assign(session, target, value)
+                        .map_err(|err| err.query_error())?;
                 }
-            };
-            for (target, value) in targets.iter().zip(row.into_iter()) {
-                assign_target(
-                    session,
-                    &mut frame.locals,
-                    &frame.local_types,
-                    &frame.trigger_new_keys,
-                    &mut frame.trigger_pending_auto_increment,
-                    &frame.trigger_generated_new_keys,
-                    &frame.trigger_old_keys,
-                    frame.trigger_new_writable,
-                    target,
-                    value,
-                )?;
+                Ok(())
+            });
+            if !matches!(assigned, Ok(Some(()))) {
+                session.last_row_count = if assigned.is_err() { -1 } else { 0 };
+                frame.diag_row_count = session.last_row_count;
+                return Err(assigned
+                    .err()
+                    .map(RoutineExecError::from)
+                    .unwrap_or_else(not_found_condition));
             }
             session.last_row_count = 1;
             frame.diag_row_count = 1;
@@ -4077,10 +4225,16 @@ fn exec_stmt(
                 .transpose()?;
             for (cond, stmts) in branches {
                 let matched = if let Some(value) = &operand_value {
-                    truthy(&null_cmp_binary(
+                    let right = eval_routine_expr(session, &frame.locals, cond)?;
+                    let mut left_expr = operand.as_ref().unwrap().clone();
+                    let mut right_expr = cond.clone();
+                    bind_expr_locals(&mut left_expr, &frame.locals)?;
+                    bind_expr_locals(&mut right_expr, &frame.locals)?;
+                    truthy(&crate::engine::expr::compare_routine_case(
+                        &left_expr,
+                        &right_expr,
                         value,
-                        BinaryOp::Eq,
-                        &eval_routine_expr(session, &frame.locals, cond)?,
+                        &right,
                     )?)
                 } else {
                     truthy(&eval_routine_expr(session, &frame.locals, cond)?)
@@ -4177,13 +4331,37 @@ fn exec_stmt(
                 .into());
             }
             let incoming_row_count = session.last_row_count;
+            // Restore only locals hidden since DECLARE. Unshadowed slots
+            // retain their latest values, including assignments before OPEN.
+            let mut visible = std::borrow::Cow::Borrowed(&frame.locals);
+            for scope in frame.lexical_scopes[cursor.declaration_depth..]
+                .iter()
+                .rev()
+            {
+                for (name, saved, _) in &scope.locals {
+                    let locals = visible.to_mut();
+                    if let Some(value) = saved {
+                        locals.insert(name.clone(), value.clone());
+                    } else {
+                        locals.remove(name);
+                    }
+                }
+                for (name, saved) in &scope.collations {
+                    let collations = &mut visible.to_mut().collations;
+                    if let Some(value) = saved {
+                        collations.insert(name.clone(), value.clone());
+                    } else {
+                        collations.remove(name);
+                    }
+                }
+            }
             let response = execute_sql_in_routine(
                 db,
                 session,
                 registry,
                 &cursor.select_sql,
                 &[],
-                &frame.locals,
+                &visible,
                 &frame.static_statements,
                 &frame.parameterized_statements,
                 frame.forbid_transaction_control,
@@ -4402,7 +4580,7 @@ fn exec_stmt(
                 session,
                 call.clone(),
                 registry,
-                Some(&mut frame.locals),
+                Some(frame),
                 Some(inherited_capabilities),
             )?;
             for response in result.responses {
@@ -4686,14 +4864,6 @@ fn routine_failed_select_columns(
     super::select::describe_select_columns(db, &select).ok()
 }
 
-fn select_into_single_row(
-    response: QueryResponse,
-    targets: usize,
-) -> Result<Vec<Value>, RoutineExecError> {
-    super::dispatch::validate_into_column_count(&response, targets)?;
-    super::dispatch::take_single_into_row(response)?.ok_or_else(not_found_condition)
-}
-
 /// Execute a top-level SIGNAL/RESIGNAL through the routine condition kernel.
 pub(super) fn execute_raise_condition(
     db: &Arc<Database>,
@@ -4864,7 +5034,7 @@ fn execute_sql_in_routine(
     let _xml_locals = crate::engine::expr::xml::mentions_xml(sql)
         .then(|| crate::engine::expr::xml::enter_locals(Some(Arc::new(locals.values.clone()))));
     let mut bound_params = params.to_vec();
-    let mut used_parameterized_template = false;
+    let mut static_template = None;
     let source_overflow_context = static_statements
         .get(sql)
         .and_then(|compiled| routine_overflow_context(&compiled.statement));
@@ -4885,7 +5055,7 @@ fn execute_sql_in_routine(
                 .iter()
                 .map(|name| locals.get(name).cloned().unwrap_or(Value::Null))
                 .collect();
-            used_parameterized_template = true;
+            static_template = Some(template);
             template.statement.as_ref()
         } else {
             compiled.statement.as_ref()
@@ -4903,49 +5073,39 @@ fn execute_sql_in_routine(
         parsed_statement = statement;
         &parsed_statement
     };
-    let bind_locals = !used_parameterized_template || locals.keys().any(|name| name.contains('.'));
+    let bind_locals = static_template.is_none() || locals.keys().any(|name| name.contains('.'));
     let mut retry_statement = || {
         let mut statement = source_statement.clone();
+        if let Some(compiled) = static_statements
+            .get(sql)
+            .filter(|c| !c.limit_slots.is_empty())
+        {
+            limits::bind(&mut statement, &compiled.limit_slots, locals)?;
+        }
         if bind_locals {
             bind_statement_locals(&mut statement, locals)?;
         }
-        if used_parameterized_template {
-            let names = static_statements
-                .get(sql)
-                .map(|compiled| {
-                    compiled
-                        .identifiers
-                        .iter()
-                        .filter(|name| locals.contains_key(name.as_str()))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            if let Some(template) = parameterized_statements
-                .get(sql)
-                .and_then(|map| map.get(&names))
-            {
-                struct Bind<'a> {
-                    locals: &'a RoutineLocals,
-                    names: &'a [String],
-                }
-                impl crate::parser::visit::AstVisitorMut for Bind<'_> {
-                    fn exit_expr(&mut self, expr: &mut Expr) {
-                        if let Expr::Placeholder(index) = expr {
-                            if let Some(name) = self.names.get(*index) {
-                                *expr = self.locals.bind(name, expr.clone());
-                            }
+        if let Some(template) = static_template {
+            struct Bind<'a> {
+                locals: &'a RoutineLocals,
+                names: &'a [String],
+            }
+            impl crate::parser::visit::AstVisitorMut for Bind<'_> {
+                fn exit_expr(&mut self, expr: &mut Expr) {
+                    if let Expr::Placeholder(index) = expr {
+                        if let Some(name) = self.names.get(*index) {
+                            *expr = self.locals.bind(name, expr.clone());
                         }
                     }
                 }
-                crate::parser::visit::visit_statement_mut(
-                    &mut Bind {
-                        locals,
-                        names: &template.slot_names,
-                    },
-                    &mut statement,
-                );
             }
+            crate::parser::visit::visit_statement_mut(
+                &mut Bind {
+                    locals,
+                    names: &template.slot_names,
+                },
+                &mut statement,
+            );
         }
         Ok(statement)
     };
@@ -4959,7 +5119,7 @@ fn execute_sql_in_routine(
             statement,
             sql,
             &bound_params,
-            if used_parameterized_template {
+            if static_template.is_some() {
                 0
             } else {
                 usize::MAX
@@ -6213,7 +6373,7 @@ fn eval_routine_expr(
         } => {
             let v = eval_routine_expr(session, locals, expr)?;
             let mut iter = list.iter();
-            crate::engine::expr::eval_in_list(v, *negated, || {
+            crate::engine::expr::eval_ast_in_list(v, list, *negated, || {
                 iter.next()
                     .map(|item| eval_routine_expr(session, locals, item))
                     .transpose()

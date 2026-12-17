@@ -15,7 +15,7 @@ JSON_KEYS(json_doc [, path])
 | Parameter | Required | Accepted Types | Description |
 | --- | --- | --- | --- |
 | `json_doc` | Yes | JSON document or valid JSON text | The json document to process |
-| `path` | No | string | Server filesystem path to format; not a JSON path. |
+| `path` | No | string | JSON path relative to the document root (`$`). |
 
 ## Return Value
 

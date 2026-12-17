@@ -2,6 +2,10 @@
 pub(super) struct CatalogManager {
     row_security: crate::engine::rls::CatalogStore,
     live: RwLock<Catalog>,
+    // Pending jobs never survive restart. Seed from live definitions on open.
+    event_version_highwater: AtomicU64,
+    // Only running jobs, never queued work. Lock after live, never across user SQL.
+    running_events: parking_lot::Mutex<HashSet<(String, u64, u64)>>,
     // Serialize logical writers independently of reader-visible memory.
     // A durable publication retains this reservation across I/O, but only
     // takes `admission` and `live` while validating or replacing memory.
@@ -105,6 +109,7 @@ impl CatalogManager {
             .iter()
             .map(|(key, table)| (key.clone(), Self::object_header(table)))
             .collect();
+        let event_version_highwater = catalog.events.values().map(|e| e.schema_version).max().unwrap_or(0);
         let table_id_highwater = catalog.next_table_id;
         let sequence_id_highwater = catalog.next_sequence_id;
         let has_foreign_keys = catalog
@@ -130,6 +135,8 @@ impl CatalogManager {
             pending: arc_swap::ArcSwapOption::empty(),
             row_security,
             live: RwLock::new(catalog),
+            event_version_highwater: AtomicU64::new(event_version_highwater),
+            running_events: Default::default(),
             table_keys_by_id: RwLock::new(table_keys_by_id),
             rebound_tables: parking_lot::RwLock::new(rebound_tables),
             table_headers: RwLock::new(table_headers),
@@ -292,6 +299,9 @@ impl CatalogManager {
         self.row_security.reset(catalog.tables.values())?;
         let _publication = self.publication.lock();
         let _admission = self.admission.write();
+        if let Some(version) = catalog.events.values().map(|e| e.schema_version).max() {
+            self.event_version_highwater.fetch_max(version, Ordering::Relaxed);
+        }
         let resident_bytes = Self::catalog_header_bytes(&catalog);
         {
             let mut charge = self.resident_charge.lock().map_err(|_| {

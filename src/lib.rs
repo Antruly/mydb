@@ -51,4 +51,6 @@ pub mod types;
 pub mod util;
 pub mod vector;
 pub mod wal;
+#[cfg(any(windows, test))]
+pub mod windows_service;
 pub mod xa;

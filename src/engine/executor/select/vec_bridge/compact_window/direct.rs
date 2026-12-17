@@ -282,6 +282,7 @@ mod tests {
                             panic!("window");
                         };
                         let window = crate::planner::PhysicalWindowSpec {
+                            modifier: None,
                             name: name.clone(),
                             args: args.clone(),
                             partition_by: spec.partition_by.clone(),
