@@ -25,15 +25,6 @@ macro_rules! ch {
     };
 }
 
-macro_rules! chn {
-    ($name:literal, $len:literal) => {
-        SystemColumn {
-            nullable: true,
-            ..ch!($name, $len)
-        }
-    };
-}
-
 macro_rules! vc {
     ($name:literal, $len:literal) => {
         SystemColumn::new(
@@ -701,7 +692,7 @@ const REPL_ASYNC_FAILOVER_COLUMNS: &[SystemColumn] = &[
     ch!("Channel_name", 64),
     ch!("Host", 255),
     uintnn!("Port"),
-    chn!("Network_namespace", 64),
+    ch!("Network_namespace", 64),
     tiny_uintnn!("Weight"),
     ch!("Managed_name", 64),
 ];
@@ -793,7 +784,7 @@ const NDB_BINLOG_INDEX_INDEXES: &[SystemTableIndex] =
     &[primary!(&["epoch", "orig_server_id", "orig_epoch"])];
 
 const INNODB_TABLE_STATS_COLUMNS: &[SystemColumn] = &[
-    vc!("database_name", 192),
+    vc!("database_name", 64),
     vc!("table_name", 199),
     timestampnn!("last_update"),
     ubigintnn!("n_rows"),
@@ -804,7 +795,7 @@ const INNODB_TABLE_STATS_INDEXES: &[SystemTableIndex] =
     &[primary!(&["database_name", "table_name"])];
 
 const INNODB_INDEX_STATS_COLUMNS: &[SystemColumn] = &[
-    vc!("database_name", 192),
+    vc!("database_name", 64),
     vc!("table_name", 199),
     vc!("index_name", 64),
     timestampnn!("last_update"),
@@ -834,7 +825,7 @@ const PASSWORD_HISTORY_CREATE_SQL: &str = "CREATE TABLE `password_history` (\n  
 
 const SERVERS_CREATE_SQL: &str = "CREATE TABLE `servers` (\n  `Server_name` char(64) NOT NULL,\n  `Host` char(255) CHARACTER SET ascii NOT NULL,\n  `Db` char(64) NOT NULL,\n  `Username` char(64) NOT NULL,\n  `Password` char(64) NOT NULL,\n  `Port` int NOT NULL,\n  `Socket` char(64) NOT NULL,\n  `Wrapper` char(64) NOT NULL,\n  `Owner` char(64) NOT NULL,\n  PRIMARY KEY (`Server_name`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3";
 
-const INNODB_TABLE_STATS_CREATE_SQL: &str = "CREATE TABLE `innodb_table_stats` (\n  `database_name` varchar(192) NOT NULL,\n  `table_name` varchar(199) NOT NULL,\n  `last_update` timestamp NOT NULL,\n  `n_rows` bigint unsigned NOT NULL,\n  `clustered_index_size` bigint unsigned NOT NULL,\n  `sum_of_other_index_sizes` bigint unsigned NOT NULL,\n  PRIMARY KEY (`database_name`,`table_name`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3";
+const INNODB_TABLE_STATS_CREATE_SQL: &str = "CREATE TABLE `innodb_table_stats` (\n  `database_name` varchar(64) NOT NULL,\n  `table_name` varchar(199) NOT NULL,\n  `last_update` timestamp NOT NULL,\n  `n_rows` bigint unsigned NOT NULL,\n  `clustered_index_size` bigint unsigned NOT NULL,\n  `sum_of_other_index_sizes` bigint unsigned NOT NULL,\n  PRIMARY KEY (`database_name`,`table_name`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3";
 
 const fn mysql_table(
     name: &'static str,
@@ -1174,8 +1165,85 @@ pub(crate) const AUTH_TABLES: &[&str] = &[
     "component",
 ];
 
+// Explicit compatibility surfaces without a native row source. A new
+// registration must opt in or supply a producer, never silently fall through.
+const COMPATIBILITY_EMPTY: &[&str] = &[
+    "func",
+    "ndb_binlog_index",
+    "plugin",
+    "replication_asynchronous_connection_failover",
+    "replication_asynchronous_connection_failover_managed",
+    "replication_group_configuration_version",
+    "replication_group_member_actions",
+    "servers",
+    "time_zone_leap_second",
+];
+
+// The generated catalog is compiled into the server. It contains only the
+// published SQL reference and has no dependency on the process working directory.
+const HELP: &str = include_str!("system_help.tsv");
+
+pub(crate) fn help_estimate(table: &str) -> Option<(usize, usize)> {
+    let name = table.strip_prefix("help_")?;
+    let (rows, bytes) = HELP
+        .lines()
+        .filter(|l| l.split_once('\t').is_some_and(|(kind, _)| kind == name))
+        .fold((0usize, 0usize), |(n, b), line| (n + 1, b + line.len()));
+    (rows != 0).then_some((rows, bytes))
+}
+fn help_text(input: &str) -> Value {
+    let mut text = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(c) = chars.next() {
+        text.push(if c == '\\' {
+            match chars.next() {
+                Some('n') => '\n',
+                Some('t') => '\t',
+                Some('\\') => '\\',
+                _ => unreachable!("generated help escape"),
+            }
+        } else {
+            c
+        });
+    }
+    Value::String(text)
+}
+fn help_rows(kind: &str) -> Result<Vec<Vec<Value>>, QueryError> {
+    let mut rows = Vec::new();
+    let id = |text: &str| Value::UInt(text.parse().expect("generated help identifier"));
+    for (i, line) in HELP.lines().enumerate() {
+        if i % 128 == 0 {
+            super::cancel::check_cancelled()?;
+        }
+        let Some((section, fields)) = line.split_once('\t') else {
+            unreachable!("generated help record")
+        };
+        if section != kind {
+            continue;
+        }
+        let mut fields = fields.split('\t');
+        let mut next = || fields.next().expect("generated help column");
+        rows.push(match kind {
+            "category" => vec![id(next()), s(next()), Value::Null, s(next())],
+            "keyword" => vec![id(next()), s(next())],
+            "relation" => vec![id(next()), id(next())],
+            "topic" => vec![
+                id(next()),
+                s(next()),
+                id(next()),
+                help_text(next()),
+                help_text(next()),
+                s(next()),
+            ],
+            _ => unreachable!("unregistered help section"),
+        });
+    }
+    Ok(rows)
+}
+
 pub(crate) fn rows(db: &Database, table: &str) -> Result<Vec<Vec<Value>>, QueryError> {
     match table {
+        "help_category" | "help_keyword" | "help_relation" | "help_topic" => help_rows(&table[5..]),
         "user" => Ok(mysql_user_rows(db)),
         "global_grants" => Ok(mysql_global_grants_rows(db)),
         "role_edges" => Ok(mysql_role_edges_rows(db)),
@@ -1202,6 +1270,9 @@ pub(crate) fn rows(db: &Database, table: &str) -> Result<Vec<Vec<Value>>, QueryE
         "server_cost" => Ok(server_cost_rows()),
         "engine_cost" => Ok(engine_cost_rows()),
         "gtid_executed" => gtid_executed_rows(db),
+        "slave_master_info" | "slave_relay_log_info" | "slave_worker_info" => {
+            Ok(replication_repository(db, table))
+        }
         "time_zone" => Ok(time_zone_rows()),
         "time_zone_name" => Ok(time_zone_name_rows()),
         "time_zone_transition" => Ok(time_zone_transition_rows()),
@@ -1209,7 +1280,11 @@ pub(crate) fn rows(db: &Database, table: &str) -> Result<Vec<Vec<Value>>, QueryE
         // `time_zone_leap_second` stays empty: wodenbase tracks UTC without leap
         // insertion (Use_leap_seconds = 'N' for every zone), so there are no
         // corrections to report. Honest empty, not a stub.
-        _ => Ok(Vec::new()),
+        name if COMPATIBILITY_EMPTY.contains(&name) => Ok(Vec::new()),
+        name => Err(error(
+            crate::error::catalog::ER_NOT_SUPPORTED_YET,
+            format!("Missing row producer for mysql.{name}"),
+        )),
     }
 }
 
@@ -2300,5 +2375,149 @@ mod tests {
             .unwrap();
         assert_eq!(innodb.columns[0].name, "database_name");
         assert_eq!(innodb.indexes[0].columns, &["database_name", "table_name"]);
+    }
+}
+
+/// Only project observable channel fields. MySQL repository headers,
+/// credentials and private checkpoint bitmaps have no public equivalent.
+fn replication_repository(db: &Database, table: &str) -> Vec<Vec<Value>> {
+    let Some((ctx, system)) = super::expr::current_authorization_context() else {
+        return vec![];
+    };
+    if !system
+        && ![Privilege::ReplClient, Privilege::Super]
+            .into_iter()
+            .any(|privilege| {
+                db.auth_catalog().account_has_privilege(
+                    &ctx,
+                    &super::auth::RequiredPrivilege {
+                        privilege,
+                        scope: PrivilegeScope::Global,
+                    },
+                    false,
+                )
+            })
+    {
+        return vec![];
+    }
+    let Some(manager) = crate::replication::global_manager() else {
+        return vec![];
+    };
+    let mut out = vec![];
+    for (cfg, status) in manager.snapshot_all_channels() {
+        channel_rows(&mut out, table, &cfg, &status);
+    }
+    out
+}
+
+fn channel_rows(
+    out: &mut Vec<Vec<Value>>,
+    table: &str,
+    cfg: &crate::replication::ReplicationChannelConfig,
+    st: &crate::replication::ReplicationStatus,
+) {
+    use crate::replication::ReplicationSslMode;
+    use Value::{Null, UInt};
+    let text = |s: &str| Value::String(s.to_owned());
+    match table {
+        "slave_master_info" => {
+            let mut row = vec![Null; 33];
+            row[1] = text(&st.source_log_file);
+            row[2] = UInt(st.source_log_pos);
+            row[3] = text(&cfg.source_host);
+            row[6] = UInt(cfg.source_port.into());
+            row[7] = UInt(cfg.connect_retry_ms / 1000);
+            row[8] = UInt(u64::from(!matches!(
+                cfg.ssl_mode,
+                ReplicationSslMode::Disabled
+            )));
+            row[14] = UInt(u64::from(matches!(
+                cfg.ssl_mode,
+                ReplicationSslMode::VerifyCa | ReplicationSslMode::VerifyIdentity
+            )));
+            row[18] = text(&st.source_uuid);
+            row[19] = UInt(cfg.retry_count.into());
+            row[22] = UInt(u64::from(cfg.auto_position));
+            row[23] = text(&cfg.channel);
+            row[28] = text(&cfg.compression_algorithms);
+            row[29] = UInt(cfg.zstd_compression_level.into());
+            out.push(row);
+        }
+        "slave_relay_log_info" => out.push(vec![
+            Null,
+            text(&st.relay_log_file),
+            UInt(st.relay_log_pos),
+            text(&st.exec_source_log_file),
+            UInt(st.exec_source_log_pos),
+            UInt(cfg.source_delay_secs),
+            UInt(crate::replication::configured_workers() as u64),
+            Null,
+            text(&cfg.channel),
+            Null,
+            Null,
+            UInt(1),
+            text("STREAM"),
+            Null,
+            Null,
+        ]),
+        "slave_worker_info" => st.workers.read(|workers| {
+            for (index, w) in workers.iter().enumerate() {
+                if w.thread_id.is_none() && w.last_applied.is_empty() && w.error.is_none() {
+                    continue;
+                }
+                let mut row = vec![Null; 13];
+                row[0] = UInt(index as u64 + 1);
+                row[12] = text(&cfg.channel);
+                out.push(row);
+            }
+        }),
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn native_replica_projections_keep_channel_boundaries_and_omit_credentials() {
+    use crate::replication::{ReplicationChannelConfig, ReplicationStatus};
+    let cfg = ReplicationChannelConfig {
+        channel: "sales".into(),
+        source_host: "localhost".into(),
+        source_port: 3307,
+        source_user: "not_projected".into(),
+        source_password: "not_projected".into(),
+        ..Default::default()
+    };
+    let st = ReplicationStatus {
+        source_log_pos: 133,
+        exec_source_log_pos: 71,
+        relay_log_pos: 42,
+        ..Default::default()
+    };
+    let mut rows = vec![];
+    channel_rows(&mut rows, "slave_master_info", &cfg, &st);
+    channel_rows(&mut rows, "slave_relay_log_info", &cfg, &st);
+    channel_rows(&mut rows, "slave_worker_info", &cfg, &st);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0][2], Value::UInt(133));
+    assert_eq!(&rows[0][4..6], &[Value::Null, Value::Null]);
+    assert_eq!(rows[0][23], Value::String("sales".into()));
+    assert_eq!(rows[1][2], Value::UInt(42));
+    assert_eq!(rows[1][4], Value::UInt(71));
+    st.workers.update(|w| w[2].thread_id = Some(901));
+    channel_rows(&mut rows, "slave_worker_info", &cfg, &st);
+    assert_eq!(rows[2][0], Value::UInt(3));
+    assert_eq!(rows[2][1], Value::Null);
+    assert_eq!(rows[2][12], Value::String("sales".into()));
+    for (row, name) in rows.iter().zip([
+        "slave_master_info",
+        "slave_relay_log_info",
+        "slave_worker_info",
+    ]) {
+        assert_eq!(
+            row.len(),
+            crate::engine::information_schema::find_system_table("mysql", name)
+                .unwrap()
+                .columns
+                .len()
+        );
     }
 }

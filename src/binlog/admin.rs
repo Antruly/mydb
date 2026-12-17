@@ -121,8 +121,8 @@ impl AdminCommand {
                 (
                     "Duration",
                     ColumnType::Decimal {
-                        precision: 7,
-                        scale: 4,
+                        precision: 20,
+                        scale: 6,
                     },
                 ),
                 ("Query", VarString),
@@ -132,8 +132,8 @@ impl AdminCommand {
                 (
                     "Duration",
                     ColumnType::Decimal {
-                        precision: 7,
-                        scale: 4,
+                        precision: 20,
+                        scale: 6,
                     },
                 ),
             ],
@@ -329,8 +329,8 @@ mod tests {
                 vec![
                     Long,
                     ColumnType::Decimal {
-                        precision: 7,
-                        scale: 4,
+                        precision: 20,
+                        scale: 6,
                     },
                     VarString,
                 ],
@@ -340,8 +340,8 @@ mod tests {
                 vec![
                     VarString,
                     ColumnType::Decimal {
-                        precision: 7,
-                        scale: 4,
+                        precision: 20,
+                        scale: 6,
                     },
                 ],
             ),

@@ -1153,14 +1153,13 @@ table without an implemented producer no longer implicitly
 returns an empty set. `SHOW PLUGINS` and `INFORMATION_SCHEMA.PLUGINS` share one
 plugin list, and `KEYWORDS` uses the full fixed 751-row dataset from MySQL 8.0.46.
 
-Of the 76 currently supported Community tables, 65 use real producers and 11
-return empty with documented reasons. Buffer frames/CLOCK replacement, per-index resident
-pages, the current session's temporary tables, and the full-text
-configuration/persistent postings selected by the dynamic GLOBAL
-`innodb_ft_aux_table` all return real data; the ones still returning empty are
-PROFILING, the six page-compression views, the three full-text views for which
-wodenbase has no separate queue/cache, and the standalone session temp tablespace
-view. The machine matrix also records each object's data source of truth,
+Of the 76 supported Community tables, 66 have data producers. This includes
+buffer frames, CLOCK replacement, resident index pages, session temporary
+tables and opt-in session profiling. The dynamic GLOBAL variable
+`innodb_ft_aux_table` selects the full-text configuration and persistent
+postings. The ten compatibility-only tables cover six page-compression
+views, three full-text queues or caches and session temporary tablespaces.
+The machine matrix also records each object's data source of truth,
 privilege policy, replication semantics, pushdown-eligible fields, and compatibility classification.
 
 Standard table definitions follow MySQL 8.0.46, including character, numeric,
@@ -1193,6 +1192,9 @@ name in `SHOW CREATE TABLE` exists purely for MySQL-compatible display.
 
 Native table and column names follow the [metadata naming contract](metadata-naming.md).
 
+See [system metadata coverage](system-metadata-coverage.md) for the four
+schemas, compatibility-only objects and the supported modes of system procedures.
+
 The machine-readable [metadata compatibility matrix](mysql80-metadata-compat-matrix.json)
 contains 107 registered surfaces: 76 Community, 3 legacy, 7 optional-plugin and
 21 wodenbase-native entries. `WB_SEQUENCES` exposes catalog-backed recovery and
@@ -1208,7 +1210,7 @@ synchronization state, filtered by SELECT/UPDATE privileges on each sequence.
   the `Wb_*` extensions; GLOBAL/SESSION, `FLUSH STATUS`, PFS `status_by_*`, and
   `sys.metrics` share one unified registry. Per-item design and the documented gaps are in
   [`show-status.md`](show-status.md).
-- `SHOW PROFILE(S)` returns 1235 because statement profiling is not implemented; use performance_schema statement instrumentation. `SHOW TABLE STATUS` Checksum remains unavailable.
+- Enable session `profiling` for statement-level `SHOW PROFILES`, basic `SHOW PROFILE` and `information_schema.PROFILING`. Extended profile types and SHOW requests with profiling disabled return 1235. See [system diagnostics](performance-schema.md). `SHOW TABLE STATUS` Checksum remains unavailable.
 
 ### Observability
 

@@ -3117,3 +3117,71 @@ impl Database {
         Ok(())
     }
 }
+
+impl Database {
+    /// Fold committed estimates into the existing DD statistics root after
+    /// SQL and background writers have stopped. This is optional maintenance.
+    /// A stale estimate must never be treated as a fresh ANALYZE result.
+    pub(crate) fn fold_shutdown_row_estimates(&self) {
+        if self.config.durability == DurabilityMode::Memory
+            || self.physical_replica_mode()
+            || self.is_snapshot_read_only()
+            || self.ensure_operational().is_err()
+            || self.has_active_write_txns()
+        {
+            return;
+        }
+        let started = Instant::now();
+        // Bound both memory and extra shutdown work on large installations.
+        let ids: Vec<_> = self
+            .table_live_row_deltas
+            .read()
+            .iter()
+            .filter(|(id, n)| !is_temp_table_id(**id) && n.load(Ordering::Relaxed) != 0)
+            .map(|(&id, _)| id)
+            .take(1024)
+            .collect();
+        for id in ids {
+            if started.elapsed() >= Duration::from_secs(2) {
+                break;
+            }
+            if let Err(err) = self.fold_row_estimate(id) {
+                log_message(&format!(
+                    "skipping shutdown statistics for table {id}: {}",
+                    err.message()
+                ));
+                if self.ensure_operational().is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn fold_row_estimate(&self, id: u64) -> Result<(), QueryError> {
+        let Some(table) = self.table_by_id_checked(id)? else {
+            return Ok(());
+        };
+        if table.system || table.id != id {
+            return Ok(());
+        }
+        let live = self.table_live_row_delta(id);
+        if live == 0 {
+            return Ok(());
+        }
+        let modified = self.table_modification_delta(id);
+        let mut candidate = table.as_ref().clone();
+        let stats = &mut candidate.stats;
+        let Some(revision) = stats.analyze_revision.checked_add(1) else {
+            return Ok(());
+        };
+        stats.analyze_revision = revision;
+        stats.row_count = stats.row_count.saturating_add_signed(live);
+        stats.modified_rows_since_analyze = stats
+            .modified_rows_since_analyze
+            .saturating_add(modified.max(live.unsigned_abs()));
+        stats.last_analyze_live_baseline = live;
+        stats.last_analyze_modification_baseline = modified;
+        self.publish_stats_candidate_checked(&table, candidate, true)?;
+        Ok(())
+    }
+}

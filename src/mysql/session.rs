@@ -1725,6 +1725,10 @@ where
             None => self.handshake().await,
         } } => result,
         };
+        self.registry.hosts_seen.observe(
+            self.peer_addr.ip(),
+            handshake_result.as_ref().err().map(std::io::Error::kind),
+        );
         match handshake_result {
             Ok(()) => {
                 record_handshake_success();
@@ -1758,6 +1762,23 @@ where
                 .clone()
                 .expect("protocol sessions install governed status before handshake"),
             self.context.authenticated_as.clone(),
+        );
+        let reused = matches!(&self.stream.transport,MysqlTransport::Tls(stream)
+          if matches!(stream.get_ref().1.handshake_kind(),Some(tokio_rustls::rustls::HandshakeKind::Resumed)));
+        if let Ok(tcp) = self.stream.tcp_stream() {
+            if let Ok(peer) = tcp.peer_addr() {
+                #[cfg(unix)]
+                let id = std::os::fd::AsRawFd::as_raw_fd(tcp) as u64;
+                #[cfg(windows)]
+                let id = std::os::windows::io::AsRawSocket::as_raw_socket(tcp) as u64;
+                #[cfg(any(unix, windows))]
+                handle.set_socket(id, peer);
+            }
+        }
+        handle.set_ssl_status(
+            self.context.ssl_version.clone(),
+            self.context.ssl_cipher.clone(),
+            reused,
         );
         handle.set_connection_attrs(self.context.connection_attrs.clone());
         self.kill_flag = Arc::clone(handle.kill_flag());
@@ -12044,6 +12065,13 @@ impl MysqlStream {
         self.transport.tcp_stream()
     }
 
+    fn record_transfer(&self, op: usize, n: usize, start: Option<std::time::Instant>) {
+        if n != 0 {
+            if let Some(h) = self.process.as_ref().and_then(std::sync::Weak::upgrade) {
+                h.record_transfer(op, n, start);
+            }
+        }
+    }
     fn clear_waits(&mut self) {
         self.track_io = false;
         self.read_wait = None;
@@ -12077,7 +12105,12 @@ impl AsyncRead for MysqlStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let stream = self.get_mut();
+        let timing = SessionHandle::socket_timing();
+        let before = buf.filled().len();
         let result = Pin::new(&mut stream.transport).poll_read(cx, buf);
+        if let (Some(start), Poll::Ready(Ok(()))) = (timing, &result) {
+            stream.record_transfer(0, buf.filled().len() - before, start);
+        }
         if stream.track_io {
             Self::track(
                 result,
@@ -12108,7 +12141,12 @@ impl AsyncBufRead for MysqlStream {
     }
 
     fn consume(self: Pin<&mut Self>, amount: usize) {
-        Pin::new(&mut self.get_mut().transport).consume(amount);
+        let stream = self.get_mut();
+        let timing = SessionHandle::socket_timing();
+        Pin::new(&mut stream.transport).consume(amount);
+        if let Some(start) = timing {
+            stream.record_transfer(0, amount, start);
+        }
     }
 }
 
@@ -12119,7 +12157,11 @@ impl AsyncWrite for MysqlStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let stream = self.get_mut();
+        let timing = SessionHandle::socket_timing();
         let result = Pin::new(&mut stream.transport).poll_write(cx, buf);
+        if let (Some(start), Poll::Ready(Ok(n))) = (timing, &result) {
+            stream.record_transfer(1, *n, start);
+        }
         if stream.track_io {
             Self::track(
                 result,

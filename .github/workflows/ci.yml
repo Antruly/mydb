@@ -60,6 +60,7 @@ jobs:
       - run: python3 scripts/check_documentation_contracts.py
       - run: python3 scripts/check_function_test_coverage.py --check
       - run: python3 scripts/generate_mysql80_metadata_compat_matrix.py --check
+      - run: python3 scripts/generate_system_help.py --check
       - run: python3 scripts/generate_public_references.py --check
       - run: python3 scripts/generate_mysql80_information_schema_rust.py --check
       - run: python3 scripts/generate_mysql80_performance_schema_rust.py --check

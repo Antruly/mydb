@@ -470,7 +470,10 @@ pub(crate) fn show_tables(
         }
         let mut row = vec![Value::String(table.name.clone())];
         if full {
-            let stats = crate::engine::table_stats_view::TableStatsView::for_table(db, table)?;
+            let stats = crate::engine::table_stats_view::TableStatsView::for_table(
+                db,
+                &*db.metadata_descriptor(table)?,
+            )?;
             row.extend([
                 Value::String("BASE TABLE".to_string()),
                 Value::Int(saturating_i64(stats.rows)),
@@ -554,10 +557,21 @@ pub(crate) fn show_table_status(
         {
             rows.push(system_table_status_row(def));
         }
-    } else {
+    }
+    if !is_system_schema(database) || database.eq_ignore_ascii_case("mysql") {
         let catalog = db.catalog();
         // MySQL lists only the tables/views the account has a privilege on.
         let visible = |name: &str| {
+            if matches!(filter, Some(ShowFilter::Like(pattern)) if !show_name_matches_pattern(name, Some(pattern)))
+            {
+                return false;
+            }
+            if database.eq_ignore_ascii_case("mysql")
+                && (crate::engine::information_schema::find_system_table(database, name).is_some()
+                    || crate::engine::mysql_schema::is_hidden_dd_table(database, name))
+            {
+                return false;
+            }
             crate::engine::information_schema::object_visible_to_session(
                 db,
                 session,
@@ -570,7 +584,7 @@ pub(crate) fn show_table_status(
             .values()
             .filter(|table| table.database.eq_ignore_ascii_case(database) && visible(&table.name))
         {
-            rows.push(base_table_status_row(db, table)?);
+            rows.push(base_table_status_row(db, &*db.metadata_descriptor(table)?)?);
         }
         for view in catalog
             .views
@@ -979,7 +993,7 @@ pub(crate) fn show_create_table(
                     Value::String(crate::engine::sys_schema::create_view_sql(
                         def.name,
                         def.columns,
-                    )),
+                    )?),
                     Value::String(session.character_set_client.clone()),
                     Value::String(session.collation_connection.clone()),
                 ]],

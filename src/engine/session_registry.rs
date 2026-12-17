@@ -27,11 +27,17 @@ type SessionMap = hashbrown::HashMap<u32, Arc<SessionHandle>, ahash::RandomState
 /// COM_STMT_EXECUTE used to contend on the same `Mutex<HashMap>`.
 #[derive(Clone)]
 pub struct SessionRegistry {
+    pub(crate) samplers: Arc<super::sys_schema::sampling::Hub>,
+    pub(crate) tls_channel: Arc<std::sync::OnceLock<bool>>,
+    retired_socket: Arc<Mutex<[super::perf_io::Metric; 2]>>,
+    pub(super) programs: Arc<super::perf_schema::ProgramStats>,
     sessions: Arc<RwLock<SessionMap>>,
     next_thread_id: Arc<AtomicU32>,
     reserved_thread_ids: Arc<Mutex<hashbrown::HashSet<u32, ahash::RandomState>>>,
     retired_status: Arc<crate::engine::status_counters::RetiredSessionStatus>,
-    retired_status_groups: Arc<Mutex<RetiredStatusGroups>>,
+    retired_status_groups: Arc<super::perf_native::ObservedMutex<RetiredStatusGroups>>,
+    pub(crate) hosts_seen: Arc<super::perf_native::HostCache>,
+    pub(super) retained: Arc<super::perf_retained::Retained>,
     retired_connections: Arc<Mutex<RetiredConnectionGroups>>,
 }
 
@@ -261,6 +267,7 @@ impl ProcessState {
 /// [`SessionRegistry::register`] and stored on the session so the
 /// hot path bypasses the global hashmap.
 pub struct SessionHandle {
+    pub(crate) samplers: Arc<super::sys_schema::sampling::Hub>,
     kill_flag: Arc<AtomicBool>,
     connection_kill_generation: AtomicU64,
     query_cancel_generation: AtomicU64,
@@ -273,6 +280,10 @@ pub struct SessionHandle {
     /// First consistent read of a lazy transaction, zero while inactive.
     lazy_trx_started_ms: AtomicU64,
     session_memory_peak: AtomicU64,
+    retained: Arc<super::perf_retained::Retained>,
+    instrumentation: Arc<AtomicBool>,
+    socket: std::sync::OnceLock<Socket>,
+    pub(crate) file_io: Mutex<super::perf_io::Metric>,
     response_bytes: AtomicU64,
     protocol_prepared_memory_bytes: AtomicU64,
     sql_prepared_memory_bytes: AtomicU64,
@@ -313,6 +324,11 @@ impl ProcessSqlText {
 }
 
 struct SessionEntry {
+    connection_id: u32,
+    retired: bool,
+    instrumentation: Arc<AtomicBool>,
+    ssl: Option<(String, String, bool)>,
+    pfs_stage: bool,
     authenticated_as: crate::engine::auth::AccountKey,
     user: String,
     host: String,
@@ -349,6 +365,33 @@ struct SessionEntry {
     // Keep the identity alongside the weak reference: detaching a finishing
     // query must not temporarily own (and possibly destroy) its replacement.
     active_query_memory: Option<(u64, Weak<crate::engine::executor::mem_budget::MemBudget>)>,
+}
+
+impl SessionEntry {
+    fn variable_snapshot(&self, name: Option<&str>) -> Vec<(String, String)> {
+        let mut session_variables = if let Some(name) = name {
+            self.session_variables
+                .binary_search_by(|(n, _)| n.as_str().cmp(name))
+                .ok()
+                .map(|i| vec![self.session_variables[i].clone()])
+                .unwrap_or_default()
+        } else {
+            self.session_variables.clone()
+        };
+        if name.is_none_or(|n| matches!(n, "identity" | "last_insert_id")) {
+            if let Some(source) = &self.last_insert_id {
+                let value = source.load(Ordering::Relaxed).to_string();
+                for name in ["identity", "last_insert_id"] {
+                    if let Ok(index) = session_variables
+                        .binary_search_by(|(candidate, _)| candidate.as_str().cmp(name))
+                    {
+                        session_variables[index].1.clone_from(&value);
+                    }
+                }
+            }
+        }
+        session_variables
+    }
 }
 
 pub(crate) struct ProcessListEntry {
@@ -492,9 +535,16 @@ struct RetiredConnectionStat {
     max_total_memory: u64,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ConnectionDimension {
+    Account,
+    Host,
+    User,
+}
+
 #[derive(Debug)]
 struct RetiredConnectionGroups {
-    accounts: std::collections::BTreeMap<(String, String), RetiredConnectionStat>,
+    accounts: std::collections::BTreeMap<(String, String), [RetiredConnectionStat; 3]>,
     charge: crate::engine::executor::mem_budget::ControlledMemoryCharge,
 }
 
@@ -514,16 +564,18 @@ impl Default for RetiredConnectionGroups {
 impl RetiredConnectionGroups {
     fn merge(&mut self, user: &str, host: &str, controlled: u64, total: u64) {
         let key = (user.to_string(), host.to_string());
-        if let Some(stat) = self.accounts.get_mut(&key) {
-            stat.total_connections = stat.total_connections.saturating_add(1);
-            stat.max_controlled_memory = stat.max_controlled_memory.max(controlled);
-            stat.max_total_memory = stat.max_total_memory.max(total);
+        if let Some(stats) = self.accounts.get_mut(&key) {
+            for stat in stats {
+                stat.total_connections = stat.total_connections.saturating_add(1);
+                stat.max_controlled_memory = stat.max_controlled_memory.max(controlled);
+                stat.max_total_memory = stat.max_total_memory.max(total);
+            }
             return;
         }
         if self.accounts.len() >= MAX_RETIRED_STATUS_GROUPS {
             return;
         }
-        let bytes = std::mem::size_of::<((String, String), RetiredConnectionStat)>()
+        let bytes = std::mem::size_of::<((String, String), [RetiredConnectionStat; 3])>()
             .saturating_add(key.0.capacity())
             .saturating_add(key.1.capacity());
         if !self.charge.try_grow_optional(bytes) {
@@ -531,11 +583,11 @@ impl RetiredConnectionGroups {
         }
         self.accounts.insert(
             key,
-            RetiredConnectionStat {
+            [RetiredConnectionStat {
                 total_connections: 1,
                 max_controlled_memory: controlled,
                 max_total_memory: total,
-            },
+            }; 3],
         );
     }
 }
@@ -653,11 +705,17 @@ pub(crate) struct BackgroundProcessGuard {
 impl SessionRegistry {
     pub fn new() -> Self {
         Self {
+            tls_channel: Default::default(),
+            retired_socket: Default::default(),
+            programs: Default::default(),
             sessions: Arc::new(RwLock::new(SessionMap::default())),
             next_thread_id: Arc::new(AtomicU32::new(1)),
             reserved_thread_ids: Arc::new(Mutex::new(Default::default())),
             retired_status: Arc::new(Default::default()),
-            retired_status_groups: Arc::new(Mutex::new(Default::default())),
+            retired_status_groups: Default::default(),
+            hosts_seen: Default::default(),
+            samplers: Default::default(),
+            retained: Default::default(),
             retired_connections: Arc::new(Mutex::new(Default::default())),
         }
     }
@@ -744,7 +802,13 @@ impl SessionRegistry {
         status: Arc<crate::engine::status_counters::SessionStatus>,
     ) -> Arc<SessionHandle> {
         let kill_flag = Arc::new(AtomicBool::new(false));
+        let instrumentation = Arc::new(AtomicBool::new(kind == ProcessKind::Foreground));
         let entry = SessionEntry {
+            connection_id,
+            retired: false,
+            instrumentation: instrumentation.clone(),
+            ssl: None,
+            pfs_stage: false,
             authenticated_as,
             user,
             host,
@@ -772,12 +836,17 @@ impl SessionRegistry {
             active_query_memory: None,
         };
         let handle = Arc::new(SessionHandle {
+            samplers: self.samplers.clone(),
             kill_flag,
             connection_kill_generation: AtomicU64::new(0),
             query_cancel_generation: AtomicU64::new(0),
             current_txn: AtomicU64::new(0),
             lazy_trx_started_ms: AtomicU64::new(0),
             session_memory_peak: AtomicU64::new(0),
+            retained: self.retained.clone(),
+            instrumentation,
+            socket: Default::default(),
+            file_io: Mutex::default(),
             response_bytes: AtomicU64::new(0),
             protocol_prepared_memory_bytes: AtomicU64::new(0),
             sql_prepared_memory_bytes: AtomicU64::new(0),
@@ -859,8 +928,20 @@ impl SessionRegistry {
         let mut sessions = self.sessions.write();
         self.reserved_thread_ids.lock().remove(&connection_id);
         if let Some(handle) = sessions.remove(&connection_id) {
+            if let Some(sock) = handle.socket.get() {
+                for (total, m) in self
+                    .retired_socket
+                    .lock()
+                    .iter_mut()
+                    .zip(sock.stats.lock()[1])
+                {
+                    total.merge(m);
+                }
+            }
             let status = handle.status.snapshot();
-            let entry = handle.entry.lock();
+            let mut entry = handle.entry.lock();
+            entry.retired = true;
+            self.retained.retire(connection_id);
             if entry.kind == ProcessKind::Foreground {
                 self.retired_status.merge(&handle.status);
                 let host = normalize_status_host(&entry.host);
@@ -1038,11 +1119,32 @@ impl SessionRegistry {
             .collect()
     }
 
-    pub(crate) fn retired_connection_snapshots(&self) -> Vec<RetiredConnectionSnapshot> {
+    pub(crate) fn reset_retired_connections(&self, dimension: ConnectionDimension) {
+        let mut groups = self.retired_connections.lock();
+        let mut released = 0;
+        groups.accounts.retain(|(user, host), stats| {
+            stats[dimension as usize] = Default::default();
+            let keep = stats.iter().any(|s| s.total_connections != 0);
+            if !keep {
+                released += std::mem::size_of::<((String, String), [RetiredConnectionStat; 3])>()
+                    + user.capacity()
+                    + host.capacity();
+            }
+            keep
+        });
+        groups.charge.shrink(released);
+    }
+
+    pub(crate) fn retired_connection_snapshots(
+        &self,
+        dimension: ConnectionDimension,
+    ) -> Vec<RetiredConnectionSnapshot> {
         self.retired_connections
             .lock()
             .accounts
             .iter()
+            .map(|(k, stats)| (k, &stats[dimension as usize]))
+            .filter(|(_, s)| s.total_connections != 0)
             .map(|((user, host), stat)| RetiredConnectionSnapshot {
                 user: user.clone(),
                 host: host.clone(),
@@ -1161,6 +1263,98 @@ impl SessionRegistry {
 
     pub(crate) fn contains_connection(&self, connection_id: u32) -> bool {
         self.sessions.read().contains_key(&connection_id)
+    }
+
+    pub(super) fn ssl_snapshot(&self, user: Option<&str>) -> Vec<(u32, String, String, bool)> {
+        self.sessions
+            .read()
+            .iter()
+            .filter_map(|(&id, h)| {
+                let entry = h.entry.lock();
+                if user.is_some_and(|name| name != entry.user) {
+                    return None;
+                }
+                entry
+                    .ssl
+                    .as_ref()
+                    .map(|(v, c, r)| (id, v.clone(), c.clone(), *r))
+            })
+            .collect()
+    }
+    pub(super) fn file_metrics(&self) -> Vec<(u32, String, super::perf_io::Metric)> {
+        self.sessions
+            .read()
+            .iter()
+            .filter_map(|(&id, h)| {
+                let metric = *h.file_io.lock();
+                if metric.count == 0 {
+                    return None;
+                }
+                let e = h.entry.lock();
+                Some((
+                    id,
+                    format!("{}@{}", e.user, normalize_status_host(&e.host)),
+                    metric,
+                ))
+            })
+            .collect()
+    }
+    pub(super) fn status_mutex_snapshot(&self) -> (u64, Option<u64>) {
+        self.retired_status_groups.snapshot()
+    }
+    pub(super) fn reset_file_metrics(&self) {
+        for h in self.sessions.read().values() {
+            *h.file_io.lock() = Default::default();
+        }
+    }
+    pub(super) fn set_background_instrumented(&self, on: bool) -> usize {
+        let mut count = 0;
+        for h in self.sessions.read().values() {
+            let mut e = h.entry.lock();
+            if e.kind == ProcessKind::Background
+                && h.instrumentation.swap(on, Ordering::Relaxed) != on
+            {
+                if !on {
+                    SessionHandle::stage_transition(&mut e, None);
+                }
+                count += 1;
+            }
+        }
+        count
+    }
+    pub(crate) fn set_instrumented(&self, id: u32, on: bool) -> bool {
+        let sessions = self.sessions.read();
+        let Some(h) = sessions.get(&id) else {
+            return false;
+        };
+        let mut entry = h.entry.lock();
+        if entry.kind != ProcessKind::Foreground
+            || h.instrumentation.swap(on, Ordering::Relaxed) == on
+        {
+            return false;
+        }
+        if !on {
+            SessionHandle::stage_transition(&mut entry, None);
+        }
+        true
+    }
+
+    pub(crate) fn instrumented(&self, id: u32) -> Option<bool> {
+        let (user, host) = {
+            let sessions = self.sessions.read();
+            let entry = sessions.get(&id)?.entry.lock();
+            if entry.kind == ProcessKind::Background {
+                return Some(entry.instrumentation.load(Ordering::Relaxed));
+            }
+            if !entry.instrumentation.load(Ordering::Relaxed) {
+                return Some(false);
+            }
+            (entry.user.clone(), entry.host.clone())
+        };
+        Some(
+            super::perf_setup::thread_enabled("thread/sql/one_connection")
+                && super::perf_setup::actor_enabled(&user, &host),
+        )
     }
 
     pub(crate) fn account_for_connection(&self, connection_id: u32) -> Option<String> {
@@ -1308,6 +1502,49 @@ impl SessionRegistry {
         sessions.iter().map(|(&id, h)| project(id, h)).collect()
     }
 
+    pub(crate) fn variable_thread_ids(&self, active: Option<u32>, wanted: Option<u64>) -> Vec<u32> {
+        if let Some(id) = wanted {
+            return u32::try_from(id).into_iter().collect();
+        }
+        let sessions = self.sessions.read();
+        active
+            .into_iter()
+            .chain(sessions.keys().copied().filter(|id| Some(*id) != active))
+            .collect()
+    }
+
+    pub(crate) fn variable_snapshots(
+        &self,
+        thread: Option<u64>,
+        active: Option<u32>,
+        name: Option<&str>,
+    ) -> Vec<(u32, Vec<(String, String)>)> {
+        let name = name.map(str::to_ascii_lowercase);
+        let sessions = self.sessions.read();
+        let mut output = Vec::new();
+        let mut visit = |id: u32, h: &SessionHandle| {
+            if Some(id) != active {
+                output.push((id, h.entry.lock().variable_snapshot(name.as_deref())));
+            }
+        };
+        if let Some(thread) = thread {
+            if let Ok(id) = u32::try_from(thread) {
+                if let Some(h) = sessions.get(&id) {
+                    visit(id, h);
+                }
+            }
+        } else {
+            for (&id, h) in sessions.iter() {
+                visit(id, h);
+            }
+        }
+        output
+    }
+
+    pub(crate) fn session_count(&self) -> usize {
+        self.sessions.read().len()
+    }
+
     pub fn snapshot(&self) -> Vec<ProcessInfo> {
         let sessions = self.sessions.read();
         let now = Instant::now();
@@ -1354,17 +1591,7 @@ impl SessionRegistry {
                     .session_memory_peak
                     .load(Ordering::Relaxed)
                     .max(query_peak_bytes.unwrap_or(0));
-                let mut session_variables = entry.session_variables.clone();
-                if let Some(source) = &entry.last_insert_id {
-                    let value = source.load(Ordering::Relaxed).to_string();
-                    for name in ["identity", "last_insert_id"] {
-                        if let Ok(index) = session_variables
-                            .binary_search_by(|(candidate, _)| candidate.as_str().cmp(name))
-                        {
-                            session_variables[index].1.clone_from(&value);
-                        }
-                    }
-                }
+                let session_variables = entry.variable_snapshot(None);
                 ProcessInfo {
                     id,
                     user: entry.user.clone(),
@@ -1591,6 +1818,7 @@ impl SessionHandle {
         entry.active_stages.fill(0);
         entry.active_stage_total = 0;
         entry.base_state = Some(ProcessState::Starting);
+        Self::stage_transition(&mut entry, Some(ProcessState::Starting));
         entry.effective_state = Some(ProcessState::Starting);
         // Coarse clock: PROCESSLIST's TIME column has second
         // resolution, and these two transitions run once per command —
@@ -1614,6 +1842,7 @@ impl SessionHandle {
         entry.active_stages.fill(0);
         entry.active_stage_total = 0;
         entry.base_state = None;
+        Self::stage_transition(&mut entry, None);
         entry.effective_state = None;
         entry.started_at = crate::util::coarse_clock::coarse_instant();
         Self::update_database(&mut entry.database, database);
@@ -1883,8 +2112,24 @@ impl SessionHandle {
         Self::set_effective_state(entry, next);
     }
 
+    fn stage_transition(entry: &mut SessionEntry, next: Option<ProcessState>) {
+        if entry.kind == ProcessKind::Foreground
+            || entry.pfs_stage
+            || entry.instrumentation.load(Ordering::Relaxed)
+        {
+            super::perf_activity::transition(
+                entry.connection_id,
+                &entry.user,
+                &entry.host,
+                next.filter(|_| entry.instrumentation.load(Ordering::Relaxed)),
+                &mut entry.pfs_stage,
+            );
+        }
+    }
+
     fn set_effective_state(entry: &mut SessionEntry, next: Option<ProcessState>) {
         if next != entry.effective_state {
+            Self::stage_transition(entry, next);
             entry.effective_state = next;
             if let Some(stage) = next.and_then(ProcessState::diagnostic_stage) {
                 entry.diagnostics.set_stage(stage);
@@ -1899,6 +2144,19 @@ impl SessionHandle {
         } else if current.as_deref() != Some(database) {
             *current = Some(database.to_string());
         }
+    }
+
+    pub(crate) fn set_ssl_status(
+        &self,
+        version: Option<String>,
+        cipher: Option<String>,
+        reused: bool,
+    ) {
+        self.entry.lock().ssl = Some((
+            version.unwrap_or_default(),
+            cipher.unwrap_or_default(),
+            reused,
+        ));
     }
 
     /// Store the CLIENT_CONNECT_ATTRS the client sent at handshake. Called
@@ -2003,6 +2261,9 @@ impl SessionHandle {
         account: crate::engine::auth::AccountKey,
     ) {
         let mut entry = self.entry.lock();
+        Self::stage_transition(&mut entry, None);
+        self.instrumentation.store(true, Ordering::Relaxed);
+        self.retained.retire(entry.connection_id);
         entry.user = user;
         entry.authenticated_as = account;
         entry.database = (!database.is_empty()).then_some(database);
@@ -2084,18 +2345,36 @@ impl SessionHandle {
         }
     }
 
+    fn publish_retained(&self, slot: &AtomicU64, bytes: u64) {
+        if slot.swap(bytes, Ordering::Relaxed) == bytes || !super::perf_setup::enabled() {
+            return;
+        }
+        let entry = self.entry.lock();
+        if entry.retired || entry.kind != ProcessKind::Foreground {
+            return;
+        }
+        self.retained.set(
+            entry.connection_id,
+            &entry.user,
+            &entry.host,
+            [
+                self.protocol_prepared_memory_bytes.load(Ordering::Relaxed),
+                self.sql_prepared_memory_bytes.load(Ordering::Relaxed),
+                self.cte_memory_bytes.load(Ordering::Relaxed),
+            ],
+        );
+    }
+
     pub(crate) fn set_protocol_prepared_memory_bytes(&self, bytes: u64) {
-        self.protocol_prepared_memory_bytes
-            .store(bytes, Ordering::Relaxed);
+        self.publish_retained(&self.protocol_prepared_memory_bytes, bytes);
     }
 
     pub(crate) fn set_sql_prepared_memory_bytes(&self, bytes: u64) {
-        self.sql_prepared_memory_bytes
-            .store(bytes, Ordering::Relaxed);
+        self.publish_retained(&self.sql_prepared_memory_bytes, bytes);
     }
 
     pub(crate) fn set_cte_memory_bytes(&self, bytes: u64) {
-        self.cte_memory_bytes.store(bytes, Ordering::Relaxed);
+        self.publish_retained(&self.cte_memory_bytes, bytes);
     }
 }
 
@@ -2124,6 +2403,10 @@ impl Drop for BackgroundProcessGuard {
 }
 
 impl SessionCancelHandle {
+    pub(crate) fn instrumentation_on(&self) -> bool {
+        self.handle.instrumentation.load(Ordering::Relaxed)
+    }
+
     /// Clone the underlying `Arc<SessionHandle>`. Used by
     /// `QueryCancelToken::from_session` to take a long-lived reference
     /// the token can share across worker threads.
@@ -2588,4 +2871,174 @@ mod report1204_tests {
         drop(guard);
         assert!(!registry.reserved_thread_ids.lock().contains(&id));
     }
+}
+
+const CLIENT_SOCKET: &str = "wait/io/socket/sql/client_connection";
+struct Socket {
+    id: u64,
+    peer: std::net::SocketAddr,
+    // Independent reset windows for instance and event-name summaries.
+    stats: Box<Mutex<[[super::perf_io::Metric; 2]; 2]>>,
+}
+impl SessionHandle {
+    pub(crate) fn set_socket(&self, id: u64, peer: std::net::SocketAddr) {
+        let _ = self.socket.set(Socket {
+            id,
+            peer,
+            stats: Default::default(),
+        });
+    }
+    /// Disabled and untimed instruments avoid clock reads on every packet.
+    pub(crate) fn socket_timing() -> Option<Option<std::time::Instant>> {
+        static INDEX: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let flags = INDEX
+            .get_or_init(|| super::perf_setup::instrument_index(CLIENT_SOCKET))
+            .map_or(0, super::perf_setup::instrument_flags_at);
+        if flags & 1 == 0
+            || !super::perf_setup::enabled()
+            || !super::perf_setup::global_instrumentation_enabled()
+            || !super::perf_setup::thread_instrumentation_enabled()
+        {
+            return None;
+        }
+        Some((flags & 2 != 0).then(std::time::Instant::now))
+    }
+    pub(crate) fn record_transfer(&self, op: usize, n: usize, start: Option<std::time::Instant>) {
+        if !self.instrumentation.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(socket) = self.socket.get() {
+            let ps = start.map_or(0, |s| (s.elapsed().as_nanos() as u64).saturating_mul(1000));
+            let metric = super::perf_io::Metric {
+                count: 1,
+                sum: ps,
+                min: ps,
+                max: ps,
+                bytes: n as u64,
+                rows: 0,
+            };
+            for scope in socket.stats.lock().iter_mut() {
+                scope[op].merge(metric);
+            }
+        }
+    }
+}
+
+impl SessionRegistry {
+    pub(super) fn reset_socket_metrics(&self, global: bool) {
+        let handles = self.sessions.read();
+        if global {
+            *self.retired_socket.lock() = Default::default();
+        }
+        for sock in handles.values().filter_map(|h| h.socket.get()) {
+            sock.stats.lock()[usize::from(global)] = Default::default();
+        }
+    }
+    pub(super) fn socket_rows(&self, table: &str) -> Vec<Vec<crate::types::Value>> {
+        use super::perf_io::Metric;
+        use crate::types::Value::{self, String as Text, UInt};
+        fn summary(mut row: Vec<Value>, [read, write]: [Metric; 2]) -> Vec<Value> {
+            let mut total = read;
+            total.merge(write);
+            for (i, m) in [total, read, write, Metric::default()]
+                .into_iter()
+                .enumerate()
+            {
+                row.extend([m.count, m.sum, m.min, m.sum / m.count.max(1), m.max].map(UInt));
+                if i == 1 || i == 2 {
+                    row.push(UInt(m.bytes));
+                }
+            }
+            row
+        }
+        let snapshots = {
+            let sessions = self.sessions.read();
+            let mut all = *self.retired_socket.lock();
+            let mut live = Vec::new();
+            for (&id, handle) in sessions.iter() {
+                let Some(socket) = handle.socket.get() else {
+                    continue;
+                };
+                let [instance, event] = *socket.stats.lock();
+                if table == "socket_summary_by_event_name" {
+                    for (total, m) in all.iter_mut().zip(event) {
+                        total.merge(m);
+                    }
+                } else {
+                    let idle =
+                        table == "socket_instances" && handle.entry.lock().command == "Sleep";
+                    live.push((id, socket.id, socket.peer, idle, instance));
+                }
+            }
+            (all, live)
+        };
+        if table == "socket_summary_by_event_name" {
+            return vec![summary(vec![Text(CLIENT_SOCKET.into())], snapshots.0)];
+        }
+        snapshots
+            .1
+            .into_iter()
+            .map(|(id, fd, peer, idle, instance)| {
+                let mut row = vec![Text(CLIENT_SOCKET.into()), UInt(id.into())];
+                if table == "socket_instances" {
+                    row.extend([
+                        UInt(id.into()),
+                        UInt(fd),
+                        Text(peer.ip().to_string()),
+                        UInt(peer.port().into()),
+                        Text(if idle { "IDLE" } else { "ACTIVE" }.into()),
+                    ]);
+                    row
+                } else {
+                    summary(row, instance)
+                }
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn background_switch_and_socket_windows_are_independent() {
+    use crate::types::Value::UInt;
+    let registry = SessionRegistry::new();
+    let id = registry.allocate_thread_id();
+    let handle = registry.register(id, "user".into(), "localhost".into(), "test".into());
+    let bg = registry
+        .register_background(
+            "event_scheduler".into(),
+            "localhost".into(),
+            None,
+            "Daemon",
+            ProcessState::WaitingForNextActivation,
+            None,
+        )
+        .unwrap();
+    assert_eq!(registry.set_background_instrumented(true), 1);
+    assert_eq!(registry.set_background_instrumented(true), 0);
+    assert!(bg.handle.instrumentation.load(Ordering::Relaxed));
+    assert_eq!(registry.set_background_instrumented(false), 1);
+    assert!(handle.instrumentation.load(Ordering::Relaxed));
+    handle.set_socket(7, "[::1]:12345".parse().unwrap());
+    handle.record_transfer(0, 81, None);
+    handle.record_transfer(1, 97, None);
+    let row = &registry.socket_rows("socket_summary_by_instance")[0];
+    assert_eq!(row[2], UInt(2));
+    assert_eq!(row[12], UInt(81));
+    assert_eq!(row[18], UInt(97));
+    registry.reset_socket_metrics(false);
+    assert_eq!(
+        registry.socket_rows("socket_summary_by_instance")[0][2],
+        UInt(0)
+    );
+    registry.unregister(id);
+    assert!(registry.socket_rows("socket_instances").is_empty());
+    assert_eq!(
+        registry.socket_rows("socket_summary_by_event_name")[0][1],
+        UInt(2)
+    );
+    registry.reset_socket_metrics(true);
+    assert_eq!(
+        registry.socket_rows("socket_summary_by_event_name")[0][1],
+        UInt(0)
+    );
 }

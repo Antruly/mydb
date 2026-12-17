@@ -23,6 +23,12 @@ Requires SELECT on the resolved object. Definitions are normalized and quoted; s
 
 See [ordered columns and wire types](result-columns.md#show-create-table). Reading this metadata does not itself commit user DML.
 
+In `sys`, the version, session and x$session views have SQL definitions.
+For native views without a portable SQL definition, both SHOW CREATE forms
+return error 1235. Their `information_schema.VIEWS.VIEW_DEFINITION` is NULL
+when the user may inspect the definition. Exclude native views when exporting
+application DDL. Their column metadata remains available through DESCRIBE.
+
 ## Examples
 
 ```sql

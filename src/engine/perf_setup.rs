@@ -51,10 +51,13 @@ pub(crate) const CONSUMER_WAITS_HISTORY_LONG: u32 = 1 << 5;
 /// Fast-path mirror of the event consumers. A disabled default server pays one
 /// relaxed load before skipping the PFS event collector. The initial value
 /// matches `default_consumers()`: `events_statements_current` /
-/// `events_statements_history` on (MySQL 8.0 factory default), everything else
-/// off until its instrumentation lands.
+/// `events_statements_history` and transaction current/history are enabled.
 static CONSUMER_MASK: AtomicU32 =
-    AtomicU32::new(CONSUMER_STATEMENTS_CURRENT | CONSUMER_STATEMENTS_HISTORY);
+    AtomicU32::new(CONSUMER_STATEMENTS_CURRENT | CONSUMER_STATEMENTS_HISTORY | (3 << 6));
+
+pub(crate) fn activity_mask(tx: bool) -> u32 {
+    (CONSUMER_MASK.load(Ordering::Relaxed) >> if tx { 6 } else { 9 }) & 7
+}
 
 // Bit 2 marks the common factory-default setup_actors state as valid;
 // bits 0/1 are ENABLED/HISTORY. This avoids taking the actors RwLock and
@@ -162,6 +165,21 @@ fn refresh_consumer_flags(consumers: &[ConsumerRow]) {
     }
     if enabled("events_waits_history_long") {
         mask |= CONSUMER_WAITS_HISTORY_LONG;
+    }
+    for (i, name) in [
+        "events_transactions_current",
+        "events_transactions_history",
+        "events_transactions_history_long",
+        "events_stages_current",
+        "events_stages_history",
+        "events_stages_history_long",
+    ]
+    .iter()
+    .enumerate()
+    {
+        if enabled(name) {
+            mask |= 1 << (6 + i);
+        }
     }
     CONSUMER_MASK.store(mask, Ordering::Relaxed);
 }
@@ -1396,12 +1414,15 @@ pub(crate) fn object_generation() -> u64 {
 }
 
 pub(crate) fn table_instrumentation(schema: &str, name: &str) -> (bool, bool) {
+    object_instrumentation("TABLE", schema, name)
+}
+pub(crate) fn object_instrumentation(kind: &str, schema: &str, name: &str) -> (bool, bool) {
     state()
         .objects
         .read()
         .iter()
         .filter(|row| {
-            row.object_type == "TABLE"
+            row.object_type == kind
                 && like_match(schema, &row.schema)
                 && like_match(name, &row.name)
         })
@@ -1421,4 +1442,163 @@ pub(crate) fn instrument_flags_at(index: usize) -> u8 {
         .instrument_flags
         .get(index)
         .map_or(0, |flag| flag.load(Ordering::Relaxed))
+}
+
+/// A saved setup is owned by the connection. Weak ownership of the global
+/// reservation also releases it on disconnect, including failed sessions.
+pub(crate) struct SavedSetup {
+    consumers: Vec<ConsumerRow>,
+    instruments: Vec<InstrumentRow>,
+    actors: Vec<ActorRow>,
+    objects: Vec<ObjectRow>,
+    classes: Vec<ThreadClassRow>,
+    _charge: crate::engine::executor::mem_budget::ControlledMemoryCharge,
+}
+impl std::fmt::Debug for SavedSetup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SavedSetup")
+    }
+}
+static OWNER: parking_lot::Mutex<std::sync::Weak<SavedSetup>> =
+    parking_lot::Mutex::new(std::sync::Weak::new());
+
+fn setup_charge(
+    bytes: usize,
+) -> Result<crate::engine::executor::mem_budget::ControlledMemoryCharge, QueryError> {
+    use super::executor::mem_budget::{ControlledMemoryCategory, ControlledMemoryCharge};
+    ControlledMemoryCharge::try_new(ControlledMemoryCategory::PerformanceSchema, bytes)
+}
+
+pub(super) fn save(
+    session: &mut super::api::SessionContext,
+    timeout: u64,
+) -> Result<(), QueryError> {
+    let start = std::time::Instant::now();
+    let st = state();
+    let mut charge = setup_charge(setup_capacity_bytes())?;
+    loop {
+        super::cancel::check_cancelled()?;
+        let mut lock = OWNER.lock();
+        if lock.strong_count() > 0
+            && !session
+                .saved_setup
+                .as_ref()
+                .is_some_and(|saved| std::ptr::eq(lock.as_ptr(), std::sync::Arc::as_ptr(saved)))
+        {
+            drop(lock);
+            let remaining = std::time::Duration::from_secs(timeout).saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(crate::error::catalog::ER_SIGNAL_EXCEPTION
+                    .error("Another session owns the saved Performance Schema setup"));
+            }
+            std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+            continue;
+        }
+        // Same lock order for capture and restore. Grow only outside locks.
+        let consumers = st.consumers.read();
+        let instruments = st.instruments.read();
+        let actors = st.actors.read();
+        let objects = st.objects.read();
+        let classes = st.thread_classes.read();
+        let needed = setup_capacity_bytes()
+            .saturating_add(
+                actors
+                    .iter()
+                    .map(|a| {
+                        std::mem::size_of::<ActorRow>() + a.host.len() + a.user.len() + a.role.len()
+                    })
+                    .sum::<usize>(),
+            )
+            .saturating_add(
+                objects
+                    .iter()
+                    .map(|o| {
+                        std::mem::size_of::<ObjectRow>()
+                            + o.schema.len()
+                            + o.object_type.len()
+                            + o.name.len()
+                    })
+                    .sum::<usize>(),
+            );
+        if needed > charge.bytes() {
+            drop((classes, objects, actors, instruments, consumers, lock));
+            charge.try_grow(needed - charge.bytes())?;
+            continue;
+        }
+        let saved = std::sync::Arc::new(SavedSetup {
+            consumers: consumers.clone(),
+            instruments: instruments.clone(),
+            actors: actors.clone(),
+            objects: objects.clone(),
+            classes: classes.clone(),
+            _charge: charge,
+        });
+        *lock = std::sync::Arc::downgrade(&saved);
+        drop((classes, objects, actors, instruments, consumers, lock));
+        session.saved_setup = Some(saved);
+        return Ok(());
+    }
+}
+
+pub(super) fn restore(
+    session: &mut super::api::SessionContext,
+    defaults: bool,
+) -> Result<(), QueryError> {
+    let saved = if defaults {
+        None
+    } else {
+        Some(session.saved_setup.as_ref().ok_or_else(|| {
+            crate::error::catalog::ER_SIGNAL_EXCEPTION
+                .error("No Performance Schema setup saved in this session")
+        })?)
+    };
+    let _scratch = setup_charge(saved.map_or_else(setup_capacity_bytes, |s| s._charge.bytes()))?;
+    let (new_consumers, new_instruments, new_actors, new_objects, new_classes) = match saved {
+        None => (
+            default_consumers(),
+            default_instruments(),
+            default_actors(),
+            default_objects(),
+            default_thread_classes(),
+        ),
+        Some(s) => (
+            s.consumers.clone(),
+            s.instruments.clone(),
+            s.actors.clone(),
+            s.objects.clone(),
+            s.classes.clone(),
+        ),
+    };
+    super::cancel::check_cancelled()?;
+    let st = state();
+    let mut consumers = st.consumers.write();
+    let mut instruments = st.instruments.write();
+    let mut actors = st.actors.write();
+    let mut objects = st.objects.write();
+    let mut classes = st.thread_classes.write();
+    *consumers = new_consumers;
+    *instruments = new_instruments;
+    *actors = new_actors;
+    *objects = new_objects;
+    *classes = new_classes;
+    for (row, flags) in instruments.iter().zip(&st.instrument_flags) {
+        flags.store(
+            u8::from(row.enabled) | (u8::from(row.timed.unwrap_or(false)) << 1),
+            Ordering::Relaxed,
+        );
+    }
+    for (row, flags) in classes.iter().zip(&st.thread_flags) {
+        flags.store(
+            u8::from(row.enabled) | (u8::from(row.history) << 1),
+            Ordering::Relaxed,
+        );
+    }
+    refresh_actor_fast(&actors);
+    refresh_consumer_flags(&consumers);
+    OBJECT_GENERATION.fetch_add(1, Ordering::Release);
+    drop((classes, objects, actors, instruments, consumers));
+    if !defaults {
+        session.saved_setup = None;
+    }
+    Ok(())
 }

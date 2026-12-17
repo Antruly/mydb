@@ -2723,7 +2723,7 @@ pub(super) fn execute_plan_rows_inner(
                 db,
                 name,
                 &registry,
-                &super::vec_bridge::system_scan_request(name, filter.as_ref()),
+                &super::vec_bridge::system_scan_request(name, filter.as_ref(), &projected),
             )?;
             let (values, _system_metadata_charge) = governed.into_parts();
             let mut out = Vec::with_capacity(values.len());

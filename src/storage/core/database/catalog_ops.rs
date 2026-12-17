@@ -694,6 +694,30 @@ impl Database {
         None
     }
 
+    /// Resolve one immutable catalog candidate after dropping the catalog guard.
+    /// Never substitute a newer definition or a different object with the same name.
+    pub(crate) fn metadata_descriptor(
+        &self,
+        header: &Arc<TableSchema>,
+    ) -> Result<Arc<TableSchema>, QueryError> {
+        if !header.columns.is_empty() || header.system {
+            return Ok(Arc::clone(header));
+        }
+        self.table_by_id_checked(header.id)?
+            .filter(|t| {
+                t.id == header.id
+                    && t.schema_version == header.schema_version
+                    && t.database == header.database
+                    && t.name == header.name
+            })
+            .ok_or_else(|| {
+                error(
+                    crate::error::catalog::ER_TABLE_DEF_CHANGED,
+                    "Table definition has changed, please retry transaction",
+                )
+            })
+    }
+
     /// Resolve an important object without converting descriptor I/O errors to absence.
     fn table_by_id_checked(&self, table_id: u64) -> Result<Option<Arc<TableSchema>>, QueryError> {
         if let Some(table) = crate::storage::data_dictionary::dd_table_schema(table_id) {

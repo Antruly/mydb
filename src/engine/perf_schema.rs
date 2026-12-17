@@ -14,6 +14,7 @@
 //! populated from it; every other *registered* table returns an empty result
 //! set rather than fabricated rows. Unsupported operations error explicitly.
 
+use super::session_registry::ConnectionDimension;
 use crate::engine::information_schema::{SystemColumn, SystemTableDef};
 use crate::engine::session_registry::SessionRegistry;
 use crate::storage::{error, Database};
@@ -343,78 +344,96 @@ pub(crate) fn producer(table: &str) -> Option<PfsProducer> {
     if !registered(table) {
         return None;
     }
-    let real = matches!(
-        table.to_ascii_lowercase().as_str(),
-        "global_variables"
-            | "session_variables"
-            | "threads"
-            | "metadata_locks"
-            | "setup_consumers"
-            | "setup_instruments"
-            | "setup_actors"
-            | "setup_objects"
-            | "setup_threads"
-            | "events_waits_current"
-            | "events_waits_history"
-            | "events_waits_history_long"
-            | "events_statements_current"
-            | "events_statements_history"
-            | "events_statements_history_long"
-            | "events_transactions_current"
-            | "replication_applier_status_by_worker"
-            | "prepared_statements_instances"
-            | "table_io_waits_summary_by_table"
-            | "table_io_waits_summary_by_index_usage"
-            | "table_lock_waits_summary_by_table"
-            | "file_summary_by_event_name"
-            | "file_summary_by_instance"
-            | "accounts"
-            | "hosts"
-            | "users"
-            | "processlist"
-            | "session_connect_attrs"
-            | "session_account_connect_attrs"
-            | "events_waits_summary_global_by_event_name"
-            | "events_waits_summary_by_account_by_event_name"
-            | "events_waits_summary_by_host_by_event_name"
-            | "events_waits_summary_by_thread_by_event_name"
-            | "events_waits_summary_by_user_by_event_name"
-            | "events_waits_summary_by_instance"
-            | "events_statements_summary_global_by_event_name"
-            | "events_statements_summary_by_account_by_event_name"
-            | "events_statements_summary_by_host_by_event_name"
-            | "events_statements_summary_by_thread_by_event_name"
-            | "events_statements_summary_by_user_by_event_name"
-            | "events_statements_summary_by_digest"
-            | "events_statements_histogram_by_digest"
-            | "events_statements_histogram_global"
-            | "events_errors_summary_global_by_error"
-            | "events_errors_summary_by_account_by_error"
-            | "events_errors_summary_by_host_by_error"
-            | "events_errors_summary_by_thread_by_error"
-            | "events_errors_summary_by_user_by_error"
-            | "data_locks"
-            | "data_lock_waits"
-            | "global_status"
-            | "session_status"
-            | "status_by_account"
-            | "status_by_host"
-            | "status_by_thread"
-            | "status_by_user"
-            | "variables_by_thread"
-            | "user_variables_by_thread"
-            | "persisted_variables"
-            | "variables_info"
-            | "performance_timers"
-            | "memory_summary_global_by_event_name"
-            | "keyring_keys"
-            | "keyring_component_status"
-            | "error_log"
-            | "replication_connection_configuration"
-            | "replication_connection_status"
-            | "replication_applier_configuration"
-            | "replication_applier_status"
-    );
+    let lower = table.to_ascii_lowercase();
+    let real = super::perf_retained::scope(&lower).is_some()
+        || super::perf_activity::handles(&lower)
+        || matches!(
+            lower.as_str(),
+            "global_variables"
+                | "session_variables"
+                | "threads"
+                | "metadata_locks"
+                | "host_cache"
+                | "cond_instances"
+                | "mutex_instances"
+                | "rwlock_instances"
+                | "log_status"
+                | "replication_applier_status_by_coordinator"
+                | "file_instances"
+                | "socket_instances"
+                | "socket_summary_by_event_name"
+                | "socket_summary_by_instance"
+                | "tls_channel_status"
+                | "replication_applier_filters"
+                | "table_handles"
+                | "objects_summary_global_by_type"
+                | "events_statements_summary_by_program"
+                | "setup_consumers"
+                | "setup_instruments"
+                | "setup_actors"
+                | "setup_objects"
+                | "setup_threads"
+                | "events_waits_current"
+                | "events_waits_history"
+                | "events_waits_history_long"
+                | "events_statements_current"
+                | "events_statements_history"
+                | "events_statements_history_long"
+                | "events_transactions_current"
+                | "replication_applier_status_by_worker"
+                | "prepared_statements_instances"
+                | "table_io_waits_summary_by_table"
+                | "table_io_waits_summary_by_index_usage"
+                | "table_lock_waits_summary_by_table"
+                | "file_summary_by_event_name"
+                | "file_summary_by_instance"
+                | "accounts"
+                | "hosts"
+                | "users"
+                | "processlist"
+                | "session_connect_attrs"
+                | "session_account_connect_attrs"
+                | "events_waits_summary_global_by_event_name"
+                | "events_waits_summary_by_account_by_event_name"
+                | "events_waits_summary_by_host_by_event_name"
+                | "events_waits_summary_by_thread_by_event_name"
+                | "events_waits_summary_by_user_by_event_name"
+                | "events_waits_summary_by_instance"
+                | "events_statements_summary_global_by_event_name"
+                | "events_statements_summary_by_account_by_event_name"
+                | "events_statements_summary_by_host_by_event_name"
+                | "events_statements_summary_by_thread_by_event_name"
+                | "events_statements_summary_by_user_by_event_name"
+                | "events_statements_summary_by_digest"
+                | "events_statements_histogram_by_digest"
+                | "events_statements_histogram_global"
+                | "events_errors_summary_global_by_error"
+                | "events_errors_summary_by_account_by_error"
+                | "events_errors_summary_by_host_by_error"
+                | "events_errors_summary_by_thread_by_error"
+                | "events_errors_summary_by_user_by_error"
+                | "data_locks"
+                | "data_lock_waits"
+                | "global_status"
+                | "session_status"
+                | "status_by_account"
+                | "status_by_host"
+                | "status_by_thread"
+                | "status_by_user"
+                | "variables_by_thread"
+                | "user_variables_by_thread"
+                | "persisted_variables"
+                | "variables_info"
+                | "performance_timers"
+                | "memory_summary_global_by_event_name"
+                | "keyring_keys"
+                | "keyring_component_status"
+                | "error_log"
+                | "replication_connection_configuration"
+                | "replication_connection_status"
+                | "replication_applier_configuration"
+                | "replication_applier_status"
+        );
     if real {
         Some(PfsProducer::Real)
     } else if compatibility(table) == Some(PfsCompatibility::OptionalExtension) {
@@ -469,6 +488,10 @@ pub(crate) fn rows(
                 .columns,
             db,
         ),
+        name if super::perf_retained::scope(name).is_some() => registry
+            .retained
+            .rows(super::perf_retained::scope(name).unwrap()),
+        name if super::perf_activity::handles(name) => super::perf_activity::rows(name),
         "threads" => Ok(threads_rows(db, registry)),
         "processlist" => Ok(processlist_rows(db, registry)),
         "accounts" => Ok(accounts_rows(registry)),
@@ -485,7 +508,11 @@ pub(crate) fn rows(
         "keyring_component_status" => Ok(keyring_component_status_rows()),
         "variables_info" => Ok(variables_info_rows()),
         "events_transactions_current" => {
-            if crate::engine::perf_setup::consumer_enabled("events_transactions_current") {
+            if super::perf_setup::consumer_enabled("events_transactions_current")
+                && super::perf_setup::instrument_enabled("transaction")
+                && super::perf_setup::global_instrumentation_enabled()
+                && super::perf_setup::thread_instrumentation_enabled()
+            {
                 Ok(events_transactions_current_rows(db, registry))
             } else {
                 Ok(Vec::new())
@@ -551,6 +578,102 @@ pub(crate) fn rows(
         "events_errors_summary_by_host_by_error" => Ok(crate::engine::perf_errors::host_rows()),
         "events_errors_summary_by_thread_by_error" => Ok(crate::engine::perf_errors::thread_rows()),
         "events_errors_summary_by_user_by_error" => Ok(crate::engine::perf_errors::user_rows()),
+        "host_cache"
+        | "cond_instances"
+        | "mutex_instances"
+        | "rwlock_instances"
+        | "log_status"
+        | "replication_applier_status_by_coordinator" => {
+            super::perf_native::rows(db, registry, table)
+        }
+        "tls_channel_status" => Ok(registry
+            .tls_channel
+            .get()
+            .map(|on| {
+                vec![vec![
+                    s("mysql_main"),
+                    s("Enabled"),
+                    s(if *on { "Yes" } else { "No" }),
+                ]]
+            })
+            .unwrap_or_default()),
+        "socket_instances" | "socket_summary_by_event_name" | "socket_summary_by_instance" => Ok(
+            if super::information_schema::can_view_process_metadata(db) {
+                registry.socket_rows(table)
+            } else {
+                vec![]
+            },
+        ),
+        "replication_applier_filters" => Ok(replication_filter_rows()),
+        "events_statements_summary_by_program" => Ok(
+            if super::information_schema::can_view_process_metadata(db) {
+                registry.programs.rows()
+            } else {
+                vec![]
+            },
+        ),
+        "file_instances" => {
+            if !super::perf_setup::instrument_enabled(super::perf_io::FILE_EVENT)
+                || !super::information_schema::can_view_process_metadata(db)
+            {
+                return Ok(vec![]);
+            }
+            let mut counts = std::collections::BTreeMap::new();
+            for file in db.open_buffer_files()? {
+                *counts.entry(file).or_insert(0u64) += 1;
+            }
+            Ok(counts
+                .into_iter()
+                .map(|(file, count)| {
+                    vec![
+                        Value::String(file),
+                        s(super::perf_io::FILE_EVENT),
+                        uval(count),
+                    ]
+                })
+                .collect())
+        }
+        "table_handles" | "objects_summary_global_by_type"
+            if !super::information_schema::can_view_process_metadata(db) =>
+        {
+            Ok(vec![])
+        }
+        "table_handles" => Ok(db
+            .metadata_lock_snapshot()
+            .into_iter()
+            .filter(|l| l.object_type == "TABLE" && l.lock_status == "GRANTED")
+            .map(|l| {
+                vec![
+                    s(l.object_type),
+                    opt_s(l.object_schema),
+                    opt_s(l.object_name),
+                    uval(l.object_instance),
+                    l.owner_thread_id.map(uval).unwrap_or(Value::Null),
+                    l.owner_event_id.map(uval).unwrap_or(Value::Null),
+                    Value::Null,
+                    Value::Null,
+                ]
+            })
+            .collect()),
+        "objects_summary_global_by_type" => Ok(super::perf_io::snapshot(0, db)?
+            .into_iter()
+            .map(|(k, metrics)| {
+                let mut all = super::perf_io::Metric::default();
+                for m in metrics {
+                    all.merge(m)
+                }
+                vec![
+                    s("TABLE"),
+                    s(&k.schema),
+                    s(&k.name),
+                    uval(all.count),
+                    uval(all.sum),
+                    uval(all.min),
+                    uval(all.sum / all.count.max(1)),
+                    uval(all.max),
+                ]
+            })
+            .collect()),
         "metadata_locks" => Ok(metadata_locks_rows(db)),
         "data_locks" => Ok(data_locks_rows(db, registry)),
         "data_lock_waits" => Ok(data_lock_waits_rows(db, registry)),
@@ -603,7 +726,7 @@ fn equality_value<'a>(
         .find_map(|(name, value)| name.eq_ignore_ascii_case(column).then_some(value))
 }
 
-fn equality_u64(
+pub(super) fn equality_u64(
     request: &crate::engine::information_schema::SystemScanRequest,
     column: &str,
 ) -> Option<u64> {
@@ -671,7 +794,7 @@ pub(crate) fn scope_processlist_to_account(
 /// registry as SHOW PROCESSLIST / information_schema.processlist; user
 /// connections are reported as instrumented FOREGROUND threads (MySQL's
 /// `thread/sql/one_connection`); server services use BACKGROUND.
-fn threads_rows(db: &Database, registry: &SessionRegistry) -> Vec<Vec<Value>> {
+pub(super) fn threads_rows(db: &Database, registry: &SessionRegistry) -> Vec<Vec<Value>> {
     let mut processes = registry.snapshot();
     scope_processlist_to_account(db, &mut processes);
     processes.sort_by_key(|p| p.id);
@@ -705,16 +828,11 @@ fn threads_rows(db: &Database, registry: &SessionRegistry) -> Vec<Vec<Value>> {
                 p.info.map(Value::String).unwrap_or(Value::Null), // PROCESSLIST_INFO
                 Value::Null,       // PARENT_THREAD_ID
                 Value::Null,       // ROLE
-                s(
-                    if !background
-                        && crate::engine::perf_setup::thread_enabled("thread/sql/one_connection")
-                        && crate::engine::perf_setup::actor_enabled(&p.user, &p.host)
-                    {
-                        "YES"
-                    } else {
-                        "NO"
-                    },
-                ), // INSTRUMENTED
+                s(if registry.instrumented(p.id) == Some(true) {
+                    "YES"
+                } else {
+                    "NO"
+                }), // INSTRUMENTED
                 s(
                     if !background
                         && crate::engine::perf_setup::thread_history_enabled(
@@ -777,7 +895,7 @@ fn processlist_rows(db: &Database, registry: &SessionRegistry) -> Vec<Vec<Value>
 fn accounts_rows(registry: &SessionRegistry) -> Vec<Vec<Value>> {
     let mut counts: std::collections::BTreeMap<(String, String), (i64, u64, u64, u64)> =
         std::collections::BTreeMap::new();
-    for retired in registry.retired_connection_snapshots() {
+    for retired in registry.retired_connection_snapshots(ConnectionDimension::Account) {
         counts.insert(
             (retired.user, retired.host),
             (
@@ -826,7 +944,11 @@ fn hosts_rows(registry: &SessionRegistry) -> Vec<Vec<Value>> {
 fn connection_summary_rows<const BY_HOST: bool>(registry: &SessionRegistry) -> Vec<Vec<Value>> {
     let mut counts: std::collections::BTreeMap<String, (i64, u64, u64, u64)> =
         std::collections::BTreeMap::new();
-    for retired in registry.retired_connection_snapshots() {
+    for retired in registry.retired_connection_snapshots(if BY_HOST {
+        ConnectionDimension::Host
+    } else {
+        ConnectionDimension::User
+    }) {
         let entry = counts
             .entry(if BY_HOST { retired.host } else { retired.user })
             .or_insert((0, 0, 0, 0));
@@ -898,7 +1020,7 @@ fn performance_timers_rows() -> Vec<Vec<Value>> {
         .collect()
 }
 
-fn memory_summary_global_rows() -> Vec<Vec<Value>> {
+pub(super) fn memory_summary_global_rows() -> Vec<Vec<Value>> {
     const NAMES: [&str; 16] = [
         "memory/wodenbase/buffer_raw",
         "memory/wodenbase/storage_scratch",
@@ -1010,68 +1132,46 @@ fn variables_info_rows() -> Vec<Vec<Value>> {
 ///
 /// Each connection publishes its own session-variable snapshot in the
 /// registry. The active connection uses its current statement context.
-fn variables_by_thread_rows(
+pub(super) fn variables_by_thread_rows(
     db: &Database,
     registry: &crate::engine::session_registry::SessionRegistry,
     request: &crate::engine::information_schema::SystemScanRequest,
 ) -> Result<Vec<Vec<Value>>, QueryError> {
     let wanted_thread = equality_u64(request, "thread_id");
-    let wanted_variable = equality_value(request, "variable_name").map(Value::to_display_string);
+    let wanted_variable = equality_value(request, "variable_name").and_then(|v| match v {
+        Value::String(s) => Some(s.clone()),
+        _ => None,
+    });
     let active_thread =
         crate::engine::expr::with_active_session(|session| session.map(|s| s.connection_id));
-    let active_overlay: Vec<crate::engine::sysvar::VariableRow> =
-        crate::engine::expr::with_active_session(|session| {
-            crate::engine::sysvar::snapshot(
-                crate::engine::sysvar::Scope::Session,
+    let mut out = Vec::new();
+    if let Some(id) = active_thread.filter(|&id| wanted_thread.is_none_or(|t| t == u64::from(id))) {
+        let overlay = crate::engine::expr::with_active_session(|session| {
+            super::sysvar::registry().snapshot_matching(
+                super::sysvar::Scope::Session,
                 session,
                 Some(db),
+                wanted_variable.as_deref(),
             )
         })?;
-    let processes = registry.snapshot();
-    let mut out = Vec::new();
-    // Always emit a row set for the currently-executing thread (the one
-    // running this SELECT) — even when it isn't tracked in the registry
-    // (e.g. embedded `execute_with_session` calls in test harnesses).
-    let mut seen_active = false;
-    for process in &processes {
-        if wanted_thread.is_some_and(|thread| thread != process.id as u64) {
-            continue;
-        }
-        let is_active = Some(process.id) == active_thread;
-        seen_active |= is_active;
-        if is_active {
-            for row in &active_overlay {
-                if wanted_variable
-                    .as_deref()
-                    .is_some_and(|wanted| !wanted.eq_ignore_ascii_case(row.name))
-                {
-                    continue;
-                }
-                out.push(vec![uval(process.id as u64), s(row.name), s(&row.value)]);
-            }
-        } else {
-            for (name, value) in &process.session_variables {
-                if wanted_variable
-                    .as_deref()
-                    .is_some_and(|wanted| !wanted.eq_ignore_ascii_case(name))
-                {
-                    continue;
-                }
-                out.push(vec![uval(process.id as u64), s(name), s(value)]);
-            }
+        for row in overlay {
+            out.push(vec![
+                uval(u64::from(id)),
+                s(row.name),
+                Value::String(row.value),
+            ]);
         }
     }
-    if !seen_active {
-        if let Some(thread_id) = active_thread {
-            for row in &active_overlay {
-                if wanted_variable
-                    .as_deref()
-                    .is_some_and(|wanted| !wanted.eq_ignore_ascii_case(row.name))
-                {
-                    continue;
-                }
-                out.push(vec![uval(thread_id as u64), s(row.name), s(&row.value)]);
-            }
+    for (id, vars) in
+        registry.variable_snapshots(wanted_thread, active_thread, wanted_variable.as_deref())
+    {
+        crate::engine::cancel::check_cancelled()?;
+        for (name, value) in vars {
+            out.push(vec![
+                uval(u64::from(id)),
+                Value::String(name),
+                Value::String(value),
+            ]);
         }
     }
     Ok(out)
@@ -1082,7 +1182,10 @@ fn user_variables_by_thread_rows(
     request: &crate::engine::information_schema::SystemScanRequest,
 ) -> Vec<Vec<Value>> {
     let wanted_thread = equality_u64(request, "thread_id");
-    let wanted_variable = equality_value(request, "variable_name").map(Value::to_display_string);
+    let wanted_variable = equality_value(request, "variable_name").and_then(|v| match v {
+        Value::String(s) => Some(s.clone()),
+        _ => None,
+    });
     let mut rows = Vec::new();
     for process in registry.snapshot() {
         if wanted_thread.is_some_and(|thread| thread != process.id as u64) {
@@ -1209,9 +1312,9 @@ fn events_transactions_current_rows(db: &Database, registry: &SessionRegistry) -
                             .map(|(_, _, _, autocommit)| s(if *autocommit { "YES" } else { "NO" }))
                     })
                     .unwrap_or(Value::Null), // AUTOCOMMIT
-                Value::UInt(0),                     // NUMBER_OF_SAVEPOINTS
-                Value::UInt(0),                     // NUMBER_OF_ROLLBACK_TO_SAVEPOINT
-                Value::UInt(0),                     // NUMBER_OF_RELEASE_SAVEPOINT
+                Value::UInt(trx.savepoint_counts[0]), // NUMBER_OF_SAVEPOINTS
+                Value::UInt(trx.savepoint_counts[1]), // NUMBER_OF_ROLLBACK_TO_SAVEPOINT
+                Value::UInt(trx.savepoint_counts[2]), // NUMBER_OF_RELEASE_SAVEPOINT
                 Value::Null,                        // OBJECT_INSTANCE_BEGIN
                 Value::Null,                        // NESTING_EVENT_ID
                 Value::Null,                        // NESTING_EVENT_TYPE
@@ -1709,6 +1812,15 @@ pub(crate) fn global_status_pairs(
     // contention accounting lands).
     push("Table_locks_immediate", st.table_lock_acquires);
     push("Table_locks_waited", st.table_lock_waits);
+    let (lost, overwritten) = super::perf_activity::losses();
+    push("Wb_performance_schema_activity_lost", lost);
+    push("Wb_performance_schema_activity_overwritten", overwritten);
+    if let Some(registry) = registry {
+        push(
+            "Wb_performance_schema_retained_lost",
+            registry.retained.lost(),
+        );
+    }
     push("Wb_performance_schema_io_lost", super::perf_io::lost());
     push(
         "Wb_performance_schema_statement_work_lost",
@@ -2195,7 +2307,19 @@ pub(crate) fn truncate(
         ));
     }
     match lower.as_str() {
-        "table_io_waits_summary_by_table" => {
+        "socket_summary_by_instance" | "socket_summary_by_event_name" => {
+            registry.reset_socket_metrics(lower.ends_with("event_name"))
+        }
+        "host_cache" => registry.hosts_seen.reset(),
+        "events_waits_history_long" => {
+            super::perf_io::reset_recent();
+            super::perf_events::truncate(&lower);
+        }
+        "events_waits_summary_by_thread_by_event_name" => {
+            registry.reset_file_metrics();
+            super::perf_events::truncate(&lower);
+        }
+        "table_io_waits_summary_by_table" | "objects_summary_global_by_type" => {
             super::perf_io::reset(0);
             super::perf_io::reset(1);
         }
@@ -2204,6 +2328,7 @@ pub(crate) fn truncate(
         "file_summary_by_event_name" | "file_summary_by_instance" => super::perf_io::reset(2),
         "setup_actors" => crate::engine::perf_setup::truncate_actors(),
         "setup_objects" => crate::engine::perf_setup::truncate_objects(),
+        "events_statements_summary_by_program" => registry.programs.0.lock().clear(),
         "events_statements_summary_by_digest" => crate::engine::perf_digest::reset(),
         "events_statements_histogram_by_digest" | "events_statements_histogram_global" => {
             crate::engine::perf_digest::reset_histograms()
@@ -2218,10 +2343,17 @@ pub(crate) fn truncate(
             crate::mysql::connection_manager::reset_status_peaks();
             crate::engine::status_counters::record_flush_status();
         }
+        "accounts" => registry.reset_retired_connections(ConnectionDimension::Account),
+        "hosts" => registry.reset_retired_connections(ConnectionDimension::Host),
+        "users" => registry.reset_retired_connections(ConnectionDimension::User),
         "status_by_thread" => registry.truncate_thread_status(),
         "status_by_account" => registry.reset_account_status(),
         "status_by_host" => registry.reset_host_status(),
         "status_by_user" => registry.reset_user_status(),
+        _ if super::perf_retained::scope(&lower).is_some() => registry
+            .retained
+            .reset(super::perf_retained::scope(&lower).unwrap()),
+        _ if super::perf_activity::truncate(&lower) => {}
         _ if crate::engine::perf_events::truncate(&lower) => {}
         "setup_consumers"
         | "setup_instruments"
@@ -2243,6 +2375,12 @@ pub(crate) fn truncate(
             return Err(error(
                 crate::error::catalog::ER_WRONG_PERFSCHEMA_USAGE,
                 "Invalid performance_schema usage.".to_string(),
+            ));
+        }
+        _ if matches!(producer(&lower), Some(PfsProducer::Real)) => {
+            return Err(error(
+                crate::error::catalog::ER_NOT_SUPPORTED_YET,
+                format!("TRUNCATE performance_schema.{table} is not supported"),
             ));
         }
         _ => {}
@@ -2456,4 +2594,115 @@ fn replication_applier_worker_rows() -> Vec<Vec<Value>> {
         });
     }
     rows
+}
+
+fn replication_filter_rows() -> Vec<Vec<Value>> {
+    let Some(mgr) = crate::replication::global_manager() else {
+        return vec![];
+    };
+    let mut rows = vec![];
+    for (cfg, _) in mgr.snapshot_all_channels() {
+        for (name, rules) in [
+            ("REPLICATE_DO_DB", &cfg.do_databases),
+            ("REPLICATE_IGNORE_DB", &cfg.ignore_databases),
+            ("REPLICATE_DO_TABLE", &cfg.do_tables),
+            ("REPLICATE_IGNORE_TABLE", &cfg.ignore_tables),
+            ("REPLICATE_WILD_DO_TABLE", &cfg.wild_do_tables),
+            ("REPLICATE_WILD_IGNORE_TABLE", &cfg.wild_ignore_tables),
+        ] {
+            if !rules.is_empty() {
+                rows.push(vec![
+                    s(&cfg.channel),
+                    s(name),
+                    Value::String(rules.join(",")),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                ]);
+            }
+        }
+    }
+    rows
+}
+
+// Bounded per-engine window of stored routine executions. Nested statement
+// counters are unavailable and must remain NULL instead of reporting zeros.
+type ProgramKey = (&'static str, String, String);
+#[derive(Default)]
+pub(super) struct ProgramStats(
+    parking_lot::Mutex<std::collections::BTreeMap<ProgramKey, (super::perf_io::Metric, u64)>>,
+);
+pub(super) struct ProgramObservation<'a> {
+    owner: &'a ProgramStats,
+    key: ProgramKey,
+    start: Option<std::time::Instant>,
+}
+impl ProgramStats {
+    pub(super) fn begin(
+        &self,
+        session: &super::api::SessionContext,
+        kind: &'static str,
+        schema: &str,
+        name: &str,
+    ) -> Option<ProgramObservation<'_>> {
+        if !super::perf_events::query_io_instrumentation_enabled()
+            || !super::perf_activity::enabled(&session.user, &session.host)
+        {
+            return None;
+        }
+        let (on, timed) = super::perf_setup::object_instrumentation(kind, schema, name);
+        on.then(|| ProgramObservation {
+            owner: self,
+            key: (kind, schema.into(), name.into()),
+            start: timed.then(std::time::Instant::now),
+        })
+    }
+    fn rows(&self) -> Vec<Vec<Value>> {
+        let width = super::information_schema::find_system_table(
+            "performance_schema",
+            "events_statements_summary_by_program",
+        )
+        .unwrap()
+        .columns
+        .len();
+        self.0
+            .lock()
+            .iter()
+            .map(|((kind, schema, name), (m, errors))| {
+                let mut row = vec![
+                    s(kind),
+                    s(schema),
+                    s(name),
+                    uval(m.count),
+                    uval(m.sum),
+                    uval(m.min),
+                    uval(m.sum / m.count.max(1)),
+                    uval(m.max),
+                ];
+                row.resize(width, Value::Null);
+                row[14] = uval(*errors);
+                row
+            })
+            .collect()
+    }
+}
+impl ProgramObservation<'_> {
+    pub(super) fn finish(self, failed: bool) {
+        let ps = self
+            .start
+            .map_or(0, |s| (s.elapsed().as_nanos() as u64).saturating_mul(1000));
+        let mut map = self.owner.0.lock();
+        if map.len() >= 1024 && !map.contains_key(&self.key) {
+            return;
+        }
+        let (metric, errors) = map.entry(self.key).or_default();
+        metric.merge(super::perf_io::Metric {
+            count: 1,
+            sum: ps,
+            min: ps,
+            max: ps,
+            ..Default::default()
+        });
+        *errors = errors.saturating_add(u64::from(failed));
+    }
 }

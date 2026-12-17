@@ -5,8 +5,8 @@ mod core;
 #[cfg(test)]
 pub(crate) use core::online_index_cutover_test_hook;
 pub(crate) use core::take_buffered_txn_begin;
-pub(crate) use core::MappedVectorNavigation;
 pub(crate) use core::BTREE_MAX_PAGE_KEY_BYTES;
+pub(crate) use core::{BufferPageDiagnostic, MappedVectorNavigation};
 pub(crate) mod data_dictionary;
 pub(crate) mod dir_lock;
 pub(crate) mod disk_pressure;

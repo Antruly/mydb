@@ -18,7 +18,9 @@ PS_IS_CONSUMER_ENABLED(value)
 
 ## Return Value
 
-Returns the string YES when a case-insensitive name match in the current setup_consumers rows is enabled; otherwise NO. NULL input returns SQL NULL. Changing setup consumers can change the answer.
+The unqualified form returns the string YES when a case-insensitive name match in the current setup_consumers rows is enabled; otherwise NO. NULL input returns SQL NULL. Changing setup consumers can change the answer.
+
+The qualified form `sys.ps_is_consumer_enabled(name)` reports error 3047 for an unknown consumer.
 
 ## Examples
 

@@ -2417,6 +2417,16 @@ impl Database {
         self.buffer_pool.snapshot()
     }
 
+    /// Snapshot logical file registrations, not transient Arc references.
+    pub(crate) fn open_buffer_files(&self) -> Result<Vec<String>, QueryError> {
+        let files = self.buffer_pool.file_cache.read().map_err(|_| crate::error::catalog::ER_UNKNOWN_ERROR.error("Buffer file registry unavailable"))?;
+        Ok(files.keys().map(|k| k.path.to_string_lossy().into_owned()).collect())
+    }
+
+    pub(crate) fn buffer_diagnostic_count(&self) -> usize {
+        self.buffer_pool.used_pages.load(Ordering::Relaxed) as usize
+    }
+
     pub(crate) fn buffer_page_diagnostics(&self) -> Vec<BufferPageDiagnostic> {
         self.buffer_pool.diagnostic_pages()
     }

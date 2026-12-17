@@ -1967,6 +1967,13 @@ impl Database {
         }
     }
 
+    pub(crate) fn visit_table_metadata_waits(
+        &self,
+        visit: impl FnMut(crate::storage::mdl::TableWaitEdge) -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
+        self.mdl.visit_table_waits(visit)
+    }
+
     pub fn metadata_lock_snapshot(&self) -> Vec<MetadataLockRow> {
         self.mdl.snapshot()
     }
@@ -7422,6 +7429,10 @@ impl Database {
             self.notify_lock_waiters();
         }
         Ok(())
+    }
+
+    pub(crate) fn transaction_savepoint_counts(&self,id:u64)->[u64;3] {
+        self.txns_read().ok().and_then(|t|t.savepoint_counts.get(&id).copied()).unwrap_or_default()
     }
 
     pub fn is_txn_active(&self, txn_id: u64) -> bool {

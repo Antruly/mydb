@@ -17,6 +17,34 @@ const VERSION_COMPILE_MACHINE: &str = env!("WB_VERSION_COMPILE_MACHINE");
 pub const WB_VERSION_STRING: &str = crate::server_version::MYSQL_COMPAT_VERSION;
 
 pub(crate) fn register(reg: &mut Registry) {
+    reg.register(SysVar::settable(
+        SysVarDef::new("profiling", Scope::Session, DataType::Bool)
+            .without_persistence()
+            .with_doc("Collect elapsed times for completed statements in this session."),
+        |ctx| SysVarValue::Bool(ctx.session.is_some_and(|s| s.profiling.enabled)),
+        |ctx, value| {
+            ctx.session
+                .profiling
+                .enable(value.as_bool().unwrap_or(false));
+            Ok(())
+        },
+    ));
+    reg.register(SysVar::settable(
+        SysVarDef::new(
+            "profiling_history_size",
+            Scope::Session,
+            DataType::UInt { min: 0, max: 100 },
+        )
+        .without_persistence()
+        .with_doc("Maximum retained statement profiles for this session."),
+        |ctx| SysVarValue::UInt(ctx.session.map_or(15, |s| s.profiling.limit as u64)),
+        |ctx, value| {
+            ctx.session
+                .profiling
+                .resize(value.as_u64().unwrap_or(15) as usize);
+            Ok(())
+        },
+    ));
     reg.register(SysVar::const_read_only(
         SysVarDef::new("version", Scope::Global, DataType::String { max_len: None })
             .with_doc("Server version string."),
@@ -154,7 +182,7 @@ pub(crate) fn register(reg: &mut Registry) {
         ("have_compress", "NO"),
         ("have_dynamic_loading", "NO"),
         ("have_geometry", "YES"),
-        ("have_profiling", "NO"),
+        ("have_profiling", "YES"),
         ("have_rtree_keys", "YES"),
     ] {
         let val: &'static str = *value;

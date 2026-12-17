@@ -28,6 +28,7 @@ impl PreparedCounters {
             }
             if index == WorkField::MaxControlledMemory as usize
                 || index == WorkField::MaxTotalMemory as usize
+                || index == WorkField::MaxFileIoTime as usize
             {
                 self.work[index].fetch_max(value, Ordering::Relaxed);
             } else {

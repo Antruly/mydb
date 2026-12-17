@@ -1593,6 +1593,8 @@ pub(crate) struct TransactionManager {
     /// Writers publish under the transaction latch before changing the index.
     pub(crate) index_repair_version: Arc<AtomicU64>,
     pub(crate) index_repair_epochs: Arc<IndexRepairEpochs>,
+    // Successful named operations only. Statement rollback never rewinds telemetry.
+    pub(crate) savepoint_counts: HashMap<u64, [u64; 3]>,
     pub(crate) named_savepoints: HashMap<u64, Vec<NamedSavepoint>>,
 }
 
@@ -4545,6 +4547,7 @@ impl TransactionManager {
         // Read-only txns hold no locks; the caller still drains the lock
         // manager (`unlock_txn`) defensively to clear any stray waiters.
         self.named_savepoints.remove(&txn_id);
+        self.savepoint_counts.remove(&txn_id);
         Ok(())
     }
 
@@ -4576,6 +4579,7 @@ impl TransactionManager {
         // index and are retired by `purge_obsolete_index_repairs` at the
         // oldest of the active-snapshot and configured history horizons.
         self.named_savepoints.remove(&txn_id);
+        self.savepoint_counts.remove(&txn_id);
         // Row/unique/table lock release (`unlock_txn`) now lives on the
         // separately-latched `LockManager`; the caller (`commit_txn`) drops the
         // `txns` write lock and then drains it, preserving the early-lock-release
@@ -4664,6 +4668,7 @@ impl TransactionManager {
         slot.rollback_fence_scn = Some(self.commit_frontier);
         self.advance_oldest_write_capable_after_finish(txn_id);
         self.named_savepoints.remove(&txn_id);
+        self.savepoint_counts.remove(&txn_id);
         Ok(())
     }
 
@@ -4683,6 +4688,7 @@ impl TransactionManager {
         self.advance_oldest_write_capable_after_finish(txn_id);
         self.clear_index_repairs(txn_id);
         self.named_savepoints.remove(&txn_id);
+        self.savepoint_counts.remove(&txn_id);
     }
 
     /// A replica cannot prune a streamed BEGIN merely because its first
@@ -6659,6 +6665,8 @@ impl TransactionManager {
             entry.remove(idx);
         }
         entry.push(NamedSavepoint { name, savepoint });
+        let count = &mut self.savepoint_counts.entry(txn_id).or_default()[0];
+        *count = count.saturating_add(1);
         Ok(())
     }
 
@@ -6695,6 +6703,8 @@ impl TransactionManager {
         // RELEASE forgets only the named boundary; later savepoints survive.
         if let Some(idx) = entry.iter().rposition(|sp| sp.name == name) {
             entry.remove(idx);
+            let count = &mut self.savepoint_counts.entry(txn_id).or_default()[2];
+            *count = count.saturating_add(1);
             Ok(())
         } else {
             Err(error(
@@ -6709,6 +6719,8 @@ impl TransactionManager {
         if let Some(entry) = self.named_savepoints.get_mut(&txn_id) {
             if let Some(idx) = entry.iter().rposition(|sp| sp.name == savepoint_name) {
                 entry.truncate(idx + 1);
+                let count = &mut self.savepoint_counts.entry(txn_id).or_default()[1];
+                *count = count.saturating_add(1);
             }
         }
     }

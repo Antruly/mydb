@@ -19,7 +19,9 @@ PS_IS_THREAD_INSTRUMENTED(thread_id [, args [, ...]])
 
 ## Return Value
 
-Returns the string `YES` after evaluating its arguments. The current helper does not validate that the target thread exists or inspect its instrumentation flag.
+The unqualified form returns the string `YES` after evaluating its arguments. The current helper does not validate that the target thread exists or inspect its instrumentation flag.
+
+The qualified form `sys.ps_is_thread_instrumented(connection_id)` checks the live foreground connection and its actor and thread-class settings. It returns UNKNOWN for a missing connection and SQL NULL for NULL.
 
 ## Examples
 
@@ -35,7 +37,7 @@ YES
 
 ## Notes
 
-- At least one argument is required. All supplied expressions are evaluated, but their values are not validated as live thread identities or instrumentation settings.
+- The unqualified form requires at least one argument. All supplied expressions are evaluated, but their values are not validated as live thread identities or instrumentation settings.
 
 ## Related Functions
 

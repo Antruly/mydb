@@ -29,6 +29,11 @@ LIKE matches Name. Rows and size fields are catalog/storage estimates. Base-tabl
 
 See [ordered columns and wire types](result-columns.md#show-table-status). Reading this metadata does not itself commit user DML.
 
+The mysql database also lists visible user-created tables and views alongside
+registered system objects. Descriptor cache eviction does not remove column,
+index or auto-increment metadata. A concurrent definition change during lazy
+loading can return error 1412. Retry the metadata query in that case.
+
 ## Examples
 
 ```sql
@@ -39,3 +44,15 @@ SHOW TABLE STATUS FROM app LIKE 'orders%';
 
 - [Metadata and diagnostics index](README.md)
 - [Syntax conventions](../syntax-conventions.md)
+
+### Row estimates across restart
+
+On orderly primary shutdown, wodenbase attempts to fold committed row-count
+changes into existing catalog statistics before the final checkpoint.
+This maintenance preserves the last ANALYZE timestamp and the stale-statistics
+indicator. It skips active writers, read-only snapshots, memory durability and
+physical replicas. At most 1,024 changed tables are selected and no additional
+table starts after two seconds. Contended or skipped tables, older directories
+and crash recovery can still have stale estimates. An ANALYZE refreshes the
+baseline. Use COUNT(*) for a transaction-visible count. Metadata reads do not
+perform heap scans to recover missing estimates.

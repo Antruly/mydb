@@ -89,9 +89,9 @@ fn entry(key: Key) -> Option<Arc<Entry>> {
     shard.insert(key, Arc::clone(&entry));
     Some(entry)
 }
-pub(crate) fn file(path: &std::path::Path) -> Option<Arc<Entry>> {
+pub(crate) fn file(path: &std::path::Path, storage_id: u64) -> Option<Arc<Entry>> {
     entry(Key {
-        identity: 0,
+        identity: storage_id,
         kind: 2,
         schema: String::new(),
         name: path.to_string_lossy().into_owned(),
@@ -232,9 +232,11 @@ pub(crate) fn table(
     })
 }
 
+pub(super) const FILE_EVENT: &str = "wait/io/file/innodb/innodb_data_file";
+
 fn event(kind: u8) -> &'static str {
     if kind == 2 {
-        "wait/io/file/innodb/innodb_data_file"
+        FILE_EVENT
     } else if kind == 3 {
         "wait/lock/table/sql/handler"
     } else {
@@ -333,8 +335,10 @@ impl Drop for Observation {
             rows: self.rows.get(),
         });
         if entry.key.kind == 2 {
+            record_file(entry, self.op, time, self.bytes, self.count);
             super::perf_events::record_work(super::perf_events::WorkField::FileIos, self.count);
             super::perf_events::record_work(super::perf_events::WorkField::FileIoTime, time);
+            super::perf_events::record_work(super::perf_events::WorkField::MaxFileIoTime, time);
         }
     }
 }
@@ -608,4 +612,101 @@ mod tests {
         assert_eq!(lock.key.name, "available");
         assert_eq!(lock.key.kind, 3);
     }
+}
+
+struct FileEvent {
+    thread: u32,
+    file: Arc<Entry>,
+    elapsed: u64,
+    op: usize,
+    bytes: u64,
+    _charge: ControlledMemoryCharge,
+}
+static RECENT: Mutex<std::collections::VecDeque<FileEvent>> =
+    Mutex::new(std::collections::VecDeque::new());
+fn record_file(file: &Arc<Entry>, op: usize, elapsed: u64, bytes: u64, count: u64) {
+    use super::perf_setup as setup;
+    super::expr::with_active_session(|session| {
+        let Some(session) = session else { return };
+        let Some(handle) = session
+            .cancel_handle
+            .as_ref()
+            .filter(|h| h.instrumentation_on())
+        else {
+            return;
+        };
+        handle.session_handle_ref().file_io.lock().merge(Metric {
+            count,
+            sum: elapsed,
+            min: elapsed,
+            max: elapsed,
+            bytes,
+            rows: 0,
+        });
+        let required = setup::CONSUMER_WAITS_CURRENT | setup::CONSUMER_WAITS_HISTORY_LONG;
+        if setup::wait_consumer_mask() & required != required
+            || !setup::thread_history_enabled("thread/sql/one_connection")
+            || !setup::actor_history_enabled(&session.user, &session.host)
+        {
+            return;
+        }
+        static LIMIT: OnceLock<usize> = OnceLock::new();
+        let cap = *LIMIT.get_or_init(|| {
+            setup::configured_usize("performance_schema_events_waits_history_long_size", 10000)
+        });
+        if cap == 0 {
+            return;
+        }
+        let mut history = RECENT.lock();
+        let charge = if history.len() >= cap {
+            history.pop_front().unwrap()._charge
+        } else if let Some(c) =
+            ControlledMemoryCharge::try_observation(2 * std::mem::size_of::<FileEvent>())
+        {
+            c
+        } else {
+            LOST.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        history.push_back(FileEvent {
+            thread: session.connection_id,
+            file: file.clone(),
+            op,
+            bytes,
+            elapsed,
+            _charge: charge,
+        });
+    });
+}
+pub(super) fn reset_recent() {
+    *RECENT.lock() = Default::default();
+}
+pub(super) fn recent(
+) -> Result<Vec<(u32, String, u64, &'static str, u64)>, crate::types::QueryError> {
+    let history = RECENT.lock();
+    let mut rows = Vec::new();
+    let mut charges = Vec::new();
+    for e in history.iter().rev() {
+        super::cancel::check_cancelled()?;
+        charges.push(
+            ControlledMemoryCharge::try_observation(512 + e.file.key.name.len()).ok_or_else(
+                || {
+                    crate::error::catalog::ER_OUT_OF_RESOURCES
+                        .error("File history snapshot budget exceeded")
+                },
+            )?,
+        );
+        rows.push((
+            e.thread,
+            e.file.key.name.clone(),
+            e.elapsed,
+            match e.op {
+                0 => "read",
+                1 => "write",
+                _ => "sync",
+            },
+            e.bytes,
+        ));
+    }
+    Ok(rows)
 }

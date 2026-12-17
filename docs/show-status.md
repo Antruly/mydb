@@ -112,3 +112,14 @@ TokuDB, RocksDB and Group Replication metrics have no native subsystem behind th
 third-party tools must disable those collectors/sections. For example,
 `pt-mysql-summary` may warn in its unconditional MyISAM section even when the
 supported database diagnostics complete successfully.
+
+## Performance Schema collection counters
+
+`SHOW GLOBAL STATUS` and `performance_schema.global_status` expose the
+same three process-lifetime counters for the new observations.
+`Wb_performance_schema_activity_overwritten` counts replacements in short
+and long transaction and stage history buffers. A single observation can
+replace a row in each buffer. `Wb_performance_schema_activity_lost` and
+`Wb_performance_schema_retained_lost` count failed admissions for activity
+and retained cache memory observations respectively. Truncating an
+individual history or summary does not reset these counters.

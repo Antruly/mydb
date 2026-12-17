@@ -891,6 +891,7 @@ impl RowsExaminedCounters {
                 || i == WorkField::NoGoodIndexUsed as usize
                 || i == WorkField::MaxControlledMemory as usize
                 || i == WorkField::MaxTotalMemory as usize
+                || i == WorkField::MaxFileIoTime as usize
             {
                 diagnostics.work[i].fetch_max(value, Ordering::Relaxed);
             } else {
@@ -1271,6 +1272,10 @@ pub(crate) fn begin_statement(session: &SessionContext, sql: &str) {
     let io_enabled = !(!crate::engine::perf_setup::enabled()
         || !crate::engine::perf_setup::global_instrumentation_enabled()
         || !crate::engine::perf_setup::thread_instrumentation_enabled()
+        || session
+            .cancel_handle
+            .as_ref()
+            .is_some_and(|h| !h.instrumentation_on())
         || !one_connection_thread_enabled()
         || !crate::engine::perf_setup::actor_enabled(&session.user, &session.host));
     THREAD_IO_ENABLED.with(|cell| cell.set(io_enabled));
@@ -1815,6 +1820,14 @@ pub(crate) fn record_statement(
         work.merge(&take_statement_work());
         clear_statement_rows_examined();
     }
+    if session.profiling.enabled && session.profiling.limit > 0 {
+        let prepared = PREPARED_STATEMENT_TEXTS.with(|slot| slot.borrow().clone());
+        let (text, class) = prepared.map_or_else(
+            || session_text_identity(session, sql),
+            |p| (Arc::clone(&p.0.sql_text), p.1),
+        );
+        session.profiling.record(class.name, &text, elapsed);
+    }
     if !crate::engine::perf_setup::enabled() {
         session.statement_text_identity.borrow_mut().take();
         clear_thread_wait_samples();
@@ -1822,7 +1835,11 @@ pub(crate) fn record_statement(
     }
     let digest_enabled = crate::engine::perf_setup::statements_digest_enabled();
     let statement_consumers = crate::engine::perf_setup::statement_consumer_mask();
-    let instrumentation_enabled = crate::engine::perf_setup::global_instrumentation_enabled()
+    let instrumentation_enabled = session
+        .cancel_handle
+        .as_ref()
+        .is_none_or(|h| h.instrumentation_on())
+        && crate::engine::perf_setup::global_instrumentation_enabled()
         && crate::engine::perf_setup::thread_instrumentation_enabled();
     let (sampled_wait_count, sampled_wait_ps) = if metadata.sampled_waits_complete {
         (0, 0)
@@ -1934,6 +1951,7 @@ pub(crate) fn record_statement(
     let guard = slot.get_or_insert_with(PerfEvents::default);
     let thread = guard.threads.entry(thread_id).or_default();
 
+    let mut live_sample = None;
     if statement_instrumented {
         let event_id = metadata
             .statement_event_id
@@ -1988,6 +2006,12 @@ pub(crate) fn record_statement(
             rows_sent,
             rows_examined: metadata.rows_examined,
         };
+        if let Some(handle) = session.cancel_handle.as_ref() {
+            let hub = &handle.session_handle_ref().samplers;
+            if hub.active() {
+                live_sample = Some((hub, event_id));
+            }
+        }
         record_statement_event(guard, thread_id, user, host, event, statement_consumers);
     }
 
@@ -2006,6 +2030,24 @@ pub(crate) fn record_statement(
             operation: "lock wait",
         };
         record_wait_event(guard, thread_id, user, host, event, wait_mask);
+    }
+    drop(slot);
+    if let Some((hub, event_id)) = live_sample {
+        hub.publish(
+            (thread_id, event_id),
+            texts.digest.as_ref().map(|(_, hash)| hash.as_ref()),
+            &texts.sql_text,
+            [
+                1,
+                timer_wait,
+                result.is_err() as u64,
+                warning_count,
+                rows_affected,
+                rows_sent,
+                metadata.rows_examined,
+                lock_time,
+            ],
+        );
     }
 }
 
@@ -2499,6 +2541,7 @@ fn merge_thread_rollups(guard: &mut PerfEvents, thread_id: u64) {
 }
 
 pub(crate) fn unregister_thread(thread_id: u64) {
+    super::perf_activity::unregister(thread_id);
     let mut slot = state_for_thread(thread_id).write();
     let Some(guard) = slot.as_mut() else {
         return;
@@ -2947,7 +2990,7 @@ fn response_affected_rows(response: &QueryResponse) -> u64 {
     }
 }
 
-fn now_timer_ps() -> u64 {
+pub(super) fn now_timer_ps() -> u64 {
     duration_to_ps(timer_origin().elapsed())
 }
 
@@ -3735,4 +3778,42 @@ mod detached_event_tests {
         );
         clear_statement_rows_examined();
     }
+}
+
+/// Copy only matching history references while holding a shard. Tracing must
+/// never sleep, format SQL or request a memory reclaim under a producer lock.
+pub(super) fn trace_statements(
+    thread: Option<u64>,
+    digest: Option<&str>,
+    limit: usize,
+) -> Vec<((u64, u64), u64, Arc<str>)> {
+    let mut found = BTreeMap::new();
+    for_each_state(|state| {
+        let local = state
+            .threads
+            .values()
+            .flat_map(|t| t.statement_history.iter());
+        for e in local.chain(state.statement_history_long.iter()) {
+            if found.len() > limit {
+                break;
+            }
+            if thread.is_some_and(|t| t != e.thread_id)
+                || digest.is_some_and(|d| {
+                    !e.digest
+                        .as_deref()
+                        .is_some_and(|v| v.eq_ignore_ascii_case(d))
+                })
+            {
+                continue;
+            }
+            found.insert(
+                (e.thread_id, e.event_id),
+                (e.timer_wait, e.sql_text.clone()),
+            );
+        }
+    });
+    found
+        .into_iter()
+        .map(|(key, (elapsed, sql))| (key, elapsed, sql))
+        .collect()
 }

@@ -6364,6 +6364,33 @@ pub(crate) fn function_uses_numeric_hex_literals(name: &str) -> bool {
         .any(|candidate| name.eq_ignore_ascii_case(candidate))
 }
 
+fn qualified_sys_arity(name: &str, upper: &str, len: usize) -> Result<bool, QueryError> {
+    if !name
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("sys."))
+    {
+        return Ok(false);
+    }
+    let expected = match upper {
+        "PS_IS_ACCOUNT_ENABLED" | "PS_THREAD_STACK" => 2,
+        "PS_IS_THREAD_INSTRUMENTED"
+        | "PS_IS_CONSUMER_ENABLED"
+        | "PS_IS_INSTRUMENT_DEFAULT_ENABLED"
+        | "PS_IS_INSTRUMENT_DEFAULT_TIMED"
+        | "PS_THREAD_TRX_INFO" => 1,
+        _ => return Ok(false),
+    };
+    if len != expected {
+        return Err(error(
+            crate::error::catalog::ER_SP_WRONG_NO_OF_ARGS,
+            format!(
+                "Incorrect number of arguments for FUNCTION {name}; expected {expected}, got {len}"
+            ),
+        ));
+    }
+    Ok(true)
+}
+
 /// Validate native call shapes before short-circuit evaluation can hide them.
 /// Unknown names retain stored-function resolution and qualified namespaces.
 pub(crate) fn validate_native_function_arity(name: &str, args: &[Expr]) -> Result<(), QueryError> {
@@ -6373,6 +6400,9 @@ pub(crate) fn validate_native_function_arity(name: &str, args: &[Expr]) -> Resul
     }
     let normalized = crate::engine::sys_schema::NormalizedFuncName::new(name);
     let upper = normalized.as_str();
+    if qualified_sys_arity(name, upper, args.len())? {
+        return Ok(());
+    }
     if let Some(spec) = crate::engine::expr_type::builtin_spec(upper) {
         return expect_arg_range(
             name,
@@ -11114,6 +11144,29 @@ where
                 .unwrap_or(0);
             Ok(Value::Int(part))
         }
+        "PS_IS_ACCOUNT_ENABLED" if qualified_sys_arity(name, upper, args.len())? => {
+            let host = eval_arg(&args[0])?;
+            let user = eval_arg(&args[1])?;
+            let enabled = !matches!(host, Value::Null)
+                && !matches!(user, Value::Null)
+                && super::perf_setup::actor_enabled(&string_value(&user), &string_value(&host));
+            Ok(Value::String(if enabled { "YES" } else { "NO" }.into()))
+        }
+        "PS_IS_THREAD_INSTRUMENTED" if qualified_sys_arity(name, upper, args.len())? => {
+            let id = eval_arg(&args[0])?;
+            null_or(id, |id| {
+                let id = u32::try_from(int_value(&id)?).ok();
+                let flag = with_session_view(|session| session?.registry()?.instrumented(id?));
+                Ok(Value::String(
+                    match flag {
+                        Some(true) => "YES",
+                        Some(false) => "NO",
+                        None => "UNKNOWN",
+                    }
+                    .into(),
+                ))
+            })
+        }
         "PS_IS_ACCOUNT_ENABLED" | "PS_IS_THREAD_INSTRUMENTED" => {
             expect_min_args(name, args, 1)?;
             for arg in args {
@@ -11125,6 +11178,13 @@ where
             let value = eval_one(name, args, eval_arg)?;
             null_or(value, |value| {
                 let needle = string_value(&value);
+                if qualified_sys_arity(name, upper, args.len())?
+                    && !super::performance_schema_mysql80_generated::SETUP_CONSUMERS_DEFAULTS
+                        .iter()
+                        .any(|(n, _)| n.eq_ignore_ascii_case(&needle))
+                {
+                    return Err(error(crate::error::catalog::ER_STD_INVALID_ARGUMENT,format!("Invalid argument error: {needle} in function sys.ps_is_consumer_enabled.")));
+                }
                 let enabled = crate::engine::perf_setup::consumers_rows()
                     .into_iter()
                     .any(|row| {
@@ -11155,6 +11215,20 @@ where
             let value = eval_one(name, args, eval_arg)?;
             null_or(value, |value| {
                 let needle = string_value(&value);
+                if qualified_sys_arity(name, upper, args.len())? {
+                    let default =
+                        super::performance_schema_mysql80_generated::SETUP_INSTRUMENT_DEFAULTS
+                            .iter()
+                            .find(|r| r.name.eq_ignore_ascii_case(&needle));
+                    let enabled = default.is_some_and(|r| {
+                        if upper == "PS_IS_INSTRUMENT_DEFAULT_ENABLED" {
+                            r.enabled
+                        } else {
+                            r.timed == Some(true)
+                        }
+                    });
+                    return Ok(Value::String(if enabled { "YES" } else { "NO" }.into()));
+                }
                 let column = if upper == "PS_IS_INSTRUMENT_DEFAULT_ENABLED" {
                     1
                 } else {
@@ -11239,6 +11313,7 @@ where
             })
         }
         "PS_THREAD_STACK" | "PS_THREAD_TRX_INFO" => {
+            qualified_sys_arity(name, upper, args.len())?;
             for arg in args {
                 let _ = eval_arg(arg)?;
             }
@@ -33024,7 +33099,7 @@ pub(crate) fn format_pico_time(n: f64) -> String {
     format!("{:.2} d", n / (86400.0 * 1.0e12))
 }
 
-fn truncate_statement(sql: &str, limit: usize) -> String {
+pub(crate) fn truncate_statement(sql: &str, limit: usize) -> String {
     let char_count = sql.chars().count();
     if char_count <= limit {
         return sql.to_string();

@@ -21,6 +21,8 @@ PS_THREAD_TRX_INFO([thread_id [, ...]])
 
 Evaluates its supplied arguments and returns SQL NULL. This helper does not retrieve transaction details; use the real transaction/lock system views for diagnosis.
 
+The qualified compatibility function `sys.ps_thread_trx_info(thread_id)` requires exactly one argument.
+
 ## Examples
 
 ```sql

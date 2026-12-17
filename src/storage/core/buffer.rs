@@ -6683,7 +6683,15 @@ impl BufferPool {
             None => file.metadata().map_err(io_err)?.len(),
         };
         let mut opened = CachedFile::new(file, len);
-        opened.observation = crate::engine::perf_io::file(&file_key.path);
+        let storage_id = match &file_key.kind {
+            BufferPageFileKind::Heap { table_id }
+            | BufferPageFileKind::Spatial { table_id, .. }
+            | BufferPageFileKind::Index { table_id, .. }
+            | BufferPageFileKind::Overflow { table_id }
+            | BufferPageFileKind::Vector { table_id, .. }
+            | BufferPageFileKind::ZoneMap { table_id, .. } => *table_id,
+        };
+        opened.observation = crate::engine::perf_io::file(&file_key.path, storage_id);
         if remote.is_some() {
             opened.needs_sync.store(false, Ordering::Relaxed);
         }
