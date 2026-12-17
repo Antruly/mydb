@@ -1041,6 +1041,8 @@ struct PipelinedMerge {
     receiver: Option<std::sync::mpsc::Receiver<MergeChunk>>,
     buffer: std::vec::IntoIter<OwnedSortRow>,
     handle: Option<std::thread::JoinHandle<()>>,
+    #[cfg(test)]
+    spill_bytes_at_spawn: u64,
 }
 
 impl PipelinedMerge {
@@ -1048,6 +1050,9 @@ impl PipelinedMerge {
         let (sender, receiver) = std::sync::mpsc::sync_channel::<MergeChunk>(4);
         let cancellation = crate::engine::cancel::current_token();
         let budget = crate::engine::executor::mem_budget::current_budget();
+        // A small merge can finish and release its spill files before spawn returns.
+        #[cfg(test)]
+        let spill_bytes_at_spawn = budget.as_ref().map_or(0, |b| b.spill_bytes());
         let mode = super::config::effective_mode();
         let handle = crate::util::thread_spawn::spawn(move || {
             let _cancel = cancellation.map(crate::engine::cancel::enter);
@@ -1090,6 +1095,8 @@ impl PipelinedMerge {
             receiver: Some(receiver),
             buffer: Vec::new().into_iter(),
             handle: Some(handle),
+            #[cfg(test)]
+            spill_bytes_at_spawn,
         }
     }
 
@@ -2924,7 +2931,15 @@ mod tests {
                 let mut sort = build();
                 sort.initialize().unwrap();
                 let spills = limit == 64 << 10 || workers > 1;
-                assert_eq!(budget.spill_bytes() > 0, spills);
+                let spill_bytes = if workers > 1 {
+                    let Some(OutputState::Pipelined(merge)) = &sort.output else {
+                        panic!("expected a pipelined merge for parallel runs");
+                    };
+                    merge.spill_bytes_at_spawn
+                } else {
+                    budget.spill_bytes()
+                };
+                assert_eq!(spill_bytes > 0, spills);
                 assert_eq!(
                     matches!(&sort.output, Some(OutputState::Deferred(_))),
                     !spills && !sparse
@@ -2940,6 +2955,7 @@ mod tests {
                 assert_eq!(actual, expected);
                 drop(sort);
                 assert_eq!(budget.used(), 0);
+                assert_eq!(budget.spill_bytes(), 0);
                 let mut early = build();
                 assert_eq!(early.next_values().unwrap().unwrap(), expected[0]);
                 drop(early);
