@@ -415,11 +415,11 @@ spill metrics.
 ### OPTIMIZE TABLE Online Defragmentation
 
 `OPTIMIZE TABLE` reuses the online COPY memory budget, change log, cancellation,
-and progress mechanisms. `WB_DDL_COPY_MAX_FINAL_MS` (default 1000 ms, at most
-60000 ms) bounds the tail replay time inside the final exclusive barrier; at most
-1024 changes and 4 MiB of row values are accepted, with at most 32 catch-up
-retries. This setting is not a hard cap on total lock time: file syncs and
-metadata commits are also subject to disk latency. `WB_LOB_SHRINK_DISABLE` /
+and progress mechanisms. `WB_DDL_COPY_MAX_FINAL_MS` (default 5000 ms, at most
+60000 ms) bounds the tail replay time inside the final exclusive barrier.
+Online COPY allows up to 100,000 change-log entries and 4 MiB of row values
+in the final replay, with up to 32 catch-up rounds. File syncs and metadata
+commits can extend total lock time beyond the replay budget. `WB_LOB_SHRINK_DISABLE` /
 `WB_LOB_SHRINK_MIN_FREE_PAGES` only control the extra shrink of free LOB tail
 pages after replay and do not disable OPTIMIZE's full physical rebuild.
 

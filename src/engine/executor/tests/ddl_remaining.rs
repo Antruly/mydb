@@ -347,6 +347,49 @@ fn ddl_primary_copy_replays_key_swaps_rollbacks_and_tail() {
 }
 
 #[test]
+fn ddl_primary_copy_accepts_large_final_tail_without_another_pass() {
+    for partition in ["", " PARTITION BY HASH(id) PARTITIONS 3"] {
+        let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        let engine = Arc::new(open_strict_test_engine(dir.path()));
+        engine
+            .execute(&format!(
+                "CREATE TABLE t(id INT PRIMARY KEY,k INT NOT NULL){partition}"
+            ))
+            .unwrap();
+        let publish = engine.database().install_online_copy_publish_test_hook();
+        let worker = engine.clone();
+        let ddl = std::thread::spawn(move || {
+            let mut session = SessionContext::default();
+            session.connection_id = 31813;
+            worker.execute_with_session(
+                &mut session,
+                "ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY(k,id), LOCK=NONE",
+            )
+        });
+        let reached = publish.wait_until_reached(Duration::from_secs(10));
+        let values = (1..=1025)
+            .map(|i| format!("({i},{i})"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let write = engine.execute(&format!("INSERT INTO t VALUES {values}"));
+        publish.release();
+        let result = ddl.join().unwrap();
+        assert!(reached, "{result:?}");
+        write.unwrap();
+        result.unwrap();
+        assert_eq!(
+            rows(&engine, "SELECT CATCH_UP_PASSES, REPLAYED_ROWS FROM information_schema.WB_DDL_JOBS WHERE TABLE_NAME='t'"),
+            vec![vec![Value::Int(1), Value::Int(1025)]],
+            "{partition}"
+        );
+        assert_eq!(
+            rows(&engine, "SELECT COUNT(*) FROM t WHERE k=id"),
+            vec![vec![Value::Int(1025)]]
+        );
+    }
+}
+
+#[test]
 fn ddl_primary_copy_failure_keeps_source_and_contracts() {
     let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
     let engine = open_strict_test_engine(dir.path());

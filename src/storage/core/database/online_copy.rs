@@ -3,6 +3,10 @@ static DDL_COPY_LOCK_HOLD_US: AtomicU64 = AtomicU64::new(0);
 static DDL_COPY_LOCK_HOLD_MAX_US: AtomicU64 = AtomicU64::new(0);
 static DDL_COPY_FINAL_TAIL_ROWS: AtomicU64 = AtomicU64::new(0);
 
+// Count captured entries before deduplication. Reserve mapping growth against
+// the same limit so final replay cannot spill the whole map under the barrier.
+const ONLINE_COPY_MAX_FINAL_ENTRIES: usize = 100_000;
+
 struct OnlineCopyHoldTimer(Instant);
 impl Drop for OnlineCopyHoldTimer {
     fn drop(&mut self) {
@@ -299,10 +303,10 @@ impl OnlineCopyRows {
             self.directory_frozen = true;
             return Ok(());
         }
-        if self.reserved_rows >= 1024 {
+        if self.reserved_rows >= ONLINE_COPY_MAX_FINAL_ENTRIES {
             return Ok(());
         }
-        let extra = 1024 - self.reserved_rows;
+        let extra = ONLINE_COPY_MAX_FINAL_ENTRIES - self.reserved_rows;
         if self.charge.bytes().saturating_add(extra * 80) > 8 * 1024 * 1024
             || !self.charge.try_grow_optional(extra * 80)
         {
@@ -1791,7 +1795,7 @@ impl Database {
                             hook.pause();
                         }
                     }
-                    if attempt < 3 && job.changes.len() > 1024 {
+                    if attempt < 3 && job.changes.len() > ONLINE_COPY_MAX_FINAL_ENTRIES {
                         Self::check_alter_copy_cancelled(&job)?;
                         continue;
                     }
@@ -1822,7 +1826,7 @@ impl Database {
                     self.try_online_index_data_barrier(txn.txn_id, &lock_ids)?;
                     let tail = job.changes.len();
                     let certified = certification.as_ref().is_none_or(|c| c.stable(&job));
-                    if certified && tail <= 1024 {
+                    if certified && tail <= ONLINE_COPY_MAX_FINAL_ENTRIES {
                         if let Some(certification) = certification {
                             certification.result?;
                         }
@@ -2361,13 +2365,17 @@ impl Database {
 }
 
 fn online_copy_deadline() -> Instant {
-    let millis = std::env::var("WB_DDL_COPY_MAX_FINAL_MS")
-        .ok()
+    let configured = std::env::var("WB_DDL_COPY_MAX_FINAL_MS").ok();
+    Instant::now() + online_copy_replay_budget(configured.as_deref())
+}
+
+fn online_copy_replay_budget(configured: Option<&str>) -> Duration {
+    let millis = configured
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|v| *v > 0)
-        .unwrap_or(1000)
-        .min(60000);
-    Instant::now() + Duration::from_millis(millis)
+        .unwrap_or(5_000)
+        .min(60_000);
+    Duration::from_millis(millis)
 }
 // Budget both old and new images. A deleted/shortened FULLTEXT document
 // must not bypass the byte limit before its old text is tokenized.
@@ -2524,6 +2532,22 @@ mod online_copy_log_tests {
 #[cfg(test)]
 mod online_copy_tail_reservation_tests {
     use super::*;
+
+    #[test]
+    fn final_replay_budget_defaults_to_five_seconds_and_honors_overrides() {
+        for setting in [None, Some("0"), Some("invalid")] {
+            assert_eq!(online_copy_replay_budget(setting), Duration::from_secs(5));
+        }
+        assert_eq!(
+            online_copy_replay_budget(Some("750")),
+            Duration::from_millis(750)
+        );
+        assert_eq!(
+            online_copy_replay_budget(Some("60001")),
+            Duration::from_secs(60)
+        );
+    }
+
     #[test]
     fn final_tail_growth_is_reserved_before_the_barrier() {
         let dir = tempfile::tempdir().unwrap();
@@ -2532,7 +2556,9 @@ mod online_copy_tail_reservation_tests {
             storage_id: 10,
             row_id: RowId::new(0, 1),
         };
-        for i in 0..104000 {
+        // The existing rows fit in memory, but a full 100,000-entry tail would
+        // take the map beyond its 8 MiB budget.
+        for i in 0..5024 {
             map.insert(RowId::new(i / 512, (i % 512) as u16), location)
                 .unwrap();
         }
@@ -2542,7 +2568,7 @@ mod online_copy_tail_reservation_tests {
             map.spill.is_some(),
             "spill must happen before acquiring the final barrier"
         );
-        for i in 104000..105024 {
+        for i in 5024..105024 {
             map.insert(RowId::new(i / 512, (i % 512) as u16), location)
                 .unwrap();
         }

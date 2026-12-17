@@ -716,7 +716,9 @@ impl Database {
                 let held = OnlineCopyHoldTimer(Instant::now());
                 self.try_online_index_data_barrier(txn.txn_id, &lock_ids)?;
                 let tail = jobs.iter().map(|j| j.changes.len()).sum::<usize>();
-                if tail <= 1024 && certification.as_ref().is_none_or(|c| c.stable(&job)) {
+                if tail <= ONLINE_COPY_MAX_FINAL_ENTRIES
+                    && certification.as_ref().is_none_or(|c| c.stable(&job))
+                {
                     if let Some(c) = certification {
                         c.result?;
                     }

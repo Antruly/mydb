@@ -875,8 +875,9 @@ and HNSW/IVF indexes), preferring online by default and also accepting
 `ALGORITHM=COPY, LOCK=NONE`; this is a wodenbase extension and does not require
 enabling asynchronous DDL. Unsupported action combinations, non-strict mode, and
 Memory durability explicitly requesting `LOCK=NONE` still return 1846. The final
-tail replay budget is controlled by `WB_DDL_COPY_MAX_FINAL_MS`, default 1000 ms
-(maximum 60000 ms); system I/O provides no hard real-time ceiling.
+tail replay budget is controlled by `WB_DDL_COPY_MAX_FINAL_MS`, default 5000 ms
+(maximum 60000 ms). Online COPY accepts up to 100,000 change-log entries and
+4 MiB of row values for final replay. System I/O can extend total lock time.
 See [Online Column Type Change](online-column-type-change.md) for details.
 
 ALTER algorithms and lock capabilities are planned uniformly. Plain column

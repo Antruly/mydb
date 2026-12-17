@@ -9619,7 +9619,7 @@ impl Database {
                     mapping.prepare_final_tail()?;
                     // A log already over the hard limit cannot be published.
                     // Drain it before taking X, with the same retry budget.
-                    if attempts < 3 && job.changes.len() > 1024 {
+                    if attempts < 3 && job.changes.len() > ONLINE_COPY_MAX_FINAL_ENTRIES {
                         attempts += 1;
                         continue;
                     }
@@ -9636,7 +9636,7 @@ impl Database {
                     self.try_online_index_data_barrier(ddl_txn_id, &cohort_ids)?;
                     let tail = job.changes.len();
                     let certified = certification.as_ref().is_none_or(|c| c.stable(&job));
-                    if certified && tail <= 1024 {
+                    if certified && tail <= ONLINE_COPY_MAX_FINAL_ENTRIES {
                         if let Some(certification) = certification {
                             certification.result?;
                         }
