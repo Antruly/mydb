@@ -465,13 +465,202 @@ fn yielded_retirement_pass_resumes_after_the_last_visited_object() {
 }
 
 #[test]
+fn primary_copy_drains_writers_after_repeated_backlogs() {
+    for (partition, cancel) in [
+        ("", false),
+        (" PARTITION BY HASH(id) PARTITIONS 3", false),
+        ("", true),
+    ] {
+        let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        let engine = Arc::new(open_strict_test_engine(dir.path()));
+        engine
+            .execute(&format!(
+                "CREATE TABLE t(id INT PRIMARY KEY,k INT NOT NULL){partition}"
+            ))
+            .unwrap();
+        engine.execute("INSERT INTO t VALUES(1,0)").unwrap();
+        let db = engine.database();
+        let source = db.table("test.t").unwrap();
+        let mut hook = db.install_online_copy_publish_test_hook();
+        let worker = engine.clone();
+        let ddl = std::thread::spawn(move || {
+            let mut session = SessionContext::default();
+            session.connection_id = 28621;
+            worker.execute_with_session(
+                &mut session,
+                "ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY(k,id), LOCK=NONE",
+            )
+        });
+        let mut writer = SessionContext::default();
+        writer.connection_id = 28622;
+        writer.sysvars.lock_wait_timeout = Some(0);
+        let wait = crate::util::file::test_wait_timeout(Duration::from_secs(10));
+        for _ in 0..3 {
+            assert!(hook.wait_until_reached(wait));
+            engine
+                .execute_with_session(&mut writer, "UPDATE t SET k=k+1 WHERE id=1")
+                .unwrap();
+            // Fill the real capture queue with a rolled-back transaction.
+            // Admission counts records before visibility filtering and deduplication.
+            let txn = db.begin_txn().unwrap();
+            db.record_alter_copy_touched_rows(
+                txn.txn_id,
+                source.id,
+                source.storage_ids()[0],
+                std::iter::repeat_n(crate::storage::RowId::new(0, 0), 100_001),
+            );
+            db.rollback_txn(txn.txn_id).unwrap();
+            let next = db.install_online_copy_publish_test_hook();
+            hook.release();
+            hook = next;
+        }
+        let reached = hook.wait_until_reached(wait);
+        let snapshot = db
+            .alter_copy_job_snapshots()
+            .into_iter()
+            .find(|j| j.table == "t")
+            .unwrap();
+        let blocked = engine.execute_with_session(&mut writer, "UPDATE t SET k=99 WHERE id=1");
+        let read = engine
+            .execute_with_session(&mut writer, "SELECT k FROM t WHERE id=1")
+            .and_then(|r| r.materialize());
+        if cancel {
+            db.cancel_ddl_job(snapshot.job_id).unwrap();
+        }
+        hook.release();
+        let result = ddl.join().unwrap();
+        assert!(reached, "{result:?}");
+        assert_eq!(snapshot.state, "DRAINING_WRITES");
+        assert!(snapshot.cancel_allowed);
+        assert_eq!(blocked.unwrap_err().code(), 1205);
+        let QueryResponse::ResultSet(rows) = read.unwrap() else {
+            panic!("missing read result")
+        };
+        assert_eq!(rows.rows, vec![vec![Value::Int(3)]]);
+        if cancel {
+            assert_eq!(result.unwrap_err().code(), 1317);
+            assert_eq!(
+                db.table("test.t").unwrap().active_generation,
+                source.active_generation
+            );
+        } else {
+            result.unwrap();
+            assert_eq!(db.table("test.t").unwrap().primary_key, ["k", "id"]);
+        }
+        assert_eq!(
+            result_rows(&engine, "SELECT k FROM t WHERE id=1"),
+            vec![vec![Value::Int(3)]]
+        );
+        engine
+            .execute_with_session(&mut writer, "UPDATE t SET k=4 WHERE id=1")
+            .unwrap();
+    }
+}
+
+#[test]
+fn copy_write_drain_rechecks_foreign_keys_with_parent_writes_excluded() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = Arc::new(open_strict_test_engine(dir.path()));
+    engine
+        .execute("CREATE TABLE p(id INT PRIMARY KEY)")
+        .unwrap();
+    engine
+        .execute("CREATE TABLE c(id INT PRIMARY KEY, pid INT, v INT)")
+        .unwrap();
+    engine.execute("INSERT INTO p VALUES(1)").unwrap();
+    engine.execute("INSERT INTO c VALUES(1,1,7)").unwrap();
+    let db = engine.database();
+    let mut hook = db.install_online_copy_publish_test_hook();
+    let worker = engine.clone();
+    let ddl = std::thread::spawn(move || {
+        worker.execute("ALTER TABLE c MODIFY v BIGINT, ADD CONSTRAINT cp FOREIGN KEY(pid) REFERENCES p(id), LOCK=NONE")
+    });
+    let wait = crate::util::file::test_wait_timeout(Duration::from_secs(15));
+    let mut writer = SessionContext::default();
+    writer.connection_id = 28632;
+    writer.sysvars.lock_wait_timeout = Some(0);
+    // Invalidate each certification with a committed parent change. The last
+    // change violates the candidate but is legal under the published schema.
+    for sql in [
+        "INSERT INTO p VALUES(2)",
+        "INSERT INTO p VALUES(3)",
+        "DELETE FROM p WHERE id=1",
+    ] {
+        assert!(hook.wait_until_reached(wait));
+        let change = engine.execute_with_session(&mut writer, sql);
+        let next = db.install_online_copy_publish_test_hook();
+        hook.release();
+        hook = next;
+        change.unwrap();
+    }
+    let reached = hook.wait_until_reached(wait);
+    let blocked = engine.execute_with_session(&mut writer, "INSERT INTO p VALUES(1)");
+    hook.release();
+    let result = ddl.join().unwrap();
+    assert!(reached, "{result:?}");
+    assert_eq!(blocked.unwrap_err().code(), 1205);
+    assert_eq!(result.unwrap_err().code(), 1452);
+    assert!(db.table("test.c").unwrap().foreign_keys.is_empty());
+    assert_eq!(
+        result_rows(&engine, "SELECT id FROM p ORDER BY id"),
+        vec![vec![Value::Int(2)], vec![Value::Int(3)]]
+    );
+    engine
+        .execute_with_session(&mut writer, "INSERT INTO p VALUES(1)")
+        .unwrap();
+}
+
+#[test]
+fn primary_copy_replays_more_than_four_mib_of_deleted_rows() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = Arc::new(open_strict_test_engine(dir.path()));
+    engine
+        .execute("CREATE TABLE t(id INT PRIMARY KEY,k INT NOT NULL,body LONGTEXT)")
+        .unwrap();
+    let body = "x".repeat(12 * 1024);
+    insert_fixture_rows(
+        &engine,
+        "test.t",
+        (0..512).map(|i| vec![Value::Int(i), Value::Int(i), Value::String(body.clone())]),
+    );
+    let hook = engine.database().install_online_copy_publish_test_hook();
+    let worker = engine.clone();
+    let ddl = std::thread::spawn(move || {
+        let mut session = SessionContext::default();
+        session.connection_id = 28611;
+        worker.execute_with_session(
+            &mut session,
+            "ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY(k,id), LOCK=NONE",
+        )
+    });
+    let reached = hook.wait_until_reached(crate::util::file::test_wait_timeout(
+        Duration::from_secs(15),
+    ));
+    let deletion = engine.execute("DELETE FROM t WHERE id > 0");
+    hook.release();
+    let result = ddl.join().unwrap();
+    assert!(reached, "{result:?}");
+    deletion.unwrap();
+    result.unwrap();
+    assert_eq!(
+        engine.database().table("test.t").unwrap().primary_key,
+        ["k", "id"]
+    );
+    assert_eq!(
+        result_rows(&engine, "SELECT id,k,LENGTH(body) FROM t"),
+        vec![vec![Value::Int(0), Value::Int(0), Value::Int(12288)]]
+    );
+}
+
+#[test]
 fn fulltext_final_tail_budgets_deleted_documents_and_rolls_back_private_counters() {
-    let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
     let engine = Arc::new(open_strict_test_engine(dir.path()));
     engine
         .execute("CREATE TABLE t(id INT PRIMARY KEY,body LONGTEXT,FULLTEXT f(body))")
         .unwrap();
-    let body = "quartz ".repeat(1500);
+    // Exceed 16 MiB with the same number of tokens and deleted documents.
+    let body = "quartz ".repeat(1500) + &" ".repeat(24 * 1024);
     insert_fixture_rows(
         &engine,
         "test.t",

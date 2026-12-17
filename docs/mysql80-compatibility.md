@@ -177,7 +177,7 @@ results or affected-row counts with MySQL:
 - **Online CHECK / FK ALTER**: ➕ constraint-only ALTERs allow concurrent reads and writes by default, including CHECK add/enable/disable, FK add and DROP+ADD replacement, and atomic publication of multiple constraints. Preparation and publication use short write barriers. `LOCK=SHARED` allows reads and blocks writes, and `LOCK=EXCLUSIVE` retains exclusive semantics. Adding a NOT ENFORCED CHECK, disabling a CHECK, and dropping constraints need no validation scan. Mixed column/index/options/rename/partition actions use atomic online COPY where a physical generation is required.
   See [ALTER TABLE](statement/ddl/alter-table.md) for supported syntax and boundaries.
 - **`ALTER TABLE ALGORITHM={INSTANT|INPLACE|COPY|DEFAULT}`**: ✅
-  ➕ Column type changes within the supported range are online by default and also accept `COPY, LOCK=NONE`; supported plans cover strict/non-strict conversion, Memory storage, LOBs, partitioning, existing vector indexes, FULLTEXT and SPATIAL indexes — see [Online Column Type Change](online-column-type-change.md).
+  ➕ Column type changes within the supported range are online by default and also accept `COPY, LOCK=NONE`; supported plans cover strict/non-strict conversion, Memory storage, LOBs, partitioning, existing vector indexes, FULLTEXT and SPATIAL indexes. After three unsuccessful catch-up passes, online COPY may block writers through publication even with `LOCK=NONE`. See [Online Column Type Change](online-column-type-change.md).
   Algorithms are validated against the actual work: adding generated columns or columns with enforced CHECKs requires COPY, and dropping a column whose index rebuilds cascade requires INPLACE; encoding-compatible constraint tightening only scans for validation under strict mode. Valid composite actions publish one complete definition cohort, using online COPY when the existing metadata/index/constraint paths cannot represent the combination. Incompatible explicit algorithms return 1846 before modification. See [ALTER TABLE](statement/ddl/alter-table.md) for supported combinations.
 - **Partial indexes**: ➕ `WHERE` predicates on CREATE INDEX, inline CREATE TABLE keys and ALTER TABLE ADD INDEX, including UNIQUE BTREE, FULLTEXT, SPATIAL, HNSW and IVF. The optimizer requires a conservative implication proof; primary keys and foreign-key backing indexes must remain complete. See [partial indexes](partial-indexes.md).
 - **Online BTREE `ADD/CREATE INDEX` and `ADD PRIMARY KEY`**: ✅ Ordinary, unique, and primary key indexes allow concurrent DML during the Building phase by default, retaining sorted/bulk-load plus incremental catch-up; preparation and publication use read-compatible write barriers.
@@ -267,12 +267,11 @@ records only successful targets, LOCAL/NO_WRITE_TO_BINLOG skips logging the
 maintenance statement, and shadow-row writes are never replicated as business
 rows.
 
-The replication, index-build, and catch-up phases hold a SharedUpgradable MDL
-that permits ordinary DML; preparation and publication use short exclusive
-barriers. Barrier waits never queue new DML behind the maintenance request;
-the final replay has row-count, byte, and time budgets, releasing the barrier
-to continue catching up when exceeded and failing explicitly when it cannot
-converge. Long transactions may make the switchover wait or time out; RR
+The build and the first three catch-up passes allow ordinary DML.
+If publication still cannot proceed, OPTIMIZE blocks writes to drain
+outstanding changes before taking the exclusive publication lock. This
+write pause can exceed the final replay budget. The exclusive replay
+retains its entry, byte and time limits. Long transactions may make the switchover wait or time out; RR
 snapshots that began on the old physical generation return 1412 when accessing
 the table after the switch and should reopen the transaction. Disk sync
 duration is not covered by a hard cap in the replay time budget.

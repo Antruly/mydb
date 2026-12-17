@@ -122,7 +122,9 @@ EXPLAIN FORMAT=JSON ALTER TABLE orders FORCE;
 
 Requires ALTER on the table. Foreign-key addition also requires REFERENCES; RENAME uses DROP on source and CREATE+INSERT on destination in addition to ALTER. The ordinary persistent ALTER is an implicit-commit boundary. All actions are checked before choosing an atomic publication path; an error does not establish that earlier user DML remains pending.
 
-DDL can wait for long transactions at preparation or publication even with LOCK=NONE. Online partition operations admit new reads and writes while waiting for a long-lived metadata lock holder to finish. Track supported jobs through information_schema.WB_DDL_JOBS and CANCEL DDL JOB. A cancellation accepted before finalization prevents publication; poll the job for its terminal result. Snapshot readers can receive 1412 after physical generation replacement and must reopen their transaction. See [limits](../../limits.md) for naming/enforcement boundaries.
+**Online COPY can pause writes even when you specify `LOCK=NONE`.** This includes primary-key replacements. After three unsuccessful catch-up passes, COPY blocks writes on participating tables and drains the remaining changes while ordinary reads can continue. Final publication requires exclusive access. The write pause can exceed the 5000 ms default [final replay budget](../../online-column-type-change.md#physical-rewrites). Long transactions can delay preparation and publication.
+
+Online partition operations can admit new reads and writes while waiting for a long-lived metadata lock holder, subject to any write barrier already held. Track supported jobs through information_schema.WB_DDL_JOBS and CANCEL DDL JOB. A cancellation accepted before finalization prevents publication; poll the job for its terminal result. Snapshot readers can receive 1412 after physical generation replacement and must reopen their transaction. See [limits](../../limits.md) for naming/enforcement boundaries.
 
 ## Examples
 

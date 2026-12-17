@@ -452,9 +452,11 @@ spill metrics.
 `OPTIMIZE TABLE` reuses the online COPY memory budget, change log, cancellation,
 and progress mechanisms. `WB_DDL_COPY_MAX_FINAL_MS` (default 5000 ms, at most
 60000 ms) bounds the tail replay time inside the final exclusive barrier.
-Online COPY allows up to 100,000 change-log entries and 4 MiB of row values
-in the final replay, with up to 32 catch-up rounds. File syncs and metadata
-commits can extend total lock time beyond the replay budget. `WB_LOB_SHRINK_DISABLE` /
+Online COPY allows up to 100,000 change-log entries and 16 MiB of row values
+in the final replay. After three unsuccessful catch-up passes it blocks new
+writes to drain the backlog before exclusive publication. This also applies
+to `ALTER TABLE ... LOCK=NONE`. The drain, file syncs and metadata commits
+can extend total lock time beyond the replay budget. `WB_LOB_SHRINK_DISABLE` /
 `WB_LOB_SHRINK_MIN_FREE_PAGES` only control the extra shrink of free LOB tail
 pages after replay and do not disable OPTIMIZE's full physical rebuild.
 
@@ -462,9 +464,8 @@ Progress/cancellation: `information_schema.WB_DDL_JOBS`,
 `CANCEL DDL JOB <job_id>`. In `information_schema.WB_ENGINE_STATUS`,
 `ddl_copy_barrier_wait_us`, `ddl_copy_lock_hold_us`, `ddl_copy_lock_hold_max_us`,
 and `ddl_copy_final_tail_rows` are the shared online COPY cumulative metrics; the
-lock-hold metrics describe the publication barrier and do not include the whole
-defragmentation duration. Only persistent storage is supported; see the
-compatibility document for details.
+lock-hold metrics include any write drain and the final publication barrier.
+Only persistent storage is supported. See the compatibility document for details.
 
 ### System Variable Scope and Persistence Protection
 

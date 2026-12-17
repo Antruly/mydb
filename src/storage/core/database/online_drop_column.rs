@@ -675,7 +675,7 @@ impl Database {
                         if let Some(projected) =
                             self.read_row_columns_at(id, source, row_id, read, columns)?
                         {
-                            check_online_copy_tail_value(&projected, deadline, &mut bytes)?;
+                            check_online_ddl_tail_value(&projected, deadline, &mut bytes, 4)?;
                             for (&position, value) in columns.iter().zip(projected) {
                                 values[position] = value;
                             }

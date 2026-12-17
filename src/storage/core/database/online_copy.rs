@@ -6,6 +6,8 @@ static DDL_COPY_FINAL_TAIL_ROWS: AtomicU64 = AtomicU64::new(0);
 // Count captured entries before deduplication. Reserve mapping growth against
 // the same limit so final replay cannot spill the whole map under the barrier.
 const ONLINE_COPY_MAX_FINAL_ENTRIES: usize = 100_000;
+const ONLINE_COPY_MAX_FINAL_MIB: usize = 16;
+const ONLINE_COPY_WRITABLE_PASSES: usize = 3;
 
 struct OnlineCopyHoldTimer(Instant);
 impl Drop for OnlineCopyHoldTimer {
@@ -513,6 +515,57 @@ impl Database {
             self.request_catalog_retirement_cleanup();
         }
         result
+    }
+
+    /// Keep the whole input set write-locked through the upgrade to X. The
+    /// caller's normal transaction MDL cleanup also covers failed replay.
+    fn begin_online_copy_drain(
+        &self,
+        job: &AlterCopyJob,
+        owner: u64,
+        sources: &[Arc<TableSchema>],
+        timeout: Duration,
+    ) -> Result<OnlineCopyHoldTimer, QueryError> {
+        let dependencies = Self::compound_copy_context(job);
+        let mut requests = sources
+            .iter()
+            .chain(dependencies.iter().flat_map(|context| &context.tables))
+            .map(|table| MdlRequest {
+                key: MdlObjectKey::table(&table.database, &table.name),
+                lock_type: MdlLockType::SharedNoWrite,
+            })
+            .collect::<Vec<_>>();
+        requests.sort_by(|a, b| a.key.cmp(&b.key));
+        requests.dedup_by(|a, b| a.key == b.key);
+        {
+            let started = Instant::now();
+            let _wait = OnlineIndexTimer(&DDL_COPY_BARRIER_WAIT_US, started);
+            let _job_wait = OnlineIndexTimer(&job.changes.barrier_wait_us, started);
+            self.wait_for_online_ddl_mdl(
+                owner,
+                &requests,
+                Some(timeout),
+                "ddl/copy/drain",
+                || Self::check_alter_copy_cancelled(job),
+            )?;
+        }
+        let held = OnlineCopyHoldTimer(Instant::now());
+        let mut progress = job.progress.lock().unwrap_or_else(|p| p.into_inner());
+        Self::check_alter_copy_cancelled(job)?;
+        progress.state = "DRAINING_WRITES".into();
+        Ok(held)
+    }
+
+    // A snapshot can defer invisible transactions to the next pass. After
+    // taking X there is no next pass, so never publish with deferred rows.
+    fn check_copy_replay_complete(job: &AlterCopyJob) -> Result<(), QueryError> {
+        if job.changes.len() != 0 || job.changes.invalidated.load(Ordering::Acquire) {
+            return Err(error(
+                crate::error::catalog::ER_TABLE_DEF_CHANGED,
+                "online COPY has unapplied changes at publication",
+            ));
+        }
+        Ok(())
     }
 
     fn take_online_copy_ready_rows(
@@ -1746,7 +1799,19 @@ impl Database {
             let mut _held = None;
             let mut reader_drain = None;
             if let Some(owner) = owner {
-                for attempt in 0..32 {
+                for attempt in 0..=ONLINE_COPY_WRITABLE_PASSES {
+                    let drain = if attempt == ONLINE_COPY_WRITABLE_PASSES {
+                        drop(reader_drain.take());
+                        let timeout = rewrite.as_ref().map_or_else(
+                            crate::storage::txn::metadata_wait_timeout,
+                            |layout| layout.timeout,
+                        );
+                        Some(self.begin_online_copy_drain(
+                            &job, owner, std::slice::from_ref(&source), timeout,
+                        )?)
+                    } else {
+                        None
+                    };
                     self.replay_partitioned_type_copy(
                         &source,
                         &target,
@@ -1789,13 +1854,13 @@ impl Database {
                         self.pause_ddl_backfill_for_test();
                     }
                     #[cfg(test)]
-                    if attempt == 0 {
+                    {
                         let hook = self.online_copy_publish_test_hook.lock().unwrap().take();
                         if let Some(hook) = hook {
                             hook.pause();
                         }
                     }
-                    if attempt < 3 && job.changes.len() > ONLINE_COPY_MAX_FINAL_ENTRIES {
+                    if drain.is_none() && job.changes.len() > ONLINE_COPY_MAX_FINAL_ENTRIES {
                         Self::check_alter_copy_cancelled(&job)?;
                         continue;
                     }
@@ -1822,7 +1887,7 @@ impl Database {
                     drop(admission);
                     DDL_COPY_BARRIER_WAIT_US
                         .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-                    let held = OnlineCopyHoldTimer(Instant::now());
+                    let held = drain.unwrap_or_else(|| OnlineCopyHoldTimer(Instant::now()));
                     self.try_online_index_data_barrier(txn.txn_id, &lock_ids)?;
                     let tail = job.changes.len();
                     let certified = certification.as_ref().is_none_or(|c| c.stable(&job));
@@ -1843,6 +1908,7 @@ impl Database {
                             &mut warnings,
                             Some(online_copy_deadline()),
                         )?;
+                        Self::check_copy_replay_complete(&job)?;
                         // Every target was flushed before taking X. Only
                         // tail-touched leaves require a second flush here.
                         for id in &dirty_targets {
@@ -1863,6 +1929,12 @@ impl Database {
                         _held = Some(held);
                         break;
                     }
+                    if attempt == ONLINE_COPY_WRITABLE_PASSES {
+                        return Err(error(
+                            crate::error::catalog::ER_TABLE_DEF_CHANGED,
+                            "partition COPY inputs changed during write exclusion",
+                        ));
+                    }
                     if reader_drain.is_none() {
                         reader_drain = Some(self.retain_online_reader_drain(&source, owner)?);
                     }
@@ -1873,12 +1945,6 @@ impl Database {
                     self.release_mdl_duration(owner, MdlDuration::Transaction);
                     self.notify_non_row_lock_waiters();
                     job.progress.lock().unwrap_or_else(|p| p.into_inner()).cutover_retries += 1;
-                    if attempt == 31 {
-                        return Err(error(
-                            crate::error::catalog::ER_LOCK_WAIT_TIMEOUT,
-                            "online partition ALTER could not converge",
-                        ));
-                    }
                 }
             } else {
                 for id in &build_ids {
@@ -2384,15 +2450,24 @@ fn check_online_copy_tail_value(
     deadline: Option<Instant>,
     tail_bytes: &mut usize,
 ) -> Result<(), QueryError> {
+    check_online_ddl_tail_value(values, deadline, tail_bytes, ONLINE_COPY_MAX_FINAL_MIB)
+}
+
+fn check_online_ddl_tail_value(
+    values: &[Value],
+    deadline: Option<Instant>,
+    tail_bytes: &mut usize,
+    limit_mib: usize,
+) -> Result<(), QueryError> {
     if deadline.is_some() {
         check_online_copy_deadline(deadline)?;
         *tail_bytes = tail_bytes.saturating_add(
             crate::engine::executor::mem_budget::estimate_row_bytes(values),
         );
-        if *tail_bytes > 4 * 1024 * 1024 {
+        if *tail_bytes > limit_mib * 1024 * 1024 {
             return Err(error(
                 crate::error::catalog::ER_LOCK_WAIT_TIMEOUT,
-                "online ALTER final tail exceeded 4 MiB; retry the ALTER",
+                format!("online ALTER final tail exceeded {limit_mib} MiB; retry the ALTER"),
             ));
         }
     }
