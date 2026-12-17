@@ -18,10 +18,45 @@ pub(crate) struct MappedVectorNavigation {
     random_navigation: std::sync::atomic::AtomicBool,
     verified: Vec<AtomicU64>,
     records: Option<MappedRecordCache>,
+    cosine_codes: std::sync::OnceLock<MappedCosineCodes>,
     norms: Option<MappedScalarCache>,
     sq8_biases: Option<MappedScalarCache>,
     cache: crate::engine::vector::hnsw_paged::QueryNavCache,
     _charge: crate::engine::executor::mem_budget::ControlledMemoryCharge,
+}
+
+/// Byte-identical navigation lanes from verified pages of a private build.
+/// These are index data, independent of query values and candidate caching.
+/// Writes and cache eviction drop them with their owning mapping.
+#[derive(Debug)]
+struct MappedCosineCodes {
+    // One occupancy bit per possible slot, followed by the code lanes. This
+    // avoids probing the larger record-offset table on every distance.
+    data: Vec<u8>,
+    bitmap_bytes: usize,
+    stride: usize,
+    slots: usize,
+    _charge: crate::engine::executor::mem_budget::ControlledMemoryCharge,
+}
+
+impl MappedCosineCodes {
+    #[inline]
+    fn row(&self, vid: VecId) -> Option<&[u8]> {
+        let slot = vid_slot(vid) as usize;
+        if slot >= self.slots {
+            return None;
+        }
+        let pos = usize::try_from(vid_page(vid))
+            .ok()?
+            .checked_mul(self.slots)?
+            .checked_add(slot)?;
+        let (bitmap, codes) = self.data.split_at(self.bitmap_bytes);
+        if bitmap.get(pos / 8)? & (1 << (pos % 8)) == 0 {
+            return None;
+        }
+        let start = pos * self.stride;
+        codes.get(start..start + self.stride)
+    }
 }
 
 /// A mapping-generation-local memo of validated record locations. Zero is
@@ -454,6 +489,7 @@ impl VectorIndexFile {
             random_navigation: std::sync::atomic::AtomicBool::new(false),
             verified: (0..words).map(|_| AtomicU64::new(0)).collect(),
             records,
+            cosine_codes: std::sync::OnceLock::new(),
             norms,
             sq8_biases,
             cache: QueryNavCache::with_capacity(QUERY_CACHE_MAX_K, cache_entries),
@@ -953,6 +989,33 @@ impl MappedVectorNavigation {
         }
     }
 
+    // The next frontier entry often wins the next expansion. Overlap its
+    // two scattered page reads with the current expansion's scoring. Only
+    // use previously verified offsets. The winner always follows the
+    // ordinary validation sequence, even after a speculative prefetch.
+    #[inline]
+    fn prefetch_base_links(&self, vid: VecId) {
+        use crate::engine::vector::distance::prefetch_read;
+        let Some(offset) = self.records.as_ref().and_then(|r| r.get(vid)) else {
+            return;
+        };
+        let page = self
+            .address
+            .cast::<i8>()
+            .wrapping_add(vid_page(vid) as usize * PAGE_SIZE);
+        let links = layer_count_offset(
+            offset,
+            0,
+            self.meta.dim as usize,
+            self.meta.m as usize,
+            self.meta.m0 as usize,
+        );
+        prefetch_read(page.wrapping_add(offset));
+        for pos in (0..(2 + self.meta.m0 as usize * 4).min(192)).step_by(64) {
+            prefetch_read(page.wrapping_add(links + pos));
+        }
+    }
+
     #[inline]
     pub(crate) fn neighbors(
         &self,
@@ -1222,6 +1285,92 @@ impl MappedVectorNavigation {
         Ok(())
     }
 
+    /// Called only on a newly built, still private image. Ordinary opens
+    /// retain lazy validation and never scan the file to construct a cache.
+    fn prepare_cosine_codes(&self) -> Result<(), QueryError> {
+        use crate::engine::executor::mem_budget::{
+            ControlledMemoryCategory, ControlledMemoryCharge,
+        };
+        let Some(records) = &self.records else {
+            return Ok(());
+        };
+        let dim = self.meta.dim as usize;
+        if self.bounded_streaming
+            || self.codec.is_none()
+            || self.meta.metric != 1
+            || self.meta.nav_exact_nodes != 0
+            || dim < 128
+            || self.cosine_codes.get().is_some()
+        {
+            return Ok(());
+        }
+        let stride = dim.next_multiple_of(64);
+        let limit = crate::engine::vector::hnsw_paged::PagedHnsw::query_navigation_limit_bytes();
+        let count = records.offsets.len();
+        let bitmap_bytes = count.div_ceil(8);
+        let Some(bytes) = count
+            .checked_mul(stride)
+            .and_then(|n| n.checked_add(bitmap_bytes + 63))
+            .filter(|&n| n <= limit)
+        else {
+            return Ok(());
+        };
+        // Never trigger reclamation under the mapping guard.
+        let Some(mut charge) =
+            ControlledMemoryCharge::try_new_optional(ControlledMemoryCategory::DerivedCache, bytes)
+        else {
+            return Ok(());
+        };
+        let mut data = Vec::new();
+        if data.try_reserve_exact(bytes).is_err()
+            || data.capacity() > limit
+            || !charge.try_grow_optional(data.capacity() - bytes)
+        {
+            return Ok(());
+        }
+        data.resize(bytes, 0);
+        // A Vec<u8> alone does not guarantee cache-line alignment. Include
+        // the gap in the charged bitmap prefix so no code shares a line.
+        let bitmap_bytes = bitmap_bytes + data.as_ptr().wrapping_add(bitmap_bytes).align_offset(64);
+        let (bitmap, codes) = data.split_at_mut(bitmap_bytes);
+        let mut copied = 0;
+        for page in 1..self.meta.node_next_page_id {
+            if page % 64 == 1 {
+                crate::engine::cancel::check_cancelled()?;
+            }
+            let image = self.page(vid_make(page, 0))?;
+            let slots = read_u16(image, NODE_OFF_SLOT_COUNT);
+            for slot in 0..slots {
+                let vid = vid_make(page, slot);
+                let Some(pos) = records.position(vid) else {
+                    return Ok(());
+                };
+                let (lane, coded) = self.navigation_payload(vid)?;
+                if !coded {
+                    return Ok(());
+                }
+                bitmap[pos / 8] |= 1 << (pos % 8);
+                let start = pos * stride;
+                codes[start..start + dim]
+                    .copy_from_slice(&lane[crate::engine::vector::scan_codes::RECORD_HEADER..]);
+                copied += 1;
+            }
+        }
+        if std::env::var_os("WB_HNSW_BUILD_TIMING").is_some() {
+            eprintln!("[hnsw] compact cosine navigation: rows={copied} bytes={bytes}");
+        }
+        if copied == self.meta.node_count {
+            let _ = self.cosine_codes.set(MappedCosineCodes {
+                data,
+                bitmap_bytes,
+                stride,
+                slots: records.slots_per_page,
+                _charge: charge,
+            });
+        }
+        Ok(())
+    }
+
     /// Select the same payload on cache hits and first (validated) reads.
     /// Remembering the coded flag avoids fetching a separate record header.
     #[inline]
@@ -1265,6 +1414,34 @@ impl MappedVectorNavigation {
     ) -> Result<(), QueryError> {
         use crate::engine::vector::distance::prefetch_read;
         out.clear();
+        if let Some(arena) = self.cosine_codes.get() {
+            let dim = self.meta.dim as usize;
+            // Two batches share a bounded prefetch window. Larger windows
+            // can evict the first lanes before the dependent loads issue.
+            let mut lanes = [&[][..]; 8];
+            for ids in vids.chunks(lanes.len()) {
+                for (dest, &vid) in lanes.iter_mut().zip(ids) {
+                    let Some(bytes) = arena.row(vid) else {
+                        return Err(error(
+                            crate::error::catalog::ER_GET_ERRNO,
+                            "invalid mapped vector code",
+                        ));
+                    };
+                    for off in (0..dim).step_by(64) {
+                        prefetch_read(bytes.as_ptr().wrapping_add(off).cast());
+                    }
+                    *dest = &bytes[..dim];
+                }
+                let mut chunks = lanes[..ids.len()].chunks_exact(4);
+                for rows in chunks.by_ref() {
+                    out.extend_from_slice(&code.cosine_codes([rows[0], rows[1], rows[2], rows[3]]));
+                }
+                for &row in chunks.remainder() {
+                    out.push(code.cosine_codes([row])[0]);
+                }
+            }
+            return Ok(());
+        }
         out.resize(vids.len(), 0.0);
         let mut lanes = [&[][..]; 4];
         let mut slots = [0usize; 4];
@@ -1493,6 +1670,7 @@ impl MappedVectorNavigation {
             results.push(first);
         }
         visit(current)?;
+        let prefetch_links = code.is_some() && self.cosine_codes.get().is_some();
         let mut steps = 0usize;
         while let Some(Reverse(candidate)) = frontier.pop() {
             if steps & 63 == 0 {
@@ -1505,6 +1683,11 @@ impl MappedVectorNavigation {
                 .unwrap_or(f64::INFINITY);
             if results.len() >= ef && candidate.dist > furthest {
                 break;
+            }
+            if prefetch_links {
+                if let Some(Reverse(next)) = frontier.peek() {
+                    self.prefetch_base_links(next.id);
+                }
             }
             self.neighbors(candidate.id, 0, &mut neighbors)?;
             fresh.clear();

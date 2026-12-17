@@ -5,6 +5,7 @@
 use super::distance::{dot_i8, normalize_in_place, prefetch_read, quantize_into, Metric};
 use super::hnsw_core::{random_level, select_diverse_ties, Scored};
 use super::scan_codes::{ScanCodec, ScanConstructionQuery, ScanQuery};
+use super::spill_rows::SpillRead;
 use crate::engine::executor::select::grace::SpillTmpDir;
 use crate::engine::executor::spill_quota::TrackedSpillWriter;
 use crate::storage::RowId;
@@ -14,6 +15,9 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::io::Write;
 use std::path::Path;
+
+mod centered;
+pub(crate) use centered::CenteredCosine;
 
 struct CodeSpill {
     writer: Option<TrackedSpillWriter>,
@@ -37,17 +41,16 @@ impl CodeSpill {
         })
     }
 
-    fn seal(&mut self, expected: usize, reuse: bool) -> Result<(), QueryError> {
-        if self.writer.is_none() {
+    fn seal(&mut self, expected: usize, access: SpillRead) -> Result<(), QueryError> {
+        let Some(writer) = self.writer.take() else {
             return Ok(());
-        }
-        if self
-            .writer
-            .take()
-            .expect("construction spill sealed once")
-            .finish()?
-            != expected as u64
-        {
+        };
+        let written = if access == SpillRead::Snapshot {
+            writer.finish_for_read()?
+        } else {
+            writer.finish()?
+        };
+        if written != expected as u64 {
             return Err(super::codec::vector_err(
                 "HNSW construction spill length mismatch",
             ));
@@ -55,16 +58,16 @@ impl CodeSpill {
         let directory = self.directory.take().expect("construction spill owner");
         let file =
             crate::platform::file::File::open(directory.path().join("codes")).map_err(spill_io)?;
-        let mapping = super::spill_rows::MappedSpillBytes::open_with_reuse(file, directory, reuse)?;
+        let mapping = super::spill_rows::MappedSpillBytes::open_for_read(file, directory, access)?;
         if mapping.len() != expected {
             return Err(super::codec::vector_err(
                 "HNSW construction spill changed before mapping",
             ));
         }
-        if reuse {
-            mapping.advise_random();
-        } else {
-            mapping.advise_sequential();
+        match access {
+            SpillRead::Reused => mapping.advise_random(),
+            SpillRead::OnePass => mapping.advise_sequential(),
+            SpillRead::Snapshot => {}
         }
         self.mapping = Some(mapping);
         Ok(())
@@ -132,6 +135,7 @@ impl ConstructionEdges {
             high_bits: bits - 16,
         }
     }
+    #[inline]
     fn load(&self, position: usize) -> u32 {
         if !self.full.is_empty() {
             return self.full[position].load(Ordering::Relaxed);
@@ -142,6 +146,46 @@ impl ConstructionEdges {
             _ => 0,
         };
         u32::from(self.low[position].load(Ordering::Relaxed)) | (u32::from(high) << 16)
+    }
+    // Decode a complete adjacency under its node lock, testing the
+    // storage width once per list rather than once per edge.
+    fn append_to(&self, start: usize, count: usize, output: &mut Vec<u32>) {
+        let end = start + count;
+        if !self.full.is_empty() {
+            output.extend(
+                self.full[start..end]
+                    .iter()
+                    .map(|x| x.load(Ordering::Relaxed)),
+            );
+            return;
+        }
+        let low = &self.low[start..end];
+        match self.high_bits {
+            0 => output.extend(low.iter().map(|x| u32::from(x.load(Ordering::Relaxed)))),
+            8 => output.extend(low.iter().zip(&self.high[start..end]).map(|(x, h)| {
+                u32::from(x.load(Ordering::Relaxed)) | u32::from(h.load(Ordering::Relaxed)) << 16
+            })),
+            4 => {
+                let mut i = start;
+                output.reserve(count);
+                if i % 2 == 1 && i < end {
+                    output.push(self.load(i));
+                    i += 1;
+                }
+                while i + 1 < end {
+                    let byte = u32::from(self.high[i / 2].load(Ordering::Relaxed));
+                    output.push(u32::from(self.low[i].load(Ordering::Relaxed)) | (byte & 15) << 16);
+                    output.push(
+                        u32::from(self.low[i + 1].load(Ordering::Relaxed)) | (byte >> 4) << 16,
+                    );
+                    i += 2;
+                }
+                if i < end {
+                    output.push(self.load(i));
+                }
+            }
+            _ => unreachable!(),
+        }
     }
     fn store(&self, position: usize, id: u32) {
         if !self.full.is_empty() {
@@ -225,6 +269,9 @@ pub(crate) struct BulkHnsw {
     exact_spill: Option<CodeSpill>,
     encoding: Vec<i8>,
     norms: Vec<i32>,
+    centered: Option<CenteredCosine>,
+    centered_norms: Vec<(i32, i32)>,
+    snapshot_crc: Vec<u32>,
     rows: Vec<RowId>,
     levels: Vec<u8>,
     offsets: Vec<u32>,
@@ -246,6 +293,7 @@ struct Scratch {
     results: BinaryHeap<Scored<u32>>,
     neighbors: Vec<u32>,
     expansion: Vec<u32>,
+    scored: Vec<Scored<u32>>,
 }
 
 /// Collect freed scratch on its allocation owner before a short-lived build
@@ -271,6 +319,7 @@ impl Scratch {
             results: BinaryHeap::with_capacity(ef + 1),
             neighbors: Vec::with_capacity(m * 4),
             expansion: Vec::with_capacity(m * 4),
+            scored: Vec::new(),
         }
     }
     fn begin(&mut self) {
@@ -415,6 +464,9 @@ impl BulkHnsw {
             exact_spill: None,
             encoding: vec![0; dim],
             norms: Vec::with_capacity(rows),
+            centered: None,
+            centered_norms: Vec::new(),
+            snapshot_crc: Vec::new(),
             rows: Vec::with_capacity(rows),
             levels: Vec::with_capacity(rows),
             offsets: Vec::with_capacity(rows),
@@ -424,6 +476,29 @@ impl BulkHnsw {
             entry: 0,
             expected: rows,
         })
+    }
+
+    pub(crate) fn new_centered(
+        rows: usize,
+        dim: usize,
+        m: usize,
+        ef: usize,
+        codec: CenteredCosine,
+        data_dir: &Path,
+    ) -> Result<Self, QueryError> {
+        rows.checked_mul(dim)
+            .and_then(|size| size.checked_mul(std::mem::size_of::<f32>()))
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+            .ok_or_else(|| super::codec::vector_err("HNSW snapshot size overflow"))?;
+        let stride = codec.stride();
+        let mut graph = Self::new(rows, stride, Metric::Cosine, m, ef, (0.0, 1.0, 1.0), None)?;
+        graph.dim = dim;
+        graph.centered = Some(codec);
+        graph.norms = Vec::new();
+        graph.centered_norms = Vec::with_capacity(rows);
+        graph.snapshot_crc = Vec::with_capacity(rows);
+        graph.exact_spill = Some(CodeSpill::create(data_dir)?);
+        Ok(graph)
     }
 
     pub(crate) fn with_native_fanout(mut self, exact_int8: bool) -> Self {
@@ -549,6 +624,7 @@ impl BulkHnsw {
                 "HNSW construction input changed between passes",
             ));
         }
+        // Centered construction encodes the sealed snapshot in parallel.
         if let Some(codec) = &self.scan_codec {
             // SAFETY: i8 and u8 have identical layout; the mutable view is
             // exclusive and all byte representations are valid.
@@ -562,23 +638,7 @@ impl BulkHnsw {
                 output.fill(0);
                 output[..4].copy_from_slice(&f32::INFINITY.to_le_bytes());
             }
-            // The spill is private and consumed on this same architecture.
-            // Its f32 mapping is aligned and never used as a persistent format.
-            let bytes = unsafe {
-                std::slice::from_raw_parts(
-                    vector.as_ptr().cast::<u8>(),
-                    std::mem::size_of_val(vector),
-                )
-            };
-            self.exact_spill
-                .as_mut()
-                .expect("scan exact spill")
-                .writer
-                .as_mut()
-                .expect("unsealed exact rows")
-                .write_all(bytes)
-                .map_err(spill_io)?;
-        } else {
+        } else if self.centered.is_none() {
             let mut normalized = Vec::new();
             let source = if self.metric == Metric::Cosine && !self.exact_int8 {
                 normalized.extend_from_slice(vector);
@@ -606,6 +666,25 @@ impl BulkHnsw {
             }
             self.norms.push(dot_i8(&self.encoding, &self.encoding));
         }
+        if let Some(spill) = &mut self.exact_spill {
+            // SAFETY: the private spill stores initialized native f32 bytes
+            // and is only read back in this process.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    vector.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(vector),
+                )
+            };
+            if self.centered.is_some() {
+                self.snapshot_crc.push(crc32fast::hash(bytes));
+            }
+            spill
+                .writer
+                .as_mut()
+                .expect("unsealed exact rows")
+                .write_all(bytes)
+                .map_err(spill_io)?;
+        }
         if let Some(spill) = &mut self.code_spill {
             // SAFETY: i8 and u8 have identical layouts and every bit pattern is
             // valid. The writer copies these immutable bytes before returning.
@@ -618,18 +697,75 @@ impl BulkHnsw {
                 .expect("unsealed construction codes")
                 .write_all(bytes)
                 .map_err(spill_io)?;
-        } else {
+        } else if self.centered.is_none() {
             self.codes.extend_from_slice(&self.encoding);
         }
         self.rows.push(row);
         Ok(())
     }
+    fn encode_centered(&mut self, threads: usize) -> Result<(), QueryError> {
+        let Some(codec) = &self.centered else {
+            return Ok(());
+        };
+        let mut codes = std::mem::take(&mut self.codes);
+        let mut norms = std::mem::take(&mut self.centered_norms);
+        let rows = self.rows.len();
+        let stride = self.code_stride;
+        let chunk = rows.div_ceil(threads.max(1)).max(1);
+        codes.resize(rows * stride, 0);
+        norms.resize(rows, (0, 0));
+        let cancellation = crate::engine::cancel::CancellationSnapshot::capture();
+        let graph = &*self;
+        crate::util::thread_spawn::scope(|scope| -> Result<(), QueryError> {
+            let mut workers = Vec::new();
+            for (part, (output, lengths)) in codes
+                .chunks_mut(chunk * stride)
+                .zip(norms.chunks_mut(chunk))
+                .enumerate()
+            {
+                let cancellation = &cancellation;
+                workers.push(scope.spawn(move || -> Result<(), QueryError> {
+                    let _scope = cancellation.enter();
+                    for (i, (row, norm)) in output.chunks_exact_mut(stride).zip(lengths).enumerate()
+                    {
+                        if i % 64 == 0 {
+                            crate::engine::cancel::check_cancelled()?;
+                        }
+                        let input = graph.exact_row((part * chunk + i) as u32);
+                        *norm = codec.encode(input, row).ok_or_else(|| {
+                            super::codec::vector_err("HNSW cosine input changed after calibration")
+                        })?;
+                    }
+                    Ok(())
+                }));
+            }
+            let mut error = None;
+            for worker in workers {
+                if let Err(err) = worker.join().unwrap_or_else(|_| {
+                    Err(super::codec::vector_err("HNSW encoding worker panicked"))
+                }) {
+                    error.get_or_insert(err);
+                }
+            }
+            error.map_or(Ok(()), Err)
+        })?;
+        self.codes = codes;
+        self.centered_norms = norms;
+        Ok(())
+    }
     fn seal_codes(&mut self) -> Result<(), QueryError> {
         if let Some(spill) = &mut self.code_spill {
-            spill.seal(self.rows.len() * self.code_stride, true)?;
+            spill.seal(self.rows.len() * self.code_stride, SpillRead::Reused)?;
         }
         if let Some(spill) = &mut self.exact_spill {
-            spill.seal(self.rows.len() * self.dim * 4, self.native_online)?;
+            let access = if self.centered.is_some() {
+                SpillRead::Snapshot
+            } else if self.native_online {
+                SpillRead::Reused
+            } else {
+                SpillRead::OnePass
+            };
+            spill.seal(self.rows.len() * self.dim * 4, access)?;
         }
         Ok(())
     }
@@ -655,6 +791,22 @@ impl BulkHnsw {
 
     #[inline]
     fn prefetch_code(&self, id: u32) {
+        if self.centered.is_some() {
+            let start = self
+                .codes
+                .as_ptr()
+                .wrapping_add(id as usize * self.code_stride);
+            for offset in (0..self.code_stride).step_by(128) {
+                prefetch_read(start.wrapping_add(offset));
+            }
+            prefetch_read(
+                self.centered_norms
+                    .as_ptr()
+                    .wrapping_add(id as usize)
+                    .cast(),
+            );
+            return;
+        }
         let cached = !self.upper_codes.is_empty()
             && self.levels[id as usize] != 0
             && (self.offsets[id as usize] as usize - id as usize)
@@ -666,7 +818,8 @@ impl BulkHnsw {
                 }
             }
         }
-        prefetch_read(self.code(id).as_ptr());
+        let code = self.code(id);
+        prefetch_read(code.as_ptr());
     }
 
     fn refresh_prefetch(&self) {
@@ -731,6 +884,18 @@ impl BulkHnsw {
     }
     #[inline]
     fn distance(&self, a: u32, b: u32) -> f64 {
+        if let Some(codec) = &self.centered {
+            let row = |id: u32| {
+                let start = id as usize * self.code_stride;
+                &self.codes[start..start + self.code_stride]
+            };
+            return codec.distance(
+                row(a),
+                row(b),
+                self.centered_norms[a as usize],
+                self.centered_norms[b as usize],
+            );
+        }
         if let Some(codec) = &self.scan_codec {
             let record = |id| {
                 let code = self.code(id);
@@ -816,7 +981,7 @@ impl BulkHnsw {
         let offset = self.edge_offset(id, layer);
         let count = self.counts[self.offsets[id as usize] as usize + layer].load(Ordering::Relaxed)
             as usize;
-        output.extend((offset..offset + count).map(|position| self.edges.load(position)));
+        self.edges.append_to(offset, count, output);
     }
     fn store_locked(&self, id: u32, layer: usize, neighbors: &[u32]) {
         let offset = self.edge_offset(id, layer);
@@ -870,9 +1035,29 @@ impl BulkHnsw {
         let offset = self.edge_offset(id, layer);
         let count = self.counts[self.offsets[id as usize] as usize + layer].load(Ordering::Relaxed)
             as usize;
-        let mut neighbors: Vec<_> = (offset..offset + count)
-            .map(|position| self.edges.load(position))
-            .collect();
+        let capacity = if !self.native_online {
+            self.temporary_capacity(layer)
+        } else if layer == 0 {
+            self.m * 2
+        } else {
+            self.m
+        };
+        if let &[addition] = additions {
+            if count < capacity {
+                // One reverse proposal usually only appends a single id.
+                // Preserve duplicate detection under the same node lock.
+                if addition != id
+                    && !(offset..offset + count).any(|pos| self.edges.load(pos) == addition)
+                {
+                    self.edges.store(offset + count, addition);
+                    self.counts[self.offsets[id as usize] as usize + layer]
+                        .store((count + 1) as u16, Ordering::Relaxed);
+                }
+                return Ok(());
+            }
+        }
+        let mut neighbors = Vec::with_capacity(count + additions.len());
+        self.edges.append_to(offset, count, &mut neighbors);
         let mut changed = false;
         for &addition in additions {
             if addition != id && !neighbors.contains(&addition) {
@@ -883,13 +1068,6 @@ impl BulkHnsw {
         if !changed {
             return Ok(());
         }
-        let capacity = if !self.native_online {
-            self.temporary_capacity(layer)
-        } else if layer == 0 {
-            self.m * 2
-        } else {
-            self.m
-        };
         if neighbors.len() > capacity {
             neighbors = self.prune(id, &neighbors, if layer == 0 { self.m * 2 } else { self.m })?;
         }
@@ -928,6 +1106,63 @@ impl BulkHnsw {
             }
         }
     }
+    #[inline]
+    fn offer(
+        scored: Scored<u32>,
+        ef: usize,
+        frontier: &mut BinaryHeap<Reverse<Scored<u32>>>,
+        results: &mut BinaryHeap<Scored<u32>>,
+    ) {
+        if results.len() < ef || scored < *results.peek().unwrap() {
+            frontier.push(Reverse(scored));
+            if results.len() == ef {
+                *results.peek_mut().unwrap() = scored;
+            } else {
+                results.push(scored);
+            }
+            // Discard queued nodes that are no longer among the best
+            // visited candidates. This bounds stale frontier storage
+            // even on adversarial duplicate/tie-heavy inputs.
+            if frontier.len() >= ef.saturating_mul(4) {
+                let worst = *results.peek().unwrap();
+                frontier.retain(|Reverse(value)| *value <= worst);
+            }
+        }
+    }
+    fn centered_scores(
+        &self,
+        codec: &CenteredCosine,
+        query: u32,
+        ids: &[u32],
+        out: &mut Vec<Scored<u32>>,
+    ) {
+        let code = |id: u32| {
+            let start = id as usize * self.code_stride;
+            &self.codes[start..start + self.code_stride]
+        };
+        let q = code(query);
+        let norm = self.centered_norms[query as usize];
+        out.clear();
+        let mut groups = ids.chunks_exact(4);
+        for group in groups.by_ref() {
+            let ids = [group[0], group[1], group[2], group[3]];
+            let scores = codec.batch4(
+                q,
+                ids.map(code),
+                norm,
+                ids.map(|id| self.centered_norms[id as usize]),
+            );
+            for (id, dist) in ids.into_iter().zip(scores) {
+                out.push(Scored { id, dist });
+            }
+        }
+        for &id in groups.remainder() {
+            out.push(Scored {
+                id,
+                dist: codec.distance(q, code(id), norm, self.centered_norms[id as usize]),
+            });
+        }
+    }
     fn search(
         &self,
         query: u32,
@@ -955,6 +1190,21 @@ impl BulkHnsw {
                 break;
             }
             self.neighbors(candidate.id, layer, &mut scratch.neighbors);
+            if let Some(codec) = &self.centered {
+                scratch.expansion.clear();
+                for i in 0..scratch.neighbors.len() {
+                    let id = scratch.neighbors[i];
+                    if scratch.visit(id) {
+                        self.prefetch_code(id);
+                        scratch.expansion.push(id);
+                    }
+                }
+                self.centered_scores(codec, query, &scratch.expansion, &mut scratch.scored);
+                for &scored in &scratch.scored {
+                    Self::offer(scored, self.ef, &mut scratch.frontier, &mut scratch.results);
+                }
+                continue;
+            }
             const AHEAD: usize = 8;
             for &id in scratch.neighbors.iter().take(AHEAD) {
                 if !scratch.seen(id) {
@@ -975,20 +1225,7 @@ impl BulkHnsw {
                     id,
                     dist: self.query_distance(query, id, scratch),
                 };
-                if scratch.results.len() < self.ef || scored < *scratch.results.peek().unwrap() {
-                    scratch.frontier.push(Reverse(scored));
-                    scratch.results.push(scored);
-                    if scratch.results.len() > self.ef {
-                        scratch.results.pop();
-                    }
-                    // Discard queued nodes that are no longer among the best
-                    // visited candidates. This bounds stale frontier storage
-                    // even on adversarial duplicate/tie-heavy inputs.
-                    if scratch.frontier.len() >= self.ef.saturating_mul(4) {
-                        let worst = *scratch.results.peek().unwrap();
-                        scratch.frontier.retain(|Reverse(value)| *value <= worst);
-                    }
-                }
+                Self::offer(scored, self.ef, &mut scratch.frontier, &mut scratch.results);
             }
         }
         let mut ranked = scratch.results.drain().collect::<Vec<_>>();
@@ -1028,6 +1265,12 @@ impl BulkHnsw {
                             self.refresh_prefetch();
                             self.neighbors(id as u32, 0, &mut neighbors);
                             if prune {
+                                // All additions are unique. With room for
+                                // every edge, diversity plus fill can only
+                                // permute this final list.
+                                if self.centered.is_some() && neighbors.len() <= self.m * 2 {
+                                    continue;
+                                }
                                 let selected = self.prune(id as u32, &neighbors, self.m * 2)?;
                                 let _guard = self.locks[id].lock();
                                 self.store_locked(id as u32, 0, &selected);
@@ -1092,6 +1335,21 @@ impl BulkHnsw {
         self.distance(query, other)
     }
 
+    #[inline]
+    fn retain_closest(
+        results: &mut BinaryHeap<Scored<u32>>,
+        refinement_ef: usize,
+        scored: Scored<u32>,
+    ) {
+        if results.len() < refinement_ef || scored < *results.peek().unwrap() {
+            if results.len() == refinement_ef {
+                *results.peek_mut().unwrap() = scored;
+            } else {
+                results.push(scored);
+            }
+        }
+    }
+
     fn refine_neighborhoods(&self, threads: usize) -> Result<(), QueryError> {
         let started = std::time::Instant::now();
         let refinement_ef = self.ef.saturating_mul(2).min(self.rows.len());
@@ -1118,9 +1376,41 @@ impl BulkHnsw {
                         scratch.visit(id as u32);
                         self.neighbors(id as u32, 0, &mut scratch.neighbors);
                         let original = scratch.neighbors.clone();
-                        for position in 0..original.len() {
+                        // The pruned list starts with the diverse neighbors.
+                        // Expand the first M directions but retain every old
+                        // edge as an alternative in the final 2M selection.
+                        let expand = if self.centered.is_some() {
+                            original.len().min(self.m)
+                        } else {
+                            original.len()
+                        };
+                        for position in 0..expand {
                             crate::engine::cancel::check_cancelled()?;
                             self.neighbors(original[position], 0, &mut scratch.expansion);
+                            if let Some(codec) = &self.centered {
+                                scratch.neighbors.clear();
+                                for step in 0..scratch.expansion.len() {
+                                    let other = scratch.expansion[step];
+                                    if scratch.visit(other) {
+                                        self.prefetch_code(other);
+                                        scratch.neighbors.push(other);
+                                    }
+                                }
+                                self.centered_scores(
+                                    codec,
+                                    id as u32,
+                                    &scratch.neighbors,
+                                    &mut scratch.scored,
+                                );
+                                for &scored in &scratch.scored {
+                                    Self::retain_closest(
+                                        &mut scratch.results,
+                                        refinement_ef,
+                                        scored,
+                                    );
+                                }
+                                continue;
+                            }
                             for &other in scratch.expansion.iter().take(8) {
                                 self.prefetch_code(other);
                             }
@@ -1139,14 +1429,7 @@ impl BulkHnsw {
                                     id: other,
                                     dist: self.refinement_distance(id as u32, other, &scratch),
                                 };
-                                if scratch.results.len() < refinement_ef
-                                    || scored < *scratch.results.peek().unwrap()
-                                {
-                                    scratch.results.push(scored);
-                                    if scratch.results.len() > refinement_ef {
-                                        scratch.results.pop();
-                                    }
-                                }
+                                Self::retain_closest(&mut scratch.results, refinement_ef, scored);
                             }
                         }
                         let mut ranked: Vec<_> = scratch.results.drain().collect();
@@ -1156,7 +1439,11 @@ impl BulkHnsw {
                             id: other,
                             dist: self.distance(id as u32, other),
                         }));
-                        self.rank_for_selection(id as u32, &mut ranked);
+                        if self.centered.is_some() {
+                            ranked.sort_unstable();
+                        } else {
+                            self.rank_for_selection(id as u32, &mut ranked);
+                        }
                         ranked.dedup_by_key(|candidate| candidate.id);
                         let selected = self.select(&ranked, self.m * 2)?;
                         let _guard = self.locks[id].lock();
@@ -1206,19 +1493,14 @@ impl BulkHnsw {
         for layer in (0..=level.min(self.levels[self.entry as usize] as usize)).rev() {
             let mut ranked = self.search(id, current, layer, scratch)?;
             self.rank_for_selection(id, &mut ranked);
-            let selected = self.select(
-                &ranked
-                    .iter()
-                    .copied()
-                    .filter(|candidate| candidate.id != id)
-                    .collect::<Vec<_>>(),
-                if layer == 0 { self.base_fanout } else { self.m },
-            )?;
+            ranked.retain(|candidate| candidate.id != id);
+            let selected =
+                self.select(&ranked, if layer == 0 { self.base_fanout } else { self.m })?;
             self.add_edges(id, layer, &selected)?;
             for &neighbor in &selected {
                 self.add_edges(neighbor, layer, &[id])?;
             }
-            if let Some(best) = ranked.iter().find(|candidate| candidate.id != id) {
+            if let Some(best) = ranked.first() {
                 current = best.id;
             }
         }
@@ -1231,6 +1513,7 @@ impl BulkHnsw {
             ));
         }
         self.seal_codes()?;
+        self.encode_centered(threads)?;
         if let Some(spill) = &mut self.code_spill {
             spill.prefetch = spill
                 .mapping
@@ -1407,7 +1690,7 @@ impl BulkHnsw {
             );
         }
         crate::engine::cancel::check_cancelled()?;
-        if self.scan_codec.is_some() {
+        if self.scan_codec.is_some() || self.centered.is_some() {
             self.refine_neighborhoods(threads)?;
         }
         self.repair_connectivity()?;
@@ -1553,16 +1836,49 @@ impl BulkHnsw {
         }
         Ok(searches)
     }
+    pub(crate) fn has_publication_snapshot(&self) -> bool {
+        self.centered.is_some() && self.snapshot_crc.len() == self.rows.len()
+    }
+
+    /// Publish from the very same MVCC scan that assigned the graph's
+    /// ordinals. Verify the private spill before making its bytes durable.
+    pub(crate) fn copy_snapshot(&self, id: usize, vector: &mut Vec<f32>) -> Result<(), QueryError> {
+        let values = self.exact_row(id as u32);
+        // SAFETY: the immutable spill contains initialized native f32 words.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
+        };
+        if crc32fast::hash(bytes) != self.snapshot_crc[id] {
+            return Err(super::codec::vector_err(
+                "HNSW construction snapshot checksum mismatch",
+            ));
+        }
+        vector.clear();
+        vector.extend_from_slice(values);
+        Ok(())
+    }
+
+    pub(crate) fn retire_snapshot(&self, rows: std::ops::Range<usize>) {
+        if let Some(view) = self.exact_spill.as_ref().and_then(|s| s.mapping.as_ref()) {
+            let stride = self.dim * std::mem::size_of::<f32>();
+            view.retire_snapshot(rows.start * stride..rows.end * stride);
+        }
+    }
+
     pub(crate) fn release_codes(&mut self) -> usize {
         let bytes = self.codes.capacity()
             + self.upper_codes.capacity()
             + self.norms.capacity() * std::mem::size_of::<i32>()
+            + self.centered_norms.capacity() * std::mem::size_of::<(i32, i32)>()
             + self.encoding.capacity();
         self.codes = Vec::new();
         self.upper_codes = Vec::new();
         self.norms = Vec::new();
         self.code_spill.take();
-        self.exact_spill.take();
+        self.centered_norms = Vec::new();
+        if !self.has_publication_snapshot() {
+            self.exact_spill.take();
+        }
         self.encoding = Vec::new();
         bytes
     }
@@ -1637,6 +1953,24 @@ mod tests {
             "a zero-distance self match must not isolate the lower layer"
         );
         assert!(!neighbors.contains(&id));
+    }
+
+    #[test]
+    fn adjacency_decoding_matches_point_reads_at_every_width_and_alignment() {
+        for rows in [1 << 16, 1 << 20, 1 << 24, (1 << 24) + 1] {
+            let edges = ConstructionEdges::new(33, rows);
+            for i in 0..33 {
+                edges.store(i, ((0xf0f0f * i + 1) % rows) as u32);
+            }
+            for first in 0..=33 {
+                for end in first..=33 {
+                    let mut got = vec![u32::MAX];
+                    edges.append_to(first, end - first, &mut got);
+                    let expected: Vec<_> = (first..end).map(|i| edges.load(i)).collect();
+                    assert_eq!(&got[1..], expected);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1739,6 +2073,106 @@ mod tests {
     fn temporary_directory() -> tempfile::TempDir {
         std::fs::create_dir_all("/tmp/mydb").unwrap();
         tempfile::tempdir_in("/tmp/mydb").unwrap()
+    }
+
+    #[test]
+    fn centered_build_preserves_snapshot_and_neighbors_after_release() {
+        let directory = temporary_directory();
+        let mut seed = 43u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 40) as f32 / (1u32 << 24) as f32) - 0.5
+        };
+        let dim = 193;
+        let rows: Vec<Vec<_>> = (0..512)
+            .map(|_| {
+                (0..dim)
+                    .map(|axis| random() + if axis % 2 == 0 { 6.0 } else { -6.0 })
+                    .collect()
+            })
+            .collect();
+        let mut stats = super::super::hnsw::CompactHnswStats::new(Metric::Cosine);
+        for row in &rows {
+            stats.observe(row);
+        }
+        assert!(stats.quantization_params().is_none());
+        let mut graph = BulkHnsw::new_centered(
+            rows.len(),
+            dim,
+            8,
+            64,
+            stats.centered_cosine().unwrap(),
+            directory.path(),
+        )
+        .unwrap();
+        let mut zeros = super::super::hnsw::CompactHnswStats::new(Metric::Cosine);
+        zeros.observe(&vec![0.; dim]);
+        stats.merge(zeros);
+        assert!(stats.centered_cosine().is_none());
+        for (id, row) in rows.iter().enumerate() {
+            graph
+                .push(
+                    RowId {
+                        page_id: id as u32,
+                        slot_id: 0,
+                    },
+                    row,
+                )
+                .unwrap();
+        }
+        graph.build(4).unwrap();
+        let mut scratch = Scratch::new(rows.len(), 64, 8);
+        let mut hits = 0;
+        for id in (0..rows.len()).step_by(32) {
+            let mut truth: Vec<_> = rows
+                .iter()
+                .enumerate()
+                .map(|(j, v)| Scored {
+                    id: j as u32,
+                    dist: super::super::distance::ordering_distance(&rows[id], v, Metric::Cosine),
+                })
+                .collect();
+            truth.sort_unstable();
+            let got = graph
+                .search(id as u32, graph.entry, 0, &mut scratch)
+                .unwrap();
+            hits += truth
+                .iter()
+                .take(10)
+                .filter(|s| got.iter().any(|t| s.id == t.id))
+                .count();
+        }
+        assert!(hits >= 150, "{hits}/160");
+        assert!(graph.release_codes() >= rows.len() * dim);
+        assert!(graph.has_publication_snapshot());
+        let mut result = Vec::new();
+        let mut links = Vec::new();
+        for (id, row) in rows.iter().enumerate() {
+            graph.copy_snapshot(id, &mut result).unwrap();
+            assert_eq!(result, *row);
+            graph.copy_links(id, &mut links);
+            for (level, edges) in links.iter().enumerate() {
+                assert!(edges.len() <= if level == 0 { 16 } else { 8 });
+                assert!(!edges.contains(&(id as u32)));
+                assert_eq!(
+                    edges.iter().collect::<std::collections::HashSet<_>>().len(),
+                    edges.len()
+                );
+            }
+        }
+        // Retiring source pages must not affect reads at a shared boundary
+        // or a later re-read of the immutable bytes.
+        graph.retire_snapshot(1..rows.len() - 1);
+        for id in [0, 1, rows.len() / 2, rows.len() - 1] {
+            graph.copy_snapshot(id, &mut result).unwrap();
+            assert_eq!(result, rows[id]);
+        }
+        graph.snapshot_crc[7] ^= 1;
+        assert!(graph
+            .copy_snapshot(7, &mut result)
+            .unwrap_err()
+            .message()
+            .contains("checksum"));
     }
 
     #[test]

@@ -31,9 +31,17 @@ struct HnswBuildMemoryLease {
     charge: Option<crate::engine::executor::mem_budget::ControlledMemoryCharge>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoundedHnswTarget {
+    PagedFloat,
+    Native,
+    QuantizedNative,
+}
+
 // Field order keeps the topology's allocations governed until after they drop,
 // including failed materialization and cancellation paths.
 struct BoundedHnswBuild {
+    publication_threads: usize,
     graph: vector::bulk_hnsw::BulkHnsw,
     _lease: HnswBuildMemoryLease,
     encode_ms: u64,
@@ -1116,17 +1124,15 @@ impl Database {
                         meta.m as usize,
                         meta.ef_construction as usize,
                         hnsw_build_threads(),
-                        !requested,
+                        if requested {
+                            BoundedHnswTarget::QuantizedNative
+                        } else {
+                            BoundedHnswTarget::Native
+                        },
                     )? {
                         let started = Instant::now();
                         let vids = self.materialize_bounded_hnsw(
-                            table,
-                            txn,
-                            storage_id,
-                            col,
-                            &build.graph,
-                            file,
-                            q,
+                            table, txn, storage_id, col, &build, file, q,
                         )?;
                         let released = build.graph.release_link_storage();
                         if let Some(charge) = &mut build._lease.charge {
@@ -1599,8 +1605,9 @@ impl Database {
         m: usize,
         ef: usize,
         threads: usize,
-        native_unquantized: bool,
+        target: BoundedHnswTarget,
     ) -> Result<Option<BoundedHnswBuild>, QueryError> {
+        let native_unquantized = target == BoundedHnswTarget::Native;
         if !matches!(
             metric,
             vector::Metric::L2 | vector::Metric::Cosine | vector::Metric::Dot
@@ -1644,9 +1651,30 @@ impl Database {
         if stats.rows() < 2048 {
             return Ok(None);
         }
-        let stride = scan_codec
+        // A translated integer distance is useful for wide FLOAT32 cosine
+        // builds with substantial per-axis offsets. Keep the ordinary
+        // per-axis codec for spills, other metrics and narrow distributions.
+        let centered = scan_codec
             .as_ref()
-            .map_or(stats.dim(), |codec| codec.record_len());
+            .filter(|_| target == BoundedHnswTarget::PagedFloat)
+            .and_then(|_| stats.centered_cosine())
+            .filter(|codec| {
+                let bytes = stats.rows().saturating_mul(codec.stride());
+                bytes <= crate::engine::executor::mem_budget::memory_target_bytes() / 4
+                    && bytes
+                        >= threads
+                            .max(1)
+                            .saturating_mul((BULK_WRITE_BATCH_PAGES + 8) * PAGE_SIZE)
+                            .saturating_add(stats.rows().saturating_mul(16))
+            });
+        let stride = centered.as_ref().map_or_else(
+            || {
+                scan_codec
+                    .as_ref()
+                    .map_or(stats.dim(), |codec| codec.record_len())
+            },
+            |codec| codec.stride(),
+        );
         let Some(code_bytes) = stats.rows().checked_mul(stride) else {
             return Ok(None);
         };
@@ -1720,9 +1748,16 @@ impl Database {
             // Mapped immutable codes are reclaimable file memory. Only the
             // resident topology and bounded buffers consume this reservation.
             if scratch as u64 <= hnsw_bulk_memory_budget_bytes()? {
-                if let Some(lease) =
+                // A resident construction image performs no random spill
+                // reads while linking. Preserve already resident heap pages
+                // when normal admission can fit both working sets. Fall
+                // back to the streaming lease under memory pressure.
+                let resident = centered.as_ref().and_then(|_| {
+                    HnswBuildMemoryLease::try_acquire(self.buffer_pool.clone(), scratch)
+                });
+                if let Some(lease) = resident.or_else(|| {
                     HnswBuildMemoryLease::try_acquire_streaming(self.buffer_pool.clone(), scratch)
-                {
+                }) {
                     break (scratch, lease);
                 }
             }
@@ -1741,8 +1776,19 @@ impl Database {
             }
             threads = threads.div_ceil(2);
         };
-        lease.use_streaming_buffer()?;
-        let mut graph = if let Some(codec) = scan_codec {
+        if centered.is_none() {
+            lease.use_streaming_buffer()?;
+        }
+        let mut graph = if let Some(codec) = centered {
+            vector::bulk_hnsw::BulkHnsw::new_centered(
+                stats.rows(),
+                stats.dim(),
+                m,
+                ef,
+                codec,
+                self.data_dir.as_path(),
+            )?
+        } else if let Some(codec) = scan_codec {
             vector::bulk_hnsw::BulkHnsw::new_scan(
                 stats.rows(),
                 stats.dim(),
@@ -1796,15 +1842,17 @@ impl Database {
             return Ok(None);
         }
         let encode_ms = started.elapsed().as_millis() as u64;
-        if spilled_codes {
-            // Encoding completed the input pass. Its clean kernel pages are
-            // redundant with the governed raw buffer and must not displace
-            // navigation records during the random-access phase. Keep the
+        if spilled_codes || graph.has_publication_snapshot() {
+            // Encoding completed the heap pass. Clean kernel pages duplicate
+            // the governed raw buffer and can displace the snapshot, final
+            // index pages and WAL while these images overlap. Keep the
             // live heap descriptor/generation bound while issuing the hint.
             self.with_heap_read(storage_id, |heap| {
                 crate::platform::file::advise_completed_read(&heap.file);
                 Ok(())
             })?;
+        }
+        if spilled_codes {
             crate::engine::memory_reclaimer::release_allocator_cached_memory();
             self.buffer_pool.reclaim_worker_allocators();
         }
@@ -1826,12 +1874,22 @@ impl Database {
         let prefetch_bytes = graph.prefetch_bytes();
         let released_codes = graph.release_codes();
         if let Some(charge) = &mut lease.charge {
-            charge.shrink(released_codes);
+            // Retain space for the parallel page packers and the dense
+            // placement directory only while the snapshot is being published.
+            let retained = if graph.has_publication_snapshot() {
+                threads
+                    .saturating_mul((BULK_WRITE_BATCH_PAGES + 8) * PAGE_SIZE)
+                    .saturating_add(stats.rows().saturating_mul(16))
+            } else {
+                0
+            };
+            charge.shrink(released_codes.saturating_sub(retained));
         }
         if std::env::var("WB_HNSW_BUILD_TIMING").is_ok() {
             eprintln!("[hnsw] bounded link: {:?}", started.elapsed());
         }
         Ok(Some(BoundedHnswBuild {
+            publication_threads: threads,
             graph,
             _lease: lease,
             encode_ms,
@@ -1847,10 +1905,31 @@ impl Database {
         txn: TxnView,
         storage_id: u64,
         col: usize,
-        graph: &vector::bulk_hnsw::BulkHnsw,
+        build: &BoundedHnswBuild,
         file: &VectorIndexFile,
         quantizer: Option<&Arc<vector::quantization::Quantizer>>,
     ) -> Result<Vec<VecId>, QueryError> {
+        let graph = &build.graph;
+        if graph.has_publication_snapshot() {
+            let cancellation = crate::engine::cancel::CancellationSnapshot::capture();
+            file.bulk_build_direct_parallel(
+                graph.len(),
+                graph.entry(),
+                |id| graph.level(id),
+                |id, vector, neighbors| {
+                    if id % 64 == 0 {
+                        let _scope = cancellation.enter();
+                        crate::engine::cancel::check_cancelled()?;
+                    }
+                    graph.copy_snapshot(id, vector)?;
+                    graph.copy_links(id, neighbors);
+                    Ok(graph.row(id))
+                },
+                |rows| graph.retire_snapshot(rows),
+                build.publication_threads,
+            )?;
+            return Ok(Vec::new());
+        }
         self.materialize_hnsw_topology(
             table,
             txn,
@@ -2259,7 +2338,7 @@ impl Database {
                 m,
                 ef_construction,
                 threads,
-                false,
+                BoundedHnswTarget::PagedFloat,
             )?
         } else {
             None
@@ -2325,7 +2404,7 @@ impl Database {
                     m,
                     ef_construction,
                     threads,
-                    false,
+                    BoundedHnswTarget::PagedFloat,
                 )?
             };
             if let Some(build) = build {
@@ -2335,7 +2414,7 @@ impl Database {
                     txn,
                     storage_id,
                     cols[0],
-                    &build.graph,
+                    &build,
                     paged.file(),
                     None,
                 )?;

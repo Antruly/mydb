@@ -389,6 +389,14 @@ impl ScanQuery {
         Self::with_kernel(codec, query, CodeKernel::detected())
     }
 
+    #[inline]
+    pub(crate) fn cosine_codes<const N: usize>(&self, rows: [&[u8]; N]) -> [f64; N] {
+        debug_assert_eq!(self.metric, Metric::Cosine);
+        self.weights
+            .dot_batch(rows)
+            .map(|dot| 1.0 - (self.bias + dot))
+    }
+
     fn with_kernel(codec: &ScanCodec, query: &[f32], kernel: CodeKernel) -> Option<Self> {
         let dim = codec.dimension();
         if query.len() != dim {

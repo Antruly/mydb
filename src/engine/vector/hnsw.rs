@@ -330,6 +330,7 @@ pub(crate) struct CompactHnswStats {
     highs: Vec<f32>,
     valid: bool,
     ranged: bool,
+    degenerate_cosine: bool,
 }
 
 /// `WB_HNSW_BUILD_NAV_CODE=0` keeps frozen cold builds on exact
@@ -363,6 +364,7 @@ impl CompactHnswStats {
             lows: Vec::new(),
             highs: Vec::new(),
             valid: metric != Metric::Dot,
+            degenerate_cosine: false,
             ranged: true,
         }
     }
@@ -387,6 +389,7 @@ impl CompactHnswStats {
         } else {
             1.0
         };
+        self.degenerate_cosine |= !norm.is_normal();
         let inv_norm = if norm > 0.0 { norm.recip() } else { 1.0 };
         let inv_rows = ((self.rows + 1) as f64).recip();
         for ((((&x, mean), deviation), low), high) in vector
@@ -416,6 +419,7 @@ impl CompactHnswStats {
     /// Combine statistics of a disjoint row set (Chan et al. parallel
     /// variance), so a partitioned heap scan yields one global summary.
     pub(crate) fn merge(&mut self, other: CompactHnswStats) {
+        self.degenerate_cosine |= other.degenerate_cosine;
         if other.rows == 0 {
             self.valid &= other.valid;
             self.ranged &= other.ranged;
@@ -423,7 +427,9 @@ impl CompactHnswStats {
         }
         if self.rows == 0 {
             let (valid, ranged) = (self.valid && other.valid, self.ranged && other.ranged);
+            let degenerate_cosine = self.degenerate_cosine;
             *self = other;
+            self.degenerate_cosine = degenerate_cosine;
             self.valid = valid;
             self.ranged = ranged;
             return;
@@ -516,6 +522,32 @@ impl CompactHnswStats {
             high.push(hi.max(lo));
         }
         ScanCodec::from_ranges(self.metric, &low, &high)
+    }
+
+    pub(crate) fn centered_cosine(&self) -> Option<super::bulk_hnsw::CenteredCosine> {
+        if self.rows == 0
+            || self.metric != Metric::Cosine
+            || !self.ranged
+            || !self.valid
+            || self.degenerate_cosine
+        {
+            return None;
+        }
+        // Keep the scan codec's exact exception path on clipped ranges.
+        for i in 0..self.dim {
+            let span = NAV_CODE_CLIP_SIGMA * (self.deviations[i] / self.rows as f64).sqrt();
+            if f64::from(self.lows[i]) < self.means[i] - span
+                || f64::from(self.highs[i]) > self.means[i] + span
+            {
+                return None;
+            }
+        }
+        super::bulk_hnsw::CenteredCosine::calibrate(
+            &self.lows,
+            &self.highs,
+            &self.deviations,
+            self.rows,
+        )
     }
 
     /// Conservative capacity envelope. Exact f32 vectors are absent.

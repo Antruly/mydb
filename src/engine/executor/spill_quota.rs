@@ -1268,6 +1268,13 @@ impl TrackedSpillWriter {
             .file
     }
 
+    /// Seal with the normal quota and error checks, but leave clean pages
+    /// eligible for immediate reuse by a reader of this same private file.
+    pub(crate) fn finish_for_read(mut self) -> Result<u64, QueryError> {
+        self.retain_cache = true;
+        self.finish()
+    }
+
     pub(crate) fn finish(mut self) -> Result<u64, QueryError> {
         self.flush().map_err(|error| {
             query_error_from_io(&error).unwrap_or_else(|| {
