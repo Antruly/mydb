@@ -21,8 +21,9 @@ guided installer. The guided flow prompts for the service instance name,
 installation/config/data directories, listen address, port, root password and
 whether to enable service auto-start, shows an installation summary for
 confirmation, displays progress, verifies the result and can start the service
-when installation completes. Defaults are the current Program Files/ProgramData
-paths, `127.0.0.1:8738` and a generated 48-hex root password. A separate
+when installation completes. Enter `0` at any interactive question to return to
+the previous step. Defaults are the current Program Files/ProgramData paths,
+`127.0.0.1:8738` and a generated 48-hex root password. A separate
 `uninstall-wodenbase-service.bat` guides removal: it lists installed Wodenbase
 service instances, asks which instance to remove, keeps configuration and data,
 stops the service, removes it with a progress bar and reports the preserved
@@ -110,7 +111,10 @@ configuration (`data_dir`). `-Uninstall` and repeat installation derive the
 existing paths from the registered service, so `-Name` alone is sufficient
 once the service exists. When the service is absent after a data-preserving
 uninstall, pass the same custom path parameters to reuse the preserved
-instance. Changing `-Port`, `-BindAddress` or `-RootPassword` after the initial
+instance. In the guided installer, if an installer record exists without its
+configuration at the new configuration directory, or the selected data
+directory differs from the preserved configuration, the installer asks before
+creating or rewriting the configuration; existing data files are left untouched. Changing `-Port`, `-BindAddress` or `-RootPassword` after the initial
 installation still requires editing the preserved configuration.
 
 ### Guided uninstall
