@@ -33566,3 +33566,56 @@ fn check_projected_scan_cache(spilled: bool) {
     assert_eq!(row.values[1], Value::String("durable".into()));
     reopened.rollback_txn(txn.txn_id).unwrap();
 }
+
+#[test]
+fn aggregate_page_count_disambiguates_repair_epoch_collisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_memory_test_db(dir.path());
+    pmtx_test_table(&db);
+    let seed = db.begin_txn().unwrap();
+    db.insert_rows(
+        seed,
+        "test.pmtx",
+        (0..32)
+            .map(|i| vec![Value::Int(i), Value::String("seed".into())])
+            .collect(),
+    )
+    .unwrap();
+    db.commit_txn(seed.txn_id).unwrap();
+    db.gc_committed_txn_slots();
+    let (table, index) = pmtx_primary(&db);
+    let upper = db.index_page_id_upper_bound(&table, &index).unwrap();
+    let scope = db.index_repair_epochs.version(table.id, &index.name);
+    let other = (table.id + 1..table.id + 10000)
+        .find(|&id| std::ptr::eq(scope, db.index_repair_epochs.version(id, &index.name)))
+        .unwrap();
+    let view = db.begin_txn().unwrap();
+    let writer = db.begin_txn().unwrap();
+    let register = |table_id| {
+        db.txns
+            .write()
+            .register_index_repairs(
+                writer.txn_id,
+                [IndexRepairKey {
+                    table_id,
+                    index_name: normalize_name(&index.name),
+                    key: IndexKey::from(vec![KeyPart::Int(1)]),
+                }],
+                RowId::new(1, 1),
+            )
+            .unwrap();
+    };
+    let prefix = || {
+        db.count_visible_index_leaf_prefix_page_range(&table, &index, 0, upper, view)
+            .unwrap()
+    };
+    assert_eq!(prefix(), (32, upper));
+    register(other);
+    assert!(db.has_pending_index_repairs_for(table.id, &index.name));
+    assert_eq!(prefix(), (32, upper));
+    register(table.id);
+    assert_eq!(prefix().0, 0);
+    db.rollback_txn(writer.txn_id).unwrap();
+    assert_eq!(prefix(), (32, upper));
+    db.rollback_txn(view.txn_id).unwrap();
+}

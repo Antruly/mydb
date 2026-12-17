@@ -2196,7 +2196,12 @@ pub(super) fn execute_parallel_index_aggregate(
     aggregates: &[Expr],
     degree: u32,
 ) -> Result<Vec<PlanRow>, QueryError> {
-    if db.has_pending_index_repairs_for(table.schema.id, &index.name) {
+    let needs_repairs = if low.is_none() && high.is_none() {
+        db.aggregate_needs_index_repairs(table.schema.id, &index.name)
+    } else {
+        db.has_pending_index_repairs_for(table.schema.id, &index.name)
+    };
+    if needs_repairs {
         return super::plan::execute_covering_index_aggregate(
             db,
             txn,
