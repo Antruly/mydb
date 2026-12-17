@@ -2188,13 +2188,18 @@ impl Database {
                 .map(|context| AnalyzeZoneAccumulator::new(table, context, page_lo, page_hi));
             let mut visibility_cache = ScanVisibilityCache::new();
             let mut stats_visibility = ScanVisibilityCache::new();
-            for batch_lo in (page_lo..page_hi).step_by(ANALYZE_SCAN_BATCH_PAGES as usize) {
+            // Align interior reads so neighbouring batches never split a
+            // projection block. Keep the original per-worker bounds and
+            // maximum latch duration, including partial first/last reads.
+            let aligned = page_lo - page_lo % ANALYZE_SCAN_BATCH_PAGES;
+            for start in (aligned..page_hi).step_by(ANALYZE_SCAN_BATCH_PAGES as usize) {
+                let batch_lo = start.max(page_lo);
                 crate::engine::cancel::check_cancelled()?;
                 self.with_heap_read(table.id, |heap| {
                     heap.scan_mvcc_payloads_direct_range_until(
                         &columns,
                         batch_lo,
-                        (batch_lo + ANALYZE_SCAN_BATCH_PAGES).min(page_hi),
+                        start.saturating_add(ANALYZE_SCAN_BATCH_PAGES).min(page_hi),
                         |row| {
                             if !self.row_version_visible_cached(
                                 &mut stats_visibility,

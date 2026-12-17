@@ -293,7 +293,27 @@ impl Root {
             }
             Ok(children)
         })?;
-        for (child, limit) in children {
+        // Coalesce only adjacent leaves already selected by this range.
+        // The parent is unpinned here. Demand visits below still validate
+        // every child and report errors. Keep cost samples demand-only so
+        // speculative admission cannot change the measured miss count.
+        let window = (file.pool.capacity_pages() / 16).min(32) as usize;
+        let batch = height == 1 && window >= 2 && children.len() >= 2 && !costing();
+        let mut through = 0;
+        for (i, &(child, limit)) in children.iter().enumerate() {
+            if batch && i >= through {
+                through = i + 1;
+                while through < children.len().min(i + window)
+                    && children[through - 1].0.page.checked_add(1) == Some(children[through].0.page)
+                {
+                    through += 1;
+                }
+                if through > i + 1 && file.page_key(children[through - 1].0.page).is_ok() {
+                    let _ = file
+                        .pool
+                        .load_scan_page_range(&file.key, child.page, through - i);
+                }
+            }
             if !self.visit_subtree(
                 file,
                 child.page,
@@ -657,6 +677,7 @@ mod tests {
         })
         .unwrap();
         let before = file.pool.snapshot().read_ios;
+        let batched = file.pool.snapshot().batch_read_pages;
         let mut found = Vec::new();
         root.visit_range(&file, key(2, 100), key(2, 110), |k, bytes| {
             assert_eq!(read_u64(bytes, 0), k.zone);
@@ -665,6 +686,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(found, (100..110).collect::<Vec<_>>());
+        assert!(
+            file.pool.snapshot().batch_read_pages > batched,
+            "cold adjacent leaves should share a read"
+        );
         assert!(
             file.pool.snapshot().read_ios - before <= 14,
             "must not load unrelated leaves"

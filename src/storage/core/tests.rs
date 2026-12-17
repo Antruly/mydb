@@ -33197,3 +33197,293 @@ fn txn_concurrency_table_wait_includes_every_owner_and_effective_mode() {
         db.rollback_txn(txn).unwrap();
     }
 }
+
+#[test]
+fn projected_scan_cache_matches_heap_across_updates_and_rollback() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let mut config = test_storage_config(DurabilityMode::Relaxed, false);
+    config.buffer_pool_pages = 512;
+    config.heap_update_reserve_bytes = 0;
+    let db = Database::open_with_config(dir.path(), config.clone()).unwrap();
+    let mut tag = checkpoint_test_pk_column();
+    tag.name = "tag".into();
+    tag.primary_key = false;
+    tag.nullable = true;
+    tag.data_type = DataType::VarChar(Some(20));
+    let mut pad = tag.clone();
+    pad.name = "padding".into();
+    pad.data_type = DataType::VarChar(Some(3200));
+    let mut amount = tag.clone();
+    amount.name = "amount".into();
+    amount.data_type = DataType::Decimal(Some((15, 2)));
+    db.create_table(
+        "samples",
+        vec![checkpoint_test_pk_column(), tag, pad, amount],
+        vec!["id".into()],
+        vec![],
+    )
+    .unwrap();
+    let load = db.begin_txn().unwrap();
+    for start in (0..5400).step_by(100) {
+        db.insert_rows(
+            load,
+            "test.samples",
+            (start..start + 100)
+                .map(|id| {
+                    vec![
+                        Value::Int(id),
+                        match id % 4 {
+                            0 => Value::Null,
+                            1 => Value::String("".into()),
+                            2 => Value::String("é".into()),
+                            _ => Value::String("blue".into()),
+                        },
+                        Value::String("p".repeat(3000)),
+                        if id % 5 == 0 {
+                            Value::Null
+                        } else {
+                            Value::Decimal("-123.45".into())
+                        },
+                    ]
+                })
+                .collect(),
+        )
+        .unwrap();
+    }
+    db.commit_txn(load.txn_id).unwrap();
+    let table = db.table("test.samples").unwrap();
+    let handle = db.cached_heap_handle(table.id).unwrap();
+    let read = |view, columns: &[usize], lo, hi| {
+        let mut result = Vec::new();
+        let mut scratch = DirectScanScratch::default();
+        db.scan_rows_payloads_storage_streaming_range(
+            &table,
+            table.id,
+            view,
+            columns,
+            lo,
+            hi,
+            None,
+            &mut scratch,
+            &mut |hit| {
+                let mut values = Vec::new();
+                match hit {
+                    PayloadStreamHit::Values(v) => values.extend_from_slice(v),
+                    PayloadStreamHit::Payload(row) => {
+                        decode_row_schema_columns_into_with_plan_ext_for_layout(
+                            row.payload,
+                            row.codec,
+                            row.layout_id,
+                            row.plan,
+                            &mut values,
+                            row.has_external,
+                        )?;
+                    }
+                }
+                result.push(values);
+                Ok(())
+            },
+        )
+        .unwrap();
+        result.sort_by_key(|row| match row[0] {
+            Value::Int(n) => n,
+            _ => unreachable!(),
+        });
+        (result, scratch.buffer.is_empty())
+    };
+    let snapshot = db.begin_txn().unwrap();
+    let columns = &[0, 3, 1, 0];
+    // The load can occupy every raw page. Exercise the fallback first,
+    // then release resident frames for optional projection admission.
+    let (pressure, _) = read(snapshot, columns, 16, 64);
+    db.flush_data_cache().unwrap();
+    let (expected, hit) = read(snapshot, columns, 16, 64);
+    assert!(!hit);
+    assert!(!expected.is_empty());
+    assert_eq!(pressure, expected);
+    let (actual, hit) = read(snapshot, columns, 16, 64);
+    assert_eq!(actual, expected);
+    assert!(hit);
+    let (part, hit) = read(snapshot, columns, 20, 45);
+    assert!(hit);
+    assert!(expected.windows(part.len()).any(|w| w == part));
+    let (wide, hit) = read(snapshot, &[0, 2], 20, 45);
+    assert!(!hit);
+    assert!(wide.iter().all(|r| r[1] == Value::String("p".repeat(3000))));
+    let probes = [
+        RowId {
+            page_id: 22,
+            slot_id: 0,
+        },
+        RowId {
+            page_id: 32,
+            slot_id: 2,
+        },
+        RowId {
+            page_id: 55,
+            slot_id: 3,
+        },
+    ];
+    // One raw miss followed by covered pages. Neither a speculative
+    // ordered read nor a fallback may evaluate any predicate twice.
+    let sparse = [
+        RowId {
+            page_id: 8,
+            slot_id: 0,
+        },
+        probes[0],
+        probes[1],
+        probes[2],
+    ];
+    let mut seen = Vec::new();
+    let selected = db
+        .read_row_columns_many_predicate_first_with_handle(
+            &handle,
+            &table,
+            &sparse,
+            snapshot,
+            &[0],
+            &[1, 3, 0, 1],
+            |values| {
+                seen.push(values[0].clone());
+                Ok(seen.len() != 3)
+            },
+        )
+        .unwrap();
+    assert_eq!(seen.len(), sparse.len());
+    assert_eq!(selected.len(), 3);
+    for (i, id) in sparse.into_iter().enumerate() {
+        let oracle = db
+            .read_row_with_handle(&handle, &table, id, snapshot)
+            .unwrap()
+            .unwrap();
+        assert_eq!(seen[i], oracle.values[0]);
+        if i != 2 {
+            let (_, values) = selected.iter().find(|(key, _)| *key == id).unwrap();
+            assert_eq!(*values, [1, 3, 0, 1].map(|j| oracle.values[j].clone()));
+        }
+    }
+    let indexed = db
+        .read_row_columns_many_with_handle(&handle, &table, &probes, snapshot, columns)
+        .unwrap();
+    assert_eq!(indexed.len(), probes.len());
+    for (id, row) in indexed {
+        let oracle = db
+            .read_row_with_handle(&handle, &table, id, snapshot)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row,
+            columns
+                .iter()
+                .map(|&i| oracle.values[i].clone())
+                .collect::<Vec<_>>()
+        );
+    }
+    // A covered predicate cannot authorize a missing output column. A
+    // callback that asks to resume mid-window must not see later rows.
+    {
+        let heap = handle.read();
+        let mut seen = Vec::new();
+        assert!(!heap
+            .visit_projected_payloads(&probes, &[0], &[1], |row| {
+                seen.push(row.row_id);
+                Ok(seen.len() < 2)
+            })
+            .unwrap());
+        assert_eq!(seen, probes[..2]);
+        heap.visit_projected_payloads(&probes, &[0], &[2], |row| {
+            assert_ne!(row.body_offset, 0, "uncovered output requires a full slot");
+            Ok(true)
+        })
+        .unwrap();
+    }
+    // Freeze the image just after pread, then simulate a late publication
+    // after the same block was changed. No timing dependency on a writer.
+    let (stamp, image) = {
+        use std::io::{Read, Seek, SeekFrom};
+        let heap = handle.read();
+        let stamp = heap.projection_cache().unwrap().stamp(&heap.file_key);
+        let mut file = std::fs::File::open(&heap.file_key.path).unwrap();
+        let mut bytes = vec![0; scan_cache::PAGES * PAGE_SIZE];
+        file.seek(SeekFrom::Start(16 * PAGE_SIZE as u64)).unwrap();
+        file.read_exact(&mut bytes).unwrap();
+        (stamp, bytes)
+    };
+    let writer = db.begin_txn().unwrap();
+    let id = RowId {
+        page_id: 22,
+        slot_id: 0,
+    };
+    db.update_row_by_id(writer, &table, id, |old| {
+        let mut row = old.to_vec();
+        row[1] = Value::String("changed".into());
+        Ok(row)
+    })
+    .unwrap();
+    db.delete_row_by_id(
+        writer,
+        &table,
+        RowId {
+            page_id: 38,
+            slot_id: 1,
+        },
+    )
+    .unwrap();
+    {
+        let heap = handle.read();
+        heap.projection_cache()
+            .unwrap()
+            .remember(&heap, 16, &image, stamp);
+    }
+    let (dirty, hit) = read(writer, columns, 16, 64);
+    assert!(!hit);
+    assert_eq!(dirty.len() + 1, expected.len());
+    assert!(dirty
+        .iter()
+        .any(|row| row[2] == Value::String("changed".into())));
+    assert_eq!(read(snapshot, columns, 16, 64).0, expected);
+    db.rollback_txn(writer.txn_id).unwrap();
+    assert_eq!(read(snapshot, columns, 16, 64).0, expected);
+    assert!(read(snapshot, columns, 48, 64).1);
+    db.flush_data_cache().unwrap();
+    assert!(!read(snapshot, columns, 48, 64).1);
+    assert!(handle.read().buffer_pool.release_scan_blocks(usize::MAX));
+    assert_eq!(read(snapshot, columns, 16, 64), (expected, false));
+    db.rollback_txn(snapshot.txn_id).unwrap();
+
+    let final_write = db.begin_txn().unwrap();
+    db.update_row_by_id(final_write, &table, id, |old| {
+        let mut row = old.to_vec();
+        row[1] = Value::String("durable".into());
+        Ok(row)
+    })
+    .unwrap();
+    db.commit_txn(final_write.txn_id).unwrap();
+    let reader = db.begin_txn().unwrap();
+    let committed = read(reader, columns, 16, 64).0;
+    assert_eq!(
+        committed
+            .iter()
+            .filter(|r| r[2] == Value::String("durable".into()))
+            .count(),
+        1
+    );
+    db.rollback_txn(reader.txn_id).unwrap();
+    db.checkpoint().unwrap();
+    drop(handle);
+    drop(db);
+    let reopened = Database::open_with_config(dir.path(), config).unwrap();
+    let txn = reopened.begin_txn().unwrap();
+    let row = reopened
+        .read_row_with_handle(
+            &reopened.cached_heap_handle(table.id).unwrap(),
+            &table,
+            id,
+            txn,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.values[1], Value::String("durable".into()));
+    reopened.rollback_txn(txn.txn_id).unwrap();
+}

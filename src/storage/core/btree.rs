@@ -9360,14 +9360,34 @@ impl IndexFile {
                 Ok(())
             }
             Some(ranges) => {
-                for range in ranges {
-                    self.route_lookup_keys_to_leaves(
-                        range.leaf_id,
-                        keys,
-                        range.start,
-                        range.end,
-                        out,
-                    )?;
+                // The parent pin is gone and the caller holds a shared
+                // structure guard. Use the ordinary bounded MRR workers
+                // for cold siblings, then descend in logical key order.
+                // Only routed children are requested, including on sparse
+                // indexes. Tiny and resident batches need no work queue.
+                const WINDOW: usize = 256;
+                let window = (self.buffer_pool.capacity_pages() / 8).clamp(1, WINDOW as u64) as usize;
+                for siblings in ranges.chunks(window) {
+                    if siblings.len() >= 8 && HeapFile::ordered_probe_reads_enabled() {
+                        crate::engine::cancel::check_cancelled()?;
+                        let mut pages = [0; WINDOW];
+                        for (slot, range) in pages.iter_mut().zip(siblings) {
+                            *slot = range.leaf_id;
+                        }
+                        self.buffer_pool.load_ordered_probe_pages(
+                            &self.file_key,
+                            &pages[..siblings.len()],
+                        )?;
+                    }
+                    for range in siblings {
+                        self.route_lookup_keys_to_leaves(
+                            range.leaf_id,
+                            keys,
+                            range.start,
+                            range.end,
+                            out,
+                        )?;
+                    }
                 }
                 Ok(())
             }

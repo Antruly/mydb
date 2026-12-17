@@ -252,7 +252,7 @@ impl Database {
             return Ok(None);
         }
         let complete = heap_read.with_lob(|| {
-            heap_read.visit_mvcc_payloads_many_cached_with_plan(row_ids, columns, |row| {
+            heap_read.visit_projected_payloads(row_ids, columns, &[], |row| {
                 if !self.row_version_visible_cached(&mut vis_cache, row.header, txn)? {
                     return Ok(false);
                 }
@@ -708,7 +708,7 @@ impl Database {
         let mut vis_cache = ScanVisibilityCache::new();
         let heap_read = heap.read();
         let complete = heap_read.with_lob(|| {
-            heap_read.visit_mvcc_payloads_many_cached_with_plan(row_ids, predicate_columns, |row| {
+            heap_read.visit_projected_payloads(row_ids, predicate_columns, output_columns, |row| {
                 if row.layout_id != table.active_layout_id
                     || !self.row_version_visible_cached(&mut vis_cache, row.header, txn)?
                 {

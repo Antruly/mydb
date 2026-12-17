@@ -469,6 +469,15 @@ cold-scan policy. At runtime it can be adjusted with
 `SET GLOBAL wb_buffer_pool_small_scan_pct = N`; the change only affects scans
 that start afterwards.
 
+Large local heaps can also retain compact, in-memory projections of validated
+page ranges read by streaming scans, including ANALYZE. The buffer pool charges
+these projections to its existing budget and caps their combined size at half
+the configured pool capacity. No space is reserved in advance. A covered scan
+or index lookup checks row visibility using its own transaction view. Writes
+invalidate affected blocks. Uncovered columns, mixed row versions, and failed
+cache admissions use the ordinary heap path. Memory pressure can evict these
+projections, and a data cache flush clears them. They have no on-disk format.
+
 Cold builds of paged HNSW default to `WB_HNSW_BULK_MODE=auto`, choosing among
 `full-memory → chunked-paged` for unquantized FLOAT32 indexes, based on the
 actual visible row count, dimensionality, adjacency capacity, and worker

@@ -791,3 +791,39 @@ fn fused_existence_stops_decided_keys_but_exhausts_negative_proofs() {
         }
     }
 }
+
+#[test]
+fn dense_preserved_count_handles_out_of_range_probe_keys() {
+    use crate::engine::executor::vec::{with_vec_mode, VecMode};
+    let _guard = test_env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE dense_keys (k BIGINT PRIMARY KEY)")
+        .unwrap();
+    engine
+        .execute("CREATE TABLE facts (k BIGINT NOT NULL, v INT NOT NULL)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO dense_keys VALUES (-2),(-1),(0),(1)")
+        .unwrap();
+    engine
+        .execute(
+            "INSERT INTO facts VALUES (-3,1),(-2,2),(-2,3),(0,4),(2,5),(9223372036854775807,6)",
+        )
+        .unwrap();
+    for (aggregate, empty) in [("COUNT(f.v)", 0), ("COUNT(*)", 1)] {
+        let sql = format!("SELECT /*+ ORDERED */ d.k, {aggregate} FROM dense_keys d LEFT JOIN facts f ON d.k=f.k GROUP BY d.k ORDER BY d.k");
+        let rows = with_vec_mode(VecMode::On, || rows_of(&engine, &sql));
+        assert_eq!(rows, with_vec_mode(VecMode::Off, || rows_of(&engine, &sql)));
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int(-2), Value::Int(2)],
+                vec![Value::Int(-1), Value::Int(empty)],
+                vec![Value::Int(0), Value::Int(1)],
+                vec![Value::Int(1), Value::Int(empty)],
+            ]
+        );
+    }
+}
