@@ -224,6 +224,7 @@ function Get-ExistingServicePaths($Service) {
         throw 'Preserved configuration has no data_dir. Review manually.'
     }
     return @{
+        Exe = $commandExe
         InstallDir = Split-Path -Parent $commandExe
         Config = $commandConfig
         ConfigDir = Split-Path -Parent $commandConfig
@@ -396,7 +397,7 @@ if ($existing) {
         Write-Host ''
         Write-Host 'Existing installation:'
         Write-Host "  Service name  : $Name"
-        Write-Host "  Server copy   : $($existingPaths.InstallDir)\wodenbase.exe"
+        Write-Host "  Server copy   : $($existingPaths.Exe)"
         Write-Host "  Configuration : $config"
         Write-Host "  Data directory: $data"
         Write-Host "  Listener      : ${displayHost}:$displayPort"
@@ -412,7 +413,7 @@ if ($existing) {
         Write-Host ''
         Write-Host 'Selected instance:'
         Write-Host "  Service name  : $Name"
-        Write-Host "  Server copy   : $($existingPaths.InstallDir)\wodenbase.exe"
+        Write-Host "  Server copy   : $($existingPaths.Exe)"
         Write-Host "  Configuration : $config"
         Write-Host "  Data directory: $data"
         $mode = ''
@@ -528,12 +529,49 @@ if (-not $Uninstall -and -not $existing) {
     }
 }
 
+if ($Uninstall -and $existing) {
+    $configValues = Read-ConfigValues $existingPaths.Config
+    Show-Progress 10 "Validating instance $Name"
+    Show-Progress 20 "Stopping service $Name"
+    if ($existing.State -notin 'Stopped','Stop Pending') {
+        Invoke-ServiceControl @('stop',$Name)
+    }
+    Wait-Instance 'Stopped'
+    Show-Progress 50 "Service stopped"
+    if ($existing.State -ne 'Stopped' -and (Get-Instance).ExitCode -ne 0) {
+        throw 'Shutdown failed. Registration and executable retained for inspection.'
+    }
+    Show-Progress 65 "Removing service registration"
+    Invoke-ServiceControl @('delete',$Name)
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    while (Get-Instance) {
+        if ([DateTime]::UtcNow -gt $deadline) { throw 'Service deletion pending. Close service handles and retry.' }
+        Start-Sleep -Milliseconds 500
+    }
+    Show-Progress 85 "Removing installed server copy"
+    if (Test-Path -LiteralPath $existingPaths.Exe) {
+        $item = Get-Item -Force -LiteralPath $existingPaths.Exe
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Unexpected file type or reparse point at $($existingPaths.Exe)"
+        }
+        Remove-Item -LiteralPath $existingPaths.Exe -Force
+    }
+    Show-Progress 100 "Uninstall complete"
+    Write-Output "Removed $Name. Preserved $($existingPaths.Config) and all data."
+    Write-Output "Uninstall complete."
+    Write-Output "  Configuration : $($existingPaths.Config)"
+    Write-Output "  Data directory: $existingPaths.DataDir"
+    return
+}
+
 $exe = Join-Path $install 'wodenbase.exe'
 $config = Join-Path $configDir 'wodenbase.cnf'
 $marker = Join-Path $install 'installed.sha256'
 $command = '"{0}" --windows-service {1} --config "{2}"' -f $exe,$Name,$config
 
-if ($existing -and ($existing.PathName -cne $command -or $existing.StartName -ne $account)) {
+$normalizedExisting = if ($existing) { ($existing.PathName -replace '\s+',' ').Trim() } else { '' }
+$normalizedCommand = ($command -replace '\s+',' ').Trim()
+if ($existing -and ($normalizedExisting -ine $normalizedCommand -or $existing.StartName -ne $account)) {
     throw "Service $Name has a different command or identity. Manage it manually."
 }
 
@@ -558,39 +596,6 @@ if ($known) {
     if ((Test-Path -LiteralPath $exe) -and (Get-FileHash -LiteralPath $exe).Hash -ne $hash) {
         throw 'Installed executable changed. Review manually.'
     }
-}
-
-if ($Uninstall) {
-    $configValues = Read-ConfigValues $config
-    Show-Progress 10 "Validating instance $Name"
-    Show-Progress 20 "Stopping service $Name"
-    if ($existing.State -notin 'Stopped','Stop Pending') {
-        Invoke-ServiceControl @('stop',$Name)
-    }
-    Wait-Instance 'Stopped'
-    Show-Progress 50 "Service stopped"
-    if ($existing.State -ne 'Stopped' -and (Get-Instance).ExitCode -ne 0) {
-        throw 'Shutdown failed. Registration and executable retained for inspection.'
-    }
-    Show-Progress 65 "Removing service registration"
-    Invoke-ServiceControl @('delete',$Name)
-    $deadline = [DateTime]::UtcNow.AddSeconds(30)
-    while (Get-Instance) {
-        if ([DateTime]::UtcNow -gt $deadline) { throw 'Service deletion pending. Close service handles and retry.' }
-        Start-Sleep -Milliseconds 500
-    }
-    Show-Progress 85 "Removing installed server copy"
-    if (Test-Path -LiteralPath $exe) { Remove-Item -LiteralPath $exe -Force }
-    Show-Progress 100 "Uninstall complete"
-    Write-Output "Removed $Name. Preserved $config and all data."
-    Write-Output "Uninstall complete."
-    Write-Output "  Configuration : $config"
-    if ([string]::IsNullOrWhiteSpace($configValues.data_dir)) {
-        Write-Output "  Data directory: $data"
-    } else {
-        Write-Output "  Data directory: $($configValues.data_dir.Replace('/','\'))"
-    }
-    return
 }
 
 $source = (Get-Item -LiteralPath $Binary).FullName
