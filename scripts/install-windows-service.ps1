@@ -587,32 +587,71 @@ if ($configDir -ine $install) { Assert-ManagedPath $configDir $true }
 Assert-ManagedPath $state $true
 foreach ($file in $exe,$config,$marker) { Assert-ManagedPath $file $false }
 $known = Test-Path -LiteralPath $marker
+$freshConfig = $false
 if (-not $known) {
-    $conflicts = @($install, $configDir, $data)
+    if ($existing) {
+        throw 'Existing installation or data directory has no installer record. Review manually.'
+    }
+    if (Test-Path -LiteralPath $install) {
+        throw 'Existing installation or data directory has no installer record. Review manually.'
+    }
+    if (Test-Path -LiteralPath $config) {
+        throw 'Existing installation or data directory has no installer record. Review manually.'
+    }
+    if (Test-Path -LiteralPath $data) {
+        throw "Data directory already exists: $data. Choose a new directory or review it manually."
+    }
     $defaultDataPath = Join-Path $defaultState 'data'
-    if (($data -ieq $defaultDataPath) -or $existing) { $conflicts += $state }
-    if ($existing -or (@($conflicts | Where-Object { Test-Path -LiteralPath $_ }).Count -gt 0)) {
+    if (($data -ieq $defaultDataPath) -and (Test-Path -LiteralPath $state)) {
         throw 'Existing installation or data directory has no installer record. Review manually.'
     }
 }
+$replaceExe = $false
 if ($known) {
     $hash = [IO.File]::ReadAllText($marker).Trim()
     if (-not (Test-Path -LiteralPath $config) -or -not (Test-Path -LiteralPath $state)) {
-        throw 'Preserved configuration or data location is missing. Review manually.'
+        if ($script:InteractiveMode -and -not $existing -and -not (Test-Path -LiteralPath $config)) {
+            Write-Host ''
+            Write-Host "Installer record found at $install, but no configuration exists at $config."
+            Write-Host 'A new configuration and data directory can be created there; existing files are left untouched.'
+            if (-not (Read-Confirmation 'Create a new configuration for this installation?' $true)) {
+                Write-Host 'Installation cancelled.'
+                return
+            }
+            $freshConfig = $true
+        } else {
+            throw 'Preserved configuration or data location is missing. Review manually.'
+        }
     }
-    if ((Test-Path -LiteralPath $exe) -and (Get-FileHash -LiteralPath $exe).Hash -ne $hash) {
-        throw 'Installed executable changed. Review manually.'
+    if (Test-Path -LiteralPath $exe) {
+        $installedExeHash = (Get-FileHash -LiteralPath $exe).Hash
+        if ($installedExeHash -ne $hash) {
+            if ($freshConfig) {
+                $replaceExe = $true
+            } else {
+                throw 'Installed executable changed. Review manually.'
+            }
+        }
+    }
+}
+if ($freshConfig) {
+    if (Test-Path -LiteralPath $config) {
+        throw "Configuration file already exists: $config. Review it manually."
+    }
+    if (Test-Path -LiteralPath $data) {
+        throw "Data directory already exists: $data. Choose a new directory or review it manually."
     }
 }
 
 $source = (Get-Item -LiteralPath $Binary).FullName
 $sourceHash = (Get-FileHash -LiteralPath $source).Hash
-if ($known -and $sourceHash -ne $hash) { throw 'Different binary. Upgrade manually.' }
-if ($known -and ($script:ExplicitPort -or $script:ExplicitBindAddress -or
-                  $script:ExplicitRootPassword)) {
+if ($known -and -not $freshConfig -and $sourceHash -ne $hash) { throw 'Different binary. Upgrade manually.' }
+if ($known -and -not $freshConfig -and
+    ($script:ExplicitPort -or $script:ExplicitBindAddress -or
+     $script:ExplicitRootPassword)) {
     throw "Edit the preserved configuration ($config) instead of passing different install values."
 }
-if ($known) {
+if ($known -and -not $freshConfig) {
     $preserved = Read-ConfigValues $config
     if (-not [string]::IsNullOrWhiteSpace($preserved.data_dir) -and
         $preserved.data_dir.Replace('/','\').TrimEnd([char]'\') -ine $data.TrimEnd([char]'\')) {
@@ -637,7 +676,7 @@ if ([string]::IsNullOrEmpty($password)) {
     $password = [BitConverter]::ToString($bytes).Replace('-','')
 }
 if (-not $existing) {
-    if (-not $known) {
+    if (-not $known -or $freshConfig) {
         Show-Progress 10 "Preparing directories"
         New-PrivateDirectory $install
         if ($configDir -ine $install) { New-PrivateDirectory $configDir }
@@ -653,7 +692,7 @@ if (-not $existing) {
         [IO.File]::WriteAllText($marker,$sourceHash)
     }
     Show-Progress 40 "Copying server binary"
-    if (-not (Test-Path -LiteralPath $exe)) { [IO.File]::Copy($source,$exe,$false) }
+    if (-not (Test-Path -LiteralPath $exe) -or $replaceExe) { [IO.File]::Copy($source,$exe,$true) }
     Show-Progress 55 "Registering Windows service"
     $result = Invoke-CimMethod -ClassName Win32_Service -MethodName Create -Arguments @{
         Name=$Name; DisplayName="Wodenbase ($Name)"; PathName=$command
@@ -700,7 +739,7 @@ Write-Output "  Listen address: ${displayHost}:$displayPort"
 $finalService = Get-Instance
 Write-Output "  Service auto-start: $(if ($finalService.StartMode -eq 'Auto') { 'Automatic' } else { $finalService.StartMode })"
 Write-Output "  Service state : $($finalService.State)"
-if ($script:InteractiveMode -and -not $existing -and -not $known) {
+if ($script:InteractiveMode -and -not $existing -and (-not $known -or $freshConfig)) {
     Write-Output "  Root password : ******** (stored in $config)"
 }
 if ($Start) {
