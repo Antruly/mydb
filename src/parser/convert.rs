@@ -4854,7 +4854,11 @@ fn convert_expr_checked(expr: &SqlExpr) -> Result<Expr, ParseError> {
     if let Expr::Function { name, args, .. } = &converted {
         crate::engine::expr::validate_native_function_arity(name, args).map_err(|error| {
             let mut parsed = ParseError::at_zero(error.message());
-            parsed.spec = crate::error::catalog::ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT;
+            parsed.spec = if error.is(crate::error::catalog::ER_SP_WRONG_NO_OF_ARGS) {
+                crate::error::catalog::ER_SP_WRONG_NO_OF_ARGS
+            } else {
+                crate::error::catalog::ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
+            };
             parsed
         })?;
         // A literal path is a property of the expression, independent

@@ -243,7 +243,7 @@ impl ResultMemory {
         Ok(())
     }
 
-    fn retain_rows(&mut self, rows: &Vec<Vec<Value>>) -> Result<(), QueryError> {
+    pub(crate) fn retain_rows(&mut self, rows: &Vec<Vec<Value>>) -> Result<(), QueryError> {
         if self.precharged.is_some() || self.payload.is_some() {
             return Ok(());
         }
@@ -2951,6 +2951,10 @@ pub struct SessionContext {
     /// `RefCell` so `nextval`/`setval` can update it through the shared session
     /// pointer the expression evaluator holds during a statement.
     pub seq_state: std::cell::RefCell<crate::storage::sequence::SessionSeqState>,
+    pub(crate) profiling: super::profiling::Profile,
+    pub(crate) digest_snapshot: Option<Arc<super::perf_digest::ReportSnapshot>>,
+    pub(crate) saved_setup: Option<Arc<super::perf_setup::SavedSetup>>,
+    pub(crate) pfs_tx_start: Option<u64>,
     pub(crate) current_txn: Option<u64>,
     /// Shared transaction-local runtime for every clone of this session.
     ///
@@ -3960,6 +3964,10 @@ impl SessionContext {
             last_row_count: 0,
             diagnostics_row_count: 0,
             found_rows: 0,
+            profiling: Default::default(),
+            digest_snapshot: None,
+            saved_setup: None,
+            pfs_tx_start: None,
             current_txn: None,
             txn_runtime: None,
             spare_txn_runtime: None,
@@ -4528,6 +4536,7 @@ impl SessionContext {
     /// `current_txn` directly at transaction begin / commit / rollback.
     pub(crate) fn set_current_txn(&mut self, txn: Option<u64>) {
         if txn != self.current_txn {
+            self.pfs_tx_start = txn.and_then(|_| super::perf_activity::begin_tx());
             crate::util::lock_diagnostics::attach(txn.unwrap_or(0), self.connection_id as u64);
             if self.autocommit && !self.explicit_txn && self.xa_branch.is_none() {
                 if let Some(runtime) = self.txn_runtime.take() {

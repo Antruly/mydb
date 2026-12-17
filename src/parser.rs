@@ -67,7 +67,9 @@ pub(crate) use entry::{
 };
 pub use entry::{parse_statement, parse_statements, ParserSqlModeGuard};
 use grammar::*;
-pub(crate) use grammar::{strip_comments_in_explain_header, validate_show_profile};
+pub(crate) use grammar::{
+    profile_request, strip_comments_in_explain_header, validate_show_profile,
+};
 pub(crate) use intrinsic::IntrinsicFunction;
 pub(crate) use manual::decode_bit_string;
 pub(crate) use manual::parse_xa_statement as parse_replication_xa_statement;

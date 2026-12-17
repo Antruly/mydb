@@ -1063,3 +1063,68 @@ fn rc_deadlock_victim_ends_begin_and_later_autocommit_survives_rollback() {
         ]
     );
 }
+
+#[test]
+fn metadata_audit_wait_diagnostics_distinguish_data_and_ddl() {
+    for ddl in [false, true] {
+        let (_dir, e) = fixture();
+        let (mut holder, mut waiter, mut observer) = (session(), session(), session());
+        let (h, w) = (holder.connection_id, waiter.connection_id);
+        let register = |id| {
+            e.registry()
+                .register(id, "root".into(), "localhost".into(), "test".into())
+        };
+        let held = register(h);
+        let waiting = register(w);
+        sql(&e, &mut holder, "BEGIN");
+        sql(&e, &mut holder, "UPDATE t SET v=10 WHERE id=1");
+        held.set_current_txn(holder.current_txn);
+        sql(&e, &mut waiter, "SET SESSION lock_wait_timeout=5");
+        sql(&e, &mut waiter, "SET SESSION innodb_lock_wait_timeout=5");
+        if !ddl {
+            sql(&e, &mut waiter, "BEGIN");
+            sql(&e, &mut waiter, "UPDATE t SET v=20 WHERE id=2");
+            waiting.set_current_txn(waiter.current_txn);
+        }
+        let worker = Arc::clone(&e);
+        let handle = std::thread::spawn(move || {
+            let result = worker.execute_with_session(
+                &mut waiter,
+                if ddl {
+                    "DROP TABLE t"
+                } else {
+                    "UPDATE t SET v=11 WHERE id=1"
+                },
+            );
+            (waiter, result)
+        });
+        if ddl {
+            wait_pending(&e, w);
+        } else {
+            wait_for_data_lock_waits(&e, 1);
+        }
+        let view = if ddl {
+            "schema_table_lock_waits"
+        } else {
+            "innodb_lock_waits"
+        };
+        for prefix in ["", "x$"] {
+            let query = format!("SELECT waiting_pid,blocking_pid FROM sys.`{prefix}{view}`");
+            let pairs = rows(&e, &mut observer, &query);
+            assert!(
+                pairs
+                    .iter()
+                    .any(|pair| pair[0].to_display_string() == w.to_string()
+                        && pair[1].to_display_string() == h.to_string()),
+                "{query}: {pairs:?}"
+            );
+        }
+        sql(&e, &mut holder, "ROLLBACK");
+        let (mut waiter, r) = handle.join().unwrap();
+        r.unwrap();
+        if !ddl {
+            sql(&e, &mut waiter, "ROLLBACK");
+        }
+        assert!(rows(&e, &mut observer, &format!("SELECT * FROM sys.{view}")).is_empty());
+    }
+}

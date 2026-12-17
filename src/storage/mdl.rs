@@ -242,6 +242,17 @@ pub struct MetadataLockRow {
     pub owner_event_id: Option<u64>,
 }
 
+pub(crate) struct TableWaitEdge {
+    pub schema: String,
+    pub name: String,
+    pub waiter: u64,
+    pub holder: u64,
+    pub requested: &'static str,
+    pub requested_duration: &'static str,
+    pub held: &'static str,
+    pub held_duration: &'static str,
+}
+
 #[derive(Debug, Clone)]
 struct MdlTicket {
     id: u64,
@@ -1354,6 +1365,61 @@ impl MdlManager {
             }
         }
         detail
+    }
+
+    /// Copy only objects with a pending TABLE ticket. Resolve conflicting
+    /// granted tickets after releasing the metadata manager. Anonymous fast
+    /// grants cannot be attributed to a particular blocking connection.
+    pub(crate) fn visit_table_waits(
+        &self,
+        mut visit: impl FnMut(TableWaitEdge) -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
+        let pending: Vec<_> = {
+            let state = self.state.lock();
+            state
+                .objects
+                .values()
+                .filter(|object| {
+                    object
+                        .waiting
+                        .first()
+                        .is_some_and(|ticket| ticket.key.object_type == MdlObjectType::Table)
+                })
+                .map(|object| (object.waiting.to_vec(), object.granted.to_vec()))
+                .collect()
+        };
+        for (waiting, granted) in pending {
+            for w in waiting {
+                let (Some(schema), Some(name), Some(waiter)) =
+                    (&w.key.schema, &w.key.name, w.owner_thread_id)
+                else {
+                    continue;
+                };
+                for h in &granted {
+                    let Some(holder) = h.owner_thread_id else {
+                        continue;
+                    };
+                    if w.owner_id == h.owner_id || !w.conflicts_with(h.lock_type) {
+                        continue;
+                    }
+                    visit(TableWaitEdge {
+                        schema: schema.clone(),
+                        name: name.clone(),
+                        waiter,
+                        holder,
+                        requested: if w.reader_drain {
+                            "READ_DRAIN"
+                        } else {
+                            w.lock_type.as_str()
+                        },
+                        held: h.lock_type.as_str(),
+                        requested_duration: w.duration.as_str(),
+                        held_duration: h.duration.as_str(),
+                    })?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn snapshot(&self) -> Vec<MetadataLockRow> {

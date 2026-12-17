@@ -302,6 +302,9 @@ pub(super) struct SystemBatchStream<'a> {
     pub(super) registry: crate::engine::session_registry::SessionRegistry,
     pub(super) request: crate::engine::information_schema::SystemScanRequest,
     prefix: Option<usize>,
+    diagnostics: Option<crate::engine::information_schema::DiagnosticCursor>,
+    column_cursor: Option<crate::engine::information_schema::ColumnMetadataCursor>,
+    tables: Option<crate::engine::information_schema::TableMetadataCursor>,
     pub(super) projected_columns: Vec<usize>,
     pub(super) schema: Arc<BatchSchema>,
     pub(super) output: Option<std::vec::IntoIter<Batch>>,
@@ -325,6 +328,102 @@ impl BatchOperator for SystemBatchStream<'_> {
 
     fn next_batch(&mut self) -> Result<Option<Batch>, QueryError> {
         crate::engine::cancel::check_cancelled()?;
+        let columns = self.name.eq_ignore_ascii_case("information_schema.columns");
+        use crate::engine::information_schema::DiagnosticCursor;
+        let diagnostic = DiagnosticCursor::supports(self.name);
+        if diagnostic
+            || ((columns || self.name.eq_ignore_ascii_case("information_schema.tables"))
+                && !(self.request.table_schema.is_some() && self.request.table_name.is_some()))
+        {
+            use crate::engine::executor::mem_budget::{
+                ControlledMemoryCategory, ControlledMemoryCharge,
+            };
+            if diagnostic {
+                if self.diagnostics.is_none() {
+                    self.diagnostics = Some(DiagnosticCursor::open(
+                        self.db,
+                        self.name,
+                        &self.registry,
+                        &self.request,
+                    )?);
+                }
+            } else if columns {
+                if self.column_cursor.is_none() {
+                    self.column_cursor = Some(
+                        crate::engine::information_schema::ColumnMetadataCursor::open(
+                            self.db,
+                            &self.request,
+                        )?,
+                    );
+                }
+            } else if self.tables.is_none() {
+                self.tables = Some(
+                    crate::engine::information_schema::TableMetadataCursor::open(
+                        self.db,
+                        &self.request,
+                    )?,
+                );
+            }
+            let n = self
+                .tables
+                .as_ref()
+                .map_or(64, |cursor| cursor.remaining())
+                .min(DEFAULT_BATCH_ROWS.min(64))
+                .min(self.prefix.unwrap_or(usize::MAX));
+            if n == 0 {
+                return Ok(None);
+            }
+            // The rows and projected vectors overlap while transposing. Reserve
+            // the batch before reading, then reconcile variable-width values.
+            self.memory_charge = None;
+            let width = if self
+                .name
+                .eq_ignore_ascii_case("performance_schema.events_statements_summary_by_digest")
+            {
+                39
+            } else if self.request.column_identity_only {
+                5
+            } else if self.request.table_identity_only {
+                4
+            } else {
+                21
+            };
+            let mut charge = ControlledMemoryCharge::try_new(
+                ControlledMemoryCategory::SystemMetadata,
+                n * (width * std::mem::size_of::<Value>() + 256) * 2,
+            )?;
+            let rows = if let Some(cursor) = self.diagnostics.as_mut() {
+                cursor.read(self.db, &self.registry, &self.request, n)?
+            } else if let Some(cursor) = self.column_cursor.as_mut() {
+                cursor.read(self.db, &self.request, n)?
+            } else {
+                self.tables.as_mut().unwrap().read(self.db, n)?
+            };
+            if rows.is_empty() {
+                return Ok(None);
+            }
+            let actual = crate::engine::executor::select::system_rows_capacity_bytes(&rows)
+                .saturating_mul(2);
+            if actual > charge.bytes() {
+                charge.try_grow(actual - charge.bytes())?;
+            }
+            self.memory_charge = Some(charge);
+            if let Some(limit) = &mut self.prefix {
+                *limit -= rows.len();
+            }
+            let projected = rows
+                .into_iter()
+                .map(|row| {
+                    self.projected_columns
+                        .iter()
+                        .map(|&i| row[i].clone())
+                        .collect()
+                })
+                .collect();
+            return Ok(value_rows_into_batches(self.schema.clone(), projected)
+                .into_iter()
+                .next());
+        }
         if self.output.is_none() {
             let governed = crate::engine::executor::select::system_table_rows_limited(
                 self.db,
@@ -353,81 +452,13 @@ impl BatchOperator for SystemBatchStream<'_> {
 pub(in crate::engine::executor::select) fn system_scan_request(
     name: &str,
     filter: Option<&Expr>,
+    projected: &[usize],
 ) -> crate::engine::information_schema::SystemScanRequest {
-    // The display form of a bound number is not a safe text equality.
-    if name.rsplit('.').next().is_some_and(|table| {
-        table.eq_ignore_ascii_case("wb_zone_maps")
-            || table.eq_ignore_ascii_case("wb_zone_map_storage")
-            || [
-                "user",
-                "user_attributes",
-                "user_privileges",
-                "table_privileges",
-                "schema_privileges",
-                "column_privileges",
-            ]
-            .iter()
-            .any(|name| table.eq_ignore_ascii_case(name))
-    }) {
-        return crate::engine::executor::select::diagnostic_scan_request(filter);
-    }
-    fn value(expr: &Expr) -> Option<String> {
-        match expr {
-            Expr::Literal(crate::parser::Literal::String(value)) => Some(value.clone()),
-            Expr::BoundValue(value) => Some(value.to_display_string()),
-            Expr::Placeholder(index) => {
-                crate::engine::params::current_param(*index).map(|value| value.to_display_string())
-            }
-            _ => None,
-        }
-    }
-    fn column(expr: &Expr) -> Option<&str> {
-        match expr {
-            Expr::Identifier(column) => Some(column),
-            Expr::CompoundIdentifier(parts) => parts.last().map(String::as_str),
-            _ => None,
-        }
-    }
-    fn visit(expr: &Expr, request: &mut crate::engine::information_schema::SystemScanRequest) {
-        match expr {
-            Expr::Binary {
-                left,
-                op: crate::parser::BinaryOp::And,
-                right,
-            } => {
-                visit(left, request);
-                visit(right, request);
-            }
-            Expr::Binary {
-                left,
-                op: crate::parser::BinaryOp::Eq,
-                right,
-            } => {
-                let pair = column(left)
-                    .zip(value(right))
-                    .or_else(|| column(right).zip(value(left)));
-                if let Some((column, value)) = pair {
-                    let normalized = column.to_ascii_lowercase();
-                    request.equalities.push((
-                        normalized.clone(),
-                        crate::types::Value::String(value.clone()),
-                    ));
-                    match normalized.as_str() {
-                        "table_schema" => request.table_schema = Some(value),
-                        "table_name" => request.table_name = Some(value),
-                        "column_name" => request.column_name = Some(value),
-                        "storage_id" => request.storage_id = value.parse().ok(),
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut request = crate::engine::information_schema::SystemScanRequest::default();
-    if let Some(filter) = filter {
-        visit(filter, &mut request);
-    }
+    let mut request = crate::engine::executor::select::diagnostic_scan_request(filter);
+    request.column_identity_only =
+        name.eq_ignore_ascii_case("information_schema.columns") && projected.iter().all(|&i| i < 5);
+    request.table_identity_only =
+        name.eq_ignore_ascii_case("information_schema.tables") && projected.iter().all(|&i| i < 4);
     request
 }
 
@@ -467,8 +498,11 @@ pub(super) fn try_build_system_batch<'a>(
         db,
         name,
         registry,
-        request: system_scan_request(name, filter.as_ref()),
+        request: system_scan_request(name, filter.as_ref(), &projected),
         prefix: None,
+        diagnostics: None,
+        column_cursor: None,
+        tables: None,
         projected_columns: projected,
         schema: schema.clone(),
         output: None,

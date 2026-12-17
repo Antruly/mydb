@@ -157,7 +157,19 @@ fn mysql_schema_time_and_listing_match_other_metadata() {
         panic!("SHOW TABLES result");
     };
     assert_eq!(shown.rows.len(), 1);
-    assert_eq!(scalar(&engine, &mut root, "SELECT CHARACTER_OCTET_LENGTH FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='mysql' AND TABLE_NAME='user' AND COLUMN_NAME='authentication_string'"), "196605");
+    // The MySQL 8.0.46 TEXT domain has a byte ceiling independent of
+    // utf8mb3's maximum width. The wire display length is a separate value.
+    for (attribute, expected) in [
+        ("CHARACTER_SET_NAME", "utf8mb3"),
+        ("CHARACTER_MAXIMUM_LENGTH", "65535"),
+        ("CHARACTER_OCTET_LENGTH", "65535"),
+    ] {
+        let sql = format!(
+            "SELECT {attribute} FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA='mysql' AND TABLE_NAME='user' AND COLUMN_NAME='authentication_string'"
+        );
+        assert_eq!(scalar(&engine, &mut root, &sql), expected, "{attribute}");
+    }
     assert_eq!(scalar(&engine, &mut root, "SELECT CHARACTER_SET_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='mysql' AND TABLE_NAME='servers' AND COLUMN_NAME='Host'"), "ascii");
     assert_eq!(scalar(&engine, &mut root, "SELECT EXTRA FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='mysql' AND TABLE_NAME='component' AND COLUMN_NAME='component_id'"), "auto_increment");
     for (table, fragment) in [

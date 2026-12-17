@@ -22,6 +22,7 @@ pub(crate) enum WorkField {
     CpuTime,
     MaxControlledMemory,
     MaxTotalMemory,
+    MaxFileIoTime,
     MemoryAllocated,
     FileIos,
     FileIoTime,
@@ -44,6 +45,7 @@ impl WorkField {
                 | Self::NoGoodIndexUsed
                 | Self::MaxControlledMemory
                 | Self::MaxTotalMemory
+                | Self::MaxFileIoTime
         )
     }
 }
@@ -59,11 +61,11 @@ impl StatementWork {
     }
     #[inline]
     pub(crate) fn accumulate(&mut self, other: &Self) {
-        // The summary adds flags as counts. Keep the two peak fields out of
+        // The summary adds flags as counts. Keep the peak fields out of
         // the additive loops so the common operation has no per-field branch.
         const FIRST: usize = WorkField::MaxControlledMemory as usize;
-        const LAST: usize = WorkField::MaxTotalMemory as usize;
-        const { assert!(LAST == FIRST + 1) };
+        const LAST: usize = WorkField::MaxFileIoTime as usize;
+        const { assert!(LAST == FIRST + 2) };
         for i in 0..FIRST {
             self.values[i] = self.values[i].saturating_add(other.values[i]);
         }
@@ -82,6 +84,7 @@ impl StatementWork {
             || index == WorkField::NoGoodIndexUsed as usize
             || index == WorkField::MaxControlledMemory as usize
             || index == WorkField::MaxTotalMemory as usize
+            || index == WorkField::MaxFileIoTime as usize
         {
             *value = (*value).max(extra);
         } else {
@@ -180,6 +183,23 @@ impl StatementMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_io_peaks_survive_worker_and_statement_aggregation() {
+        let mut summary = StatementWork::default();
+        for samples in [[3, 8], [4, 1]] {
+            let mut work = StatementWork::default();
+            for ps in samples {
+                work.merge_field(WorkField::FileIos as usize, 1);
+                work.merge_field(WorkField::FileIoTime as usize, ps);
+                work.merge_field(WorkField::MaxFileIoTime as usize, ps);
+            }
+            summary.accumulate(&work);
+        }
+        assert_eq!(summary.get(WorkField::FileIos), 4);
+        assert_eq!(summary.get(WorkField::FileIoTime), 16);
+        assert_eq!(summary.get(WorkField::MaxFileIoTime), 8);
+    }
 
     #[test]
     fn merged_partitions_match_recording_and_empty_is_identity() {

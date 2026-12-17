@@ -21,6 +21,8 @@ PS_THREAD_STACK([thread_id [, ...]])
 
 Evaluates its supplied arguments and returns SQL NULL; thread-stack collection is not implemented. A NULL result does not indicate that an identified thread has no stack.
 
+The qualified compatibility function `sys.ps_thread_stack(thread_id, debug)` requires exactly two arguments.
+
 ## Examples
 
 ```sql

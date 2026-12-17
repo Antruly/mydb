@@ -32,6 +32,21 @@ pub(crate) use stream::begin_bulk_transaction_spool;
 use stream::{EncodedSpool, StagedWrite};
 mod admin;
 pub(crate) use admin::admin_result_columns;
+pub(crate) fn session_admin_columns(
+    sql: &str,
+    session: &SessionContext,
+) -> Result<Vec<Column>, QueryError> {
+    if session.profiling.enabled {
+        let cmd = AdminCommand::parse(sql)?;
+        if matches!(cmd, AdminCommand::Profile | AdminCommand::Profiles) {
+            session
+                .profiling
+                .validate(sql, cmd == AdminCommand::Profiles)?;
+            return Ok(cmd.columns());
+        }
+    }
+    admin_result_columns(sql)
+}
 use admin::AdminCommand;
 #[cfg(test)]
 mod audit_tests;
@@ -2368,12 +2383,20 @@ pub fn handle_admin_sql_scoped(
             unlock_tables_for_session_scoped(session, scope);
             Ok(QueryResponse::Ok)
         }
-        AdminCommand::Profiles | AdminCommand::Profile => Err(crate::error::catalog::ER_NOT_SUPPORTED_YET.error("Statement profiling is not supported; use performance_schema statement instrumentation")),
+        cmd @ (AdminCommand::Profiles | AdminCommand::Profile) => {
+            let rows = session.profiling.show(sql, cmd == AdminCommand::Profiles)?;
+            Ok(QueryResponse::ResultSet(
+                crate::engine::api::ResultSet::new(cmd.columns(), rows),
+            ))
+        }
         // SHOW BINLOG EVENTS uses the bounded historical/live event reader.
         AdminCommand::BinlogEvents => show_binlog_events(sql),
-        AdminCommand::History=>require_manager()?.history_rows(None,false),
-        AdminCommand::HistoryVerify=>require_manager()?.history_rows(None,true),
-        AdminCommand::HistoryTo=>require_manager()?.history_rows(Some(&unquote_admin_string(sql,"SHOW BINLOG HISTORY TO")?),false),
+        AdminCommand::History => require_manager()?.history_rows(None, false),
+        AdminCommand::HistoryVerify => require_manager()?.history_rows(None, true),
+        AdminCommand::HistoryTo => require_manager()?.history_rows(
+            Some(&unquote_admin_string(sql, "SHOW BINLOG HISTORY TO")?),
+            false,
+        ),
         AdminCommand::PurgeTo(prefix) => {
             let target = unquote_admin_string(sql, prefix)?;
             require_manager()?.purge_to(&target)?;

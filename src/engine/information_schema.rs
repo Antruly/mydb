@@ -166,6 +166,10 @@ struct InformationSchemaRegistration {
 /// use these fields to avoid visiting unrelated catalog objects.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SystemScanRequest {
+    /// The scan consumes only the five column identity fields.
+    pub column_identity_only: bool,
+    /// The physical scan consumes only the catalog, schema, name and type.
+    pub table_identity_only: bool,
     pub table_schema: Option<String>,
     pub table_name: Option<String>,
     pub column_name: Option<String>,
@@ -2123,11 +2127,7 @@ const INFORMATION_SCHEMA_REGISTRY: &[InformationSchemaRegistration] = &[
     def("CHECK_CONSTRAINTS", CHECK_CONSTRAINTS_COLUMNS),
     def("PLUGINS", PLUGINS_COLUMNS),
     def("OPTIMIZER_TRACE", OPTIMIZER_TRACE_COLUMNS),
-    empty_def(
-        "PROFILING",
-        PROFILING_COLUMNS,
-        "the server reports profiling support as disabled",
-    ),
+    def("PROFILING", PROFILING_COLUMNS),
     def("FILES", FILES_COLUMNS),
     def(
         "ST_SPATIAL_REFERENCE_SYSTEMS",
@@ -2382,24 +2382,78 @@ pub(crate) fn find_system_table(schema: &str, table: &str) -> Option<&'static Sy
     {
         return None;
     }
-    system_table_definitions()
-        .find(|def| def.schema.eq_ignore_ascii_case(schema) && def.name.eq_ignore_ascii_case(table))
+    // Index immutable definitions only. Visibility and per-session protocol
+    // properties are still evaluated by the caller on every query.
+    static DEFS: std::sync::OnceLock<Vec<&'static SystemTableDef>> = std::sync::OnceLock::new();
+    let cmp = |a: &str, b: &str| {
+        a.bytes()
+            .map(|c| c.to_ascii_lowercase())
+            .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+    };
+    let entries = DEFS.get_or_init(|| {
+        let mut entries: Vec<_> = system_table_definitions().collect();
+        entries.sort_unstable_by(|a, b| cmp(a.schema, b.schema).then_with(|| cmp(a.name, b.name)));
+        entries
+    });
+    entries
+        .binary_search_by(|def| cmp(def.schema, schema).then_with(|| cmp(def.name, table)))
+        .ok()
+        .map(|i| entries[i])
+}
+
+struct PublicColumn {
+    metadata: super::information_schema_mysql80_character_metadata::ColumnMetadata,
+    chars: Option<i64>,
+    octets: Option<i64>,
+    precision: Option<i64>,
+}
+
+// The checked-in snapshot contains only immutable public attributes, never
+// user data or grants. The ordered column lists remain in the schema modules.
+fn public_column<'a>(def: &SystemTableDef, column: &'a str) -> Option<&'a PublicColumn> {
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
+    if !matches!(def.schema, "mysql" | "sys") {
+        return None;
+    }
+    static COLUMNS: LazyLock<HashMap<(&str, &str, &str), PublicColumn>> = LazyLock::new(|| {
+        let parse = |line: &'static str| {
+            let fields: [&'static str; 13] = line
+                .split('\t')
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("system column fixture width");
+            let text = |i: usize| (fields[i] != r"\N").then_some(fields[i]);
+            let number =
+                |i| text(i).map(|v| v.parse::<i64>().expect("system column numeric field"));
+            let column = PublicColumn {
+                metadata: super::information_schema_mysql80_character_metadata::ColumnMetadata {
+                    default_value: text(3),
+                    describe_default: text(3),
+                    character_set: text(4),
+                    collation: text(5),
+                    column_key: fields[6],
+                    extra: fields[7],
+                    comment: fields[8],
+                    generation_expression: fields[9],
+                    ..super::information_schema_mysql80_character_metadata::ColumnMetadata::EMPTY
+                },
+                chars: number(10),
+                octets: number(11),
+                precision: number(12),
+            };
+            ((fields[0], fields[1], fields[2]), column)
+        };
+        include_str!("mysql80_system_columns.tsv")
+            .lines()
+            .map(parse)
+            .collect()
+    });
+    COLUMNS.get(&(def.schema, def.name, column))
 }
 
 fn system_column_octet_length(def: &SystemTableDef, column: &SystemColumn) -> Option<i64> {
-    if def.schema == "mysql" && def.name == "servers" && column.name == "Host" {
-        return column.char_len;
-    }
-    if def.schema == "mysql"
-        && matches!(
-            column.data_type,
-            "char" | "varchar" | "enum" | "set" | "text" | "mediumtext"
-        )
-    {
-        column.char_len.map(|n| n.saturating_mul(3))
-    } else {
-        column.octet_len
-    }
+    public_column(def, column.name).map_or(column.octet_len, |c| c.octets)
 }
 
 /// Exact generated column metadata for the fixed MySQL compatibility
@@ -2414,58 +2468,8 @@ pub(crate) fn generated_system_column_metadata(
         crate::engine::performance_schema_mysql80_generated::metadata(def.name, column)
     } else if def.schema.eq_ignore_ascii_case("information_schema") {
         crate::engine::information_schema_mysql80_character_metadata::metadata(def.name, column)
-    } else if def.schema.eq_ignore_ascii_case("mysql") {
-        let col = def
-            .columns
-            .iter()
-            .find(|c| c.name.eq_ignore_ascii_case(column))?;
-        let character = matches!(
-            col.data_type,
-            "char" | "varchar" | "text" | "mediumtext" | "longtext" | "enum" | "set"
-        );
-        let collation = if matches!(
-            def.name,
-            "general_log"
-                | "slow_log"
-                | "server_cost"
-                | "engine_cost"
-                | "innodb_table_stats"
-                | "innodb_index_stats"
-        ) {
-            "utf8mb3_general_ci"
-        } else {
-            "utf8mb3_bin"
-        };
-        let ascii_host = def.name == "servers" && col.name == "Host";
-        let timestamp_default = (def.name == "general_log" && col.name == "event_time")
-            || (def.name == "slow_log" && col.name == "start_time")
-            || (def.name == "password_history" && col.name == "Password_timestamp");
-        Some(
-            crate::engine::information_schema_mysql80_character_metadata::ColumnMetadata {
-                default_value: timestamp_default.then_some("CURRENT_TIMESTAMP(6)"),
-                describe_default: timestamp_default.then_some("CURRENT_TIMESTAMP(6)"),
-                character_set: character.then_some(if ascii_host { "ascii" } else { "utf8mb3" }),
-                collation: character.then_some(if ascii_host {
-                    "ascii_general_ci"
-                } else {
-                    collation
-                }),
-                column_key: crate::engine::mysql_schema::column_key(def, col.name),
-                extra: if def.name == "component" && col.name == "component_id" {
-                    "auto_increment"
-                } else if timestamp_default && def.name != "password_history" {
-                    "on update CURRENT_TIMESTAMP(6)"
-                } else {
-                    ""
-                },
-                privileges: "select",
-                comment: "",
-                generation_expression: "",
-                srs_id: None,
-            },
-        )
     } else {
-        None
+        public_column(def, column).map(|c| c.metadata)
     }
 }
 
@@ -2511,6 +2515,52 @@ pub(crate) fn hidden_system_table_error(table_name: &str) -> Option<QueryError> 
     } else {
         None
     }
+}
+
+/// Public field shapes for direct projections. These can differ from the
+/// dictionary types when MySQL implements a catalog relation as a SQL view.
+#[derive(Clone, Copy)]
+pub(crate) struct SystemField {
+    pub tag: u8,
+    pub native_length: u32,
+    pub single_byte_length: u32,
+    pub decimals: u8,
+    pub charset: u16,
+    pub not_null: bool,
+    pub unsigned: u16,
+}
+
+pub(crate) fn system_field(schema: &str, table: &str, name: &str) -> Option<SystemField> {
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
+    static FIELDS: LazyLock<HashMap<(&str, &str, &str), SystemField>> = LazyLock::new(|| {
+        let mut fields = HashMap::new();
+        for line in include_str!("mysql80_system_wire.tsv").lines() {
+            let mut parts = line.split('\t');
+            let schema = parts.next().unwrap();
+            let table = parts.next().unwrap();
+            for field in parts {
+                let mut values = field.split(':');
+                let name = values.next().unwrap();
+                let mut shape = SystemField {
+                    tag: values.next().unwrap().parse().unwrap(),
+                    native_length: values.next().unwrap().parse().unwrap(),
+                    single_byte_length: values.next().unwrap().parse().unwrap(),
+                    decimals: values.next().unwrap().parse().unwrap(),
+                    charset: values.next().unwrap().parse().unwrap(),
+                    unsigned: 0,
+                    not_null: false,
+                };
+                let flags = values.next().unwrap().parse::<u16>().unwrap();
+                shape.unsigned = flags & crate::mysql::protocol::UNSIGNED_FLAG;
+                shape.not_null = flags & crate::mysql::protocol::NOT_NULL_FLAG != 0;
+                assert!(values.next().is_none());
+                assert!(fields.insert((schema, table, name), shape).is_none());
+            }
+        }
+        fields
+    });
+    FIELDS.get(&(schema, table, name)).copied()
 }
 
 pub(crate) fn columns_for_table_name(table_name: &str) -> Result<Vec<Column>, QueryError> {
@@ -2568,6 +2618,32 @@ pub(crate) fn columns_for_table_name(table_name: &str) -> Result<Vec<Column>, Qu
                         None
                     }
                 });
+            // Keep fixed-width binary encoders in step with the result field,
+            // including zero-row PREPARE. A NULL-only reference expression may
+            // have real values here, so it retains the native result domain.
+            use crate::mysql::protocol::{
+                MYSQL_TYPE_BLOB, MYSQL_TYPE_DOUBLE, MYSQL_TYPE_ENUM, MYSQL_TYPE_LONG,
+                MYSQL_TYPE_LONGLONG, MYSQL_TYPE_LONG_BLOB, MYSQL_TYPE_STRING, MYSQL_TYPE_TIMESTAMP,
+                MYSQL_TYPE_VAR_STRING,
+            };
+            let shape = system_field(def.schema, def.name, col.name);
+            let (column_type, wire_type) = match (col.result_type, shape.map(|f| f.tag)) {
+                (ColumnType::Long, Some(MYSQL_TYPE_LONGLONG)) => (ColumnType::LongLong, None),
+                (ColumnType::LongLong, Some(MYSQL_TYPE_LONG)) => (ColumnType::Long, None),
+                (ColumnType::Float, Some(MYSQL_TYPE_DOUBLE)) => (ColumnType::Double, None),
+                (ColumnType::DateTime, Some(MYSQL_TYPE_TIMESTAMP)) => (ColumnType::Timestamp, None),
+                (
+                    ty @ (ColumnType::VarString | ColumnType::Blob),
+                    Some(
+                        tag @ (MYSQL_TYPE_STRING
+                        | MYSQL_TYPE_VAR_STRING
+                        | MYSQL_TYPE_BLOB
+                        | MYSQL_TYPE_LONG_BLOB
+                        | MYSQL_TYPE_ENUM),
+                    ),
+                ) => (ty, Some(tag)),
+                (ty, _) => (ty, None),
+            };
             Column {
                 source: crate::types::ColumnSource {
                     enum_set_values: None,
@@ -2576,7 +2652,7 @@ pub(crate) fn columns_for_table_name(table_name: &str) -> Result<Vec<Column>, Qu
                     dynamic_parameter: false,
                     round_decimal_result: false,
                     canonical_metadata_name: true,
-                    wire_type: None,
+                    wire_type,
                     schema: def.schema.to_string(),
                     table: def.name.to_string(),
                     org_table: def.name.to_string(),
@@ -2590,7 +2666,7 @@ pub(crate) fn columns_for_table_name(table_name: &str) -> Result<Vec<Column>, Qu
                     collation_id,
                 },
                 name: col.name.to_string(),
-                column_type: col.result_type,
+                column_type,
             }
         })
         .collect())
@@ -2664,7 +2740,10 @@ pub(crate) fn show_tables_rows(
         }) {
             let mut row = vec![Value::String(table.name.clone())];
             if full {
-                let stats = crate::engine::table_stats_view::TableStatsView::for_table(db, table)?;
+                let stats = crate::engine::table_stats_view::TableStatsView::for_table(
+                    db,
+                    &*db.metadata_descriptor(table)?,
+                )?;
                 row.extend([
                     Value::String("BASE TABLE".to_string()),
                     Value::Int(i64::try_from(stats.rows).unwrap_or(i64::MAX)),
@@ -2724,8 +2803,8 @@ fn rows(
     match (schema, table) {
         ("information_schema", "schemata") => Ok(schemata_rows(db)),
         ("information_schema", "tables") => tables_rows(db, request),
-        ("information_schema", "columns") => Ok(columns_rows(db, request)),
-        ("information_schema", "statistics") => Ok(statistics_rows(db, request)),
+        ("information_schema", "columns") => columns_rows(db, request),
+        ("information_schema", "statistics") => statistics_rows(db, request),
         ("information_schema", "table_constraints") => table_constraints_rows(db, request),
         ("information_schema", "key_column_usage") => key_column_usage_rows(db, request),
         ("information_schema", "referential_constraints") => referential_constraints_rows(db, request),
@@ -2736,7 +2815,7 @@ fn rows(
         ("information_schema", "view_routine_usage") => Ok(view_routine_usage_rows(db)),
         ("information_schema", "routines") => Ok(routines_rows(db)),
         ("information_schema", "triggers") => Ok(triggers_rows(db)),
-        ("information_schema", "partitions") => partitions_rows(db),
+        ("information_schema", "partitions") => partitions_rows(db, request),
         ("information_schema", "events") => Ok(events_rows(db)),
         ("information_schema", "parameters") => Ok(parameters_rows(db)),
         ("information_schema", "character_sets") => Ok(character_sets_rows()),
@@ -2782,13 +2861,14 @@ fn rows(
             crate::error::catalog::ER_NOT_SUPPORTED_YET, "RESOURCE GROUP is not supported")),
         ("information_schema", "schemata_extensions") => Ok(schemata_extensions_rows(db)),
         ("information_schema", "tables_extensions") => Ok(tables_extensions_rows(db)),
-        ("information_schema", "columns_extensions") => Ok(columns_extensions_rows(db)),
+        ("information_schema", "columns_extensions") => columns_extensions_rows(db),
         ("information_schema", "table_constraints_extensions") => {
-            Ok(table_constraints_extensions_rows(db))
+            table_constraints_extensions_rows(db)
         }
         ("information_schema", "user_attributes") => Ok(user_attributes_rows(db, request)),
         ("information_schema", "tablespaces" | "tablespaces_extensions") => Err(crate::storage::error(
             crate::error::catalog::ER_NOT_SUPPORTED_YET, "TABLESPACE is not supported")),
+        ("information_schema","profiling")=>Ok(super::expr::with_active_session(|session|session.map_or_else(Vec::new,|s|s.profiling.rows()))),
         ("information_schema", "optimizer_trace") => Ok(crate::engine::cbo::trace::rows()),
         ("information_schema", "st_spatial_reference_systems") => {
             st_spatial_reference_systems_rows()
@@ -2797,13 +2877,13 @@ fn rows(
         ("information_schema", "st_units_of_measure") => Ok(st_units_of_measure_rows()),
         ("information_schema", "innodb_trx") => Ok(innodb_trx_rows(db, registry)),
         ("information_schema", "innodb_lock_waits") => Ok(innodb_lock_waits_rows(db)),
-        ("information_schema", "innodb_tables") => Ok(innodb_tables_rows(db)),
-        ("information_schema", "innodb_columns") => Ok(innodb_columns_rows(db)),
-        ("information_schema", "innodb_virtual") => Ok(innodb_virtual_rows(db)),
-        ("information_schema", "innodb_indexes") => Ok(innodb_indexes_rows(db)),
-        ("information_schema", "innodb_fields") => Ok(innodb_fields_rows(db)),
-        ("information_schema", "innodb_foreign") => Ok(innodb_foreign_rows(db)),
-        ("information_schema", "innodb_foreign_cols") => Ok(innodb_foreign_cols_rows(db)),
+        ("information_schema", "innodb_tables") => innodb_tables_rows(db),
+        ("information_schema", "innodb_columns") => innodb_columns_rows(db),
+        ("information_schema", "innodb_virtual") => innodb_virtual_rows(db),
+        ("information_schema", "innodb_indexes") => innodb_indexes_rows(db),
+        ("information_schema", "innodb_fields") => innodb_fields_rows(db),
+        ("information_schema", "innodb_foreign") => innodb_foreign_rows(db),
+        ("information_schema", "innodb_foreign_cols") => innodb_foreign_cols_rows(db),
         ("information_schema", "innodb_tablespaces") => innodb_tablespaces_rows(db),
         ("information_schema", "innodb_tablespaces_brief") => Ok(innodb_tablespaces_brief_rows(db)),
         ("information_schema", "innodb_datafiles") => Ok(innodb_datafiles_rows(db)),
@@ -2814,7 +2894,7 @@ fn rows(
         ("information_schema", "innodb_buffer_page_lru") => {
             Ok(innodb_buffer_page_rows(db, true))
         }
-        ("information_schema", "innodb_cached_indexes") => Ok(innodb_cached_indexes_rows(db)),
+        ("information_schema", "innodb_cached_indexes") => innodb_cached_indexes_rows(db),
         ("information_schema", "innodb_metrics") => Ok(innodb_metrics_rows(db)),
         ("information_schema", "innodb_ft_default_stopword") => {
             Ok(innodb_ft_default_stopword_rows())
@@ -2831,7 +2911,7 @@ fn rows(
             Ok(db.recyclebin_entries()?.iter().map(crate::recyclebin::metadata_row).collect())
         },
         ("information_schema", "wb_ddl_jobs") => Ok(wb_ddl_jobs_rows(db)),
-        ("information_schema", "wb_indexes") => Ok(wb_indexes_rows(db, request)),
+        ("information_schema", "wb_indexes") => wb_indexes_rows(db, request),
         ("information_schema", "wb_prepared_xa_transactions") => Ok(wb_prepared_xa_transactions_rows(db)),
         ("information_schema", "wb_cursors") => Ok(wb_cursors_rows(db)),
         ("information_schema", "wb_caches") => Ok(wb_caches_rows(db)),
@@ -2845,12 +2925,12 @@ fn rows(
         }),
         ("information_schema", "wb_plan_cache_entries") => Ok(wb_plan_cache_entries_rows(db)),
         ("information_schema", "wb_memory_advisor") => Ok(wb_memory_advisor_rows(db)),
-        ("information_schema", "wb_vector_indexes") => Ok(wb_vector_indexes_rows(db, request)),
+        ("information_schema", "wb_vector_indexes") => wb_vector_indexes_rows(db, request),
         ("information_schema", "wb_undo_history") => Ok(wb_undo_history_rows(db)),
         ("information_schema", "wb_temporal_history") => {
             Ok(wb_temporal_history_rows(db))
         }
-        ("information_schema", "wb_stats_health") => Ok(wb_stats_health_rows(db)),
+        ("information_schema", "wb_stats_health") => wb_stats_health_rows(db),
         ("information_schema", "wb_zone_maps") => zone_map_rows(db,request,None,None),
         ("information_schema", "wb_zone_map_storage") => Ok(filter_visible_object_rows(
             db, db.zone_map_storage_rows_filtered(
@@ -3359,7 +3439,7 @@ fn exact_requested_relation(request: &SystemScanRequest) -> Option<(&str, &str)>
 fn visit_requested_tables(
     catalog: &Catalog,
     request: &SystemScanRequest,
-    mut visitor: impl FnMut(&TableSchema) -> Result<(), QueryError>,
+    mut visitor: impl FnMut(&std::sync::Arc<TableSchema>) -> Result<(), QueryError>,
 ) -> Result<(), QueryError> {
     if let (Some(schema), Some(table)) = (&request.table_schema, &request.table_name) {
         if let Some(table) = catalog
@@ -3378,28 +3458,52 @@ fn visit_requested_tables(
     Ok(())
 }
 
+// Copy only matching immutable references. Descriptor loads, cancellation and
+// row production happen after the guard is gone, including for cold tables.
+pub(super) fn for_each_requested_header(
+    db: &Database,
+    request: &SystemScanRequest,
+    mut visit: impl FnMut(&std::sync::Arc<TableSchema>) -> Result<(), QueryError>,
+) -> Result<(), QueryError> {
+    let mut headers = Vec::new();
+    {
+        let catalog = db.catalog_read()?;
+        visit_requested_tables(&catalog, request, |header| {
+            headers.push(header.clone());
+            Ok(())
+        })?;
+    }
+    for header in headers {
+        crate::engine::cancel::check_cancelled()?;
+        visit(&header)?;
+    }
+    Ok(())
+}
+
+fn lookup_metadata_table(
+    db: &Database,
+    schema: &str,
+    name: &str,
+) -> Result<Option<std::sync::Arc<TableSchema>>, QueryError> {
+    let header = db
+        .catalog_read()?
+        .tables
+        .get(&crate::storage::table_key(schema, name))
+        .cloned();
+    header.map(|h| db.metadata_descriptor(&h)).transpose()
+}
+
 fn visit_requested_table_descriptors(
     db: &Database,
     catalog: &Catalog,
     request: &SystemScanRequest,
     mut visitor: impl FnMut(&TableSchema),
-) {
-    if let (Some(schema), Some(table)) = (&request.table_schema, &request.table_name) {
-        if let Ok(table) = db.table(&format!("{schema}.{table}")) {
-            visitor(&table);
-        }
-        return;
-    }
-    for header in catalog.tables.values() {
-        if !scan_request_matches_table(request, &header.database, &header.name) {
-            continue;
-        }
-        if !header.columns.is_empty() {
-            visitor(header);
-        } else if let Ok(table) = db.table(&header.qualified_name()) {
-            visitor(&table);
-        }
-    }
+) -> Result<(), QueryError> {
+    visit_requested_tables(catalog, request, |header| {
+        crate::engine::cancel::check_cancelled()?;
+        visitor(&*db.metadata_descriptor(header)?);
+        Ok(())
+    })
 }
 
 fn visit_requested_views(
@@ -3420,12 +3524,127 @@ fn visit_requested_views(
     }
 }
 
+/// A stable list of visible candidates. Only the requested batch needs
+/// descriptors, table statistics or projected Values. In particular a LIMIT
+/// above a residual filter can stop safely at any batch boundary.
+pub(crate) struct TableMetadataCursor {
+    tables: std::vec::IntoIter<std::sync::Arc<TableSchema>>,
+    views: std::vec::IntoIter<(String, String, u64)>,
+    system: std::vec::IntoIter<&'static SystemTableDef>,
+    identity: bool,
+    _snapshot: crate::engine::executor::mem_budget::ControlledMemoryCharge,
+}
+
+impl TableMetadataCursor {
+    pub(crate) fn open(db: &Database, request: &SystemScanRequest) -> Result<Self, QueryError> {
+        use crate::engine::executor::mem_budget::{
+            ControlledMemoryCategory, ControlledMemoryCharge,
+        };
+        let vis = Visibility::compute(db);
+        let visible = |schema: &str, name: &str| {
+            scan_request_matches_table(request, schema, name) && vis.table_visible(schema, name)
+        };
+        let mut charge =
+            ControlledMemoryCharge::try_new(ControlledMemoryCategory::SystemMetadata, 0)?;
+        let system_count = system_table_definitions().count();
+        // Recheck capacity after admission in case DDL published new entries
+        // while the guard was released. Never wait for memory under the guard.
+        let catalog = loop {
+            crate::engine::cancel::check_cancelled()?;
+            let catalog = db.catalog_read()?;
+            let bytes = (catalog.tables.len() + system_count)
+                .saturating_mul(std::mem::size_of::<usize>())
+                .saturating_add(
+                    catalog
+                        .views
+                        .values()
+                        .map(|v| {
+                            std::mem::size_of::<(String, String, u64)>()
+                                + v.name.len()
+                                + v.database.len()
+                        })
+                        .sum::<usize>(),
+                );
+            if bytes <= charge.bytes() {
+                break catalog;
+            }
+            drop(catalog);
+            charge.try_grow(bytes - charge.bytes())?;
+        };
+        let mut tables = Vec::with_capacity(catalog.tables.len());
+        let mut views = Vec::with_capacity(catalog.views.len());
+        for (n, t) in catalog.tables.values().enumerate() {
+            if n % 256 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
+            if visible(&t.database, &t.name) {
+                tables.push(t.clone());
+            }
+        }
+        for v in catalog.views.values() {
+            if visible(&v.database, &v.name) {
+                views.push((v.database.clone(), v.name.clone(), v.created_ms));
+            }
+        }
+        drop(catalog);
+        let mut system = Vec::with_capacity(system_count);
+        system
+            .extend(system_table_definitions().filter(|d| !d.hidden && visible(d.schema, d.name)));
+        Ok(Self {
+            tables: tables.into_iter(),
+            views: views.into_iter(),
+            system: system.into_iter(),
+            identity: request.table_identity_only,
+            _snapshot: charge,
+        })
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.tables.len() + self.views.len() + self.system.len()
+    }
+
+    pub(crate) fn read(
+        &mut self,
+        db: &Database,
+        limit: usize,
+    ) -> Result<Vec<Vec<Value>>, QueryError> {
+        let mut rows = Vec::with_capacity(limit.min(self.remaining()));
+        let identity =
+            |schema: &str, name: &str, kind: &str| vec![s("def"), s(schema), s(name), s(kind)];
+        while rows.len() < limit {
+            crate::engine::cancel::check_cancelled()?;
+            let row = if let Some(t) = self.tables.next() {
+                if self.identity {
+                    identity(&t.database, &t.name, &t.table_type)
+                } else {
+                    base_table_row(db, &*db.metadata_descriptor(&t)?)?
+                }
+            } else if let Some((schema, name, created)) = self.views.next() {
+                if self.identity {
+                    identity(&schema, &name, "VIEW")
+                } else {
+                    view_table_row(&schema, &name, created)
+                }
+            } else if let Some(def) = self.system.next() {
+                if self.identity {
+                    identity(def.schema, def.name, def.table_type)
+                } else {
+                    system_table_row(def)
+                }
+            } else {
+                break;
+            };
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+}
+
 fn tables_rows(db: &Database, request: &SystemScanRequest) -> Result<Vec<Vec<Value>>, QueryError> {
-    let vis = Visibility::compute(db);
-    let mut rows: Vec<Vec<Value>> = Vec::new();
     if let Some((schema, table_name)) = exact_requested_relation(request) {
-        let qualified = format!("{schema}.{table_name}");
-        if let Ok(table) = db.table(&qualified) {
+        let vis = Visibility::compute(db);
+        let mut rows: Vec<Vec<Value>> = Vec::new();
+        if let Some(table) = lookup_metadata_table(db, schema, table_name)? {
             if vis.table_visible(&table.database, &table.name) {
                 rows.push(base_table_row(db, &table)?);
             }
@@ -3443,26 +3662,7 @@ fn tables_rows(db: &Database, request: &SystemScanRequest) -> Result<Vec<Vec<Val
         }
         return Ok(rows);
     }
-    let catalog = db.catalog();
-    visit_requested_tables(&catalog, request, |table| {
-        if vis.table_visible(&table.database, &table.name) {
-            rows.push(base_table_row(db, table)?);
-        }
-        Ok(())
-    })?;
-    visit_requested_views(&catalog, request, |view| {
-        if vis.table_visible(&view.database, &view.name) {
-            rows.push(view_table_row(&view.database, &view.name, view.created_ms));
-        }
-    });
-    for def in system_table_definitions()
-        .filter(|def| !def.hidden)
-        .filter(|def| scan_request_matches_table(request, def.schema, def.name))
-        .filter(|def| vis.table_visible(def.schema, def.name))
-    {
-        rows.push(system_table_row(def));
-    }
-    Ok(rows)
+    TableMetadataCursor::open(db, request)?.read(db, usize::MAX)
 }
 
 pub(crate) fn fast_count_rows(
@@ -3475,6 +3675,39 @@ pub(crate) fn fast_count_rows(
         return Ok(None);
     }
     let vis = Visibility::compute(db);
+    if let Some((schema, name)) = exact_requested_relation(request) {
+        let stats = table_name.eq_ignore_ascii_case("statistics");
+        if !stats && !table_name.eq_ignore_ascii_case("tables") {
+            return Ok(None);
+        }
+        if !vis.table_visible(schema, name) {
+            return Ok(Some(0));
+        }
+        let key = crate::storage::table_key(schema, name);
+        let catalog = db.catalog_read()?;
+        let header = catalog.tables.get(&key).cloned();
+        let view = catalog.views.contains_key(&key);
+        drop(catalog);
+        let count = if let Some(def) = find_system_table(schema, name).filter(|d| !d.hidden) {
+            if stats {
+                def.indexes.iter().map(|idx| idx.columns.len() as u64).sum()
+            } else {
+                1
+            }
+        } else if let Some(header) = header {
+            if stats {
+                db.metadata_descriptor(&header)?
+                    .iter_public_indexes()
+                    .map(|idx| idx.columns.len() as u64)
+                    .sum()
+            } else {
+                1
+            }
+        } else {
+            u64::from(view && !stats)
+        };
+        return Ok(Some(count));
+    }
     let catalog = db.catalog_read()?;
     match table_name.to_ascii_lowercase().as_str() {
         "tables" => {
@@ -3648,33 +3881,155 @@ fn system_table_row(def: &SystemTableDef) -> Vec<Value> {
     ]
 }
 
-fn columns_rows(db: &Database, request: &SystemScanRequest) -> Vec<Vec<Value>> {
+enum ColumnSource {
+    System(&'static SystemTableDef),
+    Table(std::sync::Arc<TableSchema>, Vec<usize>),
+    View(crate::storage::ViewSchema),
+}
+
+/// Keep one ordered set of physical column positions per descriptor. A
+/// batch can stop in the middle of a wide table, including after filtering.
+pub(crate) struct ColumnMetadataCursor {
+    relations: TableMetadataCursor,
+    source: Option<ColumnSource>,
+    vis: Visibility,
+    offset: usize,
+    scratch: crate::engine::executor::mem_budget::ControlledMemoryCharge,
+}
+impl ColumnMetadataCursor {
+    pub(crate) fn open(db: &Database, request: &SystemScanRequest) -> Result<Self, QueryError> {
+        use super::executor::mem_budget::{ControlledMemoryCategory, ControlledMemoryCharge};
+        Ok(Self {
+            relations: TableMetadataCursor::open(db, request)?,
+            source: None,
+            vis: Visibility::compute(db),
+            offset: 0,
+            scratch: ControlledMemoryCharge::try_new(ControlledMemoryCategory::SystemMetadata, 0)?,
+        })
+    }
+    fn advance(&mut self, db: &Database) -> Result<bool, QueryError> {
+        self.offset = 0;
+        self.source = Some(if let Some(def) = self.relations.system.next() {
+            ColumnSource::System(def)
+        } else if let Some(header) = self.relations.tables.next() {
+            let t = db.metadata_descriptor(&header)?;
+            let bytes = t.columns.len().saturating_mul(48);
+            if bytes > self.scratch.bytes() {
+                self.scratch.try_grow(bytes - self.scratch.bytes())?;
+            }
+            let order = t.iter_visible_columns().map(|(i, _)| i).collect();
+            ColumnSource::Table(t, order)
+        } else if let Some((schema, name, created)) = self.relations.views.next() {
+            let view = db
+                .view_definition(&schema, &name)
+                .filter(|v| v.created_ms == created)
+                .ok_or_else(|| {
+                    crate::error::catalog::ER_TABLE_DEF_CHANGED
+                        .error("View definition changed during column scan")
+                })?;
+            ColumnSource::View(view)
+        } else {
+            return Ok(false);
+        });
+        Ok(true)
+    }
+    pub(crate) fn read(
+        &mut self,
+        db: &Database,
+        request: &SystemScanRequest,
+        limit: usize,
+    ) -> Result<Vec<Vec<Value>>, QueryError> {
+        let mut rows = Vec::with_capacity(limit.min(64));
+        while rows.len() < limit {
+            crate::engine::cancel::check_cancelled()?;
+            if self.source.is_none() && !self.advance(db)? {
+                break;
+            }
+            let source = self.source.as_ref().unwrap();
+            let (schema, name, count) = match source {
+                ColumnSource::Table(t, order) => {
+                    (t.database.as_str(), t.name.as_str(), order.len())
+                }
+                ColumnSource::View(v) => (
+                    v.database.as_str(),
+                    v.name.as_str(),
+                    if v.invalid { 0 } else { v.columns.len() },
+                ),
+                ColumnSource::System(def) => (def.schema, def.name, def.columns.len()),
+            };
+            let end = count.min(self.offset.saturating_add((limit - rows.len()).min(64)));
+            if let ColumnSource::System(def) = source {
+                append_system_columns_rows(def, &self.vis, request, &mut rows, self.offset..end);
+            } else {
+                let mut checker = self.vis.column_privilege_checker(schema, name);
+                for idx in self.offset..end {
+                    let col = match source {
+                        ColumnSource::Table(t, order) => &t.columns[order[idx]].name,
+                        ColumnSource::View(v) => &v.columns[idx].name,
+                        _ => unreachable!(),
+                    };
+                    if request
+                        .column_name
+                        .as_deref()
+                        .is_some_and(|w| !w.eq_ignore_ascii_case(col))
+                    {
+                        continue;
+                    }
+                    let privileges = checker.for_column(col);
+                    if privileges.is_empty() {
+                        continue;
+                    }
+                    rows.push(if request.column_identity_only {
+                        column_identity_row(schema, name, col, idx + 1)
+                    } else {
+                        match source {
+                            ColumnSource::Table(t, order) => {
+                                base_column_row(t, &t.columns[order[idx]], idx + 1, &privileges)
+                            }
+                            ColumnSource::View(v) => {
+                                view_column_row(schema, name, &v.columns[idx], idx + 1, &privileges)
+                            }
+                            _ => unreachable!(),
+                        }
+                    });
+                }
+            }
+            self.offset = end;
+            if end == count {
+                self.source = None;
+            }
+        }
+        Ok(rows)
+    }
+}
+
+fn column_identity_row(schema: &str, table: &str, column: &str, ordinal: usize) -> Vec<Value> {
+    vec![
+        s("def"),
+        s(schema),
+        s(table),
+        s(column),
+        Value::Int(ordinal as i64),
+    ]
+}
+
+fn columns_rows(db: &Database, request: &SystemScanRequest) -> Result<Vec<Vec<Value>>, QueryError> {
+    let Some((schema, table_name)) = exact_requested_relation(request) else {
+        return ColumnMetadataCursor::open(db, request)?.read(db, request, usize::MAX);
+    };
     let vis = Visibility::compute(db);
     let mut rows = Vec::new();
-    for def in system_table_definitions()
-        .filter(|def| !def.hidden)
-        .filter(|def| scan_request_matches_table(request, def.schema, def.name))
-        .filter(|def| vis.table_visible(def.schema, def.name))
+    if let Some(def) = find_system_table(schema, table_name)
+        .filter(|d| !d.hidden && vis.table_visible(d.schema, d.name))
     {
-        append_system_columns_rows(def, &vis, request, &mut rows);
+        append_system_columns_rows(def, &vis, request, &mut rows, 0..def.columns.len());
     }
-    if let Some((schema, table_name)) = exact_requested_relation(request) {
-        let qualified = format!("{schema}.{table_name}");
-        if let Ok(table) = db.table(&qualified) {
-            append_table_column_rows(&mut rows, &vis, request, &table);
-        } else if let Some(view) = db.view_definition(schema, table_name) {
-            append_view_column_rows(&mut rows, &vis, request, &view);
-        }
-        return rows;
+    if let Some(table) = lookup_metadata_table(db, schema, table_name)? {
+        append_table_column_rows(&mut rows, &vis, request, &table);
+    } else if let Some(view) = db.view_definition(schema, table_name) {
+        append_view_column_rows(&mut rows, &vis, request, &view);
     }
-    let catalog = db.catalog();
-    visit_requested_table_descriptors(db, &catalog, request, |table| {
-        append_table_column_rows(&mut rows, &vis, request, table);
-    });
-    visit_requested_views(&catalog, request, |view| {
-        append_view_column_rows(&mut rows, &vis, request, view);
-    });
-    rows
+    Ok(rows)
 }
 
 fn append_table_column_rows(
@@ -3697,7 +4052,11 @@ fn append_table_column_rows(
         }
         let privileges = privilege_checker.for_column(&column.name);
         if !privileges.is_empty() {
-            rows.push(base_column_row(table, column, ordinal + 1, &privileges));
+            rows.push(if request.column_identity_only {
+                column_identity_row(&table.database, &table.name, &column.name, ordinal + 1)
+            } else {
+                base_column_row(table, column, ordinal + 1, &privileges)
+            });
         }
     }
 }
@@ -3722,13 +4081,11 @@ fn append_view_column_rows(
         }
         let privileges = privilege_checker.for_column(&column.name);
         if !privileges.is_empty() {
-            rows.push(view_column_row(
-                &view.database,
-                &view.name,
-                column,
-                idx + 1,
-                &privileges,
-            ));
+            rows.push(if request.column_identity_only {
+                column_identity_row(&view.database, &view.name, &column.name, idx + 1)
+            } else {
+                view_column_row(&view.database, &view.name, column, idx + 1, &privileges)
+            });
         }
     }
 }
@@ -3738,6 +4095,7 @@ fn append_system_columns_rows(
     vis: &Visibility,
     request: &SystemScanRequest,
     rows: &mut Vec<Vec<Value>>,
+    range: std::ops::Range<usize>,
 ) {
     let mysql80_core = def.schema.eq_ignore_ascii_case("mysql")
         || def.schema.eq_ignore_ascii_case("performance_schema")
@@ -3745,7 +4103,8 @@ fn append_system_columns_rows(
             entry.compatibility == InformationSchemaCompatibility::Mysql80Community
         });
     let mut privilege_checker = vis.column_privilege_checker(def.schema, def.name);
-    for (idx, column) in def.columns.iter().enumerate() {
+    for idx in range {
+        let column = &def.columns[idx];
         if request
             .column_name
             .as_deref()
@@ -3758,6 +4117,15 @@ fn append_system_columns_rows(
             continue;
         }
 
+        if request.column_identity_only {
+            rows.push(column_identity_row(
+                def.schema,
+                def.name,
+                column.name,
+                idx + 1,
+            ));
+            continue;
+        }
         let core_metadata = generated_system_column_metadata(def, column.name);
         rows.push(vec![
             s("def"),
@@ -3771,9 +4139,11 @@ fn append_system_columns_rows(
                 .unwrap_or(Value::Null),
             s(if column.nullable { "YES" } else { "NO" }),
             s(column.data_type),
-            opt_i(column.char_len),
+            opt_i(public_column(def, column.name).map_or(column.char_len, |c| c.chars)),
             opt_i(system_column_octet_length(def, column)),
-            opt_i(column.numeric_precision),
+            opt_i(
+                public_column(def, column.name).map_or(column.numeric_precision, |c| c.precision),
+            ),
             opt_i(column.numeric_scale),
             opt_i(column.datetime_precision),
             if let Some(character_set) = core_metadata.and_then(|metadata| metadata.character_set) {
@@ -3958,7 +4328,10 @@ fn mysql_view_character_octet_length(column: &ViewColumnDef, data_type: &DataTyp
     }
 }
 
-fn statistics_rows(db: &Database, request: &SystemScanRequest) -> Vec<Vec<Value>> {
+fn statistics_rows(
+    db: &Database,
+    request: &SystemScanRequest,
+) -> Result<Vec<Vec<Value>>, QueryError> {
     let vis = Visibility::compute(db);
     let mut rows = Vec::new();
     for def in system_table_definitions()
@@ -4007,17 +4380,16 @@ fn statistics_rows(db: &Database, request: &SystemScanRequest) -> Vec<Vec<Value>
         }
     }
     if let Some((schema, table_name)) = exact_requested_relation(request) {
-        let qualified = format!("{schema}.{table_name}");
-        if let Ok(table) = db.table(&qualified) {
+        if let Some(table) = lookup_metadata_table(db, schema, table_name)? {
             append_table_statistics_rows(db, &mut rows, &vis, &table);
         }
-        return rows;
+        return Ok(rows);
     }
     let catalog = db.catalog();
     visit_requested_table_descriptors(db, &catalog, request, |table| {
         append_table_statistics_rows(db, &mut rows, &vis, table);
-    });
-    rows
+    })?;
+    Ok(rows)
 }
 
 fn append_table_statistics_rows(
@@ -4139,12 +4511,11 @@ fn table_constraints_rows(
 ) -> Result<Vec<Vec<Value>>, QueryError> {
     let vis = Visibility::compute(db);
     let mut rows = Vec::new();
-    let catalog = db.catalog();
-    visit_requested_tables(&catalog, request, |table| {
+    for_each_requested_header(db, request, |table| {
         if !vis.table_visible(&table.database, &table.name) {
             return Ok(());
         }
-        let table = db.table(&table.qualified_name())?;
+        let table = db.metadata_descriptor(table)?;
         for index in table.iter_public_indexes().filter(|index| index.unique) {
             rows.push(vec![
                 s("def"),
@@ -4184,6 +4555,27 @@ fn table_constraints_rows(
         }
         Ok(())
     })?;
+    for def in system_table_definitions().filter(|d| {
+        !d.hidden
+            && scan_request_matches_table(request, d.schema, d.name)
+            && vis.table_visible(d.schema, d.name)
+    }) {
+        for idx in def.indexes.iter().filter(|i| i.unique) {
+            rows.push(vec![
+                s("def"),
+                s(def.schema),
+                s(idx.name),
+                s(def.schema),
+                s(def.name),
+                s(if idx.name == "PRIMARY" {
+                    "PRIMARY KEY"
+                } else {
+                    "UNIQUE"
+                }),
+                s("YES"),
+            ]);
+        }
+    }
     Ok(rows)
 }
 
@@ -4193,12 +4585,11 @@ fn key_column_usage_rows(
 ) -> Result<Vec<Vec<Value>>, QueryError> {
     let vis = Visibility::compute(db);
     let mut rows = Vec::new();
-    let catalog = db.catalog();
-    visit_requested_tables(&catalog, request, |table| {
+    for_each_requested_header(db, request, |table| {
         if !vis.table_visible(&table.database, &table.name) {
             return Ok(());
         }
-        let table = db.table(&table.qualified_name())?;
+        let table = db.metadata_descriptor(table)?;
         for index in table.iter_public_indexes().filter(|index| index.unique) {
             for (idx, column) in index.columns.iter().enumerate() {
                 if index.key_expression(idx).is_some() {
@@ -4241,6 +4632,30 @@ fn key_column_usage_rows(
         }
         Ok(())
     })?;
+    for def in system_table_definitions().filter(|d| {
+        !d.hidden
+            && scan_request_matches_table(request, d.schema, d.name)
+            && vis.table_visible(d.schema, d.name)
+    }) {
+        for idx in def.indexes.iter().filter(|i| i.unique) {
+            for (pos, col) in idx.columns.iter().enumerate() {
+                rows.push(vec![
+                    s("def"),
+                    s(def.schema),
+                    s(idx.name),
+                    s("def"),
+                    s(def.schema),
+                    s(def.name),
+                    s(col),
+                    Value::Int((pos + 1) as i64),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                ]);
+            }
+        }
+    }
     Ok(rows)
 }
 
@@ -4250,12 +4665,11 @@ fn referential_constraints_rows(
 ) -> Result<Vec<Vec<Value>>, QueryError> {
     let vis = Visibility::compute(db);
     let mut rows = Vec::new();
-    let catalog = db.catalog();
-    visit_requested_tables(&catalog, request, |table| {
+    for_each_requested_header(db, request, |table| {
         if !vis.table_visible(&table.database, &table.name) {
             return Ok(());
         }
-        let table = db.table(&table.qualified_name())?;
+        let table = db.metadata_descriptor(table)?;
         for fk in &table.foreign_keys {
             // Name of the referenced UNIQUE/PRIMARY index on the parent.
             let unique_name = db
@@ -4304,12 +4718,11 @@ fn check_constraints_rows(
 ) -> Result<Vec<Vec<Value>>, QueryError> {
     let vis = Visibility::compute(db);
     let mut rows = Vec::new();
-    let catalog = db.catalog();
-    visit_requested_tables(&catalog, request, |table| {
+    for_each_requested_header(db, request, |table| {
         if !vis.table_visible(&table.database, &table.name) {
             return Ok(());
         }
-        let table = db.table(&table.qualified_name())?;
+        let table = db.metadata_descriptor(table)?;
         for check in &table.check_constraints {
             rows.push(vec![
                 s("def"),
@@ -4411,6 +4824,23 @@ fn view_table_usage_rows(db: &Database) -> Vec<Vec<Value>> {
                 s("def"),
                 s(&dep.database),
                 s(&dep.name),
+            ]);
+        }
+    }
+    // Only SQL-exportable definitions have SQL view dependencies. Native
+    // producers read engine snapshots, not other views via SELECT.
+    for (view, source) in [("session", "processlist"), ("x$session", "x$processlist")] {
+        if vis.table_visible("sys", view)
+            && vis.has_table_privilege(Privilege::ShowView, "sys", view)
+            && vis.table_visible("sys", source)
+        {
+            rows.push(vec![
+                s("def"),
+                s("sys"),
+                s(view),
+                s("def"),
+                s("sys"),
+                s(source),
             ]);
         }
     }
@@ -4516,23 +4946,36 @@ fn event_originator() -> u32 {
     crate::engine::executor::events::current_server_id()
 }
 
-fn partitions_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {
+fn partitions_rows(
+    db: &Database,
+    request: &SystemScanRequest,
+) -> Result<Vec<Vec<Value>>, QueryError> {
     use crate::storage::partitioning::{PartitionBounds, PartitionLiteral, PartitionMethod};
     let mut out: Vec<Vec<Value>> = Vec::new();
-    let catalog = db.catalog();
     let vis = Visibility::compute(db);
-    let mut tables: Vec<_> = catalog
-        .tables
-        .values()
-        .filter(|t| vis.table_visible(&t.database, &t.name))
-        .cloned()
-        .collect();
+    let mut tables = Vec::new();
+    let mut views = Vec::new();
+    {
+        let catalog = db.catalog_read()?;
+        visit_requested_tables(&catalog, request, |t| {
+            if vis.table_visible(&t.database, &t.name) {
+                tables.push(t.clone());
+            }
+            Ok(())
+        })?;
+        visit_requested_views(&catalog, request, |v| {
+            if vis.table_visible(&v.database, &v.name) {
+                views.push((v.database.clone(), v.name.clone(), v.created_ms));
+            }
+        });
+    }
     tables.sort_by(|a, b| {
         a.database
             .cmp(&b.database)
             .then_with(|| a.name.cmp(&b.name))
     });
     for table in &tables {
+        let table = &*db.metadata_descriptor(table)?;
         let Some(part) = table.partitioning.as_ref() else {
             // Unpartitioned tables emit a single NULL-partition row
             // matching MySQL's output for non-partitioned tables.
@@ -4703,18 +5146,27 @@ fn partitions_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {
             ]);
         }
     }
-    for view in catalog
-        .views
-        .values()
-        .filter(|view| vis.table_visible(&view.database, &view.name))
-    {
-        let mut row = vec![s("def"), s(&view.database), s(&view.name)];
+    for (database, name, created_ms) in views {
+        let mut row = vec![s("def"), s(&database), s(&name)];
         row.extend(std::iter::repeat_n(Value::Null, 19));
         row[12] = Value::Int(0);
-        row[18] = mysql_time_value(view.created_ms);
+        row[18] = mysql_time_value(created_ms);
         row.push(s(""));
         row.push(s(""));
         row.push(Value::Null);
+        out.push(row);
+    }
+    for def in system_table_definitions().filter(|d| {
+        !d.hidden
+            && scan_request_matches_table(request, d.schema, d.name)
+            && vis.table_visible(d.schema, d.name)
+    }) {
+        let mut row = vec![s("def"), s(def.schema), s(def.name)];
+        row.resize(25, Value::Null);
+        row[12] = Value::Int(0);
+        row[18] = metadata_create_time_value();
+        row[22] = s("");
+        row[23] = s("");
         out.push(row);
     }
     out.sort_by(|left, right| {
@@ -5601,7 +6053,7 @@ fn sequence_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {
         .collect()
 }
 
-fn wb_stats_health_rows(db: &Database) -> Vec<Vec<Value>> {
+fn wb_stats_health_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {
     let ratio = crate::engine::auto_analyze::ratio();
     let visibility = Visibility::compute(db);
     let mut rows = Vec::new();
@@ -5614,6 +6066,8 @@ fn wb_stats_health_rows(db: &Database) -> Vec<Vec<Value>> {
         {
             continue;
         }
+        crate::engine::cancel::check_cancelled()?;
+        let table = &*db.metadata_descriptor(table)?;
         let delta = db.table_modification_delta(table.id);
         let row_count = table.stats.row_count;
         let modified = table
@@ -5655,7 +6109,7 @@ fn wb_stats_health_rows(db: &Database) -> Vec<Vec<Value>> {
             Value::Int(table.stats.columns.len() as i64),
         ]);
     }
-    rows
+    Ok(rows)
 }
 
 fn schemata_extensions_rows(db: &Database) -> Vec<Vec<Value>> {
@@ -5707,10 +6161,21 @@ fn tables_extensions_rows(db: &Database) -> Vec<Vec<Value>> {
                 ]
             }),
     );
+    for def in system_table_definitions()
+        .filter(|d| !d.hidden && visibility.table_visible(d.schema, d.name))
+    {
+        rows.push(vec![
+            s("def"),
+            s(def.schema),
+            s(def.name),
+            Value::Null,
+            Value::Null,
+        ]);
+    }
     rows
 }
 
-fn columns_extensions_rows(db: &Database) -> Vec<Vec<Value>> {
+fn columns_extensions_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {
     let visibility = Visibility::compute(db);
     let catalog = db.catalog();
     let mut rows = Vec::new();
@@ -5718,6 +6183,8 @@ fn columns_extensions_rows(db: &Database) -> Vec<Vec<Value>> {
         if !visibility.table_visible(&table.database, &table.name) {
             continue;
         }
+        crate::engine::cancel::check_cancelled()?;
+        let table = &*db.metadata_descriptor(table)?;
         for (_, column) in table.iter_visible_columns() {
             if visibility
                 .column_privileges(&table.database, &table.name, &column.name)
@@ -5756,16 +6223,37 @@ fn columns_extensions_rows(db: &Database) -> Vec<Vec<Value>> {
             ]);
         }
     }
-    rows
+    for def in system_table_definitions()
+        .filter(|d| !d.hidden && visibility.table_visible(d.schema, d.name))
+    {
+        for col in def.columns {
+            if !visibility
+                .column_privileges(def.schema, def.name, col.name)
+                .is_empty()
+            {
+                rows.push(vec![
+                    s("def"),
+                    s(def.schema),
+                    s(def.name),
+                    s(col.name),
+                    Value::Null,
+                    Value::Null,
+                ]);
+            }
+        }
+    }
+    Ok(rows)
 }
 
-fn table_constraints_extensions_rows(db: &Database) -> Vec<Vec<Value>> {
+fn table_constraints_extensions_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {
     let vis = Visibility::compute(db);
     let mut rows = Vec::new();
     for table in db.catalog().tables.values() {
         if !vis.table_visible(&table.database, &table.name) {
             continue;
         }
+        crate::engine::cancel::check_cancelled()?;
+        let table = &*db.metadata_descriptor(table)?;
         for index in table.iter_public_indexes() {
             rows.push(vec![
                 s("def"),
@@ -5777,7 +6265,21 @@ fn table_constraints_extensions_rows(db: &Database) -> Vec<Vec<Value>> {
             ]);
         }
     }
-    rows
+    for def in
+        system_table_definitions().filter(|d| !d.hidden && vis.table_visible(d.schema, d.name))
+    {
+        for idx in def.indexes {
+            rows.push(vec![
+                s("def"),
+                s(def.schema),
+                s(idx.name),
+                s(def.name),
+                Value::Null,
+                Value::Null,
+            ]);
+        }
+    }
+    Ok(rows)
 }
 
 fn user_attributes_rows(db: &Database, request: &SystemScanRequest) -> Vec<Vec<Value>> {
@@ -5853,6 +6355,8 @@ fn st_geometry_columns_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError
         if !visibility.table_visible(&table.database, &table.name) {
             continue;
         }
+        crate::engine::cancel::check_cancelled()?;
+        let table = &*db.metadata_descriptor(table)?;
         for (_, column) in table.iter_visible_columns() {
             if visibility
                 .column_privileges(&table.database, &table.name, &column.name)
@@ -6028,7 +6532,7 @@ fn innodb_lock_waits_rows(db: &Database) -> Vec<Vec<Value>> {
         .collect()
 }
 
-fn can_view_process_metadata(db: &Database) -> bool {
+pub(crate) fn can_view_process_metadata(db: &Database) -> bool {
     let Some((ctx, system)) = crate::engine::expr::current_authorization_context() else {
         return false;
     };
@@ -6043,7 +6547,7 @@ fn can_view_process_metadata(db: &Database) -> bool {
         )
 }
 
-fn can_view_dynamic_metadata(db: &Database, privilege_name: &str) -> bool {
+pub(super) fn can_view_dynamic_metadata(db: &Database, privilege_name: &str) -> bool {
     let Some((ctx, system)) = crate::engine::expr::current_authorization_context() else {
         return false;
     };
@@ -6139,6 +6643,12 @@ struct InnodbPhysicalObject {
     leaf_count: usize,
 }
 
+pub(super) fn storage_ids(table: &TableSchema) -> impl Iterator<Item = u64> {
+    innodb_physical_objects(table)
+        .into_iter()
+        .map(|o| o.storage_id)
+}
+
 fn innodb_physical_objects(table: &TableSchema) -> Vec<InnodbPhysicalObject> {
     let Some(partitioning) = table.partitioning.as_ref() else {
         return vec![InnodbPhysicalObject {
@@ -6197,7 +6707,7 @@ fn innodb_physical_stats(
     }
 }
 
-fn innodb_tables_rows(db: &Database) -> Vec<Vec<Value>> {
+fn innodb_tables_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {
     let visibility = Visibility::compute(db);
     let catalog = db.catalog();
     let mut rows = Vec::new();
@@ -6206,6 +6716,8 @@ fn innodb_tables_rows(db: &Database) -> Vec<Vec<Value>> {
         .values()
         .filter(|table| visibility.table_visible(&table.database, &table.name))
     {
+        crate::engine::cancel::check_cancelled()?;
+        let table = &*db.metadata_descriptor(table)?;
         let n_cols = table.iter_visible_columns().count() as i64;
         for object in innodb_physical_objects(table) {
             rows.push(vec![
@@ -6222,16 +6734,18 @@ fn innodb_tables_rows(db: &Database) -> Vec<Vec<Value>> {
             ]);
         }
     }
-    rows
+    Ok(rows)
 }
 
-fn innodb_columns_rows(db: &Database) -> Vec<Vec<Value>> {
+fn innodb_columns_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {
     let visibility = Visibility::compute(db);
     let mut rows = Vec::new();
     for table in db.catalog().tables.values() {
         if !visibility.table_visible(&table.database, &table.name) {
             continue;
         }
+        crate::engine::cancel::check_cancelled()?;
+        let table = &*db.metadata_descriptor(table)?;
         for object in innodb_physical_objects(table) {
             for (pos, (_, col)) in table.iter_visible_columns().enumerate() {
                 let has_default = col.default.is_some() || col.default_expr.is_some();
@@ -6252,7 +6766,7 @@ fn innodb_columns_rows(db: &Database) -> Vec<Vec<Value>> {
             }
         }
     }
-    rows
+    Ok(rows)
 }
 
 fn innodb_column_mtype(data_type: &DataTypeKind) -> i64 {
@@ -6309,13 +6823,15 @@ fn innodb_column_len(column: &ColumnSchema) -> i64 {
     }
 }
 
-fn innodb_virtual_rows(db: &Database) -> Vec<Vec<Value>> {
+fn innodb_virtual_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {
     let visibility = Visibility::compute(db);
     let mut rows = Vec::new();
     for table in db.catalog().tables.values() {
         if !visibility.table_visible(&table.database, &table.name) {
             continue;
         }
+        crate::engine::cancel::check_cancelled()?;
+        let table = &*db.metadata_descriptor(table)?;
         let name_to_pos: std::collections::HashMap<String, usize> = table
             .iter_visible_columns()
             .enumerate()
@@ -6338,16 +6854,18 @@ fn innodb_virtual_rows(db: &Database) -> Vec<Vec<Value>> {
             }
         }
     }
-    rows
+    Ok(rows)
 }
 
-fn innodb_indexes_rows(db: &Database) -> Vec<Vec<Value>> {
+fn innodb_indexes_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {
     let visibility = Visibility::compute(db);
     let mut rows = Vec::new();
     for table in db.catalog().tables.values() {
         if !visibility.table_visible(&table.database, &table.name) {
             continue;
         }
+        crate::engine::cancel::check_cancelled()?;
+        let table = &*db.metadata_descriptor(table)?;
         for object in innodb_physical_objects(table) {
             for (ordinal, index) in table.iter_public_indexes().enumerate() {
                 rows.push(vec![
@@ -6363,16 +6881,18 @@ fn innodb_indexes_rows(db: &Database) -> Vec<Vec<Value>> {
             }
         }
     }
-    rows
+    Ok(rows)
 }
 
-fn innodb_fields_rows(db: &Database) -> Vec<Vec<Value>> {
+fn innodb_fields_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {
     let visibility = Visibility::compute(db);
     let mut rows = Vec::new();
     for table in db.catalog().tables.values() {
         if !visibility.table_visible(&table.database, &table.name) {
             continue;
         }
+        crate::engine::cancel::check_cancelled()?;
+        let table = &*db.metadata_descriptor(table)?;
         for object in innodb_physical_objects(table) {
             for (ordinal, index) in table.iter_public_indexes().enumerate() {
                 let index_id = synth_index_id(object.storage_id, ordinal);
@@ -6382,16 +6902,18 @@ fn innodb_fields_rows(db: &Database) -> Vec<Vec<Value>> {
             }
         }
     }
-    rows
+    Ok(rows)
 }
 
-fn innodb_foreign_rows(db: &Database) -> Vec<Vec<Value>> {
+fn innodb_foreign_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {
     let visibility = Visibility::compute(db);
     let mut rows = Vec::new();
     for table in db.catalog().tables.values() {
         if !visibility.table_visible(&table.database, &table.name) {
             continue;
         }
+        crate::engine::cancel::check_cancelled()?;
+        let table = &*db.metadata_descriptor(table)?;
         for fk in &table.foreign_keys {
             rows.push(vec![
                 s(&format!("{}/{}", table.database, fk.name)),
@@ -6405,7 +6927,7 @@ fn innodb_foreign_rows(db: &Database) -> Vec<Vec<Value>> {
             ]);
         }
     }
-    rows
+    Ok(rows)
 }
 
 /// InnoDB `innodb_foreign.TYPE` bitmask for the referential actions.
@@ -6425,13 +6947,15 @@ fn innodb_fk_type_flag(fk: &crate::storage::schema::ForeignKeySchema) -> i64 {
     flag
 }
 
-fn innodb_foreign_cols_rows(db: &Database) -> Vec<Vec<Value>> {
+fn innodb_foreign_cols_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {
     let visibility = Visibility::compute(db);
     let mut rows = Vec::new();
     for table in db.catalog().tables.values() {
         if !visibility.table_visible(&table.database, &table.name) {
             continue;
         }
+        crate::engine::cancel::check_cancelled()?;
+        let table = &*db.metadata_descriptor(table)?;
         for fk in &table.foreign_keys {
             let id = format!("{}/{}", table.database, fk.name);
             for (pos, (child, parent)) in fk
@@ -6444,7 +6968,7 @@ fn innodb_foreign_cols_rows(db: &Database) -> Vec<Vec<Value>> {
             }
         }
     }
-    rows
+    Ok(rows)
 }
 
 /// Physical byte size of a table's heap (data) and index files, from wodenbase's own
@@ -6482,6 +7006,7 @@ fn innodb_tablespaces_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError>
         if !visibility.table_visible(&table.database, &table.name) {
             continue;
         }
+        let table = &*db.metadata_descriptor(table)?;
         // C3: partitioned tables have no heap at `table.id` (see
         // `naming::table_object_path`); MySQL 8.0 emits one row per
         // partition here so mysqldump / tooling can enumerate the real
@@ -6739,6 +7264,8 @@ fn innodb_tablestats_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> 
         .values()
         .filter(|table| visibility.table_visible(&table.database, &table.name))
     {
+        crate::engine::cancel::check_cancelled()?;
+        let table = &*db.metadata_descriptor(table)?;
         for object in innodb_physical_objects(table) {
             let stats = innodb_physical_stats(db, table, &object)?;
             let clust_pages = saturating_i64(stats.data_length / page_size);
@@ -6774,6 +7301,7 @@ fn files_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {
         .values()
         .filter(|table| visibility.table_visible(&table.database, &table.name))
     {
+        let table = &*db.metadata_descriptor(table)?;
         let Some(partitioning) = table.partitioning.as_ref() else {
             let stats = crate::engine::table_stats_view::TableStatsView::for_table(db, table)?;
             rows.push(files_row(
@@ -6964,85 +7492,90 @@ fn buffer_page_table_names(db: &Database) -> std::collections::HashMap<u64, Stri
 }
 
 fn innodb_buffer_page_rows(db: &Database, lru: bool) -> Vec<Vec<Value>> {
-    if !can_view_process_metadata(db) {
-        return Vec::new();
-    }
-    let table_names = buffer_page_table_names(db);
+    let names = buffer_page_table_names(db);
     db.buffer_page_diagnostics()
         .into_iter()
-        .map(|page| {
-            let table_name = table_names
-                .get(&page.storage_id)
-                .map(|name| s(name))
-                .unwrap_or(Value::Null);
-            let index_name = page.index_name.as_deref().map(s).unwrap_or(Value::Null);
-            if lru {
-                vec![
-                    Value::Int(0),
-                    Value::Int(saturating_i64(page.replacement_position)),
-                    Value::Int(saturating_i64(page.storage_id)),
-                    Value::Int(saturating_i64(page.page_number)),
-                    s(page.page_type),
-                    Value::Int(0),
-                    Value::Int(saturating_i64(page.fix_count)),
-                    s("NO"),
-                    Value::Int(saturating_i64(page.newest_modification)),
-                    Value::Int(saturating_i64(page.oldest_modification)),
-                    Value::Int(saturating_i64(page.access_rank)),
-                    table_name,
-                    index_name,
-                    Value::Int(0),
-                    Value::Int(crate::storage::PAGE_SIZE as i64),
-                    Value::Int(0),
-                    s("NO"),
-                    s(match page.io_fix {
-                        "READ" => "IO_READ",
-                        "WRITE" => "IO_WRITE",
-                        _ => "IO_NONE",
-                    }),
-                    yes_no(page.is_old),
-                    Value::Int(saturating_i64(page.replacement_position)),
-                ]
-            } else {
-                vec![
-                    Value::Int(0),
-                    Value::Int(saturating_i64(page.block_id)),
-                    Value::Int(saturating_i64(page.storage_id)),
-                    Value::Int(saturating_i64(page.page_number)),
-                    s(page.page_type),
-                    Value::Int(0),
-                    Value::Int(saturating_i64(page.fix_count)),
-                    s("NO"),
-                    Value::Int(saturating_i64(page.newest_modification)),
-                    Value::Int(saturating_i64(page.oldest_modification)),
-                    Value::Int(saturating_i64(page.access_rank)),
-                    table_name,
-                    index_name,
-                    Value::Int(0),
-                    Value::Int(crate::storage::PAGE_SIZE as i64),
-                    Value::Int(0),
-                    s(page.page_state),
-                    s(match page.io_fix {
-                        "READ" => "IO_READ",
-                        "WRITE" => "IO_WRITE",
-                        _ => "IO_NONE",
-                    }),
-                    yes_no(page.is_old),
-                    Value::Int(saturating_i64(page.replacement_position)),
-                    s("NO"),
-                ]
-            }
-        })
+        .map(|page| buffer_page_row(page, &names, lru))
         .collect()
 }
 
-fn innodb_cached_indexes_rows(db: &Database) -> Vec<Vec<Value>> {
+fn buffer_page_row(
+    page: crate::storage::BufferPageDiagnostic,
+    table_names: &std::collections::HashMap<u64, String>,
+    lru: bool,
+) -> Vec<Value> {
+    let table_name = table_names
+        .get(&page.storage_id)
+        .map(|name| s(name))
+        .unwrap_or(Value::Null);
+    let index_name = page.index_name.as_deref().map(s).unwrap_or(Value::Null);
+    if lru {
+        vec![
+            Value::Int(0),
+            Value::Int(saturating_i64(page.replacement_position)),
+            Value::Int(saturating_i64(page.storage_id)),
+            Value::Int(saturating_i64(page.page_number)),
+            s(page.page_type),
+            Value::Int(0),
+            Value::Int(saturating_i64(page.fix_count)),
+            s("NO"),
+            Value::Int(saturating_i64(page.newest_modification)),
+            Value::Int(saturating_i64(page.oldest_modification)),
+            Value::Int(saturating_i64(page.access_rank)),
+            table_name,
+            index_name,
+            Value::Int(0),
+            Value::Int(crate::storage::PAGE_SIZE as i64),
+            Value::Int(0),
+            s("NO"),
+            s(match page.io_fix {
+                "READ" => "IO_READ",
+                "WRITE" => "IO_WRITE",
+                _ => "IO_NONE",
+            }),
+            yes_no(page.is_old),
+            Value::Int(saturating_i64(page.replacement_position)),
+        ]
+    } else {
+        vec![
+            Value::Int(0),
+            Value::Int(saturating_i64(page.block_id)),
+            Value::Int(saturating_i64(page.storage_id)),
+            Value::Int(saturating_i64(page.page_number)),
+            s(page.page_type),
+            Value::Int(0),
+            Value::Int(saturating_i64(page.fix_count)),
+            s("NO"),
+            Value::Int(saturating_i64(page.newest_modification)),
+            Value::Int(saturating_i64(page.oldest_modification)),
+            Value::Int(saturating_i64(page.access_rank)),
+            table_name,
+            index_name,
+            Value::Int(0),
+            Value::Int(crate::storage::PAGE_SIZE as i64),
+            Value::Int(0),
+            s(page.page_state),
+            s(match page.io_fix {
+                "READ" => "IO_READ",
+                "WRITE" => "IO_WRITE",
+                _ => "IO_NONE",
+            }),
+            yes_no(page.is_old),
+            Value::Int(saturating_i64(page.replacement_position)),
+            s("NO"),
+        ]
+    }
+}
+
+fn innodb_cached_indexes_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {
     if !can_view_process_metadata(db) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let catalog = db.catalog();
     let mut index_ids = std::collections::HashMap::<(u64, String), i64>::new();
     for table in catalog.tables.values() {
+        crate::engine::cancel::check_cancelled()?;
+        let table = &*db.metadata_descriptor(table)?;
         for object in innodb_physical_objects(table) {
             for (ordinal, index) in table.iter_public_indexes().enumerate() {
                 index_ids.insert(
@@ -7063,7 +7596,7 @@ fn innodb_cached_indexes_rows(db: &Database) -> Vec<Vec<Value>> {
             .unwrap_or_else(|| synth_unmapped_index_id(page.storage_id, &index_name));
         *counts.entry((page.storage_id, index_id)).or_default() += 1;
     }
-    counts
+    Ok(counts
         .into_iter()
         .map(|((space, index_id), pages)| {
             vec![
@@ -7072,7 +7605,7 @@ fn innodb_cached_indexes_rows(db: &Database) -> Vec<Vec<Value>> {
                 Value::Int(saturating_i64(pages)),
             ]
         })
-        .collect()
+        .collect())
 }
 
 fn innodb_metrics_rows(db: &Database) -> Vec<Vec<Value>> {
@@ -7518,17 +8051,20 @@ fn wb_plan_cache_entries_rows(db: &Database) -> Vec<Vec<Value>> {
 
 /// One row per vector index in the catalog, joining static catalog
 /// metadata against any warm runtime graph. See `WB_VECTOR_INDEXES_COLUMNS`.
-fn wb_vector_indexes_rows(db: &Database, request: &SystemScanRequest) -> Vec<Vec<Value>> {
+fn wb_vector_indexes_rows(
+    db: &Database,
+    request: &SystemScanRequest,
+) -> Result<Vec<Vec<Value>>, QueryError> {
     use crate::storage::naming::normalize_name;
     use crate::storage::schema::DataTypeKind;
     let visibility = Visibility::compute(db);
     let runtime = db.vector_index_runtime_stats();
     let mut rows: Vec<Vec<Value>> = Vec::new();
-    let catalog = db.catalog();
-    visit_requested_table_descriptors(db, &catalog, request, |table| {
-        if !visibility.table_visible(&table.database, &table.name) {
-            return;
+    for_each_requested_header(db, request, |header| {
+        if !visibility.table_visible(&header.database, &header.name) {
+            return Ok(());
         }
+        let table = &*db.metadata_descriptor(header)?;
         for index in table.iter_public_indexes() {
             if !index.is_vector() {
                 continue;
@@ -7661,8 +8197,9 @@ fn wb_vector_indexes_rows(db: &Database, request: &SystemScanRequest) -> Vec<Vec
                 opt_i64(stats.map(|st| i64::from(st.retrain_requested))),
             ]);
         }
-    });
-    rows
+        Ok(())
+    })?;
+    Ok(rows)
 }
 
 fn wb_temporal_history_rows(db: &Database) -> Vec<Vec<Value>> {
@@ -8500,17 +9037,20 @@ fn wb_ddl_jobs_rows(db: &Database) -> Vec<Vec<Value>> {
     rows
 }
 
-fn wb_indexes_rows(db: &Database, request: &SystemScanRequest) -> Vec<Vec<Value>> {
+fn wb_indexes_rows(
+    db: &Database,
+    request: &SystemScanRequest,
+) -> Result<Vec<Vec<Value>>, QueryError> {
     use crate::storage::schema::IndexState;
 
     let visibility = Visibility::compute(db);
-    let catalog = db.catalog();
     let cleanup = db.global_index_cleanup_jobs();
     let mut rows = Vec::new();
-    visit_requested_table_descriptors(db, &catalog, request, |table| {
-        if !visibility.table_visible(&table.database, &table.name) {
-            return;
+    for_each_requested_header(db, request, |header| {
+        if !visibility.table_visible(&header.database, &header.name) {
+            return Ok(());
         }
+        let table = &*db.metadata_descriptor(header)?;
         for index in &table.indexes {
             let members = index
                 .global
@@ -8559,8 +9099,9 @@ fn wb_indexes_rows(db: &Database, request: &SystemScanRequest) -> Vec<Vec<Value>
                 ),
             ]);
         }
-    });
-    rows
+        Ok(())
+    })?;
+    Ok(rows)
 }
 
 fn current_visible_roles(auth: &AuthCatalog) -> std::collections::BTreeSet<AccountKey> {
@@ -9283,3 +9824,288 @@ mod tests {
     }
 }
 use std::collections::HashSet;
+
+pub(super) fn auto_increment_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {
+    let vis = Visibility::compute(db);
+    let mut rows = Vec::new();
+    for header in db.catalog().tables.values() {
+        if !vis.table_visible(&header.database, &header.name) {
+            continue;
+        }
+        crate::engine::cancel::check_cancelled()?;
+        let t = db.metadata_descriptor(header)?;
+        let Some(i) = t.auto_increment_column_index() else {
+            continue;
+        };
+        let c = &t.columns[i];
+        if vis
+            .column_privileges(&t.database, &t.name, &c.name)
+            .is_empty()
+        {
+            continue;
+        }
+        let width = match c.data_type {
+            DataTypeKind::TinyInt => 8,
+            DataTypeKind::SmallInt => 16,
+            DataTypeKind::MediumInt => 24,
+            DataTypeKind::Int => 32,
+            DataTypeKind::BigInt => 64,
+            _ => continue,
+        };
+        let max = u64::MAX >> (64 - width + u32::from(!c.unsigned));
+        let next = db.auto_increment_next_value(&t)?;
+        rows.push(vec![
+            s(&t.database),
+            s(&t.name),
+            s(&c.name),
+            s(&mysql_data_type_name(&c.data_type)),
+            s(&crate::engine::show::mysql_column_type_name(c)),
+            Value::Int(i64::from(!c.unsigned)),
+            Value::Int(i64::from(c.unsigned)),
+            Value::UInt(max),
+            next.map(Value::UInt).unwrap_or(Value::Null),
+            next.map(|n| Value::Double(n as f64 / max as f64))
+                .unwrap_or(Value::Null),
+        ]);
+    }
+    Ok(rows)
+}
+
+/// Conservative coverage checks for ordinary indexes. Unique constraints and
+/// foreign-key support are never proposed as removal candidates.
+pub(super) fn schema_index_rows(
+    db: &Database,
+    flatten: bool,
+) -> Result<Vec<Vec<Value>>, QueryError> {
+    let vis = Visibility::compute(db);
+    let mut rows = Vec::new();
+    let quote = |v: &str| format!("`{}`", v.replace('`', "``"));
+    for_each_requested_header(db, &SystemScanRequest::default(), |header| {
+        if header.system || !vis.table_visible(&header.database, &header.name) {
+            return Ok(());
+        }
+        let table = db.metadata_descriptor(header)?;
+        let qualified = || [s(&table.database), s(&table.name)];
+        let has_prefix = |idx: &IndexSchema| idx.column_prefix_lengths.iter().any(Option::is_some);
+        let mut keys = table
+            .iter_public_indexes()
+            .filter(|index| {
+                index.index_type.eq_ignore_ascii_case("BTREE")
+                    && !index.columns.is_empty()
+                    && !index.key_expressions.iter().any(Option::is_some)
+                    && index.columns.iter().all(|c| {
+                        !vis.column_privileges(&table.database, &table.name, c)
+                            .is_empty()
+                    })
+            })
+            .collect::<Vec<_>>();
+        if flatten {
+            for idx in keys {
+                let mut row = qualified().to_vec();
+                row.extend([
+                    s(&idx.name),
+                    Value::Int(i64::from(!idx.unique)),
+                    Value::Int(i64::from(has_prefix(idx))),
+                    s(&idx.columns.join(",")),
+                ]);
+                rows.push(row);
+            }
+            return Ok(());
+        }
+        if !table.foreign_keys.is_empty()
+            || !table.fk_referenced_by.is_empty()
+            || table.partitioning.is_some()
+        {
+            return Ok(());
+        }
+        keys.retain(|i| {
+            i.visible
+                && i.global.is_none()
+                && i.predicate.is_none()
+                && i.included_columns.is_empty()
+                && !has_prefix(i)
+        });
+        // Prefer the longest covering key, breaking ties by uniqueness then
+        // stable name so equivalent indexes cannot recommend dropping both.
+        keys.sort_by(|a, b| {
+            b.columns
+                .len()
+                .cmp(&a.columns.len())
+                .then(b.unique.cmp(&a.unique))
+                .then(a.name.cmp(&b.name))
+        });
+        for (pos, idx) in keys.iter().enumerate() {
+            if idx.unique || idx.primary {
+                continue;
+            }
+            crate::engine::cancel::check_cancelled()?;
+            if let Some(other) = keys[..pos].iter().find(|k| {
+                k.columns.starts_with(&idx.columns)
+                    && (0..idx.columns.len())
+                        .all(|p| k.column_direction(p) == idx.column_direction(p))
+            }) {
+                let mut row = qualified().to_vec();
+                row.extend([
+                    s(&idx.name),
+                    s(&idx.columns.join(",")),
+                    Value::Int(1),
+                    s(&other.name),
+                    s(&other.columns.join(",")),
+                    Value::Int(i64::from(!other.unique)),
+                    Value::Int(0),
+                    s(&format!(
+                        "ALTER TABLE {}.{} DROP INDEX {};",
+                        quote(&table.database),
+                        quote(&table.name),
+                        quote(&idx.name)
+                    )),
+                ]);
+                rows.push(row);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(rows)
+}
+
+/// Diagnostic scans keep only compact source state between vector batches.
+pub(crate) enum DiagnosticCursor {
+    Empty,
+    Histogram(Box<super::perf_digest::HistogramCursor>),
+    Summary(super::perf_digest::SummaryCursor),
+    Pages {
+        pages: std::vec::IntoIter<crate::storage::BufferPageDiagnostic>,
+        names: std::collections::HashMap<u64, String>,
+        lru: bool,
+        _charge: super::executor::mem_budget::ControlledMemoryCharge,
+    },
+    Variables {
+        ids: std::vec::IntoIter<u32>,
+        pending: std::vec::IntoIter<Vec<Value>>,
+        charge: super::executor::mem_budget::ControlledMemoryCharge,
+    },
+}
+impl DiagnosticCursor {
+    pub(crate) fn supports(name: &str) -> bool {
+        [
+            "performance_schema.events_statements_histogram_by_digest",
+            "performance_schema.events_statements_summary_by_digest",
+            "performance_schema.variables_by_thread",
+            "information_schema.innodb_buffer_page",
+            "information_schema.innodb_buffer_page_lru",
+        ]
+        .iter()
+        .any(|n| name.eq_ignore_ascii_case(n))
+    }
+    pub(crate) fn open(
+        db: &Database,
+        name: &str,
+        registry: &SessionRegistry,
+        request: &SystemScanRequest,
+    ) -> Result<Self, QueryError> {
+        use super::executor::mem_budget::{
+            ControlledMemoryCategory::SystemMetadata, ControlledMemoryCharge,
+        };
+        if name.eq_ignore_ascii_case("information_schema.innodb_buffer_page")
+            || name.eq_ignore_ascii_case("information_schema.innodb_buffer_page_lru")
+        {
+            if !can_view_process_metadata(db) {
+                return Err(crate::error::catalog::ER_SPECIFIC_ACCESS_DENIED_ERROR
+                    .error("Access denied; you need the PROCESS privilege for buffer pages"));
+            }
+            let mut charge = ControlledMemoryCharge::try_new(
+                SystemMetadata,
+                db.buffer_diagnostic_count().saturating_mul(256),
+            )?;
+            let names = buffer_page_table_names(db);
+            let pages = db.buffer_page_diagnostics();
+            let bytes = pages
+                .capacity()
+                .saturating_mul(256)
+                .saturating_add(names.capacity().saturating_mul(256));
+            if bytes > charge.bytes() {
+                charge.try_grow(bytes - charge.bytes())?;
+            }
+            return Ok(Self::Pages {
+                pages: pages.into_iter(),
+                names,
+                lru: name.eq_ignore_ascii_case("information_schema.innodb_buffer_page_lru"),
+                _charge: charge,
+            });
+        }
+        if !super::perf_setup::enabled() {
+            return Ok(Self::Empty);
+        }
+        if name.eq_ignore_ascii_case("performance_schema.variables_by_thread") {
+            let active = super::expr::with_active_session(|s| s.map(|s| s.connection_id));
+            let wanted = super::perf_schema::equality_u64(request, "thread_id");
+            let count = if wanted.is_some() {
+                1
+            } else {
+                registry.session_count() + 1
+            };
+            let charge = ControlledMemoryCharge::try_new(SystemMetadata, count * 4 + 4096)?;
+            let ids = registry.variable_thread_ids(active, wanted).into_iter();
+            return Ok(Self::Variables {
+                ids,
+                pending: Vec::new().into_iter(),
+                charge,
+            });
+        }
+        let cursor = super::perf_digest::HistogramCursor::open(request)?;
+        if name.eq_ignore_ascii_case("performance_schema.events_statements_summary_by_digest") {
+            return Ok(Self::Summary(super::perf_digest::SummaryCursor::open(
+                cursor,
+            )?));
+        }
+        Ok(Self::Histogram(Box::new(cursor)))
+    }
+    pub(crate) fn read(
+        &mut self,
+        db: &Database,
+        registry: &SessionRegistry,
+        request: &SystemScanRequest,
+        limit: usize,
+    ) -> Result<Vec<Vec<Value>>, QueryError> {
+        super::cancel::check_cancelled()?;
+        match self {
+            Self::Empty => Ok(vec![]),
+            Self::Histogram(cursor) => cursor.read(limit),
+            Self::Summary(cursor) => cursor.read(limit),
+            Self::Pages {
+                pages, names, lru, ..
+            } => Ok(pages
+                .by_ref()
+                .take(limit)
+                .map(|p| buffer_page_row(p, names, *lru))
+                .collect()),
+            Self::Variables {
+                ids,
+                pending,
+                charge,
+            } => {
+                let mut rows = Vec::with_capacity(limit.min(64));
+                while rows.len() < limit {
+                    rows.extend(pending.by_ref().take(limit - rows.len()));
+                    if rows.len() == limit {
+                        break;
+                    }
+                    let Some(id) = ids.next() else { break };
+                    super::cancel::check_cancelled()?;
+                    let mut point = request.clone();
+                    point
+                        .equalities
+                        .insert(0, ("thread_id".into(), Value::UInt(id.into())));
+                    let vars = super::perf_schema::variables_by_thread_rows(db, registry, &point)?;
+                    let bytes =
+                        super::executor::select::system_rows_capacity_bytes(&vars) + ids.len() * 4;
+                    if bytes > charge.bytes() {
+                        charge.try_grow(bytes - charge.bytes())?;
+                    }
+                    *pending = vars.into_iter();
+                }
+                Ok(rows)
+            }
+        }
+    }
+}

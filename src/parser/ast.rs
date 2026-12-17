@@ -4155,7 +4155,9 @@ fn sqlparser_error_location(message: &str) -> Option<(u64, u64)> {
 
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.spec == crate::error::catalog::ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT {
+        if self.spec == crate::error::catalog::ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
+            || self.spec == crate::error::catalog::ER_SP_WRONG_NO_OF_ARGS
+        {
             return f.write_str(&self.message);
         }
         write!(

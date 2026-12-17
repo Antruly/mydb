@@ -120,13 +120,26 @@ fn sys_schema_errors_and_metadata_are_honest() {
     let engine = open_test_engine(dir.path());
     let err = engine.execute("SELECT `ab系统`()").unwrap_err();
     assert!(!err.message().is_empty());
-    let err = engine
+    engine.execute("CREATE TABLE synonym_base(n INT)").unwrap();
+    engine
+        .execute("INSERT INTO synonym_base VALUES(77)")
+        .unwrap();
+    engine
         .execute("CALL sys.create_synonym_db('test', 'syn_test')")
-        .unwrap_err();
+        .unwrap();
     assert_eq!(
-        err.code(),
-        crate::error::catalog::ER_NOT_SUPPORTED_YET.code()
+        query_rows(&engine, "SELECT n FROM syn_test.synonym_base")[0][0].to_display_string(),
+        "77"
     );
+    for sql in [
+        "CALL sys.create_synonym_db('test', 'syn_test')",
+        "CALL sys.create_synonym_db('missing_syn_src', 'missing_syn_dst')",
+    ] {
+        assert_eq!(
+            engine.execute(sql).unwrap_err().code(),
+            crate::error::catalog::ER_SIGNAL_EXCEPTION.code()
+        );
+    }
     let err = engine
         .execute("CALL sys.ps_setup_enable_consumer()")
         .unwrap_err();
@@ -261,5 +274,136 @@ fn system_file_publication_failure_preserves_old_image_after_recovery() {
             .unwrap();
         assert_ne!(std::fs::read(&config).unwrap(), old);
         assert_ne!(std::fs::read(&persisted).unwrap(), settings);
+    }
+}
+
+#[test]
+fn sys_native_procedure_lifecycle() {
+    let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
+    let e = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let mut call = |sql: &str| e.execute_with_session(&mut session, sql);
+    let result = call("CALL sys.execute_prepared_stmt('SELECT 42')").unwrap();
+    let QueryResponse::MultiResult(parts) = result else {
+        panic!("missing procedure output")
+    };
+    let QueryResponse::ResultSet(rs) = &parts[0] else {
+        panic!("missing prepared result")
+    };
+    assert_eq!(rs.rows[0][0].to_display_string(), "42");
+    assert!(call("CALL sys.execute_prepared_stmt('SELECT * FROM absent_sys_table')").is_err());
+    call("CALL sys.execute_prepared_stmt('SELECT 43')").unwrap();
+    for sql in [
+        "CALL sys.ps_setup_enable_background_threads()",
+        "CALL sys.ps_setup_disable_background_threads()",
+        "CALL sys.ps_statement_avg_latency_histogram()",
+        "CALL sys.statement_performance_analyzer('snapshot',NULL,NULL)",
+        "CALL sys.statement_performance_analyzer('overall','tmp_digests',NULL)",
+        "CALL sys.statement_performance_analyzer('cleanup',NULL,NULL)",
+        "CALL sys.ps_trace_thread(1,NULL,0.002,0.001,1,0,1)",
+        "CALL sys.ps_trace_statement_digest('abc',0.002,0.001,0,0)",
+        "CALL sys.diagnostics(0.002,0.001,'current')",
+        "CALL sys.diagnostics(0.002,0.001,'medium')",
+        "CALL sys.diagnostics(0.002,0.001,'full')",
+        "CALL sys.ps_trace_statement_digest('abc',0.002,0.001,1,1)",
+        "CALL sys.ps_truncate_all_tables(1)",
+    ] {
+        let res = call(sql).unwrap_or_else(|e| panic!("{sql} {e:?}"));
+        let QueryResponse::MultiResult(parts) = res else {
+            panic!("{sql} missing results")
+        };
+        assert!(matches!(parts.last(), Some(QueryResponse::Ok)));
+        if sql.contains("overall") {
+            assert_eq!(parts.len(), 7);
+        }
+        if sql.contains("truncate") {
+            assert!(parts.len() > 10);
+        }
+    }
+    for sql in [
+        "CALL sys.statement_performance_analyzer('overall','tmp_digests',NULL)",
+        "CALL sys.diagnostics(2,0,'current')",
+        "CALL sys.ps_trace_thread(1,'out',1,1,1,0,0)",
+        "CALL sys.ps_trace_statement_digest('abc',1,0,1,1)",
+        "CALL sys.diagnostics(1,1,'unknown')",
+        "CALL sys.ps_setup_enable_background_threads(1)",
+    ] {
+        assert!(call(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn sys_saved_digest_reports_reject_stale_and_nonempty_snapshots() {
+    let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
+    let e = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let mut call = |sql: &str| e.execute_with_session(&mut session, sql);
+    call("SELECT 8 AS md_change").unwrap();
+    call("CALL sys.statement_performance_analyzer('snapshot',NULL,NULL)").unwrap();
+    for (mode, table) in [("create_tmp", "md_tmp"), ("create_table", "test.md_saved")] {
+        call(&format!(
+            "CALL sys.statement_performance_analyzer('{mode}','{table}',NULL)"
+        ))
+        .unwrap();
+        let save = format!("CALL sys.statement_performance_analyzer('save','{table}',NULL)");
+        call(&save).unwrap();
+        assert_eq!(call(&save).unwrap_err().code(), 1644);
+    }
+    call("CALL sys.statement_performance_analyzer('create_table','md_bad',NULL)").unwrap();
+    call("ALTER TABLE md_bad MODIFY COLUMN count_star VARCHAR(64)").unwrap();
+    assert_eq!(
+        call("CALL sys.statement_performance_analyzer('save','md_bad',NULL)")
+            .unwrap_err()
+            .code(),
+        1644
+    );
+    call("SELECT 8 AS md_change").unwrap();
+    for table in ["tmp_digests", "md_tmp", "test.md_saved"] {
+        let QueryResponse::MultiResult(parts) = call(&format!(
+            "CALL sys.statement_performance_analyzer('delta','{table}','analysis')"
+        ))
+        .unwrap() else {
+            panic!()
+        };
+        let QueryResponse::ResultSet(rs) = &parts[0] else {
+            panic!()
+        };
+        let matched = rs
+            .rows
+            .iter()
+            .find(|row| row[0].to_display_string().contains("md_change"))
+            .unwrap();
+        let idx = |name: &str| rs.columns.iter().position(|c| c.name == name).unwrap();
+        assert_eq!(matched[idx("exec_count")].to_display_string(), "1");
+        assert_eq!(matched[idx("max_latency")], Value::Null);
+    }
+    call("TRUNCATE TABLE performance_schema.events_statements_summary_by_digest").unwrap();
+    assert_eq!(
+        call("CALL sys.statement_performance_analyzer('delta',NULL,'analysis')")
+            .unwrap_err()
+            .code(),
+        1644
+    );
+}
+
+#[test]
+fn sys_metadata_ddl_rejects_transactions_before_first_write() {
+    let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
+    let e = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let mut call = |sql: &str| e.execute_with_session(&mut session, sql);
+    let operations = [
+        "CALL sys.statement_performance_analyzer('create_table','md_guard',NULL)",
+        "CALL sys.statement_performance_analyzer('create_tmp','tmp_guard',NULL)",
+        "CALL sys.create_synonym_db('test','syn_guard')",
+    ];
+    for sql in operations {
+        call("BEGIN").unwrap();
+        assert_eq!(call(sql).unwrap_err().code(), 1235, "{sql}");
+        call("ROLLBACK").unwrap();
+    }
+    // Reusing each name also verifies that the rejected calls left no DDL.
+    for sql in operations {
+        call(sql).unwrap();
     }
 }

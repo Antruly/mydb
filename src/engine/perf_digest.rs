@@ -785,6 +785,148 @@ fn digest_row(schema: Option<&str>, digest: Option<&str>, stat: &DigestStat) -> 
     ]
 }
 
+/// Pin digest identities under the directory locks. Read each histogram
+/// once on first use, retaining cumulative totals across output batches.
+pub(crate) struct HistogramCursor {
+    digest: Option<String>,
+    bucket: Option<usize>,
+    epoch: u64,
+    entries: std::vec::IntoIter<Arc<DigestEntry>>,
+    current: Option<Arc<DigestEntry>>,
+    buckets: [u64; HISTOGRAM_BUCKETS],
+    next: usize,
+    cumulative: u64,
+    total: u64,
+    _charge: ControlledMemoryCharge,
+}
+impl HistogramCursor {
+    pub(crate) fn open(
+        request: &super::information_schema::SystemScanRequest,
+    ) -> Result<Self, crate::types::QueryError> {
+        let mut cursor = Self::from_collector(collector())?;
+        // Only narrow canonical hex strings and exact integer buckets.
+        // The executor still evaluates the full predicate after projection.
+        for (name, value) in &request.equalities {
+            if name.eq_ignore_ascii_case("digest") {
+                if let Value::String(v) = value {
+                    if v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        cursor.digest = Some(v.clone());
+                    }
+                }
+            } else if name.eq_ignore_ascii_case("bucket_number") {
+                cursor.bucket = match value {
+                    Value::Int(v) => usize::try_from(*v).ok(),
+                    Value::UInt(v) => usize::try_from(*v).ok(),
+                    _ => None,
+                }
+                .filter(|v| *v < HISTOGRAM_BUCKETS);
+            }
+        }
+        Ok(cursor)
+    }
+    fn matches(&self, entry: &DigestEntry) -> bool {
+        self.digest.as_ref().is_none_or(|wanted| {
+            entry
+                .hash
+                .as_ref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(wanted))
+        })
+    }
+    fn from_collector(c: &DigestCollector) -> Result<Self, crate::types::QueryError> {
+        let mut charge = ControlledMemoryCharge::try_new(
+            ControlledMemoryCategory::SystemMetadata,
+            std::mem::size_of::<Self>(),
+        )?;
+        let (entries, epoch) = loop {
+            super::cancel::check_cancelled()?;
+            let directories: Vec<_> = c.directory.iter().map(|shard| shard.read()).collect();
+            let registry = c.registry.lock();
+            let count = registry.total + usize::from(registry.overflow.is_some());
+            let bytes =
+                std::mem::size_of::<Self>() + count * std::mem::size_of::<Arc<DigestEntry>>();
+            if charge.bytes() < bytes {
+                drop(registry);
+                drop(directories);
+                charge.try_grow(bytes - charge.bytes())?;
+                continue;
+            }
+            let mut entries = Vec::with_capacity(count);
+            entries.extend(
+                directories
+                    .iter()
+                    .flat_map(|dir| dir.values())
+                    .flat_map(|map| map.values())
+                    .cloned(),
+            );
+            entries.extend(registry.overflow.iter().cloned());
+            break (
+                entries.into_iter(),
+                c.histogram_epoch.load(Ordering::Acquire),
+            );
+        };
+        Ok(Self {
+            entries,
+            epoch,
+            digest: None,
+            bucket: None,
+            current: None,
+            buckets: [0; HISTOGRAM_BUCKETS],
+            next: HISTOGRAM_BUCKETS,
+            cumulative: 0,
+            total: 0,
+            _charge: charge,
+        })
+    }
+    pub(crate) fn read(
+        &mut self,
+        limit: usize,
+    ) -> Result<Vec<Vec<Value>>, crate::types::QueryError> {
+        let mut rows = Vec::with_capacity(limit.min(64));
+        while rows.len() < limit {
+            if self.next == HISTOGRAM_BUCKETS {
+                super::cancel::check_cancelled()?;
+                let Some(entry) = self.entries.next() else {
+                    break;
+                };
+                if !self.matches(&entry) {
+                    continue;
+                }
+                self.buckets = entry.snapshot(self.epoch).histogram;
+                self.total = self.buckets.iter().copied().fold(0, u64::saturating_add);
+                self.next = self.bucket.unwrap_or(0);
+                self.cumulative = self.buckets[..self.next]
+                    .iter()
+                    .copied()
+                    .fold(0, u64::saturating_add);
+                self.current = Some(entry);
+            }
+            let entry = self.current.as_ref().unwrap();
+            let i = self.next;
+            self.cumulative = self.cumulative.saturating_add(self.buckets[i]);
+            rows.push(vec![
+                opt_str((!entry.schema.is_empty()).then_some(entry.schema.as_ref())),
+                opt_str(entry.hash.as_deref()),
+                u(i as u64),
+                u(histogram_low(i)),
+                u(histogram_high(i)),
+                u(self.buckets[i]),
+                u(self.cumulative),
+                Value::Double(if self.total == 0 {
+                    0.0
+                } else {
+                    self.cumulative as f64 / self.total as f64
+                }),
+            ]);
+            self.next = if self.bucket.is_some() {
+                HISTOGRAM_BUCKETS
+            } else {
+                self.next + 1
+            };
+        }
+        Ok(rows)
+    }
+}
+
 pub(crate) fn histogram_global_rows() -> Vec<Vec<Value>> {
     collector().histogram_global_rows()
 }
@@ -1037,6 +1179,18 @@ mod tests {
         assert_eq!(collector.row_count(), 15);
         let by_digest = collector.histogram_by_digest_rows();
         assert_eq!(by_digest.len(), 15 * HISTOGRAM_BUCKETS);
+        let mut cursor = HistogramCursor::from_collector(&collector).unwrap();
+        let mut streamed = Vec::new();
+        for n in [1, 63, 64, 65].into_iter().cycle() {
+            let batch = cursor.read(n).unwrap();
+            if batch.is_empty() {
+                break;
+            }
+            assert!(batch.len() <= n);
+            streamed.extend(batch);
+        }
+        assert_eq!(streamed, by_digest);
+        assert!(cursor.read(64).unwrap().is_empty());
         assert!(by_digest.iter().all(|row| row.len() == 8));
         assert!(by_digest
             .iter()
@@ -1392,5 +1546,424 @@ mod tests {
         assert_eq!(histogram_high(2), 10_964_781);
         assert_eq!(histogram_high(100), 1_000_000_000);
         assert_eq!(histogram_high(449), u64::MAX);
+    }
+}
+
+/// Project the same merged counters as PFS without materializing its wide rows.
+pub(crate) struct ReportSnapshot {
+    generation: Option<u64>,
+    delta: bool,
+    entries: Vec<(Option<String>, Option<String>, DigestStat)>,
+    _charge: ControlledMemoryCharge,
+}
+impl std::fmt::Debug for ReportSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReportSnapshot")
+            .field("entries", &self.entries.len())
+            .finish()
+    }
+}
+impl ReportSnapshot {
+    pub(super) fn capture() -> Result<Self, crate::types::QueryError> {
+        let mut charge = ControlledMemoryCharge::try_new(
+            ControlledMemoryCategory::SystemMetadata,
+            row_count().saturating_mul(std::mem::size_of::<DigestStat>() + 2048),
+        )?;
+        let generation = collector().generation.load(Ordering::Acquire);
+        let entries = collector().snapshot();
+        if generation != collector().generation.load(Ordering::Acquire) {
+            return Err(snapshot_error("Digest counters were reset during capture"));
+        }
+        let bytes = entries
+            .iter()
+            .map(|(_, _, d)| {
+                std::mem::size_of::<DigestStat>()
+                    + 256
+                    + d.digest_text.as_ref().map_or(0, String::len)
+                    + d.query_sample_text.as_ref().map_or(0, String::len)
+            })
+            .sum::<usize>();
+        if bytes > charge.bytes() {
+            charge.try_grow(bytes - charge.bytes())?;
+        }
+        Ok(Self {
+            generation: Some(generation),
+            delta: false,
+            entries,
+            _charge: charge,
+        })
+    }
+}
+pub(super) fn sys_rows(
+    def: &super::information_schema::SystemTableDef,
+) -> Result<Vec<Vec<Value>>, crate::types::QueryError> {
+    report_rows(def, None, 0)
+}
+pub(super) fn report_rows(
+    def: &super::information_schema::SystemTableDef,
+    saved: Option<&ReportSnapshot>,
+    row_limit: usize,
+) -> Result<Vec<Vec<Value>>, crate::types::QueryError> {
+    use super::perf_statement_stats::WorkField::*;
+    if !super::perf_setup::enabled() {
+        return Ok(Vec::new());
+    }
+    let raw = def.name.starts_with("x$");
+    let name = def.name.trim_start_matches("x$");
+    let limit = if raw {
+        0
+    } else {
+        super::sys_schema::config_value("statement_truncate_len", None)?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(64)
+    };
+    let live;
+    let source = if let Some(saved) = saved {
+        saved
+    } else {
+        live = ReportSnapshot::capture()?;
+        &live
+    };
+    // Sort a pointer vector, keeping the full histogram and text payloads
+    // shared across all six reports in a session snapshot.
+    let _order = ControlledMemoryCharge::try_new(
+        ControlledMemoryCategory::SystemMetadata,
+        source
+            .entries
+            .len()
+            .saturating_mul(2 * std::mem::size_of::<usize>()),
+    )?;
+    let mut entries = source.entries.iter().collect::<Vec<_>>();
+    if matches!(
+        name,
+        "ps_digest_avg_latency_distribution"
+            | "ps_digest_95th_percentile_by_avg_us"
+            | "statements_with_runtimes_in_95th_percentile"
+    ) {
+        let micros = |stat: &DigestStat| {
+            let avg = stat.metrics.sum_timer_wait / stat.metrics.count_star.max(1);
+            avg / 1_000_000 + u64::from(avg % 1_000_000 >= 500_000)
+        };
+        let mut dist = std::collections::BTreeMap::<u64, u64>::new();
+        for (_, _, stat) in &entries {
+            super::cancel::check_cancelled()?;
+            *dist.entry(micros(stat)).or_default() += 1;
+        }
+        if name == "ps_digest_avg_latency_distribution" {
+            return Ok(dist
+                .into_iter()
+                .map(|(us, n)| vec![u(n), Value::Decimal(us.to_string())])
+                .collect());
+        }
+        let mut count = 0;
+        let Some(cut) = dist.into_iter().find_map(|(us, n)| {
+            count += n;
+            (count * 100 > 95 * entries.len() as u64).then_some(us)
+        }) else {
+            return Ok(Vec::new());
+        };
+        if name == "ps_digest_95th_percentile_by_avg_us" {
+            return Ok(vec![vec![
+                Value::Decimal(cut.to_string()),
+                Value::Decimal(format!("{:.4}", count as f64 / entries.len() as f64)),
+            ]]);
+        }
+        entries.retain(|(_, _, stat)| micros(stat) >= cut);
+    }
+    entries.sort_by_key(|(_, _, stat)| std::cmp::Reverse(stat.metrics.sum_timer_wait));
+    let mut rows = Vec::new();
+    for (schema, digest, stat) in entries {
+        crate::engine::cancel::check_cancelled()?;
+        let m = &stat.metrics;
+        let w = |f| m.work.get(f);
+        let scan = w(NoIndexUsed) > 0 || w(NoGoodIndexUsed) > 0;
+        if !match name {
+            "statements_with_errors_or_warnings" => m.sum_errors > 0 || m.sum_warnings > 0,
+            "statements_with_full_table_scans" => scan,
+            "statements_with_sorting" => w(SortRows) > 0 || w(SortRange) > 0 || w(SortScan) > 0,
+            "statements_with_temp_tables" => w(TmpTables) > 0 || w(TmpDiskTables) > 0,
+            "statement_analysis" | "statements_with_runtimes_in_95th_percentile" => true,
+            _ => unreachable!("registered statement view"),
+        } {
+            continue;
+        }
+        let n = m.count_star.max(1);
+        let avg = |x: u64| Value::Decimal(((x as u128 + n as u128 / 2) / n as u128).to_string());
+        let pct =
+            |x: u64, d: u64| Value::Decimal(format!("{:.2}", 100.0 * x as f64 / d.max(1) as f64));
+        let time = |x: u64| {
+            if raw {
+                u(x)
+            } else {
+                Value::String(super::expr::format_pico_time(x as f64))
+            }
+        };
+        let bytes = |x: u64| {
+            if raw {
+                u(x)
+            } else {
+                Value::String(super::expr::format_bytes(x as f64))
+            }
+        };
+        let row = def
+            .columns
+            .iter()
+            .map(|col| match col.name {
+                "query" => opt_string(stat.digest_text.as_ref().map(|q| {
+                    if raw {
+                        q.clone()
+                    } else {
+                        super::expr::truncate_statement(q, limit)
+                    }
+                })),
+                "db" => opt_str(schema.as_deref()),
+                "digest" => opt_str(digest.as_deref()),
+                "full_scan" => Value::String(if scan { "*" } else { "" }.into()),
+                "exec_count" => u(m.count_star),
+                "exec_secondary_count" => u(0),
+                "err_count" | "errors" => u(m.sum_errors),
+                "warn_count" | "warnings" => u(m.sum_warnings),
+                "error_pct" => pct(m.sum_errors, n),
+                "warning_pct" => pct(m.sum_warnings, n),
+                "total_latency" => time(m.sum_timer_wait),
+                "max_latency" | "max_controlled_memory" | "max_total_memory" | "first_seen"
+                    if source.delta =>
+                {
+                    Value::Null
+                }
+                "max_latency" => time(m.max_timer_wait),
+                "avg_latency" => time(m.sum_timer_wait / n),
+                "lock_latency" => time(m.sum_lock_time),
+                "cpu_latency" => time(w(CpuTime)),
+                "rows_sent" => u(m.sum_rows_sent),
+                "rows_sent_avg" => avg(m.sum_rows_sent),
+                "rows_examined" => u(m.sum_rows_examined),
+                "rows_examined_avg" => avg(m.sum_rows_examined),
+                "rows_affected" => u(m.sum_rows_affected),
+                "rows_affected_avg" => avg(m.sum_rows_affected),
+                "tmp_tables" | "memory_tmp_tables" => u(w(TmpTables)),
+                "tmp_disk_tables" | "disk_tmp_tables" => u(w(TmpDiskTables)),
+                "avg_tmp_tables_per_query" => avg(w(TmpTables)),
+                "tmp_tables_to_disk_pct" => pct(w(TmpDiskTables), w(TmpTables)),
+                "rows_sorted" => u(w(SortRows)),
+                "sort_merge_passes" => u(w(SortMergePasses)),
+                "avg_sort_merges" => avg(w(SortMergePasses)),
+                "avg_rows_sorted" => avg(w(SortRows)),
+                "sorts_using_scans" => u(w(SortScan)),
+                "sort_using_range" => u(w(SortRange)),
+                "no_index_used_count" => u(w(NoIndexUsed)),
+                "no_good_index_used_count" => u(w(NoGoodIndexUsed)),
+                "no_index_used_pct" => pct(w(NoIndexUsed), n),
+                "max_controlled_memory" => bytes(w(MaxControlledMemory)),
+                "max_total_memory" => bytes(w(MaxTotalMemory)),
+                "first_seen" => Value::String(format_ts6(stat.first_seen)),
+                "last_seen" => Value::String(format_ts6(stat.last_seen)),
+                _ => unreachable!("unknown statement column {}", col.name),
+            })
+            .collect();
+        rows.push(row);
+        if row_limit > 0 && rows.len() == row_limit {
+            break;
+        }
+    }
+    Ok(rows)
+}
+
+fn snapshot_error(msg: &str) -> crate::types::QueryError {
+    crate::error::catalog::ER_SIGNAL_EXCEPTION.error(msg.to_owned())
+}
+impl ReportSnapshot {
+    pub(super) fn rows(&self) -> impl Iterator<Item = Vec<Value>> + '_ {
+        self.entries
+            .iter()
+            .map(|(schema, digest, stat)| digest_row(schema.as_deref(), digest.as_deref(), stat))
+    }
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub(super) fn max_rows() -> usize {
+        collector().max_digests.saturating_add(1)
+    }
+    pub(super) fn captured_here(&self) -> bool {
+        self.generation.is_some() && !self.delta
+    }
+    pub(super) fn from_rows(rows: Vec<Vec<Value>>) -> Result<Self, crate::types::QueryError> {
+        use std::collections::HashSet;
+        if rows.len() > Self::max_rows() {
+            return Err(snapshot_error("Too many digest rows"));
+        }
+        let mut charge = ControlledMemoryCharge::try_new(
+            ControlledMemoryCategory::SystemMetadata,
+            rows.len()
+                .saturating_mul(std::mem::size_of::<DigestStat>() + 512),
+        )?;
+        let mut entries = Vec::with_capacity(rows.len());
+        let mut seen = HashSet::with_capacity(rows.len());
+        let invalid = || snapshot_error("Invalid digest snapshot row");
+        for row in rows {
+            super::cancel::check_cancelled()?;
+            if row.len() != 39 {
+                return Err(invalid());
+            }
+            let text = |i: usize| match &row[i] {
+                Value::Null => Ok(None),
+                Value::String(v) if v.len() <= MAX_SAMPLE_BYTES => Ok(Some(v.clone())),
+                _ => Err(invalid()),
+            };
+            let num = |i: usize| {
+                row[i]
+                    .to_display_string()
+                    .parse::<u64>()
+                    .map_err(|_| invalid())
+            };
+            let time = |i: usize| {
+                chrono::NaiveDateTime::parse_from_str(
+                    &row[i].to_display_string(),
+                    "%Y-%m-%d %H:%M:%S%.f",
+                )
+                .ok()
+                .and_then(|dt| dt.and_local_timezone(chrono::Local).earliest())
+                .map(|d| d.timestamp_micros())
+                .ok_or_else(invalid)
+            };
+            let (schema, digest) = (text(0)?, text(1)?);
+            if schema.as_ref().is_some_and(|v| v.len() > 256)
+                || digest.as_ref().is_some_and(|v| v.len() > 64)
+                || !seen.insert((schema.clone(), digest.clone()))
+            {
+                return Err(invalid());
+            }
+            let query = text(2)?;
+            charge.try_grow(query.as_ref().map_or(0, String::len) + 512)?;
+            let mut stat = DigestStat::new(query, time(31)?);
+            stat.last_seen = time(32)?;
+            let m = &mut stat.metrics;
+            m.count_star = num(3)?;
+            m.sum_timer_wait = num(4)?;
+            m.min_timer_wait = num(5)?;
+            m.max_timer_wait = num(7)?;
+            m.sum_lock_time = num(8)?;
+            m.sum_errors = num(9)?;
+            m.sum_warnings = num(10)?;
+            m.sum_rows_affected = num(11)?;
+            m.sum_rows_sent = num(12)?;
+            m.sum_rows_examined = num(13)?;
+            for (i, v) in m.work.values[..16].iter_mut().enumerate() {
+                *v = num(14 + i)?;
+            }
+            entries.push((schema, digest, stat));
+        }
+        Ok(Self {
+            entries,
+            generation: None,
+            delta: false,
+            _charge: charge,
+        })
+    }
+
+    /// Only additive metrics can be subtracted. Interval maxima and the
+    /// first observation time cannot be recovered from cumulative extrema.
+    pub(super) fn difference(base: &Self) -> Result<Self, crate::types::QueryError> {
+        let mut end = Self::capture()?;
+        let reset = || {
+            snapshot_error(
+                "Digest counters changed generation or regressed. Capture a new baseline",
+            )
+        };
+        if base.generation.is_some() && base.generation != end.generation {
+            return Err(reset());
+        }
+        let _index = ControlledMemoryCharge::try_new(
+            ControlledMemoryCategory::SystemMetadata,
+            base.len().saturating_mul(128),
+        )?;
+        let mut prior = std::collections::HashMap::with_capacity(base.len());
+        for (schema, digest, stat) in &base.entries {
+            prior.insert((schema.as_deref(), digest.as_deref()), stat);
+        }
+        for (schema, digest, stat) in &mut end.entries {
+            super::cancel::check_cancelled()?;
+            let Some(old) = prior.remove(&(schema.as_deref(), digest.as_deref())) else {
+                continue;
+            };
+            let m = &mut stat.metrics;
+            let b = &old.metrics;
+            if old.first_seen != stat.first_seen {
+                return Err(reset());
+            }
+            macro_rules! subtract {
+                ($($field:ident),*) => {
+                    $(m.$field = m.$field.checked_sub(b.$field).ok_or_else(reset)?;)*
+                }
+            }
+            subtract!(
+                count_star,
+                sum_timer_wait,
+                sum_lock_time,
+                sum_errors,
+                sum_warnings,
+                sum_rows_affected,
+                sum_rows_sent,
+                sum_rows_examined
+            );
+            for (v, prev) in m.work.values[..14].iter_mut().zip(&b.work.values[..14]) {
+                *v = v.checked_sub(*prev).ok_or_else(reset)?;
+            }
+        }
+        if !prior.is_empty() {
+            return Err(reset());
+        }
+        end.entries.retain(|(_, _, s)| s.metrics.count_star > 0);
+        end.delta = true;
+        Ok(end)
+    }
+}
+
+/// Keep the previous count/digest/schema ordering without materializing
+/// every histogram, query text and formatted timestamp for a short LIMIT.
+pub(crate) struct SummaryCursor {
+    epoch: u64,
+    ordered: std::vec::IntoIter<(u64, Arc<DigestEntry>)>,
+    _charge: ControlledMemoryCharge,
+}
+impl SummaryCursor {
+    pub(crate) fn open(mut cursor: HistogramCursor) -> Result<Self, crate::types::QueryError> {
+        let size = cursor.entries.len();
+        let charge = ControlledMemoryCharge::try_new(
+            ControlledMemoryCategory::SystemMetadata,
+            size.saturating_mul(std::mem::size_of::<(u64, Arc<DigestEntry>)>()),
+        )?;
+        let mut ordered = Vec::with_capacity(size);
+        while let Some(entry) = cursor.entries.next() {
+            super::cancel::check_cancelled()?;
+            if cursor.matches(&entry) {
+                ordered.push((entry.count(), entry));
+            }
+        }
+        ordered.sort_unstable_by(|(a, x), (b, y)| {
+            b.cmp(a)
+                .then_with(|| x.hash.cmp(&y.hash))
+                .then_with(|| x.schema.cmp(&y.schema))
+        });
+        Ok(Self {
+            epoch: cursor.epoch,
+            ordered: ordered.into_iter(),
+            _charge: charge,
+        })
+    }
+    pub(crate) fn read(
+        &mut self,
+        limit: usize,
+    ) -> Result<Vec<Vec<Value>>, crate::types::QueryError> {
+        let mut rows = Vec::with_capacity(limit.min(self.ordered.len()));
+        for (_, entry) in self.ordered.by_ref().take(limit) {
+            super::cancel::check_cancelled()?;
+            rows.push(digest_row(
+                (!entry.schema.is_empty()).then_some(entry.schema.as_ref()),
+                entry.hash.as_deref(),
+                &entry.snapshot(self.epoch),
+            ));
+        }
+        Ok(rows)
     }
 }

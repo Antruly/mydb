@@ -19,7 +19,9 @@ PS_IS_ACCOUNT_ENABLED(user [, host [, ...]])
 
 ## Return Value
 
-Returns the string `YES` after evaluating its arguments. The current helper does not look up the supplied account in setup_actors and does not prove that a named account exists or is instrumented.
+The unqualified form returns the string `YES` after evaluating its arguments. The current helper does not look up the supplied account in setup_actors and does not prove that a named account exists or is instrumented.
+
+The qualified form `sys.ps_is_account_enabled(host, user)` requires two arguments in that order and evaluates the active setup_actors rules.
 
 ## Examples
 
@@ -35,7 +37,7 @@ YES
 
 ## Notes
 
-- At least one argument is required. All supplied expressions are evaluated, but their values are not validated as existing accounts or instrumentation settings.
+- The unqualified form requires at least one argument. All supplied expressions are evaluated, but their values are not validated as existing accounts or instrumentation settings.
 
 ## Related Functions
 

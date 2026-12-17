@@ -46,7 +46,8 @@ pub(crate) struct VariableProvenance {
 }
 
 pub struct Registry {
-    provenance: parking_lot::RwLock<HashMap<&'static str, VariableProvenance>>,
+    provenance:
+        crate::engine::perf_native::ObservedRwLock<HashMap<&'static str, VariableProvenance>>,
     /// Lowercase canonical name → entry.
     by_name: NameIndex<Arc<SysVar>>,
     /// Alias name → canonical name. Aliases share the same entry.
@@ -97,6 +98,9 @@ impl Registry {
             .collect();
     }
 
+    pub(crate) fn provenance_lock_snapshot(&self) -> (u64, Option<u64>, u64) {
+        self.provenance.snapshot()
+    }
     pub(crate) fn provenance(&self, name: &str) -> Option<VariableProvenance> {
         self.provenance.read().get(name).cloned()
     }
@@ -175,15 +179,33 @@ impl Registry {
         session: Option<&SessionContext>,
         db: Option<&Database>,
     ) -> Result<Vec<VariableRow>, QueryError> {
+        self.snapshot_matching(scope, session, db, None)
+    }
+
+    pub(crate) fn snapshot_matching(
+        &self,
+        scope: Scope,
+        session: Option<&SessionContext>,
+        db: Option<&Database>,
+        name: Option<&str>,
+    ) -> Result<Vec<VariableRow>, QueryError> {
         let ctx = ReadCtx::new(session, db, scope);
-        // Registry entries are immutable after initialization. Snapshotting
-        // needs no ownership, so avoid shared Arc refcounts for every row.
-        let mut rows = Vec::with_capacity(self.sorted_names.len());
-        for var in self
-            .sorted_names
-            .iter()
-            .filter_map(|name| self.by_name.get(name))
-        {
+        let names = match name {
+            None => self.sorted_names.as_slice(),
+            Some(name) => {
+                // SHOW views expose canonical names only. Do not resolve aliases.
+                let lower = name.to_ascii_lowercase();
+                let Ok(index) = self
+                    .sorted_names
+                    .binary_search_by(|n| (*n).cmp(lower.as_str()))
+                else {
+                    return Ok(Vec::new());
+                };
+                &self.sorted_names[index..=index]
+            }
+        };
+        let mut rows = Vec::with_capacity(names.len());
+        for var in names.iter().filter_map(|name| self.by_name.get(name)) {
             let effective_scope = match (scope, var.scope()) {
                 // Session-scope view of a Global-only var: still return
                 // the global value (MySQL behaviour).

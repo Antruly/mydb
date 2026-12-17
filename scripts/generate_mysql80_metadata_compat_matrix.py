@@ -159,6 +159,10 @@ def main() -> int:
                 surface["data_source"] = "prepared_xa_transactions"
                 surface["replication_semantics"] = "node_local_recoverable_state"
                 surface["visibility"] = "xa_recover_admin"
+            elif upper == "PROFILING":
+                surface["data_source"] = "node_runtime"
+                surface["replication_semantics"] = "node_local"
+                surface["visibility"] = "current_session"
             elif upper in NODE_LOCAL_OBJECTS:
                 surface["data_source"] = "node_runtime"
                 surface["replication_semantics"] = "node_local"
@@ -177,10 +181,24 @@ def main() -> int:
                 surface["data_source"] = "data_dictionary_catalog"
                 surface["replication_semantics"] = "replicated_catalog"
             surface["pushdown"] = ["TABLE_SCHEMA", "TABLE_NAME"] if upper in {
-                "TABLES", "COLUMNS", "STATISTICS", "WB_ZONE_MAPS"
+                "TABLES", "COLUMNS", "STATISTICS", "PARTITIONS", "TABLE_CONSTRAINTS",
+                "KEY_COLUMN_USAGE", "WB_ZONE_MAPS", "WB_ZONE_MAP_STORAGE",
+                "WB_ROW_SECURITY_POLICIES", "WB_INDEXES", "WB_VECTOR_INDEXES",
             } else []
             if upper in {"COLUMNS", "WB_ZONE_MAPS"}:
                 surface["pushdown"].append("COLUMN_NAME")
+            if upper == "REFERENTIAL_CONSTRAINTS":
+                surface["pushdown"] = ["TABLE_NAME"]
+            if upper in {"WB_ZONE_MAPS", "WB_ZONE_MAP_STORAGE"}:
+                surface["pushdown"].append("STORAGE_ID")
+            if surface["pushdown"]:
+                surface["candidate_selection"] = (
+                    "relation_key_or_filter" if upper in {
+                        "TABLES", "COLUMNS", "STATISTICS", "PARTITIONS", "TABLE_CONSTRAINTS",
+                        "KEY_COLUMN_USAGE", "WB_INDEXES", "WB_VECTOR_INDEXES",
+                    } else "producer_filter"
+                )
+                surface["residual_predicate"] = "recheck_except_proven_exact_count"
             surface["test_coverage"] = ["registry_contract", "producer_scenario"]
         surfaces.append(surface)
         class_counts[compatibility_class] = class_counts.get(compatibility_class, 0) + 1
@@ -198,7 +216,7 @@ def main() -> int:
         raise SystemExit("duplicate normalized information_schema name")
     payload = {
         "version": 2,
-        "reviewed_at": "2026-11-17",
+        "reviewed_at": "2026-12-16",
         "oracle_mysql_baseline": "8.0.46 Community",
         "description": (
             "Per-object information_schema compatibility matrix. Extra legacy, "

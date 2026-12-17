@@ -1,0 +1,1323 @@
+mysql	columns_priv	Host		ascii	ascii_general_ci	PRI				255	255	\N
+mysql	columns_priv	Db		utf8mb3	utf8mb3_bin	PRI				64	192	\N
+mysql	columns_priv	User		utf8mb3	utf8mb3_bin	PRI				32	96	\N
+mysql	columns_priv	Table_name		utf8mb3	utf8mb3_bin	PRI				64	192	\N
+mysql	columns_priv	Column_name		utf8mb3	utf8mb3_bin	PRI				64	192	\N
+mysql	columns_priv	Timestamp	CURRENT_TIMESTAMP	\N	\N		DEFAULT_GENERATED on update CURRENT_TIMESTAMP			\N	\N	\N
+mysql	columns_priv	Column_priv		utf8mb3	utf8mb3_general_ci					31	93	\N
+mysql	component	component_id	\N	\N	\N	PRI	auto_increment			\N	\N	10
+mysql	component	component_group_id	\N	\N	\N					\N	\N	10
+mysql	component	component_urn	\N	utf8mb3	utf8mb3_general_ci					65535	65535	\N
+mysql	db	Host		ascii	ascii_general_ci	PRI				255	255	\N
+mysql	db	Db		utf8mb3	utf8mb3_bin	PRI				64	192	\N
+mysql	db	User		utf8mb3	utf8mb3_bin	PRI				32	96	\N
+mysql	db	Select_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	db	Insert_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	db	Update_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	db	Delete_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	db	Create_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	db	Drop_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	db	Grant_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	db	References_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	db	Index_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	db	Alter_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	db	Create_tmp_table_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	db	Lock_tables_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	db	Create_view_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	db	Show_view_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	db	Create_routine_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	db	Alter_routine_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	db	Execute_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	db	Event_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	db	Trigger_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	default_roles	HOST		ascii	ascii_general_ci	PRI				255	255	\N
+mysql	default_roles	USER		utf8mb3	utf8mb3_bin	PRI				32	96	\N
+mysql	default_roles	DEFAULT_ROLE_HOST	%	ascii	ascii_general_ci	PRI				255	255	\N
+mysql	default_roles	DEFAULT_ROLE_USER		utf8mb3	utf8mb3_bin	PRI				32	96	\N
+mysql	engine_cost	engine_name	\N	utf8mb3	utf8mb3_general_ci	PRI				64	192	\N
+mysql	engine_cost	device_type	\N	\N	\N	PRI				\N	\N	10
+mysql	engine_cost	cost_name	\N	utf8mb3	utf8mb3_general_ci	PRI				64	192	\N
+mysql	engine_cost	cost_value	\N	\N	\N					\N	\N	12
+mysql	engine_cost	last_update	CURRENT_TIMESTAMP	\N	\N		DEFAULT_GENERATED on update CURRENT_TIMESTAMP			\N	\N	\N
+mysql	engine_cost	comment	\N	utf8mb3	utf8mb3_general_ci					1024	3072	\N
+mysql	engine_cost	default_value	\N	\N	\N		VIRTUAL GENERATED		(case `cost_name` when _utf8mb4\'io_block_read_cost\' then 1.0 when _utf8mb4\'memory_block_read_cost\' then 0.25 else NULL end)	\N	\N	12
+mysql	func	name		utf8mb3	utf8mb3_bin	PRI				64	192	\N
+mysql	func	ret	0	\N	\N					\N	\N	3
+mysql	func	dl		utf8mb3	utf8mb3_bin					128	384	\N
+mysql	func	type	\N	utf8mb3	utf8mb3_general_ci					9	27	\N
+mysql	general_log	event_time	CURRENT_TIMESTAMP(6)	\N	\N		DEFAULT_GENERATED on update CURRENT_TIMESTAMP(6)			\N	\N	\N
+mysql	general_log	user_host	\N	utf8mb3	utf8mb3_general_ci					16777215	16777215	\N
+mysql	general_log	thread_id	\N	\N	\N					\N	\N	20
+mysql	general_log	server_id	\N	\N	\N					\N	\N	10
+mysql	general_log	command_type	\N	utf8mb3	utf8mb3_general_ci					64	192	\N
+mysql	general_log	argument	\N	\N	\N					16777215	16777215	\N
+mysql	global_grants	USER		utf8mb3	utf8mb3_bin	PRI				32	96	\N
+mysql	global_grants	HOST		ascii	ascii_general_ci	PRI				255	255	\N
+mysql	global_grants	PRIV		utf8mb3	utf8mb3_general_ci	PRI				32	96	\N
+mysql	global_grants	WITH_GRANT_OPTION	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	gtid_executed	source_uuid	\N	utf8mb4	utf8mb4_0900_ai_ci	PRI		uuid of the source where the transaction was originally executed.		36	144	\N
+mysql	gtid_executed	interval_start	\N	\N	\N	PRI		First number of interval.		\N	\N	19
+mysql	gtid_executed	interval_end	\N	\N	\N			Last number of interval.		\N	\N	19
+mysql	help_category	help_category_id	\N	\N	\N	PRI				\N	\N	5
+mysql	help_category	name	\N	utf8mb3	utf8mb3_general_ci	UNI				64	192	\N
+mysql	help_category	parent_category_id	\N	\N	\N					\N	\N	5
+mysql	help_category	url	\N	utf8mb3	utf8mb3_general_ci					65535	65535	\N
+mysql	help_keyword	help_keyword_id	\N	\N	\N	PRI				\N	\N	10
+mysql	help_keyword	name	\N	utf8mb3	utf8mb3_general_ci	UNI				64	192	\N
+mysql	help_relation	help_topic_id	\N	\N	\N	PRI				\N	\N	10
+mysql	help_relation	help_keyword_id	\N	\N	\N	PRI				\N	\N	10
+mysql	help_topic	help_topic_id	\N	\N	\N	PRI				\N	\N	10
+mysql	help_topic	name	\N	utf8mb3	utf8mb3_general_ci	UNI				64	192	\N
+mysql	help_topic	help_category_id	\N	\N	\N					\N	\N	5
+mysql	help_topic	description	\N	utf8mb3	utf8mb3_general_ci					65535	65535	\N
+mysql	help_topic	example	\N	utf8mb3	utf8mb3_general_ci					65535	65535	\N
+mysql	help_topic	url	\N	utf8mb3	utf8mb3_general_ci					65535	65535	\N
+mysql	innodb_index_stats	database_name	\N	utf8mb3	utf8mb3_bin	PRI				64	192	\N
+mysql	innodb_index_stats	table_name	\N	utf8mb3	utf8mb3_bin	PRI				199	597	\N
+mysql	innodb_index_stats	index_name	\N	utf8mb3	utf8mb3_bin	PRI				64	192	\N
+mysql	innodb_index_stats	last_update	CURRENT_TIMESTAMP	\N	\N		DEFAULT_GENERATED on update CURRENT_TIMESTAMP			\N	\N	\N
+mysql	innodb_index_stats	stat_name	\N	utf8mb3	utf8mb3_bin	PRI				64	192	\N
+mysql	innodb_index_stats	stat_value	\N	\N	\N					\N	\N	20
+mysql	innodb_index_stats	sample_size	\N	\N	\N					\N	\N	20
+mysql	innodb_index_stats	stat_description	\N	utf8mb3	utf8mb3_bin					1024	3072	\N
+mysql	innodb_table_stats	database_name	\N	utf8mb3	utf8mb3_bin	PRI				64	192	\N
+mysql	innodb_table_stats	table_name	\N	utf8mb3	utf8mb3_bin	PRI				199	597	\N
+mysql	innodb_table_stats	last_update	CURRENT_TIMESTAMP	\N	\N		DEFAULT_GENERATED on update CURRENT_TIMESTAMP			\N	\N	\N
+mysql	innodb_table_stats	n_rows	\N	\N	\N					\N	\N	20
+mysql	innodb_table_stats	clustered_index_size	\N	\N	\N					\N	\N	20
+mysql	innodb_table_stats	sum_of_other_index_sizes	\N	\N	\N					\N	\N	20
+mysql	ndb_binlog_index	Position	\N	\N	\N					\N	\N	20
+mysql	ndb_binlog_index	File	\N	latin1	latin1_swedish_ci					255	255	\N
+mysql	ndb_binlog_index	epoch	\N	\N	\N	PRI				\N	\N	20
+mysql	ndb_binlog_index	inserts	\N	\N	\N					\N	\N	10
+mysql	ndb_binlog_index	updates	\N	\N	\N					\N	\N	10
+mysql	ndb_binlog_index	deletes	\N	\N	\N					\N	\N	10
+mysql	ndb_binlog_index	schemaops	\N	\N	\N					\N	\N	10
+mysql	ndb_binlog_index	orig_server_id	\N	\N	\N	PRI				\N	\N	10
+mysql	ndb_binlog_index	orig_epoch	\N	\N	\N	PRI				\N	\N	20
+mysql	ndb_binlog_index	gci	\N	\N	\N					\N	\N	10
+mysql	ndb_binlog_index	next_position	\N	\N	\N					\N	\N	20
+mysql	ndb_binlog_index	next_file	\N	latin1	latin1_swedish_ci					255	255	\N
+mysql	password_history	Host		ascii	ascii_general_ci	PRI				255	255	\N
+mysql	password_history	User		utf8mb3	utf8mb3_bin	PRI				32	96	\N
+mysql	password_history	Password_timestamp	CURRENT_TIMESTAMP(6)	\N	\N	PRI	DEFAULT_GENERATED			\N	\N	\N
+mysql	password_history	Password	\N	utf8mb3	utf8mb3_bin					65535	65535	\N
+mysql	plugin	name		utf8mb3	utf8mb3_general_ci	PRI				64	192	\N
+mysql	plugin	dl		utf8mb3	utf8mb3_general_ci					128	384	\N
+mysql	procs_priv	Host		ascii	ascii_general_ci	PRI				255	255	\N
+mysql	procs_priv	Db		utf8mb3	utf8mb3_bin	PRI				64	192	\N
+mysql	procs_priv	User		utf8mb3	utf8mb3_bin	PRI				32	96	\N
+mysql	procs_priv	Routine_name		utf8mb3	utf8mb3_general_ci	PRI				64	192	\N
+mysql	procs_priv	Routine_type	\N	utf8mb3	utf8mb3_bin	PRI				9	27	\N
+mysql	procs_priv	Grantor		utf8mb3	utf8mb3_bin	MUL				288	864	\N
+mysql	procs_priv	Proc_priv		utf8mb3	utf8mb3_general_ci					27	81	\N
+mysql	procs_priv	Timestamp	CURRENT_TIMESTAMP	\N	\N		DEFAULT_GENERATED on update CURRENT_TIMESTAMP			\N	\N	\N
+mysql	proxies_priv	Host		ascii	ascii_general_ci	PRI				255	255	\N
+mysql	proxies_priv	User		utf8mb3	utf8mb3_bin	PRI				32	96	\N
+mysql	proxies_priv	Proxied_host		ascii	ascii_general_ci	PRI				255	255	\N
+mysql	proxies_priv	Proxied_user		utf8mb3	utf8mb3_bin	PRI				32	96	\N
+mysql	proxies_priv	With_grant	0	\N	\N					\N	\N	3
+mysql	proxies_priv	Grantor		utf8mb3	utf8mb3_bin	MUL				288	864	\N
+mysql	proxies_priv	Timestamp	CURRENT_TIMESTAMP	\N	\N		DEFAULT_GENERATED on update CURRENT_TIMESTAMP			\N	\N	\N
+mysql	replication_asynchronous_connection_failover	Channel_name	\N	utf8mb3	utf8mb3_general_ci	PRI		The replication channel name that connects source and replica.		64	192	\N
+mysql	replication_asynchronous_connection_failover	Host	\N	ascii	ascii_general_ci	PRI		The source hostname that the replica will attempt to switch over the replication connection to in case of a failure.		255	255	\N
+mysql	replication_asynchronous_connection_failover	Port	\N	\N	\N	PRI		The source port that the replica will attempt to switch over the replication connection to in case of a failure.		\N	\N	10
+mysql	replication_asynchronous_connection_failover	Network_namespace	\N	utf8mb3	utf8mb3_general_ci	PRI		The source network namespace that the replica will attempt to switch over the replication connection to in case of a failure. If its value is empty, connections use the default (global) namespace.		64	192	\N
+mysql	replication_asynchronous_connection_failover	Weight	\N	\N	\N			The order in which the replica shall try to switch the connection over to when there are failures. Weight can be set to a number between 1 and 100, where 100 is the highest weight and 1 the lowest.		\N	\N	3
+mysql	replication_asynchronous_connection_failover	Managed_name		utf8mb3	utf8mb3_general_ci	PRI		The name of the group which this server belongs to.		64	192	\N
+mysql	replication_asynchronous_connection_failover_managed	Channel_name	\N	utf8mb3	utf8mb3_general_ci	PRI		The replication channel name that connects source and replica.		64	192	\N
+mysql	replication_asynchronous_connection_failover_managed	Managed_name		utf8mb3	utf8mb3_general_ci	PRI		The name of the source which needs to be managed.		64	192	\N
+mysql	replication_asynchronous_connection_failover_managed	Managed_type		utf8mb3	utf8mb3_general_ci			Determines the managed type.		64	192	\N
+mysql	replication_asynchronous_connection_failover_managed	Configuration	\N	\N	\N			The data to help manage group. For Managed_type = GroupReplication, Configuration value should contain {"Primary_weight": 80, "Secondary_weight": 60}, so that it assigns weight=80 to PRIMARY of the group, and weight=60 for rest of the members in mysql.replication_asynchronous_connection_failover table.		\N	\N	\N
+mysql	replication_group_configuration_version	name	\N	ascii	ascii_general_ci	PRI		The configuration name.		255	255	\N
+mysql	replication_group_configuration_version	version	\N	\N	\N			The version of the configuration name.		\N	\N	20
+mysql	replication_group_member_actions	name	\N	ascii	ascii_general_ci	PRI		The action name.		255	255	\N
+mysql	replication_group_member_actions	event	\N	ascii	ascii_general_ci	PRI		The event that will trigger the action.		64	64	\N
+mysql	replication_group_member_actions	enabled	\N	\N	\N			Whether the action is enabled.		\N	\N	3
+mysql	replication_group_member_actions	type	\N	ascii	ascii_general_ci			The action type.		64	64	\N
+mysql	replication_group_member_actions	priority	\N	\N	\N			The order on which the action will be run, value between 1 and 100, lower values first.		\N	\N	3
+mysql	replication_group_member_actions	error_handling	\N	ascii	ascii_general_ci			On errors during the action will be handled: IGNORE, CRITICAL.		64	64	\N
+mysql	role_edges	FROM_HOST		ascii	ascii_general_ci	PRI				255	255	\N
+mysql	role_edges	FROM_USER		utf8mb3	utf8mb3_bin	PRI				32	96	\N
+mysql	role_edges	TO_HOST		ascii	ascii_general_ci	PRI				255	255	\N
+mysql	role_edges	TO_USER		utf8mb3	utf8mb3_bin	PRI				32	96	\N
+mysql	role_edges	WITH_ADMIN_OPTION	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	server_cost	cost_name	\N	utf8mb3	utf8mb3_general_ci	PRI				64	192	\N
+mysql	server_cost	cost_value	\N	\N	\N					\N	\N	12
+mysql	server_cost	last_update	CURRENT_TIMESTAMP	\N	\N		DEFAULT_GENERATED on update CURRENT_TIMESTAMP			\N	\N	\N
+mysql	server_cost	comment	\N	utf8mb3	utf8mb3_general_ci					1024	3072	\N
+mysql	server_cost	default_value	\N	\N	\N		VIRTUAL GENERATED		(case `cost_name` when _utf8mb4\'disk_temptable_create_cost\' then 20.0 when _utf8mb4\'disk_temptable_row_cost\' then 0.5 when _utf8mb4\'key_compare_cost\' then 0.05 when _utf8mb4\'memory_temptable_create_cost\' then 1.0 when _utf8mb4\'memory_temptable_row_cost\' then 0.1 when _utf8mb4\'row_evaluate_cost\' then 0.1 else NULL end)	\N	\N	12
+mysql	servers	Server_name		utf8mb3	utf8mb3_general_ci	PRI				64	192	\N
+mysql	servers	Host		ascii	ascii_general_ci					255	255	\N
+mysql	servers	Db		utf8mb3	utf8mb3_general_ci					64	192	\N
+mysql	servers	Username		utf8mb3	utf8mb3_general_ci					64	192	\N
+mysql	servers	Password		utf8mb3	utf8mb3_general_ci					64	192	\N
+mysql	servers	Port	0	\N	\N					\N	\N	10
+mysql	servers	Socket		utf8mb3	utf8mb3_general_ci					64	192	\N
+mysql	servers	Wrapper		utf8mb3	utf8mb3_general_ci					64	192	\N
+mysql	servers	Owner		utf8mb3	utf8mb3_general_ci					64	192	\N
+mysql	slave_master_info	Number_of_lines	\N	\N	\N			Number of lines in the file.		\N	\N	10
+mysql	slave_master_info	Master_log_name	\N	utf8mb3	utf8mb3_bin			The name of the master binary log currently being read from the master.		65535	65535	\N
+mysql	slave_master_info	Master_log_pos	\N	\N	\N			The master log position of the last read event.		\N	\N	20
+mysql	slave_master_info	Host	\N	ascii	ascii_general_ci			The host name of the source.		255	255	\N
+mysql	slave_master_info	User_name	\N	utf8mb3	utf8mb3_bin			The user name used to connect to the master.		65535	65535	\N
+mysql	slave_master_info	User_password	\N	utf8mb3	utf8mb3_bin			The password used to connect to the master.		65535	65535	\N
+mysql	slave_master_info	Port	\N	\N	\N			The network port used to connect to the master.		\N	\N	10
+mysql	slave_master_info	Connect_retry	\N	\N	\N			The period (in seconds) that the slave will wait before trying to reconnect to the master.		\N	\N	10
+mysql	slave_master_info	Enabled_ssl	\N	\N	\N			Indicates whether the server supports SSL connections.		\N	\N	3
+mysql	slave_master_info	Ssl_ca	\N	utf8mb3	utf8mb3_bin			The file used for the Certificate Authority (CA) certificate.		65535	65535	\N
+mysql	slave_master_info	Ssl_capath	\N	utf8mb3	utf8mb3_bin			The path to the Certificate Authority (CA) certificates.		65535	65535	\N
+mysql	slave_master_info	Ssl_cert	\N	utf8mb3	utf8mb3_bin			The name of the SSL certificate file.		65535	65535	\N
+mysql	slave_master_info	Ssl_cipher	\N	utf8mb3	utf8mb3_bin			The name of the cipher in use for the SSL connection.		65535	65535	\N
+mysql	slave_master_info	Ssl_key	\N	utf8mb3	utf8mb3_bin			The name of the SSL key file.		65535	65535	\N
+mysql	slave_master_info	Ssl_verify_server_cert	\N	\N	\N			Whether to verify the server certificate.		\N	\N	3
+mysql	slave_master_info	Heartbeat	\N	\N	\N					\N	\N	12
+mysql	slave_master_info	Bind	\N	utf8mb3	utf8mb3_bin			Displays which interface is employed when connecting to the MySQL server		65535	65535	\N
+mysql	slave_master_info	Ignored_server_ids	\N	utf8mb3	utf8mb3_bin			The number of server IDs to be ignored, followed by the actual server IDs		65535	65535	\N
+mysql	slave_master_info	Uuid	\N	utf8mb3	utf8mb3_bin			The master server uuid.		65535	65535	\N
+mysql	slave_master_info	Retry_count	\N	\N	\N			Number of reconnect attempts, to the master, before giving up.		\N	\N	20
+mysql	slave_master_info	Ssl_crl	\N	utf8mb3	utf8mb3_bin			The file used for the Certificate Revocation List (CRL)		65535	65535	\N
+mysql	slave_master_info	Ssl_crlpath	\N	utf8mb3	utf8mb3_bin			The path used for Certificate Revocation List (CRL) files		65535	65535	\N
+mysql	slave_master_info	Enabled_auto_position	\N	\N	\N			Indicates whether GTIDs will be used to retrieve events from the master.		\N	\N	3
+mysql	slave_master_info	Channel_name	\N	utf8mb3	utf8mb3_general_ci	PRI		The channel on which the replica is connected to a source. Used in Multisource Replication		64	192	\N
+mysql	slave_master_info	Tls_version	\N	utf8mb3	utf8mb3_bin			Tls version		65535	65535	\N
+mysql	slave_master_info	Public_key_path	\N	utf8mb3	utf8mb3_bin			The file containing public key of master server.		65535	65535	\N
+mysql	slave_master_info	Get_public_key	\N	\N	\N			Preference to get public key from master.		\N	\N	3
+mysql	slave_master_info	Network_namespace	\N	utf8mb3	utf8mb3_bin			Network namespace used for communication with the master server.		65535	65535	\N
+mysql	slave_master_info	Master_compression_algorithm	\N	utf8mb3	utf8mb3_bin			Compression algorithm supported for data transfer between source and replica.		64	192	\N
+mysql	slave_master_info	Master_zstd_compression_level	\N	\N	\N			Compression level associated with zstd compression algorithm.		\N	\N	10
+mysql	slave_master_info	Tls_ciphersuites	\N	utf8mb3	utf8mb3_bin			Ciphersuites used for TLS 1.3 communication with the master server.		65535	65535	\N
+mysql	slave_master_info	Source_connection_auto_failover	0	\N	\N			Indicates whether the channel connection failover is enabled.		\N	\N	3
+mysql	slave_master_info	Gtid_only	0	\N	\N			Indicates if this channel only uses GTIDs and does not persist positions.		\N	\N	3
+mysql	slave_relay_log_info	Number_of_lines	\N	\N	\N			Number of lines in the file or rows in the table. Used to version table definitions.		\N	\N	10
+mysql	slave_relay_log_info	Relay_log_name	\N	utf8mb3	utf8mb3_bin			The name of the current relay log file.		65535	65535	\N
+mysql	slave_relay_log_info	Relay_log_pos	\N	\N	\N			The relay log position of the last executed event.		\N	\N	20
+mysql	slave_relay_log_info	Master_log_name	\N	utf8mb3	utf8mb3_bin			The name of the master binary log file from which the events in the relay log file were read.		65535	65535	\N
+mysql	slave_relay_log_info	Master_log_pos	\N	\N	\N			The master log position of the last executed event.		\N	\N	20
+mysql	slave_relay_log_info	Sql_delay	\N	\N	\N			The number of seconds that the slave must lag behind the master.		\N	\N	10
+mysql	slave_relay_log_info	Number_of_workers	\N	\N	\N					\N	\N	10
+mysql	slave_relay_log_info	Id	\N	\N	\N			Internal Id that uniquely identifies this record.		\N	\N	10
+mysql	slave_relay_log_info	Channel_name	\N	utf8mb3	utf8mb3_general_ci	PRI		The channel on which the replica is connected to a source. Used in Multisource Replication		64	192	\N
+mysql	slave_relay_log_info	Privilege_checks_username	\N	utf8mb3	utf8mb3_bin			Username part of PRIVILEGE_CHECKS_USER.		32	96	\N
+mysql	slave_relay_log_info	Privilege_checks_hostname	\N	ascii	ascii_general_ci			Hostname part of PRIVILEGE_CHECKS_USER.		255	255	\N
+mysql	slave_relay_log_info	Require_row_format	\N	\N	\N			Indicates whether the channel shall only accept row based events.		\N	\N	3
+mysql	slave_relay_log_info	Require_table_primary_key_check	STREAM	utf8mb3	utf8mb3_general_ci			Indicates what is the channel policy regarding tables without primary keys on create and alter table queries		8	24	\N
+mysql	slave_relay_log_info	Assign_gtids_to_anonymous_transactions_type	OFF	utf8mb3	utf8mb3_general_ci			Indicates whether the channel will generate a new GTID for anonymous transactions. OFF means that anonymous transactions will remain anonymous. LOCAL means that anonymous transactions will be assigned a newly generated GTID based on server_uuid. UUID indicates that anonymous transactions will be assigned a newly generated GTID based on Assign_gtids_to_anonymous_transactions_value		5	15	\N
+mysql	slave_relay_log_info	Assign_gtids_to_anonymous_transactions_value	\N	utf8mb3	utf8mb3_bin			Indicates the UUID used while generating GTIDs for anonymous transactions		65535	65535	\N
+mysql	slave_worker_info	Id	\N	\N	\N	PRI				\N	\N	10
+mysql	slave_worker_info	Relay_log_name	\N	utf8mb3	utf8mb3_bin					65535	65535	\N
+mysql	slave_worker_info	Relay_log_pos	\N	\N	\N					\N	\N	20
+mysql	slave_worker_info	Master_log_name	\N	utf8mb3	utf8mb3_bin					65535	65535	\N
+mysql	slave_worker_info	Master_log_pos	\N	\N	\N					\N	\N	20
+mysql	slave_worker_info	Checkpoint_relay_log_name	\N	utf8mb3	utf8mb3_bin					65535	65535	\N
+mysql	slave_worker_info	Checkpoint_relay_log_pos	\N	\N	\N					\N	\N	20
+mysql	slave_worker_info	Checkpoint_master_log_name	\N	utf8mb3	utf8mb3_bin					65535	65535	\N
+mysql	slave_worker_info	Checkpoint_master_log_pos	\N	\N	\N					\N	\N	20
+mysql	slave_worker_info	Checkpoint_seqno	\N	\N	\N					\N	\N	10
+mysql	slave_worker_info	Checkpoint_group_size	\N	\N	\N					\N	\N	10
+mysql	slave_worker_info	Checkpoint_group_bitmap	\N	\N	\N					65535	65535	\N
+mysql	slave_worker_info	Channel_name	\N	utf8mb3	utf8mb3_general_ci	PRI		The channel on which the replica is connected to a source. Used in Multisource Replication		64	192	\N
+mysql	slow_log	start_time	CURRENT_TIMESTAMP(6)	\N	\N		DEFAULT_GENERATED on update CURRENT_TIMESTAMP(6)			\N	\N	\N
+mysql	slow_log	user_host	\N	utf8mb3	utf8mb3_general_ci					16777215	16777215	\N
+mysql	slow_log	query_time	\N	\N	\N					\N	\N	\N
+mysql	slow_log	lock_time	\N	\N	\N					\N	\N	\N
+mysql	slow_log	rows_sent	\N	\N	\N					\N	\N	10
+mysql	slow_log	rows_examined	\N	\N	\N					\N	\N	10
+mysql	slow_log	db	\N	utf8mb3	utf8mb3_general_ci					512	1536	\N
+mysql	slow_log	last_insert_id	\N	\N	\N					\N	\N	10
+mysql	slow_log	insert_id	\N	\N	\N					\N	\N	10
+mysql	slow_log	server_id	\N	\N	\N					\N	\N	10
+mysql	slow_log	sql_text	\N	\N	\N					16777215	16777215	\N
+mysql	slow_log	thread_id	\N	\N	\N					\N	\N	20
+mysql	tables_priv	Host		ascii	ascii_general_ci	PRI				255	255	\N
+mysql	tables_priv	Db		utf8mb3	utf8mb3_bin	PRI				64	192	\N
+mysql	tables_priv	User		utf8mb3	utf8mb3_bin	PRI				32	96	\N
+mysql	tables_priv	Table_name		utf8mb3	utf8mb3_bin	PRI				64	192	\N
+mysql	tables_priv	Grantor		utf8mb3	utf8mb3_bin	MUL				288	864	\N
+mysql	tables_priv	Timestamp	CURRENT_TIMESTAMP	\N	\N		DEFAULT_GENERATED on update CURRENT_TIMESTAMP			\N	\N	\N
+mysql	tables_priv	Table_priv		utf8mb3	utf8mb3_general_ci					98	294	\N
+mysql	tables_priv	Column_priv		utf8mb3	utf8mb3_general_ci					31	93	\N
+mysql	time_zone	Time_zone_id	\N	\N	\N	PRI	auto_increment			\N	\N	10
+mysql	time_zone	Use_leap_seconds	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	time_zone_leap_second	Transition_time	\N	\N	\N	PRI				\N	\N	19
+mysql	time_zone_leap_second	Correction	\N	\N	\N					\N	\N	10
+mysql	time_zone_name	Name	\N	utf8mb3	utf8mb3_general_ci	PRI				64	192	\N
+mysql	time_zone_name	Time_zone_id	\N	\N	\N					\N	\N	10
+mysql	time_zone_transition	Time_zone_id	\N	\N	\N	PRI				\N	\N	10
+mysql	time_zone_transition	Transition_time	\N	\N	\N	PRI				\N	\N	19
+mysql	time_zone_transition	Transition_type_id	\N	\N	\N					\N	\N	10
+mysql	time_zone_transition_type	Time_zone_id	\N	\N	\N	PRI				\N	\N	10
+mysql	time_zone_transition_type	Transition_type_id	\N	\N	\N	PRI				\N	\N	10
+mysql	time_zone_transition_type	Offset	0	\N	\N					\N	\N	10
+mysql	time_zone_transition_type	Is_DST	0	\N	\N					\N	\N	3
+mysql	time_zone_transition_type	Abbreviation		utf8mb3	utf8mb3_general_ci					8	24	\N
+mysql	user	Host		ascii	ascii_general_ci	PRI				255	255	\N
+mysql	user	User		utf8mb3	utf8mb3_bin	PRI				32	96	\N
+mysql	user	Select_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Insert_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Update_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Delete_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Create_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Drop_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Reload_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Shutdown_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Process_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	File_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Grant_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	References_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Index_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Alter_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Show_db_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Super_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Create_tmp_table_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Lock_tables_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Execute_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Repl_slave_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Repl_client_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Create_view_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Show_view_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Create_routine_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Alter_routine_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Create_user_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Event_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Trigger_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Create_tablespace_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	ssl_type		utf8mb3	utf8mb3_general_ci					9	27	\N
+mysql	user	ssl_cipher	\N	\N	\N					65535	65535	\N
+mysql	user	x509_issuer	\N	\N	\N					65535	65535	\N
+mysql	user	x509_subject	\N	\N	\N					65535	65535	\N
+mysql	user	max_questions	0	\N	\N					\N	\N	10
+mysql	user	max_updates	0	\N	\N					\N	\N	10
+mysql	user	max_connections	0	\N	\N					\N	\N	10
+mysql	user	max_user_connections	0	\N	\N					\N	\N	10
+mysql	user	plugin	caching_sha2_password	utf8mb3	utf8mb3_bin					64	192	\N
+mysql	user	authentication_string	\N	utf8mb3	utf8mb3_bin					65535	65535	\N
+mysql	user	password_expired	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	password_last_changed	\N	\N	\N					\N	\N	\N
+mysql	user	password_lifetime	\N	\N	\N					\N	\N	5
+mysql	user	account_locked	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Create_role_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Drop_role_priv	N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	Password_reuse_history	\N	\N	\N					\N	\N	5
+mysql	user	Password_reuse_time	\N	\N	\N					\N	\N	5
+mysql	user	Password_require_current	\N	utf8mb3	utf8mb3_general_ci					1	3	\N
+mysql	user	User_attributes	\N	\N	\N					\N	\N	\N
+sys	host_summary	host	\N	ascii	ascii_general_ci					255	255	\N
+sys	host_summary	statements	\N	\N	\N					\N	\N	64
+sys	host_summary	statement_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	host_summary	statement_avg_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	host_summary	table_scans	\N	\N	\N					\N	\N	65
+sys	host_summary	file_ios	\N	\N	\N					\N	\N	64
+sys	host_summary	file_io_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	host_summary	current_connections	\N	\N	\N					\N	\N	41
+sys	host_summary	total_connections	\N	\N	\N					\N	\N	41
+sys	host_summary	unique_users	0	\N	\N					\N	\N	19
+sys	host_summary	current_memory	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	host_summary	total_memory_allocated	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	host_summary_by_file_io	host	\N	ascii	ascii_general_ci					255	255	\N
+sys	host_summary_by_file_io	ios	\N	\N	\N					\N	\N	42
+sys	host_summary_by_file_io	io_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	host_summary_by_file_io_type	host	\N	ascii	ascii_general_ci					255	255	\N
+sys	host_summary_by_file_io_type	event_name	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	host_summary_by_file_io_type	total	\N	\N	\N					\N	\N	20
+sys	host_summary_by_file_io_type	total_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	host_summary_by_file_io_type	max_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	host_summary_by_stages	host	\N	ascii	ascii_general_ci					255	255	\N
+sys	host_summary_by_stages	event_name	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	host_summary_by_stages	total	\N	\N	\N					\N	\N	20
+sys	host_summary_by_stages	total_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	host_summary_by_stages	avg_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	host_summary_by_statement_latency	host	\N	ascii	ascii_general_ci					255	255	\N
+sys	host_summary_by_statement_latency	total	\N	\N	\N					\N	\N	42
+sys	host_summary_by_statement_latency	total_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	host_summary_by_statement_latency	max_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	host_summary_by_statement_latency	lock_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	host_summary_by_statement_latency	cpu_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	host_summary_by_statement_latency	rows_sent	\N	\N	\N					\N	\N	42
+sys	host_summary_by_statement_latency	rows_examined	\N	\N	\N					\N	\N	42
+sys	host_summary_by_statement_latency	rows_affected	\N	\N	\N					\N	\N	42
+sys	host_summary_by_statement_latency	full_scans	\N	\N	\N					\N	\N	43
+sys	host_summary_by_statement_type	host	\N	ascii	ascii_general_ci					255	255	\N
+sys	host_summary_by_statement_type	statement	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	host_summary_by_statement_type	total	\N	\N	\N					\N	\N	20
+sys	host_summary_by_statement_type	total_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	host_summary_by_statement_type	max_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	host_summary_by_statement_type	lock_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	host_summary_by_statement_type	cpu_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	host_summary_by_statement_type	rows_sent	\N	\N	\N					\N	\N	20
+sys	host_summary_by_statement_type	rows_examined	\N	\N	\N					\N	\N	20
+sys	host_summary_by_statement_type	rows_affected	\N	\N	\N					\N	\N	20
+sys	host_summary_by_statement_type	full_scans	0	\N	\N					\N	\N	20
+sys	innodb_buffer_stats_by_schema	object_schema	\N	utf8mb3	utf8mb3_general_ci					65535	65535	\N
+sys	innodb_buffer_stats_by_schema	allocated	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	innodb_buffer_stats_by_schema	data	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	innodb_buffer_stats_by_schema	pages	0	\N	\N					\N	\N	19
+sys	innodb_buffer_stats_by_schema	pages_hashed	0	\N	\N					\N	\N	19
+sys	innodb_buffer_stats_by_schema	pages_old	0	\N	\N					\N	\N	19
+sys	innodb_buffer_stats_by_schema	rows_cached	\N	\N	\N					\N	\N	45
+sys	innodb_buffer_stats_by_table	object_schema	\N	utf8mb3	utf8mb3_general_ci					65535	65535	\N
+sys	innodb_buffer_stats_by_table	object_name	\N	utf8mb3	utf8mb3_general_ci					65535	65535	\N
+sys	innodb_buffer_stats_by_table	allocated	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	innodb_buffer_stats_by_table	data	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	innodb_buffer_stats_by_table	pages	0	\N	\N					\N	\N	19
+sys	innodb_buffer_stats_by_table	pages_hashed	0	\N	\N					\N	\N	19
+sys	innodb_buffer_stats_by_table	pages_old	0	\N	\N					\N	\N	19
+sys	innodb_buffer_stats_by_table	rows_cached	\N	\N	\N					\N	\N	45
+sys	innodb_lock_waits	wait_started	\N	\N	\N					\N	\N	\N
+sys	innodb_lock_waits	wait_age	\N	\N	\N					\N	\N	\N
+sys	innodb_lock_waits	wait_age_secs	\N	\N	\N					\N	\N	19
+sys	innodb_lock_waits	locked_table	\N	utf8mb4	utf8mb4_0900_ai_ci					16777215	16777215	\N
+sys	innodb_lock_waits	locked_table_schema	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	innodb_lock_waits	locked_table_name	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	innodb_lock_waits	locked_table_partition	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	innodb_lock_waits	locked_table_subpartition	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	innodb_lock_waits	locked_index	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	innodb_lock_waits	locked_type	\N	utf8mb4	utf8mb4_0900_ai_ci					32	128	\N
+sys	innodb_lock_waits	waiting_trx_id	0	\N	\N					\N	\N	20
+sys	innodb_lock_waits	waiting_trx_started	0000-00-00 00:00:00	\N	\N					\N	\N	\N
+sys	innodb_lock_waits	waiting_trx_age	\N	\N	\N					\N	\N	\N
+sys	innodb_lock_waits	waiting_trx_rows_locked	0	\N	\N					\N	\N	20
+sys	innodb_lock_waits	waiting_trx_rows_modified	0	\N	\N					\N	\N	20
+sys	innodb_lock_waits	waiting_pid	0	\N	\N					\N	\N	20
+sys	innodb_lock_waits	waiting_query	\N	utf8mb4	utf8mb4_0900_ai_ci					4294967295	4294967295	\N
+sys	innodb_lock_waits	waiting_lock_id	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	innodb_lock_waits	waiting_lock_mode	\N	utf8mb4	utf8mb4_0900_ai_ci					32	128	\N
+sys	innodb_lock_waits	blocking_trx_id	0	\N	\N					\N	\N	20
+sys	innodb_lock_waits	blocking_pid	0	\N	\N					\N	\N	20
+sys	innodb_lock_waits	blocking_query	\N	utf8mb4	utf8mb4_0900_ai_ci					4294967295	4294967295	\N
+sys	innodb_lock_waits	blocking_lock_id	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	innodb_lock_waits	blocking_lock_mode	\N	utf8mb4	utf8mb4_0900_ai_ci					32	128	\N
+sys	innodb_lock_waits	blocking_trx_started	0000-00-00 00:00:00	\N	\N					\N	\N	\N
+sys	innodb_lock_waits	blocking_trx_age	\N	\N	\N					\N	\N	\N
+sys	innodb_lock_waits	blocking_trx_rows_locked	0	\N	\N					\N	\N	20
+sys	innodb_lock_waits	blocking_trx_rows_modified	0	\N	\N					\N	\N	20
+sys	innodb_lock_waits	sql_kill_blocking_query		utf8mb4	utf8mb4_0900_ai_ci					33	132	\N
+sys	innodb_lock_waits	sql_kill_blocking_connection		utf8mb4	utf8mb4_0900_ai_ci					27	108	\N
+sys	io_by_thread_by_latency	user	\N	utf8mb4	utf8mb4_0900_ai_ci					288	1152	\N
+sys	io_by_thread_by_latency	total	\N	\N	\N					\N	\N	42
+sys	io_by_thread_by_latency	total_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_by_thread_by_latency	min_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_by_thread_by_latency	avg_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_by_thread_by_latency	max_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_by_thread_by_latency	thread_id	\N	\N	\N					\N	\N	20
+sys	io_by_thread_by_latency	processlist_id	\N	\N	\N					\N	\N	20
+sys	io_global_by_file_by_bytes	file	\N	utf8mb4	utf8mb4_0900_ai_ci					512	2048	\N
+sys	io_global_by_file_by_bytes	count_read	\N	\N	\N					\N	\N	20
+sys	io_global_by_file_by_bytes	total_read	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_file_by_bytes	avg_read	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_file_by_bytes	count_write	\N	\N	\N					\N	\N	20
+sys	io_global_by_file_by_bytes	total_written	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_file_by_bytes	avg_write	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_file_by_bytes	total	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_file_by_bytes	write_pct	0.00	\N	\N					\N	\N	26
+sys	io_global_by_file_by_latency	file	\N	utf8mb4	utf8mb4_0900_ai_ci					512	2048	\N
+sys	io_global_by_file_by_latency	total	\N	\N	\N					\N	\N	20
+sys	io_global_by_file_by_latency	total_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_file_by_latency	count_read	\N	\N	\N					\N	\N	20
+sys	io_global_by_file_by_latency	read_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_file_by_latency	count_write	\N	\N	\N					\N	\N	20
+sys	io_global_by_file_by_latency	write_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_file_by_latency	count_misc	\N	\N	\N					\N	\N	20
+sys	io_global_by_file_by_latency	misc_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_wait_by_bytes	event_name	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	io_global_by_wait_by_bytes	total	\N	\N	\N					\N	\N	20
+sys	io_global_by_wait_by_bytes	total_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_wait_by_bytes	min_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_wait_by_bytes	avg_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_wait_by_bytes	max_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_wait_by_bytes	count_read	\N	\N	\N					\N	\N	20
+sys	io_global_by_wait_by_bytes	total_read	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_wait_by_bytes	avg_read	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_wait_by_bytes	count_write	\N	\N	\N					\N	\N	20
+sys	io_global_by_wait_by_bytes	total_written	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_wait_by_bytes	avg_written	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_wait_by_bytes	total_requested	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_wait_by_latency	event_name	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	io_global_by_wait_by_latency	total	\N	\N	\N					\N	\N	20
+sys	io_global_by_wait_by_latency	total_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_wait_by_latency	avg_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_wait_by_latency	max_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_wait_by_latency	read_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_wait_by_latency	write_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_wait_by_latency	misc_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_wait_by_latency	count_read	\N	\N	\N					\N	\N	20
+sys	io_global_by_wait_by_latency	total_read	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_wait_by_latency	avg_read	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_wait_by_latency	count_write	\N	\N	\N					\N	\N	20
+sys	io_global_by_wait_by_latency	total_written	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	io_global_by_wait_by_latency	avg_written	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	latest_file_io	thread	\N	utf8mb4	utf8mb4_0900_ai_ci					317	1268	\N
+sys	latest_file_io	file	\N	utf8mb4	utf8mb4_0900_ai_ci					512	2048	\N
+sys	latest_file_io	latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	latest_file_io	operation	\N	utf8mb4	utf8mb4_0900_ai_ci					32	128	\N
+sys	latest_file_io	requested	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	memory_by_host_by_current_bytes	host	\N	ascii	ascii_general_ci					255	255	\N
+sys	memory_by_host_by_current_bytes	current_count_used	\N	\N	\N					\N	\N	41
+sys	memory_by_host_by_current_bytes	current_allocated	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	memory_by_host_by_current_bytes	current_avg_alloc	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	memory_by_host_by_current_bytes	current_max_alloc	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	memory_by_host_by_current_bytes	total_allocated	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	memory_by_thread_by_current_bytes	thread_id	\N	\N	\N					\N	\N	20
+sys	memory_by_thread_by_current_bytes	user	\N	utf8mb4	utf8mb4_0900_ai_ci					288	1152	\N
+sys	memory_by_thread_by_current_bytes	current_count_used	\N	\N	\N					\N	\N	41
+sys	memory_by_thread_by_current_bytes	current_allocated	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	memory_by_thread_by_current_bytes	current_avg_alloc	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	memory_by_thread_by_current_bytes	current_max_alloc	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	memory_by_thread_by_current_bytes	total_allocated	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	memory_by_user_by_current_bytes	user	\N	utf8mb4	utf8mb4_bin					32	128	\N
+sys	memory_by_user_by_current_bytes	current_count_used	\N	\N	\N					\N	\N	41
+sys	memory_by_user_by_current_bytes	current_allocated	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	memory_by_user_by_current_bytes	current_avg_alloc	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	memory_by_user_by_current_bytes	current_max_alloc	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	memory_by_user_by_current_bytes	total_allocated	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	memory_global_by_current_bytes	event_name	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	memory_global_by_current_bytes	current_count	\N	\N	\N					\N	\N	19
+sys	memory_global_by_current_bytes	current_alloc	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	memory_global_by_current_bytes	current_avg_alloc	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	memory_global_by_current_bytes	high_count	\N	\N	\N					\N	\N	19
+sys	memory_global_by_current_bytes	high_alloc	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	memory_global_by_current_bytes	high_avg_alloc	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	memory_global_total	total_allocated	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	metrics	Variable_name		utf8mb4	utf8mb4_0900_ai_ci					193	772	\N
+sys	metrics	Variable_value	\N	utf8mb4	utf8mb4_0900_ai_ci					65535	65535	\N
+sys	metrics	Type		utf8mb3	utf8mb3_general_ci					210	630	\N
+sys	metrics	Enabled		utf8mb4	utf8mb4_0900_ai_ci					7	28	\N
+sys	processlist	thd_id	\N	\N	\N					\N	\N	20
+sys	processlist	conn_id	\N	\N	\N					\N	\N	20
+sys	processlist	user	\N	utf8mb4	utf8mb4_0900_ai_ci					288	1152	\N
+sys	processlist	db	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	processlist	command	\N	utf8mb4	utf8mb4_0900_ai_ci					16	64	\N
+sys	processlist	state	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	processlist	time	\N	\N	\N					\N	\N	19
+sys	processlist	current_statement	\N	utf8mb4	utf8mb4_0900_ai_ci					4294967295	4294967295	\N
+sys	processlist	execution_engine	\N	utf8mb4	utf8mb4_0900_ai_ci					9	36	\N
+sys	processlist	statement_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	processlist	progress	\N	\N	\N					\N	\N	26
+sys	processlist	lock_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	processlist	cpu_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	processlist	rows_examined	\N	\N	\N					\N	\N	20
+sys	processlist	rows_sent	\N	\N	\N					\N	\N	20
+sys	processlist	rows_affected	\N	\N	\N					\N	\N	20
+sys	processlist	tmp_tables	\N	\N	\N					\N	\N	20
+sys	processlist	tmp_disk_tables	\N	\N	\N					\N	\N	20
+sys	processlist	full_scan		utf8mb4	utf8mb4_0900_ai_ci					3	12	\N
+sys	processlist	last_statement	\N	utf8mb4	utf8mb4_0900_ai_ci					4294967295	4294967295	\N
+sys	processlist	last_statement_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	processlist	current_memory	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	processlist	last_wait	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	processlist	last_wait_latency	\N	utf8mb4	utf8mb4_0900_ai_ci					13	52	\N
+sys	processlist	source	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	processlist	trx_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	processlist	trx_state	\N	utf8mb4	utf8mb4_0900_ai_ci					11	44	\N
+sys	processlist	trx_autocommit	\N	utf8mb4	utf8mb4_0900_ai_ci					3	12	\N
+sys	processlist	pid	\N	utf8mb4	utf8mb4_bin					1024	4096	\N
+sys	processlist	program_name	\N	utf8mb4	utf8mb4_bin					1024	4096	\N
+sys	ps_check_lost_instrumentation	variable_name	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	ps_check_lost_instrumentation	variable_value	\N	utf8mb4	utf8mb4_0900_ai_ci					1024	4096	\N
+sys	schema_auto_increment_columns	table_schema	\N	utf8mb3	utf8mb3_tolower_ci					64	192	\N
+sys	schema_auto_increment_columns	table_name	\N	utf8mb3	utf8mb3_tolower_ci					64	192	\N
+sys	schema_auto_increment_columns	column_name	\N	utf8mb3	utf8mb3_tolower_ci					64	192	\N
+sys	schema_auto_increment_columns	data_type	\N	utf8mb3	utf8mb3_bin					4294967295	4294967295	\N
+sys	schema_auto_increment_columns	column_type	\N	utf8mb3	utf8mb3_bin					16777215	16777215	\N
+sys	schema_auto_increment_columns	is_signed	0	\N	\N					\N	\N	10
+sys	schema_auto_increment_columns	is_unsigned	0	\N	\N					\N	\N	10
+sys	schema_auto_increment_columns	max_value	\N	\N	\N					\N	\N	20
+sys	schema_auto_increment_columns	auto_increment	\N	\N	\N					\N	\N	20
+sys	schema_auto_increment_columns	auto_increment_ratio	\N	\N	\N					\N	\N	25
+sys	schema_index_statistics	table_schema	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	schema_index_statistics	table_name	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	schema_index_statistics	index_name	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	schema_index_statistics	rows_selected	\N	\N	\N					\N	\N	20
+sys	schema_index_statistics	select_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_index_statistics	rows_inserted	\N	\N	\N					\N	\N	20
+sys	schema_index_statistics	insert_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_index_statistics	rows_updated	\N	\N	\N					\N	\N	20
+sys	schema_index_statistics	update_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_index_statistics	rows_deleted	\N	\N	\N					\N	\N	20
+sys	schema_index_statistics	delete_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_object_overview	db	\N	utf8mb3	utf8mb3_tolower_ci					64	192	\N
+sys	schema_object_overview	object_type	\N	utf8mb3	utf8mb3_bin					19	57	\N
+sys	schema_object_overview	count	0	\N	\N					\N	\N	19
+sys	schema_redundant_indexes	table_schema	\N	utf8mb3	utf8mb3_tolower_ci					64	192	\N
+sys	schema_redundant_indexes	table_name	\N	utf8mb3	utf8mb3_tolower_ci					64	192	\N
+sys	schema_redundant_indexes	redundant_index_name	\N	utf8mb3	utf8mb3_tolower_ci					64	192	\N
+sys	schema_redundant_indexes	redundant_index_columns	\N	utf8mb3	utf8mb3_tolower_ci					65535	65535	\N
+sys	schema_redundant_indexes	redundant_index_non_unique	\N	\N	\N					\N	\N	10
+sys	schema_redundant_indexes	dominant_index_name	\N	utf8mb3	utf8mb3_tolower_ci					64	192	\N
+sys	schema_redundant_indexes	dominant_index_columns	\N	utf8mb3	utf8mb3_tolower_ci					65535	65535	\N
+sys	schema_redundant_indexes	dominant_index_non_unique	\N	\N	\N					\N	\N	10
+sys	schema_redundant_indexes	subpart_exists	0	\N	\N					\N	\N	10
+sys	schema_redundant_indexes	sql_drop_index	\N	utf8mb3	utf8mb3_tolower_ci					223	669	\N
+sys	schema_table_lock_waits	object_schema	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	schema_table_lock_waits	object_name	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	schema_table_lock_waits	waiting_thread_id	\N	\N	\N					\N	\N	20
+sys	schema_table_lock_waits	waiting_pid	\N	\N	\N					\N	\N	20
+sys	schema_table_lock_waits	waiting_account	\N	utf8mb4	utf8mb4_0900_ai_ci					65535	65535	\N
+sys	schema_table_lock_waits	waiting_lock_type	\N	utf8mb4	utf8mb4_0900_ai_ci					32	128	\N
+sys	schema_table_lock_waits	waiting_lock_duration	\N	utf8mb4	utf8mb4_0900_ai_ci					32	128	\N
+sys	schema_table_lock_waits	waiting_query	\N	utf8mb4	utf8mb4_0900_ai_ci					4294967295	4294967295	\N
+sys	schema_table_lock_waits	waiting_query_secs	\N	\N	\N					\N	\N	19
+sys	schema_table_lock_waits	waiting_query_rows_affected	\N	\N	\N					\N	\N	20
+sys	schema_table_lock_waits	waiting_query_rows_examined	\N	\N	\N					\N	\N	20
+sys	schema_table_lock_waits	blocking_thread_id	\N	\N	\N					\N	\N	20
+sys	schema_table_lock_waits	blocking_pid	\N	\N	\N					\N	\N	20
+sys	schema_table_lock_waits	blocking_account	\N	utf8mb4	utf8mb4_0900_ai_ci					65535	65535	\N
+sys	schema_table_lock_waits	blocking_lock_type	\N	utf8mb4	utf8mb4_0900_ai_ci					32	128	\N
+sys	schema_table_lock_waits	blocking_lock_duration	\N	utf8mb4	utf8mb4_0900_ai_ci					32	128	\N
+sys	schema_table_lock_waits	sql_kill_blocking_query	\N	utf8mb4	utf8mb4_0900_ai_ci					31	124	\N
+sys	schema_table_lock_waits	sql_kill_blocking_connection	\N	utf8mb4	utf8mb4_0900_ai_ci					25	100	\N
+sys	schema_table_statistics	table_schema	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	schema_table_statistics	table_name	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	schema_table_statistics	total_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_table_statistics	rows_fetched	\N	\N	\N					\N	\N	20
+sys	schema_table_statistics	fetch_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_table_statistics	rows_inserted	\N	\N	\N					\N	\N	20
+sys	schema_table_statistics	insert_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_table_statistics	rows_updated	\N	\N	\N					\N	\N	20
+sys	schema_table_statistics	update_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_table_statistics	rows_deleted	\N	\N	\N					\N	\N	20
+sys	schema_table_statistics	delete_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_table_statistics	io_read_requests	\N	\N	\N					\N	\N	42
+sys	schema_table_statistics	io_read	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_table_statistics	io_read_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_table_statistics	io_write_requests	\N	\N	\N					\N	\N	42
+sys	schema_table_statistics	io_write	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_table_statistics	io_write_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_table_statistics	io_misc_requests	\N	\N	\N					\N	\N	42
+sys	schema_table_statistics	io_misc_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_table_statistics_with_buffer	table_schema	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	schema_table_statistics_with_buffer	table_name	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	schema_table_statistics_with_buffer	rows_fetched	\N	\N	\N					\N	\N	20
+sys	schema_table_statistics_with_buffer	fetch_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_table_statistics_with_buffer	rows_inserted	\N	\N	\N					\N	\N	20
+sys	schema_table_statistics_with_buffer	insert_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_table_statistics_with_buffer	rows_updated	\N	\N	\N					\N	\N	20
+sys	schema_table_statistics_with_buffer	update_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_table_statistics_with_buffer	rows_deleted	\N	\N	\N					\N	\N	20
+sys	schema_table_statistics_with_buffer	delete_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_table_statistics_with_buffer	io_read_requests	\N	\N	\N					\N	\N	42
+sys	schema_table_statistics_with_buffer	io_read	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_table_statistics_with_buffer	io_read_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_table_statistics_with_buffer	io_write_requests	\N	\N	\N					\N	\N	42
+sys	schema_table_statistics_with_buffer	io_write	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_table_statistics_with_buffer	io_write_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_table_statistics_with_buffer	io_misc_requests	\N	\N	\N					\N	\N	42
+sys	schema_table_statistics_with_buffer	io_misc_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_table_statistics_with_buffer	innodb_buffer_allocated	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_table_statistics_with_buffer	innodb_buffer_data	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_table_statistics_with_buffer	innodb_buffer_free	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_table_statistics_with_buffer	innodb_buffer_pages	0	\N	\N					\N	\N	19
+sys	schema_table_statistics_with_buffer	innodb_buffer_pages_hashed	0	\N	\N					\N	\N	19
+sys	schema_table_statistics_with_buffer	innodb_buffer_pages_old	0	\N	\N					\N	\N	19
+sys	schema_table_statistics_with_buffer	innodb_buffer_rows_cached	0	\N	\N					\N	\N	45
+sys	schema_tables_with_full_table_scans	object_schema	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	schema_tables_with_full_table_scans	object_name	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	schema_tables_with_full_table_scans	rows_full_scanned	\N	\N	\N					\N	\N	20
+sys	schema_tables_with_full_table_scans	latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	schema_unused_indexes	object_schema	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	schema_unused_indexes	object_name	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	schema_unused_indexes	index_name	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	session	thd_id	\N	\N	\N					\N	\N	20
+sys	session	conn_id	\N	\N	\N					\N	\N	20
+sys	session	user	\N	utf8mb4	utf8mb4_0900_ai_ci					288	1152	\N
+sys	session	db	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	session	command	\N	utf8mb4	utf8mb4_0900_ai_ci					16	64	\N
+sys	session	state	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	session	time	\N	\N	\N					\N	\N	19
+sys	session	current_statement	\N	utf8mb4	utf8mb4_0900_ai_ci					4294967295	4294967295	\N
+sys	session	execution_engine	\N	utf8mb4	utf8mb4_0900_ai_ci					9	36	\N
+sys	session	statement_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	session	progress	\N	\N	\N					\N	\N	26
+sys	session	lock_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	session	cpu_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	session	rows_examined	\N	\N	\N					\N	\N	20
+sys	session	rows_sent	\N	\N	\N					\N	\N	20
+sys	session	rows_affected	\N	\N	\N					\N	\N	20
+sys	session	tmp_tables	\N	\N	\N					\N	\N	20
+sys	session	tmp_disk_tables	\N	\N	\N					\N	\N	20
+sys	session	full_scan		utf8mb4	utf8mb4_0900_ai_ci					3	12	\N
+sys	session	last_statement	\N	utf8mb4	utf8mb4_0900_ai_ci					4294967295	4294967295	\N
+sys	session	last_statement_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	session	current_memory	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	session	last_wait	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	session	last_wait_latency	\N	utf8mb4	utf8mb4_0900_ai_ci					13	52	\N
+sys	session	source	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	session	trx_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	session	trx_state	\N	utf8mb4	utf8mb4_0900_ai_ci					11	44	\N
+sys	session	trx_autocommit	\N	utf8mb4	utf8mb4_0900_ai_ci					3	12	\N
+sys	session	pid	\N	utf8mb4	utf8mb4_bin					1024	4096	\N
+sys	session	program_name	\N	utf8mb4	utf8mb4_bin					1024	4096	\N
+sys	session_ssl_status	thread_id	\N	\N	\N					\N	\N	20
+sys	session_ssl_status	ssl_version	\N	utf8mb4	utf8mb4_0900_ai_ci					1024	4096	\N
+sys	session_ssl_status	ssl_cipher	\N	utf8mb4	utf8mb4_0900_ai_ci					1024	4096	\N
+sys	session_ssl_status	ssl_sessions_reused	\N	utf8mb4	utf8mb4_0900_ai_ci					1024	4096	\N
+sys	statement_analysis	query	\N	utf8mb4	utf8mb4_0900_ai_ci					4294967295	4294967295	\N
+sys	statement_analysis	db	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	statement_analysis	full_scan		utf8mb4	utf8mb4_0900_ai_ci					1	4	\N
+sys	statement_analysis	exec_count	\N	\N	\N					\N	\N	20
+sys	statement_analysis	err_count	\N	\N	\N					\N	\N	20
+sys	statement_analysis	warn_count	\N	\N	\N					\N	\N	20
+sys	statement_analysis	total_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	statement_analysis	max_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	statement_analysis	avg_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	statement_analysis	lock_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	statement_analysis	cpu_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	statement_analysis	rows_sent	\N	\N	\N					\N	\N	20
+sys	statement_analysis	rows_sent_avg	0	\N	\N					\N	\N	21
+sys	statement_analysis	rows_examined	\N	\N	\N					\N	\N	20
+sys	statement_analysis	rows_examined_avg	0	\N	\N					\N	\N	21
+sys	statement_analysis	rows_affected	\N	\N	\N					\N	\N	20
+sys	statement_analysis	rows_affected_avg	0	\N	\N					\N	\N	21
+sys	statement_analysis	tmp_tables	\N	\N	\N					\N	\N	20
+sys	statement_analysis	tmp_disk_tables	\N	\N	\N					\N	\N	20
+sys	statement_analysis	rows_sorted	\N	\N	\N					\N	\N	20
+sys	statement_analysis	sort_merge_passes	\N	\N	\N					\N	\N	20
+sys	statement_analysis	max_controlled_memory	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	statement_analysis	max_total_memory	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	statement_analysis	digest	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	statement_analysis	first_seen	\N	\N	\N					\N	\N	\N
+sys	statement_analysis	last_seen	\N	\N	\N					\N	\N	\N
+sys	statements_with_errors_or_warnings	query	\N	utf8mb4	utf8mb4_0900_ai_ci					4294967295	4294967295	\N
+sys	statements_with_errors_or_warnings	db	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	statements_with_errors_or_warnings	exec_count	\N	\N	\N					\N	\N	20
+sys	statements_with_errors_or_warnings	errors	\N	\N	\N					\N	\N	20
+sys	statements_with_errors_or_warnings	error_pct	0.0000	\N	\N					\N	\N	27
+sys	statements_with_errors_or_warnings	warnings	\N	\N	\N					\N	\N	20
+sys	statements_with_errors_or_warnings	warning_pct	0.0000	\N	\N					\N	\N	27
+sys	statements_with_errors_or_warnings	first_seen	\N	\N	\N					\N	\N	\N
+sys	statements_with_errors_or_warnings	last_seen	\N	\N	\N					\N	\N	\N
+sys	statements_with_errors_or_warnings	digest	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	statements_with_full_table_scans	query	\N	utf8mb4	utf8mb4_0900_ai_ci					4294967295	4294967295	\N
+sys	statements_with_full_table_scans	db	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	statements_with_full_table_scans	exec_count	\N	\N	\N					\N	\N	20
+sys	statements_with_full_table_scans	total_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	statements_with_full_table_scans	no_index_used_count	\N	\N	\N					\N	\N	20
+sys	statements_with_full_table_scans	no_good_index_used_count	\N	\N	\N					\N	\N	20
+sys	statements_with_full_table_scans	no_index_used_pct	0	\N	\N					\N	\N	24
+sys	statements_with_full_table_scans	rows_sent	\N	\N	\N					\N	\N	20
+sys	statements_with_full_table_scans	rows_examined	\N	\N	\N					\N	\N	20
+sys	statements_with_full_table_scans	rows_sent_avg	\N	\N	\N					\N	\N	21
+sys	statements_with_full_table_scans	rows_examined_avg	\N	\N	\N					\N	\N	21
+sys	statements_with_full_table_scans	first_seen	\N	\N	\N					\N	\N	\N
+sys	statements_with_full_table_scans	last_seen	\N	\N	\N					\N	\N	\N
+sys	statements_with_full_table_scans	digest	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	statements_with_runtimes_in_95th_percentile	query	\N	utf8mb4	utf8mb4_0900_ai_ci					4294967295	4294967295	\N
+sys	statements_with_runtimes_in_95th_percentile	db	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	statements_with_runtimes_in_95th_percentile	full_scan		utf8mb4	utf8mb4_0900_ai_ci					1	4	\N
+sys	statements_with_runtimes_in_95th_percentile	exec_count	\N	\N	\N					\N	\N	20
+sys	statements_with_runtimes_in_95th_percentile	err_count	\N	\N	\N					\N	\N	20
+sys	statements_with_runtimes_in_95th_percentile	warn_count	\N	\N	\N					\N	\N	20
+sys	statements_with_runtimes_in_95th_percentile	total_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	statements_with_runtimes_in_95th_percentile	max_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	statements_with_runtimes_in_95th_percentile	avg_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	statements_with_runtimes_in_95th_percentile	rows_sent	\N	\N	\N					\N	\N	20
+sys	statements_with_runtimes_in_95th_percentile	rows_sent_avg	0	\N	\N					\N	\N	21
+sys	statements_with_runtimes_in_95th_percentile	rows_examined	\N	\N	\N					\N	\N	20
+sys	statements_with_runtimes_in_95th_percentile	rows_examined_avg	0	\N	\N					\N	\N	21
+sys	statements_with_runtimes_in_95th_percentile	first_seen	\N	\N	\N					\N	\N	\N
+sys	statements_with_runtimes_in_95th_percentile	last_seen	\N	\N	\N					\N	\N	\N
+sys	statements_with_runtimes_in_95th_percentile	digest	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	statements_with_sorting	query	\N	utf8mb4	utf8mb4_0900_ai_ci					4294967295	4294967295	\N
+sys	statements_with_sorting	db	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	statements_with_sorting	exec_count	\N	\N	\N					\N	\N	20
+sys	statements_with_sorting	total_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	statements_with_sorting	sort_merge_passes	\N	\N	\N					\N	\N	20
+sys	statements_with_sorting	avg_sort_merges	0	\N	\N					\N	\N	21
+sys	statements_with_sorting	sorts_using_scans	\N	\N	\N					\N	\N	20
+sys	statements_with_sorting	sort_using_range	\N	\N	\N					\N	\N	20
+sys	statements_with_sorting	rows_sorted	\N	\N	\N					\N	\N	20
+sys	statements_with_sorting	avg_rows_sorted	0	\N	\N					\N	\N	21
+sys	statements_with_sorting	first_seen	\N	\N	\N					\N	\N	\N
+sys	statements_with_sorting	last_seen	\N	\N	\N					\N	\N	\N
+sys	statements_with_sorting	digest	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	statements_with_temp_tables	query	\N	utf8mb4	utf8mb4_0900_ai_ci					4294967295	4294967295	\N
+sys	statements_with_temp_tables	db	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	statements_with_temp_tables	exec_count	\N	\N	\N					\N	\N	20
+sys	statements_with_temp_tables	total_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	statements_with_temp_tables	memory_tmp_tables	\N	\N	\N					\N	\N	20
+sys	statements_with_temp_tables	disk_tmp_tables	\N	\N	\N					\N	\N	20
+sys	statements_with_temp_tables	avg_tmp_tables_per_query	0	\N	\N					\N	\N	21
+sys	statements_with_temp_tables	tmp_tables_to_disk_pct	0	\N	\N					\N	\N	24
+sys	statements_with_temp_tables	first_seen	\N	\N	\N					\N	\N	\N
+sys	statements_with_temp_tables	last_seen	\N	\N	\N					\N	\N	\N
+sys	statements_with_temp_tables	digest	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	sys_config	variable	\N	utf8mb4	utf8mb4_0900_ai_ci	PRI				128	512	\N
+sys	sys_config	value	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	sys_config	set_time	CURRENT_TIMESTAMP	\N	\N		DEFAULT_GENERATED on update CURRENT_TIMESTAMP			\N	\N	\N
+sys	sys_config	set_by	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	user_summary	user	\N	utf8mb4	utf8mb4_bin					32	128	\N
+sys	user_summary	statements	\N	\N	\N					\N	\N	64
+sys	user_summary	statement_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	user_summary	statement_avg_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	user_summary	table_scans	\N	\N	\N					\N	\N	65
+sys	user_summary	file_ios	\N	\N	\N					\N	\N	64
+sys	user_summary	file_io_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	user_summary	current_connections	\N	\N	\N					\N	\N	41
+sys	user_summary	total_connections	\N	\N	\N					\N	\N	41
+sys	user_summary	unique_hosts	0	\N	\N					\N	\N	19
+sys	user_summary	current_memory	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	user_summary	total_memory_allocated	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	user_summary_by_file_io	user	\N	utf8mb4	utf8mb4_bin					32	128	\N
+sys	user_summary_by_file_io	ios	\N	\N	\N					\N	\N	42
+sys	user_summary_by_file_io	io_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	user_summary_by_file_io_type	user	\N	utf8mb4	utf8mb4_bin					32	128	\N
+sys	user_summary_by_file_io_type	event_name	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	user_summary_by_file_io_type	total	\N	\N	\N					\N	\N	20
+sys	user_summary_by_file_io_type	latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	user_summary_by_file_io_type	max_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	user_summary_by_stages	user	\N	utf8mb4	utf8mb4_bin					32	128	\N
+sys	user_summary_by_stages	event_name	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	user_summary_by_stages	total	\N	\N	\N					\N	\N	20
+sys	user_summary_by_stages	total_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	user_summary_by_stages	avg_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	user_summary_by_statement_latency	user	\N	utf8mb4	utf8mb4_bin					32	128	\N
+sys	user_summary_by_statement_latency	total	\N	\N	\N					\N	\N	42
+sys	user_summary_by_statement_latency	total_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	user_summary_by_statement_latency	max_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	user_summary_by_statement_latency	lock_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	user_summary_by_statement_latency	cpu_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	user_summary_by_statement_latency	rows_sent	\N	\N	\N					\N	\N	42
+sys	user_summary_by_statement_latency	rows_examined	\N	\N	\N					\N	\N	42
+sys	user_summary_by_statement_latency	rows_affected	\N	\N	\N					\N	\N	42
+sys	user_summary_by_statement_latency	full_scans	\N	\N	\N					\N	\N	43
+sys	user_summary_by_statement_type	user	\N	utf8mb4	utf8mb4_bin					32	128	\N
+sys	user_summary_by_statement_type	statement	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	user_summary_by_statement_type	total	\N	\N	\N					\N	\N	20
+sys	user_summary_by_statement_type	total_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	user_summary_by_statement_type	max_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	user_summary_by_statement_type	lock_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	user_summary_by_statement_type	cpu_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	user_summary_by_statement_type	rows_sent	\N	\N	\N					\N	\N	20
+sys	user_summary_by_statement_type	rows_examined	\N	\N	\N					\N	\N	20
+sys	user_summary_by_statement_type	rows_affected	\N	\N	\N					\N	\N	20
+sys	user_summary_by_statement_type	full_scans	0	\N	\N					\N	\N	20
+sys	version	sys_version		utf8mb4	utf8mb4_0900_ai_ci					5	20	\N
+sys	version	mysql_version		utf8mb3	utf8mb3_general_ci					6	18	\N
+sys	wait_classes_global_by_avg_latency	event_class	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	wait_classes_global_by_avg_latency	total	\N	\N	\N					\N	\N	42
+sys	wait_classes_global_by_avg_latency	total_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	wait_classes_global_by_avg_latency	min_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	wait_classes_global_by_avg_latency	avg_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	wait_classes_global_by_avg_latency	max_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	wait_classes_global_by_latency	event_class	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	wait_classes_global_by_latency	total	\N	\N	\N					\N	\N	42
+sys	wait_classes_global_by_latency	total_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	wait_classes_global_by_latency	min_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	wait_classes_global_by_latency	avg_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	wait_classes_global_by_latency	max_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	waits_by_host_by_latency	host	\N	ascii	ascii_general_ci					255	255	\N
+sys	waits_by_host_by_latency	event	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	waits_by_host_by_latency	total	\N	\N	\N					\N	\N	20
+sys	waits_by_host_by_latency	total_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	waits_by_host_by_latency	avg_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	waits_by_host_by_latency	max_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	waits_by_user_by_latency	user	\N	utf8mb4	utf8mb4_bin					32	128	\N
+sys	waits_by_user_by_latency	event	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	waits_by_user_by_latency	total	\N	\N	\N					\N	\N	20
+sys	waits_by_user_by_latency	total_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	waits_by_user_by_latency	avg_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	waits_by_user_by_latency	max_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	waits_global_by_latency	events	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	waits_global_by_latency	total	\N	\N	\N					\N	\N	20
+sys	waits_global_by_latency	total_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	waits_global_by_latency	avg_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	waits_global_by_latency	max_latency	\N	utf8mb3	utf8mb3_general_ci					11	33	\N
+sys	x$host_summary	host	\N	ascii	ascii_general_ci					255	255	\N
+sys	x$host_summary	statements	\N	\N	\N					\N	\N	64
+sys	x$host_summary	statement_latency	\N	\N	\N					\N	\N	64
+sys	x$host_summary	statement_avg_latency	\N	\N	\N					\N	\N	65
+sys	x$host_summary	table_scans	\N	\N	\N					\N	\N	65
+sys	x$host_summary	file_ios	\N	\N	\N					\N	\N	64
+sys	x$host_summary	file_io_latency	\N	\N	\N					\N	\N	64
+sys	x$host_summary	current_connections	\N	\N	\N					\N	\N	41
+sys	x$host_summary	total_connections	\N	\N	\N					\N	\N	41
+sys	x$host_summary	unique_users	0	\N	\N					\N	\N	19
+sys	x$host_summary	current_memory	\N	\N	\N					\N	\N	63
+sys	x$host_summary	total_memory_allocated	\N	\N	\N					\N	\N	64
+sys	x$host_summary_by_file_io	host	\N	ascii	ascii_general_ci					255	255	\N
+sys	x$host_summary_by_file_io	ios	\N	\N	\N					\N	\N	42
+sys	x$host_summary_by_file_io	io_latency	\N	\N	\N					\N	\N	42
+sys	x$host_summary_by_file_io_type	host	\N	ascii	ascii_general_ci					255	255	\N
+sys	x$host_summary_by_file_io_type	event_name	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	x$host_summary_by_file_io_type	total	\N	\N	\N					\N	\N	20
+sys	x$host_summary_by_file_io_type	total_latency	\N	\N	\N					\N	\N	20
+sys	x$host_summary_by_file_io_type	max_latency	\N	\N	\N					\N	\N	20
+sys	x$host_summary_by_stages	host	\N	ascii	ascii_general_ci					255	255	\N
+sys	x$host_summary_by_stages	event_name	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	x$host_summary_by_stages	total	\N	\N	\N					\N	\N	20
+sys	x$host_summary_by_stages	total_latency	\N	\N	\N					\N	\N	20
+sys	x$host_summary_by_stages	avg_latency	\N	\N	\N					\N	\N	20
+sys	x$host_summary_by_statement_latency	host	\N	ascii	ascii_general_ci					255	255	\N
+sys	x$host_summary_by_statement_latency	total	\N	\N	\N					\N	\N	42
+sys	x$host_summary_by_statement_latency	total_latency	\N	\N	\N					\N	\N	42
+sys	x$host_summary_by_statement_latency	max_latency	\N	\N	\N					\N	\N	20
+sys	x$host_summary_by_statement_latency	lock_latency	\N	\N	\N					\N	\N	42
+sys	x$host_summary_by_statement_latency	cpu_latency	\N	\N	\N					\N	\N	42
+sys	x$host_summary_by_statement_latency	rows_sent	\N	\N	\N					\N	\N	42
+sys	x$host_summary_by_statement_latency	rows_examined	\N	\N	\N					\N	\N	42
+sys	x$host_summary_by_statement_latency	rows_affected	\N	\N	\N					\N	\N	42
+sys	x$host_summary_by_statement_latency	full_scans	\N	\N	\N					\N	\N	43
+sys	x$host_summary_by_statement_type	host	\N	ascii	ascii_general_ci					255	255	\N
+sys	x$host_summary_by_statement_type	statement	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	x$host_summary_by_statement_type	total	\N	\N	\N					\N	\N	20
+sys	x$host_summary_by_statement_type	total_latency	\N	\N	\N					\N	\N	20
+sys	x$host_summary_by_statement_type	max_latency	\N	\N	\N					\N	\N	20
+sys	x$host_summary_by_statement_type	lock_latency	\N	\N	\N					\N	\N	20
+sys	x$host_summary_by_statement_type	cpu_latency	\N	\N	\N					\N	\N	20
+sys	x$host_summary_by_statement_type	rows_sent	\N	\N	\N					\N	\N	20
+sys	x$host_summary_by_statement_type	rows_examined	\N	\N	\N					\N	\N	20
+sys	x$host_summary_by_statement_type	rows_affected	\N	\N	\N					\N	\N	20
+sys	x$host_summary_by_statement_type	full_scans	0	\N	\N					\N	\N	20
+sys	x$innodb_buffer_stats_by_schema	object_schema	\N	utf8mb3	utf8mb3_general_ci					65535	65535	\N
+sys	x$innodb_buffer_stats_by_schema	allocated	\N	\N	\N					\N	\N	44
+sys	x$innodb_buffer_stats_by_schema	data	\N	\N	\N					\N	\N	44
+sys	x$innodb_buffer_stats_by_schema	pages	0	\N	\N					\N	\N	19
+sys	x$innodb_buffer_stats_by_schema	pages_hashed	0	\N	\N					\N	\N	19
+sys	x$innodb_buffer_stats_by_schema	pages_old	0	\N	\N					\N	\N	19
+sys	x$innodb_buffer_stats_by_schema	rows_cached	0	\N	\N					\N	\N	45
+sys	x$innodb_buffer_stats_by_table	object_schema	\N	utf8mb3	utf8mb3_general_ci					65535	65535	\N
+sys	x$innodb_buffer_stats_by_table	object_name	\N	utf8mb3	utf8mb3_general_ci					65535	65535	\N
+sys	x$innodb_buffer_stats_by_table	allocated	\N	\N	\N					\N	\N	44
+sys	x$innodb_buffer_stats_by_table	data	\N	\N	\N					\N	\N	44
+sys	x$innodb_buffer_stats_by_table	pages	0	\N	\N					\N	\N	19
+sys	x$innodb_buffer_stats_by_table	pages_hashed	0	\N	\N					\N	\N	19
+sys	x$innodb_buffer_stats_by_table	pages_old	0	\N	\N					\N	\N	19
+sys	x$innodb_buffer_stats_by_table	rows_cached	0	\N	\N					\N	\N	45
+sys	x$innodb_lock_waits	wait_started	\N	\N	\N					\N	\N	\N
+sys	x$innodb_lock_waits	wait_age	\N	\N	\N					\N	\N	\N
+sys	x$innodb_lock_waits	wait_age_secs	\N	\N	\N					\N	\N	19
+sys	x$innodb_lock_waits	locked_table	\N	utf8mb4	utf8mb4_0900_ai_ci					16777215	16777215	\N
+sys	x$innodb_lock_waits	locked_table_schema	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$innodb_lock_waits	locked_table_name	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$innodb_lock_waits	locked_table_partition	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$innodb_lock_waits	locked_table_subpartition	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$innodb_lock_waits	locked_index	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$innodb_lock_waits	locked_type	\N	utf8mb4	utf8mb4_0900_ai_ci					32	128	\N
+sys	x$innodb_lock_waits	waiting_trx_id	0	\N	\N					\N	\N	20
+sys	x$innodb_lock_waits	waiting_trx_started	0000-00-00 00:00:00	\N	\N					\N	\N	\N
+sys	x$innodb_lock_waits	waiting_trx_age	\N	\N	\N					\N	\N	\N
+sys	x$innodb_lock_waits	waiting_trx_rows_locked	0	\N	\N					\N	\N	20
+sys	x$innodb_lock_waits	waiting_trx_rows_modified	0	\N	\N					\N	\N	20
+sys	x$innodb_lock_waits	waiting_pid	0	\N	\N					\N	\N	20
+sys	x$innodb_lock_waits	waiting_query	\N	utf8mb3	utf8mb3_general_ci					1024	3072	\N
+sys	x$innodb_lock_waits	waiting_lock_id	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	x$innodb_lock_waits	waiting_lock_mode	\N	utf8mb4	utf8mb4_0900_ai_ci					32	128	\N
+sys	x$innodb_lock_waits	blocking_trx_id	0	\N	\N					\N	\N	20
+sys	x$innodb_lock_waits	blocking_pid	0	\N	\N					\N	\N	20
+sys	x$innodb_lock_waits	blocking_query	\N	utf8mb3	utf8mb3_general_ci					1024	3072	\N
+sys	x$innodb_lock_waits	blocking_lock_id	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	x$innodb_lock_waits	blocking_lock_mode	\N	utf8mb4	utf8mb4_0900_ai_ci					32	128	\N
+sys	x$innodb_lock_waits	blocking_trx_started	0000-00-00 00:00:00	\N	\N					\N	\N	\N
+sys	x$innodb_lock_waits	blocking_trx_age	\N	\N	\N					\N	\N	\N
+sys	x$innodb_lock_waits	blocking_trx_rows_locked	0	\N	\N					\N	\N	20
+sys	x$innodb_lock_waits	blocking_trx_rows_modified	0	\N	\N					\N	\N	20
+sys	x$innodb_lock_waits	sql_kill_blocking_query		utf8mb4	utf8mb4_0900_ai_ci					33	132	\N
+sys	x$innodb_lock_waits	sql_kill_blocking_connection		utf8mb4	utf8mb4_0900_ai_ci					27	108	\N
+sys	x$io_by_thread_by_latency	user	\N	utf8mb4	utf8mb4_0900_ai_ci					288	1152	\N
+sys	x$io_by_thread_by_latency	total	\N	\N	\N					\N	\N	42
+sys	x$io_by_thread_by_latency	total_latency	\N	\N	\N					\N	\N	42
+sys	x$io_by_thread_by_latency	min_latency	\N	\N	\N					\N	\N	20
+sys	x$io_by_thread_by_latency	avg_latency	\N	\N	\N					\N	\N	24
+sys	x$io_by_thread_by_latency	max_latency	\N	\N	\N					\N	\N	20
+sys	x$io_by_thread_by_latency	thread_id	\N	\N	\N					\N	\N	20
+sys	x$io_by_thread_by_latency	processlist_id	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_file_by_bytes	file	\N	utf8mb4	utf8mb4_0900_ai_ci					512	2048	\N
+sys	x$io_global_by_file_by_bytes	count_read	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_file_by_bytes	total_read	\N	\N	\N					\N	\N	19
+sys	x$io_global_by_file_by_bytes	avg_read	0.0000	\N	\N					\N	\N	23
+sys	x$io_global_by_file_by_bytes	count_write	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_file_by_bytes	total_written	\N	\N	\N					\N	\N	19
+sys	x$io_global_by_file_by_bytes	avg_write	0.0000	\N	\N					\N	\N	23
+sys	x$io_global_by_file_by_bytes	total	0	\N	\N					\N	\N	19
+sys	x$io_global_by_file_by_bytes	write_pct	0.00	\N	\N					\N	\N	26
+sys	x$io_global_by_file_by_latency	file	\N	utf8mb4	utf8mb4_0900_ai_ci					512	2048	\N
+sys	x$io_global_by_file_by_latency	total	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_file_by_latency	total_latency	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_file_by_latency	count_read	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_file_by_latency	read_latency	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_file_by_latency	count_write	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_file_by_latency	write_latency	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_file_by_latency	count_misc	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_file_by_latency	misc_latency	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_wait_by_bytes	event_name	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	x$io_global_by_wait_by_bytes	total	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_wait_by_bytes	total_latency	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_wait_by_bytes	min_latency	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_wait_by_bytes	avg_latency	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_wait_by_bytes	max_latency	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_wait_by_bytes	count_read	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_wait_by_bytes	total_read	\N	\N	\N					\N	\N	19
+sys	x$io_global_by_wait_by_bytes	avg_read	0.0000	\N	\N					\N	\N	23
+sys	x$io_global_by_wait_by_bytes	count_write	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_wait_by_bytes	total_written	\N	\N	\N					\N	\N	19
+sys	x$io_global_by_wait_by_bytes	avg_written	0.0000	\N	\N					\N	\N	23
+sys	x$io_global_by_wait_by_bytes	total_requested	0	\N	\N					\N	\N	19
+sys	x$io_global_by_wait_by_latency	event_name	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	x$io_global_by_wait_by_latency	total	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_wait_by_latency	total_latency	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_wait_by_latency	avg_latency	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_wait_by_latency	max_latency	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_wait_by_latency	read_latency	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_wait_by_latency	write_latency	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_wait_by_latency	misc_latency	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_wait_by_latency	count_read	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_wait_by_latency	total_read	\N	\N	\N					\N	\N	19
+sys	x$io_global_by_wait_by_latency	avg_read	0.0000	\N	\N					\N	\N	23
+sys	x$io_global_by_wait_by_latency	count_write	\N	\N	\N					\N	\N	20
+sys	x$io_global_by_wait_by_latency	total_written	\N	\N	\N					\N	\N	19
+sys	x$io_global_by_wait_by_latency	avg_written	0.0000	\N	\N					\N	\N	23
+sys	x$latest_file_io	thread	\N	utf8mb4	utf8mb4_0900_ai_ci					317	1268	\N
+sys	x$latest_file_io	file	\N	utf8mb4	utf8mb4_0900_ai_ci					512	2048	\N
+sys	x$latest_file_io	latency	\N	\N	\N					\N	\N	20
+sys	x$latest_file_io	operation	\N	utf8mb4	utf8mb4_0900_ai_ci					32	128	\N
+sys	x$latest_file_io	requested	\N	\N	\N					\N	\N	19
+sys	x$memory_by_host_by_current_bytes	host	\N	ascii	ascii_general_ci					255	255	\N
+sys	x$memory_by_host_by_current_bytes	current_count_used	\N	\N	\N					\N	\N	41
+sys	x$memory_by_host_by_current_bytes	current_allocated	\N	\N	\N					\N	\N	41
+sys	x$memory_by_host_by_current_bytes	current_avg_alloc	0.0000	\N	\N					\N	\N	45
+sys	x$memory_by_host_by_current_bytes	current_max_alloc	\N	\N	\N					\N	\N	19
+sys	x$memory_by_host_by_current_bytes	total_allocated	\N	\N	\N					\N	\N	42
+sys	x$memory_by_thread_by_current_bytes	thread_id	\N	\N	\N					\N	\N	20
+sys	x$memory_by_thread_by_current_bytes	user	\N	utf8mb4	utf8mb4_0900_ai_ci					288	1152	\N
+sys	x$memory_by_thread_by_current_bytes	current_count_used	\N	\N	\N					\N	\N	41
+sys	x$memory_by_thread_by_current_bytes	current_allocated	\N	\N	\N					\N	\N	41
+sys	x$memory_by_thread_by_current_bytes	current_avg_alloc	0.0000	\N	\N					\N	\N	45
+sys	x$memory_by_thread_by_current_bytes	current_max_alloc	\N	\N	\N					\N	\N	19
+sys	x$memory_by_thread_by_current_bytes	total_allocated	\N	\N	\N					\N	\N	42
+sys	x$memory_by_user_by_current_bytes	user	\N	utf8mb4	utf8mb4_bin					32	128	\N
+sys	x$memory_by_user_by_current_bytes	current_count_used	\N	\N	\N					\N	\N	41
+sys	x$memory_by_user_by_current_bytes	current_allocated	\N	\N	\N					\N	\N	41
+sys	x$memory_by_user_by_current_bytes	current_avg_alloc	0.0000	\N	\N					\N	\N	45
+sys	x$memory_by_user_by_current_bytes	current_max_alloc	\N	\N	\N					\N	\N	19
+sys	x$memory_by_user_by_current_bytes	total_allocated	\N	\N	\N					\N	\N	42
+sys	x$memory_global_by_current_bytes	event_name	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	x$memory_global_by_current_bytes	current_count	\N	\N	\N					\N	\N	19
+sys	x$memory_global_by_current_bytes	current_alloc	\N	\N	\N					\N	\N	19
+sys	x$memory_global_by_current_bytes	current_avg_alloc	0.0000	\N	\N					\N	\N	23
+sys	x$memory_global_by_current_bytes	high_count	\N	\N	\N					\N	\N	19
+sys	x$memory_global_by_current_bytes	high_alloc	\N	\N	\N					\N	\N	19
+sys	x$memory_global_by_current_bytes	high_avg_alloc	0.0000	\N	\N					\N	\N	23
+sys	x$memory_global_total	total_allocated	\N	\N	\N					\N	\N	41
+sys	x$processlist	thd_id	\N	\N	\N					\N	\N	20
+sys	x$processlist	conn_id	\N	\N	\N					\N	\N	20
+sys	x$processlist	user	\N	utf8mb4	utf8mb4_0900_ai_ci					288	1152	\N
+sys	x$processlist	db	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$processlist	command	\N	utf8mb4	utf8mb4_0900_ai_ci					16	64	\N
+sys	x$processlist	state	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$processlist	time	\N	\N	\N					\N	\N	19
+sys	x$processlist	current_statement	\N	utf8mb4	utf8mb4_0900_ai_ci					4294967295	4294967295	\N
+sys	x$processlist	execution_engine	\N	utf8mb4	utf8mb4_0900_ai_ci					9	36	\N
+sys	x$processlist	statement_latency	\N	\N	\N					\N	\N	20
+sys	x$processlist	progress	\N	\N	\N					\N	\N	26
+sys	x$processlist	lock_latency	\N	\N	\N					\N	\N	20
+sys	x$processlist	cpu_latency	\N	\N	\N					\N	\N	20
+sys	x$processlist	rows_examined	\N	\N	\N					\N	\N	20
+sys	x$processlist	rows_sent	\N	\N	\N					\N	\N	20
+sys	x$processlist	rows_affected	\N	\N	\N					\N	\N	20
+sys	x$processlist	tmp_tables	\N	\N	\N					\N	\N	20
+sys	x$processlist	tmp_disk_tables	\N	\N	\N					\N	\N	20
+sys	x$processlist	full_scan		utf8mb4	utf8mb4_0900_ai_ci					3	12	\N
+sys	x$processlist	last_statement	\N	utf8mb4	utf8mb4_0900_ai_ci					4294967295	4294967295	\N
+sys	x$processlist	last_statement_latency	\N	\N	\N					\N	\N	20
+sys	x$processlist	current_memory	\N	\N	\N					\N	\N	41
+sys	x$processlist	last_wait	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	x$processlist	last_wait_latency	\N	utf8mb4	utf8mb4_0900_ai_ci					20	80	\N
+sys	x$processlist	source	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$processlist	trx_latency	\N	\N	\N					\N	\N	20
+sys	x$processlist	trx_state	\N	utf8mb4	utf8mb4_0900_ai_ci					11	44	\N
+sys	x$processlist	trx_autocommit	\N	utf8mb4	utf8mb4_0900_ai_ci					3	12	\N
+sys	x$processlist	pid	\N	utf8mb4	utf8mb4_bin					1024	4096	\N
+sys	x$processlist	program_name	\N	utf8mb4	utf8mb4_bin					1024	4096	\N
+sys	x$ps_digest_95th_percentile_by_avg_us	avg_us	\N	\N	\N					\N	\N	21
+sys	x$ps_digest_95th_percentile_by_avg_us	percentile	0.0000	\N	\N					\N	\N	46
+sys	x$ps_digest_avg_latency_distribution	cnt	0	\N	\N					\N	\N	19
+sys	x$ps_digest_avg_latency_distribution	avg_us	\N	\N	\N					\N	\N	21
+sys	x$ps_schema_table_statistics_io	table_schema	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$ps_schema_table_statistics_io	table_name	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$ps_schema_table_statistics_io	count_read	\N	\N	\N					\N	\N	42
+sys	x$ps_schema_table_statistics_io	sum_number_of_bytes_read	\N	\N	\N					\N	\N	41
+sys	x$ps_schema_table_statistics_io	sum_timer_read	\N	\N	\N					\N	\N	42
+sys	x$ps_schema_table_statistics_io	count_write	\N	\N	\N					\N	\N	42
+sys	x$ps_schema_table_statistics_io	sum_number_of_bytes_write	\N	\N	\N					\N	\N	41
+sys	x$ps_schema_table_statistics_io	sum_timer_write	\N	\N	\N					\N	\N	42
+sys	x$ps_schema_table_statistics_io	count_misc	\N	\N	\N					\N	\N	42
+sys	x$ps_schema_table_statistics_io	sum_timer_misc	\N	\N	\N					\N	\N	42
+sys	x$schema_flattened_keys	table_schema	\N	utf8mb3	utf8mb3_tolower_ci					64	192	\N
+sys	x$schema_flattened_keys	table_name	\N	utf8mb3	utf8mb3_tolower_ci					64	192	\N
+sys	x$schema_flattened_keys	index_name	\N	utf8mb3	utf8mb3_tolower_ci					64	192	\N
+sys	x$schema_flattened_keys	non_unique	\N	\N	\N					\N	\N	10
+sys	x$schema_flattened_keys	subpart_exists	\N	\N	\N					\N	\N	19
+sys	x$schema_flattened_keys	index_columns	\N	utf8mb3	utf8mb3_tolower_ci					65535	65535	\N
+sys	x$schema_index_statistics	table_schema	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$schema_index_statistics	table_name	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$schema_index_statistics	index_name	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$schema_index_statistics	rows_selected	\N	\N	\N					\N	\N	20
+sys	x$schema_index_statistics	select_latency	\N	\N	\N					\N	\N	20
+sys	x$schema_index_statistics	rows_inserted	\N	\N	\N					\N	\N	20
+sys	x$schema_index_statistics	insert_latency	\N	\N	\N					\N	\N	20
+sys	x$schema_index_statistics	rows_updated	\N	\N	\N					\N	\N	20
+sys	x$schema_index_statistics	update_latency	\N	\N	\N					\N	\N	20
+sys	x$schema_index_statistics	rows_deleted	\N	\N	\N					\N	\N	20
+sys	x$schema_index_statistics	delete_latency	\N	\N	\N					\N	\N	20
+sys	x$schema_table_lock_waits	object_schema	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$schema_table_lock_waits	object_name	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$schema_table_lock_waits	waiting_thread_id	\N	\N	\N					\N	\N	20
+sys	x$schema_table_lock_waits	waiting_pid	\N	\N	\N					\N	\N	20
+sys	x$schema_table_lock_waits	waiting_account	\N	utf8mb4	utf8mb4_0900_ai_ci					65535	65535	\N
+sys	x$schema_table_lock_waits	waiting_lock_type	\N	utf8mb4	utf8mb4_0900_ai_ci					32	128	\N
+sys	x$schema_table_lock_waits	waiting_lock_duration	\N	utf8mb4	utf8mb4_0900_ai_ci					32	128	\N
+sys	x$schema_table_lock_waits	waiting_query	\N	utf8mb4	utf8mb4_0900_ai_ci					4294967295	4294967295	\N
+sys	x$schema_table_lock_waits	waiting_query_secs	\N	\N	\N					\N	\N	19
+sys	x$schema_table_lock_waits	waiting_query_rows_affected	\N	\N	\N					\N	\N	20
+sys	x$schema_table_lock_waits	waiting_query_rows_examined	\N	\N	\N					\N	\N	20
+sys	x$schema_table_lock_waits	blocking_thread_id	\N	\N	\N					\N	\N	20
+sys	x$schema_table_lock_waits	blocking_pid	\N	\N	\N					\N	\N	20
+sys	x$schema_table_lock_waits	blocking_account	\N	utf8mb4	utf8mb4_0900_ai_ci					65535	65535	\N
+sys	x$schema_table_lock_waits	blocking_lock_type	\N	utf8mb4	utf8mb4_0900_ai_ci					32	128	\N
+sys	x$schema_table_lock_waits	blocking_lock_duration	\N	utf8mb4	utf8mb4_0900_ai_ci					32	128	\N
+sys	x$schema_table_lock_waits	sql_kill_blocking_query	\N	utf8mb4	utf8mb4_0900_ai_ci					31	124	\N
+sys	x$schema_table_lock_waits	sql_kill_blocking_connection	\N	utf8mb4	utf8mb4_0900_ai_ci					25	100	\N
+sys	x$schema_table_statistics	table_schema	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$schema_table_statistics	table_name	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$schema_table_statistics	total_latency	\N	\N	\N					\N	\N	20
+sys	x$schema_table_statistics	rows_fetched	\N	\N	\N					\N	\N	20
+sys	x$schema_table_statistics	fetch_latency	\N	\N	\N					\N	\N	20
+sys	x$schema_table_statistics	rows_inserted	\N	\N	\N					\N	\N	20
+sys	x$schema_table_statistics	insert_latency	\N	\N	\N					\N	\N	20
+sys	x$schema_table_statistics	rows_updated	\N	\N	\N					\N	\N	20
+sys	x$schema_table_statistics	update_latency	\N	\N	\N					\N	\N	20
+sys	x$schema_table_statistics	rows_deleted	\N	\N	\N					\N	\N	20
+sys	x$schema_table_statistics	delete_latency	\N	\N	\N					\N	\N	20
+sys	x$schema_table_statistics	io_read_requests	\N	\N	\N					\N	\N	42
+sys	x$schema_table_statistics	io_read	\N	\N	\N					\N	\N	41
+sys	x$schema_table_statistics	io_read_latency	\N	\N	\N					\N	\N	42
+sys	x$schema_table_statistics	io_write_requests	\N	\N	\N					\N	\N	42
+sys	x$schema_table_statistics	io_write	\N	\N	\N					\N	\N	41
+sys	x$schema_table_statistics	io_write_latency	\N	\N	\N					\N	\N	42
+sys	x$schema_table_statistics	io_misc_requests	\N	\N	\N					\N	\N	42
+sys	x$schema_table_statistics	io_misc_latency	\N	\N	\N					\N	\N	42
+sys	x$schema_table_statistics_with_buffer	table_schema	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$schema_table_statistics_with_buffer	table_name	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$schema_table_statistics_with_buffer	rows_fetched	\N	\N	\N					\N	\N	20
+sys	x$schema_table_statistics_with_buffer	fetch_latency	\N	\N	\N					\N	\N	20
+sys	x$schema_table_statistics_with_buffer	rows_inserted	\N	\N	\N					\N	\N	20
+sys	x$schema_table_statistics_with_buffer	insert_latency	\N	\N	\N					\N	\N	20
+sys	x$schema_table_statistics_with_buffer	rows_updated	\N	\N	\N					\N	\N	20
+sys	x$schema_table_statistics_with_buffer	update_latency	\N	\N	\N					\N	\N	20
+sys	x$schema_table_statistics_with_buffer	rows_deleted	\N	\N	\N					\N	\N	20
+sys	x$schema_table_statistics_with_buffer	delete_latency	\N	\N	\N					\N	\N	20
+sys	x$schema_table_statistics_with_buffer	io_read_requests	\N	\N	\N					\N	\N	42
+sys	x$schema_table_statistics_with_buffer	io_read	\N	\N	\N					\N	\N	41
+sys	x$schema_table_statistics_with_buffer	io_read_latency	\N	\N	\N					\N	\N	42
+sys	x$schema_table_statistics_with_buffer	io_write_requests	\N	\N	\N					\N	\N	42
+sys	x$schema_table_statistics_with_buffer	io_write	\N	\N	\N					\N	\N	41
+sys	x$schema_table_statistics_with_buffer	io_write_latency	\N	\N	\N					\N	\N	42
+sys	x$schema_table_statistics_with_buffer	io_misc_requests	\N	\N	\N					\N	\N	42
+sys	x$schema_table_statistics_with_buffer	io_misc_latency	\N	\N	\N					\N	\N	42
+sys	x$schema_table_statistics_with_buffer	innodb_buffer_allocated	\N	\N	\N					\N	\N	44
+sys	x$schema_table_statistics_with_buffer	innodb_buffer_data	\N	\N	\N					\N	\N	44
+sys	x$schema_table_statistics_with_buffer	innodb_buffer_free	\N	\N	\N					\N	\N	45
+sys	x$schema_table_statistics_with_buffer	innodb_buffer_pages	0	\N	\N					\N	\N	19
+sys	x$schema_table_statistics_with_buffer	innodb_buffer_pages_hashed	0	\N	\N					\N	\N	19
+sys	x$schema_table_statistics_with_buffer	innodb_buffer_pages_old	0	\N	\N					\N	\N	19
+sys	x$schema_table_statistics_with_buffer	innodb_buffer_rows_cached	0	\N	\N					\N	\N	45
+sys	x$schema_tables_with_full_table_scans	object_schema	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$schema_tables_with_full_table_scans	object_name	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$schema_tables_with_full_table_scans	rows_full_scanned	\N	\N	\N					\N	\N	20
+sys	x$schema_tables_with_full_table_scans	latency	\N	\N	\N					\N	\N	20
+sys	x$session	thd_id	\N	\N	\N					\N	\N	20
+sys	x$session	conn_id	\N	\N	\N					\N	\N	20
+sys	x$session	user	\N	utf8mb4	utf8mb4_0900_ai_ci					288	1152	\N
+sys	x$session	db	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$session	command	\N	utf8mb4	utf8mb4_0900_ai_ci					16	64	\N
+sys	x$session	state	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$session	time	\N	\N	\N					\N	\N	19
+sys	x$session	current_statement	\N	utf8mb4	utf8mb4_0900_ai_ci					4294967295	4294967295	\N
+sys	x$session	execution_engine	\N	utf8mb4	utf8mb4_0900_ai_ci					9	36	\N
+sys	x$session	statement_latency	\N	\N	\N					\N	\N	20
+sys	x$session	progress	\N	\N	\N					\N	\N	26
+sys	x$session	lock_latency	\N	\N	\N					\N	\N	20
+sys	x$session	cpu_latency	\N	\N	\N					\N	\N	20
+sys	x$session	rows_examined	\N	\N	\N					\N	\N	20
+sys	x$session	rows_sent	\N	\N	\N					\N	\N	20
+sys	x$session	rows_affected	\N	\N	\N					\N	\N	20
+sys	x$session	tmp_tables	\N	\N	\N					\N	\N	20
+sys	x$session	tmp_disk_tables	\N	\N	\N					\N	\N	20
+sys	x$session	full_scan		utf8mb4	utf8mb4_0900_ai_ci					3	12	\N
+sys	x$session	last_statement	\N	utf8mb4	utf8mb4_0900_ai_ci					4294967295	4294967295	\N
+sys	x$session	last_statement_latency	\N	\N	\N					\N	\N	20
+sys	x$session	current_memory	\N	\N	\N					\N	\N	41
+sys	x$session	last_wait	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	x$session	last_wait_latency	\N	utf8mb4	utf8mb4_0900_ai_ci					20	80	\N
+sys	x$session	source	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$session	trx_latency	\N	\N	\N					\N	\N	20
+sys	x$session	trx_state	\N	utf8mb4	utf8mb4_0900_ai_ci					11	44	\N
+sys	x$session	trx_autocommit	\N	utf8mb4	utf8mb4_0900_ai_ci					3	12	\N
+sys	x$session	pid	\N	utf8mb4	utf8mb4_bin					1024	4096	\N
+sys	x$session	program_name	\N	utf8mb4	utf8mb4_bin					1024	4096	\N
+sys	x$statement_analysis	query	\N	utf8mb4	utf8mb4_0900_ai_ci					4294967295	4294967295	\N
+sys	x$statement_analysis	db	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$statement_analysis	full_scan		utf8mb4	utf8mb4_0900_ai_ci					1	4	\N
+sys	x$statement_analysis	exec_count	\N	\N	\N					\N	\N	20
+sys	x$statement_analysis	exec_secondary_count	\N	\N	\N					\N	\N	20
+sys	x$statement_analysis	err_count	\N	\N	\N					\N	\N	20
+sys	x$statement_analysis	warn_count	\N	\N	\N					\N	\N	20
+sys	x$statement_analysis	total_latency	\N	\N	\N					\N	\N	20
+sys	x$statement_analysis	max_latency	\N	\N	\N					\N	\N	20
+sys	x$statement_analysis	avg_latency	\N	\N	\N					\N	\N	20
+sys	x$statement_analysis	lock_latency	\N	\N	\N					\N	\N	20
+sys	x$statement_analysis	cpu_latency	\N	\N	\N					\N	\N	20
+sys	x$statement_analysis	rows_sent	\N	\N	\N					\N	\N	20
+sys	x$statement_analysis	rows_sent_avg	0	\N	\N					\N	\N	21
+sys	x$statement_analysis	rows_examined	\N	\N	\N					\N	\N	20
+sys	x$statement_analysis	rows_examined_avg	0	\N	\N					\N	\N	21
+sys	x$statement_analysis	rows_affected	\N	\N	\N					\N	\N	20
+sys	x$statement_analysis	rows_affected_avg	0	\N	\N					\N	\N	21
+sys	x$statement_analysis	tmp_tables	\N	\N	\N					\N	\N	20
+sys	x$statement_analysis	tmp_disk_tables	\N	\N	\N					\N	\N	20
+sys	x$statement_analysis	rows_sorted	\N	\N	\N					\N	\N	20
+sys	x$statement_analysis	sort_merge_passes	\N	\N	\N					\N	\N	20
+sys	x$statement_analysis	max_controlled_memory	\N	\N	\N					\N	\N	20
+sys	x$statement_analysis	max_total_memory	\N	\N	\N					\N	\N	20
+sys	x$statement_analysis	digest	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$statement_analysis	first_seen	\N	\N	\N					\N	\N	\N
+sys	x$statement_analysis	last_seen	\N	\N	\N					\N	\N	\N
+sys	x$statements_with_errors_or_warnings	query	\N	utf8mb4	utf8mb4_0900_ai_ci					4294967295	4294967295	\N
+sys	x$statements_with_errors_or_warnings	db	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$statements_with_errors_or_warnings	exec_count	\N	\N	\N					\N	\N	20
+sys	x$statements_with_errors_or_warnings	errors	\N	\N	\N					\N	\N	20
+sys	x$statements_with_errors_or_warnings	error_pct	0.0000	\N	\N					\N	\N	27
+sys	x$statements_with_errors_or_warnings	warnings	\N	\N	\N					\N	\N	20
+sys	x$statements_with_errors_or_warnings	warning_pct	0.0000	\N	\N					\N	\N	27
+sys	x$statements_with_errors_or_warnings	first_seen	\N	\N	\N					\N	\N	\N
+sys	x$statements_with_errors_or_warnings	last_seen	\N	\N	\N					\N	\N	\N
+sys	x$statements_with_errors_or_warnings	digest	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$statements_with_full_table_scans	query	\N	utf8mb4	utf8mb4_0900_ai_ci					4294967295	4294967295	\N
+sys	x$statements_with_full_table_scans	db	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$statements_with_full_table_scans	exec_count	\N	\N	\N					\N	\N	20
+sys	x$statements_with_full_table_scans	total_latency	\N	\N	\N					\N	\N	20
+sys	x$statements_with_full_table_scans	no_index_used_count	\N	\N	\N					\N	\N	20
+sys	x$statements_with_full_table_scans	no_good_index_used_count	\N	\N	\N					\N	\N	20
+sys	x$statements_with_full_table_scans	no_index_used_pct	0	\N	\N					\N	\N	24
+sys	x$statements_with_full_table_scans	rows_sent	\N	\N	\N					\N	\N	20
+sys	x$statements_with_full_table_scans	rows_examined	\N	\N	\N					\N	\N	20
+sys	x$statements_with_full_table_scans	rows_sent_avg	\N	\N	\N					\N	\N	21
+sys	x$statements_with_full_table_scans	rows_examined_avg	\N	\N	\N					\N	\N	21
+sys	x$statements_with_full_table_scans	first_seen	\N	\N	\N					\N	\N	\N
+sys	x$statements_with_full_table_scans	last_seen	\N	\N	\N					\N	\N	\N
+sys	x$statements_with_full_table_scans	digest	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$statements_with_runtimes_in_95th_percentile	query	\N	utf8mb4	utf8mb4_0900_ai_ci					4294967295	4294967295	\N
+sys	x$statements_with_runtimes_in_95th_percentile	db	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$statements_with_runtimes_in_95th_percentile	full_scan		utf8mb4	utf8mb4_0900_ai_ci					1	4	\N
+sys	x$statements_with_runtimes_in_95th_percentile	exec_count	\N	\N	\N					\N	\N	20
+sys	x$statements_with_runtimes_in_95th_percentile	err_count	\N	\N	\N					\N	\N	20
+sys	x$statements_with_runtimes_in_95th_percentile	warn_count	\N	\N	\N					\N	\N	20
+sys	x$statements_with_runtimes_in_95th_percentile	total_latency	\N	\N	\N					\N	\N	20
+sys	x$statements_with_runtimes_in_95th_percentile	max_latency	\N	\N	\N					\N	\N	20
+sys	x$statements_with_runtimes_in_95th_percentile	avg_latency	\N	\N	\N					\N	\N	20
+sys	x$statements_with_runtimes_in_95th_percentile	rows_sent	\N	\N	\N					\N	\N	20
+sys	x$statements_with_runtimes_in_95th_percentile	rows_sent_avg	0	\N	\N					\N	\N	21
+sys	x$statements_with_runtimes_in_95th_percentile	rows_examined	\N	\N	\N					\N	\N	20
+sys	x$statements_with_runtimes_in_95th_percentile	rows_examined_avg	0	\N	\N					\N	\N	21
+sys	x$statements_with_runtimes_in_95th_percentile	first_seen	\N	\N	\N					\N	\N	\N
+sys	x$statements_with_runtimes_in_95th_percentile	last_seen	\N	\N	\N					\N	\N	\N
+sys	x$statements_with_runtimes_in_95th_percentile	digest	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$statements_with_sorting	query	\N	utf8mb4	utf8mb4_0900_ai_ci					4294967295	4294967295	\N
+sys	x$statements_with_sorting	db	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$statements_with_sorting	exec_count	\N	\N	\N					\N	\N	20
+sys	x$statements_with_sorting	total_latency	\N	\N	\N					\N	\N	20
+sys	x$statements_with_sorting	sort_merge_passes	\N	\N	\N					\N	\N	20
+sys	x$statements_with_sorting	avg_sort_merges	0	\N	\N					\N	\N	21
+sys	x$statements_with_sorting	sorts_using_scans	\N	\N	\N					\N	\N	20
+sys	x$statements_with_sorting	sort_using_range	\N	\N	\N					\N	\N	20
+sys	x$statements_with_sorting	rows_sorted	\N	\N	\N					\N	\N	20
+sys	x$statements_with_sorting	avg_rows_sorted	0	\N	\N					\N	\N	21
+sys	x$statements_with_sorting	first_seen	\N	\N	\N					\N	\N	\N
+sys	x$statements_with_sorting	last_seen	\N	\N	\N					\N	\N	\N
+sys	x$statements_with_sorting	digest	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$statements_with_temp_tables	query	\N	utf8mb4	utf8mb4_0900_ai_ci					4294967295	4294967295	\N
+sys	x$statements_with_temp_tables	db	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$statements_with_temp_tables	exec_count	\N	\N	\N					\N	\N	20
+sys	x$statements_with_temp_tables	total_latency	\N	\N	\N					\N	\N	20
+sys	x$statements_with_temp_tables	memory_tmp_tables	\N	\N	\N					\N	\N	20
+sys	x$statements_with_temp_tables	disk_tmp_tables	\N	\N	\N					\N	\N	20
+sys	x$statements_with_temp_tables	avg_tmp_tables_per_query	0	\N	\N					\N	\N	21
+sys	x$statements_with_temp_tables	tmp_tables_to_disk_pct	0	\N	\N					\N	\N	24
+sys	x$statements_with_temp_tables	first_seen	\N	\N	\N					\N	\N	\N
+sys	x$statements_with_temp_tables	last_seen	\N	\N	\N					\N	\N	\N
+sys	x$statements_with_temp_tables	digest	\N	utf8mb4	utf8mb4_0900_ai_ci					64	256	\N
+sys	x$user_summary	user	\N	utf8mb4	utf8mb4_bin					32	128	\N
+sys	x$user_summary	statements	\N	\N	\N					\N	\N	64
+sys	x$user_summary	statement_latency	\N	\N	\N					\N	\N	64
+sys	x$user_summary	statement_avg_latency	0.0000	\N	\N					\N	\N	65
+sys	x$user_summary	table_scans	\N	\N	\N					\N	\N	65
+sys	x$user_summary	file_ios	\N	\N	\N					\N	\N	64
+sys	x$user_summary	file_io_latency	\N	\N	\N					\N	\N	64
+sys	x$user_summary	current_connections	\N	\N	\N					\N	\N	41
+sys	x$user_summary	total_connections	\N	\N	\N					\N	\N	41
+sys	x$user_summary	unique_hosts	0	\N	\N					\N	\N	19
+sys	x$user_summary	current_memory	\N	\N	\N					\N	\N	63
+sys	x$user_summary	total_memory_allocated	\N	\N	\N					\N	\N	64
+sys	x$user_summary_by_file_io	user	\N	utf8mb4	utf8mb4_bin					32	128	\N
+sys	x$user_summary_by_file_io	ios	\N	\N	\N					\N	\N	42
+sys	x$user_summary_by_file_io	io_latency	\N	\N	\N					\N	\N	42
+sys	x$user_summary_by_file_io_type	user	\N	utf8mb4	utf8mb4_bin					32	128	\N
+sys	x$user_summary_by_file_io_type	event_name	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	x$user_summary_by_file_io_type	total	\N	\N	\N					\N	\N	20
+sys	x$user_summary_by_file_io_type	latency	\N	\N	\N					\N	\N	20
+sys	x$user_summary_by_file_io_type	max_latency	\N	\N	\N					\N	\N	20
+sys	x$user_summary_by_stages	user	\N	utf8mb4	utf8mb4_bin					32	128	\N
+sys	x$user_summary_by_stages	event_name	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	x$user_summary_by_stages	total	\N	\N	\N					\N	\N	20
+sys	x$user_summary_by_stages	total_latency	\N	\N	\N					\N	\N	20
+sys	x$user_summary_by_stages	avg_latency	\N	\N	\N					\N	\N	20
+sys	x$user_summary_by_statement_latency	user	\N	utf8mb4	utf8mb4_bin					32	128	\N
+sys	x$user_summary_by_statement_latency	total	\N	\N	\N					\N	\N	42
+sys	x$user_summary_by_statement_latency	total_latency	\N	\N	\N					\N	\N	42
+sys	x$user_summary_by_statement_latency	max_latency	\N	\N	\N					\N	\N	42
+sys	x$user_summary_by_statement_latency	lock_latency	\N	\N	\N					\N	\N	42
+sys	x$user_summary_by_statement_latency	cpu_latency	\N	\N	\N					\N	\N	42
+sys	x$user_summary_by_statement_latency	rows_sent	\N	\N	\N					\N	\N	42
+sys	x$user_summary_by_statement_latency	rows_examined	\N	\N	\N					\N	\N	42
+sys	x$user_summary_by_statement_latency	rows_affected	\N	\N	\N					\N	\N	42
+sys	x$user_summary_by_statement_latency	full_scans	\N	\N	\N					\N	\N	43
+sys	x$user_summary_by_statement_type	user	\N	utf8mb4	utf8mb4_bin					32	128	\N
+sys	x$user_summary_by_statement_type	statement	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	x$user_summary_by_statement_type	total	\N	\N	\N					\N	\N	20
+sys	x$user_summary_by_statement_type	total_latency	\N	\N	\N					\N	\N	20
+sys	x$user_summary_by_statement_type	max_latency	\N	\N	\N					\N	\N	20
+sys	x$user_summary_by_statement_type	lock_latency	\N	\N	\N					\N	\N	20
+sys	x$user_summary_by_statement_type	cpu_latency	\N	\N	\N					\N	\N	20
+sys	x$user_summary_by_statement_type	rows_sent	\N	\N	\N					\N	\N	20
+sys	x$user_summary_by_statement_type	rows_examined	\N	\N	\N					\N	\N	20
+sys	x$user_summary_by_statement_type	rows_affected	\N	\N	\N					\N	\N	20
+sys	x$user_summary_by_statement_type	full_scans	0	\N	\N					\N	\N	20
+sys	x$wait_classes_global_by_avg_latency	event_class	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	x$wait_classes_global_by_avg_latency	total	\N	\N	\N					\N	\N	42
+sys	x$wait_classes_global_by_avg_latency	total_latency	\N	\N	\N					\N	\N	42
+sys	x$wait_classes_global_by_avg_latency	min_latency	\N	\N	\N					\N	\N	20
+sys	x$wait_classes_global_by_avg_latency	avg_latency	0.0000	\N	\N					\N	\N	46
+sys	x$wait_classes_global_by_avg_latency	max_latency	\N	\N	\N					\N	\N	20
+sys	x$wait_classes_global_by_latency	event_class	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	x$wait_classes_global_by_latency	total	\N	\N	\N					\N	\N	42
+sys	x$wait_classes_global_by_latency	total_latency	\N	\N	\N					\N	\N	42
+sys	x$wait_classes_global_by_latency	min_latency	\N	\N	\N					\N	\N	20
+sys	x$wait_classes_global_by_latency	avg_latency	0.0000	\N	\N					\N	\N	46
+sys	x$wait_classes_global_by_latency	max_latency	\N	\N	\N					\N	\N	20
+sys	x$waits_by_host_by_latency	host	\N	ascii	ascii_general_ci					255	255	\N
+sys	x$waits_by_host_by_latency	event	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	x$waits_by_host_by_latency	total	\N	\N	\N					\N	\N	20
+sys	x$waits_by_host_by_latency	total_latency	\N	\N	\N					\N	\N	20
+sys	x$waits_by_host_by_latency	avg_latency	\N	\N	\N					\N	\N	20
+sys	x$waits_by_host_by_latency	max_latency	\N	\N	\N					\N	\N	20
+sys	x$waits_by_user_by_latency	user	\N	utf8mb4	utf8mb4_bin					32	128	\N
+sys	x$waits_by_user_by_latency	event	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	x$waits_by_user_by_latency	total	\N	\N	\N					\N	\N	20
+sys	x$waits_by_user_by_latency	total_latency	\N	\N	\N					\N	\N	20
+sys	x$waits_by_user_by_latency	avg_latency	\N	\N	\N					\N	\N	20
+sys	x$waits_by_user_by_latency	max_latency	\N	\N	\N					\N	\N	20
+sys	x$waits_global_by_latency	events	\N	utf8mb4	utf8mb4_0900_ai_ci					128	512	\N
+sys	x$waits_global_by_latency	total	\N	\N	\N					\N	\N	20
+sys	x$waits_global_by_latency	total_latency	\N	\N	\N					\N	\N	20
+sys	x$waits_global_by_latency	avg_latency	\N	\N	\N					\N	\N	20
+sys	x$waits_global_by_latency	max_latency	\N	\N	\N					\N	\N	20

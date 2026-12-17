@@ -304,6 +304,7 @@ pub(crate) struct WorkerObservations(
 );
 #[derive(Debug)]
 struct WorkerObservationState {
+    coordinator: WorkerObservation,
     workers: [WorkerObservation; 17],
     _charge: crate::engine::executor::mem_budget::ControlledMemoryCharge,
 }
@@ -318,12 +319,13 @@ impl Default for WorkerObservations {
         // optional instrumentation may not reclaim under channel locks.
         let frame = if crate::engine::perf_setup::enabled() {
             let bytes = std::mem::size_of::<WorkerObservationState>()
-                + 17 * (2 * 128 + 4096)
+                + 18 * (2 * 128 + 4096)
                 + 2 * std::mem::size_of::<usize>();
             if let Some(charge) =
                 crate::engine::executor::mem_budget::ControlledMemoryCharge::try_observation(bytes)
             {
                 Some(Box::new(WorkerObservationState {
+                    coordinator: WorkerObservation::default(),
                     workers: std::array::from_fn(|_| WorkerObservation::default()),
                     _charge: charge,
                 }))
@@ -338,6 +340,43 @@ impl Default for WorkerObservations {
     }
 }
 impl WorkerObservations {
+    pub(crate) fn coordinator(&self) -> Option<WorkerObservation> {
+        let guard = self.0.lock();
+        let frame = guard.as_ref()?;
+        let c = &frame.coordinator;
+        if c.started_us == 0 && c.ended_us == 0 && c.error.is_none() {
+            return None;
+        }
+        let mut result = c.clone();
+        result.thread_id = frame.workers[0].thread_id;
+        result.running = frame.workers[0].running;
+        Some(result)
+    }
+    pub(crate) fn dispatch_start(&self, gtid: Option<&str>, commit: u64) {
+        if let Some(frame) = self.0.lock().as_mut() {
+            let c = &mut frame.coordinator;
+            c.applying =
+                crate::util::text::char_prefix(gtid.unwrap_or("ANONYMOUS"), 128).to_owned();
+            c.source_commit_secs = commit;
+            c.started_us = chrono::Utc::now().timestamp_micros().max(0) as u64;
+        }
+    }
+    pub(crate) fn dispatch_finish(&self, error: Option<ReplThreadError>) {
+        if let Some(frame) = self.0.lock().as_mut() {
+            let c = &mut frame.coordinator;
+            if error.is_none() {
+                c.last_applied = std::mem::take(&mut c.applying);
+                c.last_source_commit_secs = c.source_commit_secs;
+                c.last_started_us = c.started_us;
+                c.ended_us = chrono::Utc::now().timestamp_micros().max(0) as u64;
+            } else {
+                c.error = error;
+                c.applying.clear();
+            }
+            c.source_commit_secs = 0;
+            c.started_us = 0;
+        }
+    }
     pub(crate) fn update(&self, f: impl FnOnce(&mut [WorkerObservation; 17])) {
         if let Some(state) = self.0.lock().as_mut() {
             f(&mut state.workers);

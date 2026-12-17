@@ -59,6 +59,7 @@ pub struct DataLockWaitRow {
 /// `information_schema.INNODB_TRX`.
 #[derive(Debug, Clone)]
 pub struct ActiveTransactionRow {
+    pub(crate) savepoint_counts: [u64; 3],
     pub transaction_id: u64,
     pub state: &'static str,
     pub started_unix_ms: u64,
@@ -87,6 +88,17 @@ pub(crate) struct EngineMonitorWait {
 }
 
 impl Database {
+    /// Snapshot the identities of the live native wait queues without
+    /// entering their corresponding lock managers.
+    pub(crate) fn diagnostic_conditions(&self)->[(&'static str,u64);2]{
+        use crate::engine::perf_native::instance_id;
+        [("wait/synch/cond/sql/MDL_context::COND_wait_status",instance_id(&self.lock_wait_signal)),
+        ("wait/synch/cond/sql/Commit_order_manager::m_workers.cond",instance_id(&self.commit_frontier_signal))]
+    }
+
+    pub(crate) fn diagnostic_wal_positions(&self)->(u64,u64){
+        (self.log_state_atomics.next_lsn().saturating_sub(1),self.log_state_atomics.durable_lsn())
+    }
     // Probe only the selected wait. This path is also called on a connection
     // reactor, so it may not queue behind a storage or catalog writer.
     pub(crate) fn process_data_lock_detail(
@@ -271,6 +283,7 @@ impl Database {
                     read_only: slot.read_only,
                     is_writer: slot.is_writer,
                     has_undo: slot.undo_head.get().is_some(),
+                    savepoint_counts: txns.savepoint_counts.get(&slot.txn_id).copied().unwrap_or_default(),
                 })
                 .collect();
         }
@@ -354,6 +367,7 @@ impl Database {
                         read_only: slot.read_only,
                         is_writer: slot.is_writer,
                         has_undo: slot.undo_head.get().is_some(),
+                        savepoint_counts: txns.savepoint_counts.get(&slot.txn_id).copied().unwrap_or_default(),
                     })
                     .collect()
             })

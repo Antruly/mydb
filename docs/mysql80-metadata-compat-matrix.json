@@ -7,7 +7,7 @@
   },
   "description": "Per-object information_schema compatibility matrix. Extra legacy, optional-plugin and wodenbase-native views do not weaken the 76-table supported core gate.",
   "oracle_mysql_baseline": "8.0.46 Community",
-  "reviewed_at": "2026-11-17",
+  "reviewed_at": "2026-12-16",
   "surfaces": [
     {
       "compatibility_class": "mysql80_community",
@@ -25,6 +25,7 @@
       "visibility": "object_policy"
     },
     {
+      "candidate_selection": "relation_key_or_filter",
       "compatibility_class": "mysql80_community",
       "data_source": "data_dictionary_catalog",
       "object": "TABLES",
@@ -34,6 +35,7 @@
         "TABLE_NAME"
       ],
       "replication_semantics": "replicated_catalog",
+      "residual_predicate": "recheck_except_proven_exact_count",
       "schema": "information_schema",
       "shape": "mysql80_46_exact",
       "test_coverage": [
@@ -43,6 +45,7 @@
       "visibility": "object_policy"
     },
     {
+      "candidate_selection": "relation_key_or_filter",
       "compatibility_class": "mysql80_community",
       "data_source": "data_dictionary_catalog",
       "object": "COLUMNS",
@@ -53,6 +56,7 @@
         "COLUMN_NAME"
       ],
       "replication_semantics": "replicated_catalog",
+      "residual_predicate": "recheck_except_proven_exact_count",
       "schema": "information_schema",
       "shape": "mysql80_46_exact",
       "test_coverage": [
@@ -62,6 +66,7 @@
       "visibility": "object_policy"
     },
     {
+      "candidate_selection": "relation_key_or_filter",
       "compatibility_class": "mysql80_community",
       "data_source": "data_dictionary_catalog",
       "object": "STATISTICS",
@@ -71,6 +76,7 @@
         "TABLE_NAME"
       ],
       "replication_semantics": "replicated_catalog",
+      "residual_predicate": "recheck_except_proven_exact_count",
       "schema": "information_schema",
       "shape": "mysql80_46_exact",
       "test_coverage": [
@@ -80,12 +86,17 @@
       "visibility": "object_policy"
     },
     {
+      "candidate_selection": "relation_key_or_filter",
       "compatibility_class": "mysql80_community",
       "data_source": "data_dictionary_catalog",
       "object": "TABLE_CONSTRAINTS",
       "producer": "real_producer",
-      "pushdown": [],
+      "pushdown": [
+        "TABLE_SCHEMA",
+        "TABLE_NAME"
+      ],
       "replication_semantics": "replicated_catalog",
+      "residual_predicate": "recheck_except_proven_exact_count",
       "schema": "information_schema",
       "shape": "mysql80_46_exact",
       "test_coverage": [
@@ -95,12 +106,17 @@
       "visibility": "object_policy"
     },
     {
+      "candidate_selection": "relation_key_or_filter",
       "compatibility_class": "mysql80_community",
       "data_source": "data_dictionary_catalog",
       "object": "KEY_COLUMN_USAGE",
       "producer": "real_producer",
-      "pushdown": [],
+      "pushdown": [
+        "TABLE_SCHEMA",
+        "TABLE_NAME"
+      ],
       "replication_semantics": "replicated_catalog",
+      "residual_predicate": "recheck_except_proven_exact_count",
       "schema": "information_schema",
       "shape": "mysql80_46_exact",
       "test_coverage": [
@@ -260,12 +276,17 @@
       "visibility": "object_policy"
     },
     {
+      "candidate_selection": "relation_key_or_filter",
       "compatibility_class": "mysql80_community",
       "data_source": "data_dictionary_catalog",
       "object": "PARTITIONS",
       "producer": "real_producer",
-      "pushdown": [],
+      "pushdown": [
+        "TABLE_SCHEMA",
+        "TABLE_NAME"
+      ],
       "replication_semantics": "replicated_catalog",
+      "residual_predicate": "recheck_except_proven_exact_count",
       "schema": "information_schema",
       "shape": "mysql80_46_exact",
       "test_coverage": [
@@ -275,12 +296,16 @@
       "visibility": "object_policy"
     },
     {
+      "candidate_selection": "producer_filter",
       "compatibility_class": "mysql80_community",
       "data_source": "data_dictionary_catalog",
       "object": "REFERENTIAL_CONSTRAINTS",
       "producer": "real_producer",
-      "pushdown": [],
+      "pushdown": [
+        "TABLE_NAME"
+      ],
       "replication_semantics": "replicated_catalog",
+      "residual_predicate": "recheck_except_proven_exact_count",
       "schema": "information_schema",
       "shape": "mysql80_46_exact",
       "test_coverage": [
@@ -546,19 +571,18 @@
     },
     {
       "compatibility_class": "mysql80_community",
-      "data_source": "unsupported_subsystem",
+      "data_source": "node_runtime",
       "object": "PROFILING",
-      "producer": "honest_empty",
+      "producer": "real_producer",
       "pushdown": [],
-      "reason": "the server reports profiling support as disabled",
-      "replication_semantics": "not_applicable",
+      "replication_semantics": "node_local",
       "schema": "information_schema",
       "shape": "mysql80_46_exact",
       "test_coverage": [
         "registry_contract",
-        "honest_empty_shape"
+        "producer_scenario"
       ],
-      "visibility": "object_policy"
+      "visibility": "current_session"
     },
     {
       "compatibility_class": "mysql80_community",
@@ -726,12 +750,17 @@
       "visibility": "process"
     },
     {
+      "candidate_selection": "producer_filter",
       "compatibility_class": "wb_native",
       "data_source": "row_security_catalog",
       "object": "WB_ROW_SECURITY_POLICIES",
       "producer": "real_producer",
-      "pushdown": [],
+      "pushdown": [
+        "TABLE_SCHEMA",
+        "TABLE_NAME"
+      ],
       "replication_semantics": "replicated_catalog",
+      "residual_predicate": "recheck_except_proven_exact_count",
       "schema": "information_schema",
       "shape": "extension_stable",
       "test_coverage": [
@@ -846,12 +875,17 @@
       "visibility": "object_policy"
     },
     {
+      "candidate_selection": "relation_key_or_filter",
       "compatibility_class": "wb_native",
       "data_source": "wb_catalog_or_runtime",
       "object": "WB_INDEXES",
       "producer": "real_producer",
-      "pushdown": [],
+      "pushdown": [
+        "TABLE_SCHEMA",
+        "TABLE_NAME"
+      ],
       "replication_semantics": "classified_by_row",
+      "residual_predicate": "recheck_except_proven_exact_count",
       "schema": "information_schema",
       "shape": "extension_stable",
       "test_coverage": [
@@ -951,12 +985,17 @@
       "visibility": "process"
     },
     {
+      "candidate_selection": "relation_key_or_filter",
       "compatibility_class": "wb_native",
       "data_source": "wb_catalog_or_runtime",
       "object": "WB_VECTOR_INDEXES",
       "producer": "real_producer",
-      "pushdown": [],
+      "pushdown": [
+        "TABLE_SCHEMA",
+        "TABLE_NAME"
+      ],
       "replication_semantics": "classified_by_row",
+      "residual_predicate": "recheck_except_proven_exact_count",
       "schema": "information_schema",
       "shape": "extension_stable",
       "test_coverage": [
@@ -1011,6 +1050,7 @@
       "visibility": "object_policy"
     },
     {
+      "candidate_selection": "producer_filter",
       "compatibility_class": "wb_native",
       "data_source": "wb_catalog_or_runtime",
       "object": "WB_ZONE_MAPS",
@@ -1018,9 +1058,11 @@
       "pushdown": [
         "TABLE_SCHEMA",
         "TABLE_NAME",
-        "COLUMN_NAME"
+        "COLUMN_NAME",
+        "STORAGE_ID"
       ],
       "replication_semantics": "classified_by_row",
+      "residual_predicate": "recheck_except_proven_exact_count",
       "schema": "information_schema",
       "shape": "extension_stable",
       "test_coverage": [
@@ -1030,12 +1072,18 @@
       "visibility": "object_policy"
     },
     {
+      "candidate_selection": "producer_filter",
       "compatibility_class": "wb_native",
       "data_source": "wb_catalog_or_runtime",
       "object": "WB_ZONE_MAP_STORAGE",
       "producer": "real_producer",
-      "pushdown": [],
+      "pushdown": [
+        "TABLE_SCHEMA",
+        "TABLE_NAME",
+        "STORAGE_ID"
+      ],
       "replication_semantics": "classified_by_row",
+      "residual_predicate": "recheck_except_proven_exact_count",
       "schema": "information_schema",
       "shape": "extension_stable",
       "test_coverage": [

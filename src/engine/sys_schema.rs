@@ -5,6 +5,12 @@
 //! surface, but it does not fabricate missing performance instrumentation:
 //! views backed by unsupported PFS producers return empty rows.
 
+mod lock_waits;
+mod observations;
+mod procedures;
+pub(crate) mod sampling;
+mod storage_views;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,7 +37,7 @@ const SYS_DEFINER_HOST: &str = "localhost";
 const SYS_ROUTINE_SQL_MODE: &str = "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION";
 
 const SYS_CONFIG_INDEX_COLUMNS: &[&str] = &["variable"];
-const SYS_CONFIG_CREATE_SQL: &str = "CREATE TABLE `sys_config` (\n  `variable` varchar(128) NOT NULL,\n  `value` varchar(128),\n  `set_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,\n  `set_by` varchar(128),\n  PRIMARY KEY (`variable`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
+const SYS_CONFIG_CREATE_SQL: &str = "CREATE TABLE `sys_config` (\n  `variable` varchar(128) NOT NULL,\n  `value` varchar(128),\n  `set_time` timestamp NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,\n  `set_by` varchar(128),\n  PRIMARY KEY (`variable`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
 
 const INNODB_BUFFER_STATS_BY_SCHEMA_VIEW_COLUMNS: &[&str] = &[
     "object_schema",
@@ -1164,6 +1170,57 @@ pub(crate) fn rows(
 ) -> Result<Vec<Vec<Value>>, QueryError> {
     let lower = table.to_ascii_lowercase();
     match lower.as_str() {
+        "user_summary_by_file_io"
+        | "user_summary_by_file_io_type"
+        | "host_summary_by_file_io"
+        | "host_summary_by_file_io_type"
+        | "x$user_summary_by_file_io"
+        | "x$user_summary_by_file_io_type"
+        | "x$host_summary_by_file_io"
+        | "x$host_summary_by_file_io_type"
+        | "host_summary_by_stages"
+        | "user_summary_by_stages"
+        | "io_global_by_wait_by_bytes"
+        | "io_global_by_wait_by_latency"
+        | "schema_tables_with_full_table_scans"
+        | "wait_classes_global_by_avg_latency"
+        | "wait_classes_global_by_latency"
+        | "waits_by_host_by_latency"
+        | "waits_by_user_by_latency"
+        | "x$host_summary_by_stages"
+        | "x$user_summary_by_stages"
+        | "x$io_global_by_wait_by_bytes"
+        | "x$io_global_by_wait_by_latency"
+        | "x$schema_tables_with_full_table_scans"
+        | "x$wait_classes_global_by_avg_latency"
+        | "x$wait_classes_global_by_latency"
+        | "x$waits_by_host_by_latency"
+        | "x$waits_by_user_by_latency"
+        | "ps_check_lost_instrumentation" => observations::rows(db, registry, &lower),
+        "memory_by_user_by_current_bytes"
+        | "memory_by_host_by_current_bytes"
+        | "memory_by_thread_by_current_bytes"
+        | "x$memory_by_user_by_current_bytes"
+        | "x$memory_by_host_by_current_bytes"
+        | "x$memory_by_thread_by_current_bytes" => observations::memory(db, registry, &lower),
+        "session_ssl_status" => {
+            if !super::perf_setup::enabled() {
+                return Ok(Vec::new());
+            }
+            let user = super::perf_schema::processlist_user_restriction(db);
+            Ok(registry
+                .ssl_snapshot(user.as_deref())
+                .into_iter()
+                .map(|(id, version, cipher, reused)| {
+                    vec![
+                        Value::UInt(id.into()),
+                        Value::String(version),
+                        Value::String(cipher),
+                        s(if reused { "1" } else { "0" }),
+                    ]
+                })
+                .collect())
+        }
         "sys_config" => sys_config_rows(db),
         "version" => Ok(vec![vec![
             s(SYS_VERSION),
@@ -1180,7 +1237,68 @@ pub(crate) fn rows(
         | "x$io_global_by_file_by_latency"
         | "io_global_by_file_by_bytes"
         | "x$io_global_by_file_by_bytes" => native_io_rows(&lower, db),
-        "schema_object_overview" => Ok(schema_object_overview_rows(db)),
+        "schema_redundant_indexes" | "x$schema_flattened_keys" => {
+            super::information_schema::schema_index_rows(db, lower.starts_with("x$"))
+        }
+        "innodb_lock_waits"
+        | "x$innodb_lock_waits"
+        | "schema_table_lock_waits"
+        | "x$schema_table_lock_waits" => lock_waits::rows(db, registry, &lower),
+        "waits_global_by_latency" | "x$waits_global_by_latency" => {
+            if !super::perf_setup::enabled() {
+                return Ok(Vec::new());
+            }
+            let mut waits = super::perf_schema::rows(
+                db,
+                "events_waits_summary_global_by_event_name",
+                registry,
+                &Default::default(),
+            )?;
+            waits.retain(|row| matches!(row[1],Value::UInt(n) if n>0) && row[0] != s("idle"));
+            waits.sort_by_key(|r| {
+                std::cmp::Reverse(match r[2] {
+                    Value::UInt(n) => n,
+                    _ => 0,
+                })
+            });
+            for row in &mut waits {
+                row.remove(3);
+                if !lower.starts_with("x$") {
+                    for cell in &mut row[2..] {
+                        if let Value::UInt(ps) = cell {
+                            *cell = s(&super::expr::format_pico_time(*ps as f64));
+                        }
+                    }
+                }
+            }
+            Ok(waits)
+        }
+        "schema_object_overview" => schema_object_overview_rows(db),
+        "schema_auto_increment_columns" => super::information_schema::auto_increment_rows(db),
+        "memory_global_by_current_bytes"
+        | "x$memory_global_by_current_bytes"
+        | "memory_global_total"
+        | "x$memory_global_total" => Ok(global_memory_rows(&lower)),
+        "statements_with_runtimes_in_95th_percentile"
+        | "x$statements_with_runtimes_in_95th_percentile"
+        | "x$ps_digest_avg_latency_distribution"
+        | "x$ps_digest_95th_percentile_by_avg_us"
+        | "statement_analysis"
+        | "x$statement_analysis"
+        | "statements_with_errors_or_warnings"
+        | "x$statements_with_errors_or_warnings"
+        | "statements_with_full_table_scans"
+        | "x$statements_with_full_table_scans"
+        | "statements_with_sorting"
+        | "x$statements_with_sorting"
+        | "statements_with_temp_tables"
+        | "x$statements_with_temp_tables" => {
+            let def = definitions()
+                .iter()
+                .find(|d| d.name == lower)
+                .expect("registered digest view");
+            super::perf_digest::sys_rows(def)
+        }
         "metrics" => metrics_rows(db, registry),
         "user_summary_by_statement_type"
         | "x$user_summary_by_statement_type"
@@ -1192,13 +1310,18 @@ pub(crate) fn rows(
         | "x$host_summary_by_statement_latency" => statement_identity_rows(&lower),
         "processlist" | "x$processlist" => Ok(processlist_rows(db, registry, false)),
         "session" | "x$session" => Ok(processlist_rows(db, registry, true)),
-        other
-            if VIEW_COLUMNS
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case(other)) =>
-        {
-            Ok(Vec::new())
-        }
+        "innodb_buffer_stats_by_schema"
+        | "innodb_buffer_stats_by_table"
+        | "io_by_thread_by_latency"
+        | "latest_file_io"
+        | "schema_table_statistics_with_buffer"
+        | "schema_unused_indexes"
+        | "x$innodb_buffer_stats_by_schema"
+        | "x$innodb_buffer_stats_by_table"
+        | "x$io_by_thread_by_latency"
+        | "x$latest_file_io"
+        | "x$ps_schema_table_statistics_io"
+        | "x$schema_table_statistics_with_buffer" => storage_views::rows(db, registry, &lower),
         other => Err(error(
             crate::error::catalog::ER_NO_SUCH_TABLE,
             format!("Table 'sys.{other}' doesn't exist"),
@@ -1299,7 +1422,10 @@ pub(crate) fn view_information_schema_rows() -> Vec<Vec<Value>> {
                 s("def"),
                 s("sys"),
                 s(name),
-                s(&view_select_sql(name)),
+                match view_select_sql(name) {
+                    sql if sql.is_empty() => Value::Null,
+                    sql => Value::String(sql),
+                },
                 s("NONE"),
                 s("NO"),
                 s("mysql.sys@localhost"),
@@ -1311,16 +1437,23 @@ pub(crate) fn view_information_schema_rows() -> Vec<Vec<Value>> {
         .collect()
 }
 
-pub(crate) fn create_view_sql(name: &str, columns: &[SystemColumn]) -> String {
+pub(crate) fn create_view_sql(name: &str, columns: &[SystemColumn]) -> Result<String, QueryError> {
+    let sql = view_select_sql(name);
+    if sql.is_empty() {
+        return Err(error(
+            crate::error::catalog::ER_NOT_SUPPORTED_YET,
+            format!("sys.{name} is a native view without a portable SQL definition"),
+        ));
+    }
     let cols = columns
         .iter()
         .map(|col| format!("`{}`", col.name))
         .collect::<Vec<_>>()
         .join(", ");
-    format!(
+    Ok(format!(
         "CREATE ALGORITHM=UNDEFINED DEFINER=`mysql.sys`@`localhost` SQL SECURITY INVOKER VIEW `{name}` ({cols}) AS {}",
-        view_select_sql(name)
-    )
+        sql
+    ))
 }
 
 pub(crate) fn routine_definition(
@@ -1364,9 +1497,10 @@ pub(crate) fn trigger_schemas() -> Vec<TriggerSchema> {
 }
 
 pub(crate) fn execute_call(
-    db: &Database,
+    db: &std::sync::Arc<Database>,
     session: &mut SessionContext,
     call: &RoutineCall,
+    registry: &SessionRegistry,
 ) -> Option<Result<QueryResponse, QueryError>> {
     let (database, proc_name) = split_table_name(&session.current_database, &call.name);
     if !database.eq_ignore_ascii_case("sys")
@@ -1376,6 +1510,10 @@ pub(crate) fn execute_call(
     {
         return None;
     }
+    let name = proc_name.to_ascii_lowercase();
+    if name.starts_with("ps_setup_show_") {
+        return Some(setup_show(db, registry, &name, &call.args));
+    }
     if crate::replication::local_replica_read_only()
         && !proc_name.eq_ignore_ascii_case("table_exists")
     {
@@ -1383,7 +1521,12 @@ pub(crate) fn execute_call(
             "CALL sys.{proc_name}"
         ))));
     }
-    Some(match proc_name.to_ascii_lowercase().as_str() {
+    Some(match name.as_str() {
+        "ps_setup_save"
+        | "ps_setup_reload_saved"
+        | "ps_setup_reset_to_default"
+        | "ps_setup_enable_thread"
+        | "ps_setup_disable_thread" => setup_control(session, registry, &name, &call.args),
         "table_exists" => execute_table_exists(db, session, &call.args),
         "ps_setup_enable_consumer" => setup_toggle("setup_consumers", &call.args, "ENABLED", true)
             .map(|_| QueryResponse::MultiResult(vec![QueryResponse::Ok])),
@@ -1395,10 +1538,7 @@ pub(crate) fn execute_call(
             .map(|_| QueryResponse::MultiResult(vec![QueryResponse::Ok])),
         "ps_setup_disable_instrument" => setup_toggle_instrument(&call.args, false)
             .map(|_| QueryResponse::MultiResult(vec![QueryResponse::Ok])),
-        _ => Err(error(
-            crate::error::catalog::ER_NOT_SUPPORTED_YET,
-            format!("PROCEDURE sys.{proc_name} is not implemented"),
-        )),
+        _ => procedures::execute(db, session, registry, &name, &call.args),
     })
 }
 
@@ -1731,7 +1871,7 @@ fn timestamp_col(name: &'static str) -> SystemColumn {
         result_type: ColumnType::DateTime,
         data_type: "timestamp",
         column_type_sql: "timestamp",
-        nullable: false,
+        nullable: true,
         char_len: None,
         octet_len: None,
         numeric_precision: None,
@@ -1911,7 +2051,7 @@ fn sys_config_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {
     })
 }
 
-fn schema_object_overview_rows(db: &Database) -> Vec<Vec<Value>> {
+fn schema_object_overview_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {
     let mut counts: BTreeMap<(String, String), i64> = BTreeMap::new();
     let session = crate::engine::expr::with_active_session(|s| s.cloned());
     let visible = |schema: &str, table: Option<&str>| {
@@ -1923,6 +2063,14 @@ fn schema_object_overview_rows(db: &Database) -> Vec<Vec<Value>> {
     for table in catalog.tables.values() {
         if !visible(&table.database, Some(&table.name)) {
             continue;
+        }
+        for index in db.metadata_descriptor(table)?.iter_public_indexes() {
+            *counts
+                .entry((
+                    table.database.clone(),
+                    format!("INDEX ({})", index.index_type),
+                ))
+                .or_default() += 1;
         }
         *counts
             .entry((table.database.clone(), table.table_type.clone()))
@@ -1977,10 +2125,10 @@ fn schema_object_overview_rows(db: &Database) -> Vec<Vec<Value>> {
             .entry((def.schema.to_string(), def.table_type.to_string()))
             .or_default() += 1;
     }
-    counts
+    Ok(counts
         .into_iter()
         .map(|((schema, object_type), count)| vec![s(&schema), s(&object_type), Value::Int(count)])
-        .collect()
+        .collect())
 }
 
 fn metrics_rows(db: &Database, registry: &SessionRegistry) -> Result<Vec<Vec<Value>>, QueryError> {
@@ -2099,17 +2247,8 @@ fn view_select_sql(name: &str) -> String {
     if name.eq_ignore_ascii_case("x$session") {
         return "SELECT * FROM `sys`.`x$processlist` WHERE `conn_id` IS NOT NULL AND `command` != 'Daemon'".to_string();
     }
-    let columns = VIEW_COLUMNS
-        .iter()
-        .find(|(view, _)| view.eq_ignore_ascii_case(name))
-        .map(|(_, cols)| *cols)
-        .unwrap_or(&[]);
-    let projection = columns
-        .iter()
-        .map(|col| format!("NULL AS `{col}`"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("SELECT {projection} WHERE FALSE")
+    // Native sources cannot be reconstructed by executing SQL.
+    String::new()
 }
 
 fn execute_table_exists(
@@ -2160,6 +2299,215 @@ fn execute_table_exists(
         }
     }
     Ok(QueryResponse::MultiResult(vec![QueryResponse::Ok]))
+}
+
+fn setup_result(names: &[&str], mut rows: Vec<Vec<Value>>) -> QueryResponse {
+    rows.sort_by_cached_key(|row| row[0].to_display_string());
+    ordered_result(names, rows)
+}
+
+fn ordered_result(names: &[&str], rows: Vec<Vec<Value>>) -> QueryResponse {
+    let columns = names
+        .iter()
+        .map(|name| crate::types::Column {
+            name: (*name).to_string(),
+            column_type: if *name == "performance_schema_enabled" {
+                ColumnType::LongLong
+            } else {
+                ColumnType::VarString
+            },
+            source: Default::default(),
+        })
+        .collect();
+    QueryResponse::ResultSet(super::api::ResultSet::new(columns, rows))
+}
+
+fn setup_show(
+    db: &Database,
+    registry: &SessionRegistry,
+    name: &str,
+    args: &[Expr],
+) -> Result<QueryResponse, QueryError> {
+    use super::perf_setup as setup;
+    let all = matches!(name, "ps_setup_show_enabled" | "ps_setup_show_disabled");
+    if args.len() != if all { 2 } else { 0 } {
+        return Err(error(
+            crate::error::catalog::ER_SP_WRONG_NO_OF_ARGS,
+            format!("Incorrect number of arguments for PROCEDURE sys.{name}"),
+        ));
+    }
+    let flag = |n: usize| -> Result<bool, QueryError> {
+        Ok(super::expr::truthy(&super::expr::eval_const_runtime(
+            &args[n],
+        )?))
+    };
+    let instruments = if all {
+        flag(0)?
+    } else {
+        name.ends_with("_instruments")
+    };
+    let threads = all && flag(1)?;
+    let state = if name.contains("_enabled") {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    let wanted = s(if state == "enabled" { "YES" } else { "NO" });
+    let mut results = Vec::new();
+    if all {
+        results.push(setup_result(
+            &["performance_schema_enabled"],
+            vec![vec![Value::Int(i64::from(setup::enabled()))]],
+        ));
+        let accounts = setup::actors_rows()
+            .into_iter()
+            .filter(|r| r[3] == wanted)
+            .map(|r| {
+                let quote =
+                    |v: &Value| super::show::escape_sql_string_literal(&v.to_display_string());
+                vec![s(&format!("{}@{}", quote(&r[1]), quote(&r[0])))]
+            })
+            .collect();
+        results.push(setup_result(&[&format!("{state}_users")], accounts));
+        let objects = setup::objects_rows()
+            .into_iter()
+            .filter(|r| r[3] == wanted)
+            .map(|r| {
+                vec![
+                    r[0].clone(),
+                    s(&format!(
+                        "{}.{}",
+                        r[1].to_display_string(),
+                        r[2].to_display_string()
+                    )),
+                    r[3].clone(),
+                    r[4].clone(),
+                ]
+            })
+            .collect();
+        results.push(setup_result(
+            &["object_type", "objects", "enabled", "timed"],
+            objects,
+        ));
+    }
+    if all || name.ends_with("_consumers") {
+        let consumers = setup::consumers_rows()
+            .into_iter()
+            .filter(|r| r[1] == wanted)
+            .map(|mut r| vec![r.remove(0)])
+            .collect();
+        results.push(setup_result(&[&format!("{state}_consumers")], consumers));
+    }
+    if threads {
+        let rows = super::perf_schema::threads_rows(db, registry)
+            .into_iter()
+            .filter(|r| r[13] == wanted)
+            .map(|r| {
+                let name = if r[2] == s("FOREGROUND") {
+                    format!("{}@{}", r[4].to_display_string(), r[5].to_display_string())
+                } else {
+                    r[1].to_display_string()
+                        .trim_start_matches("thread/")
+                        .to_string()
+                };
+                vec![s(&name), r[2].clone()]
+            })
+            .collect();
+        results.push(setup_result(
+            &[&format!("{state}_threads"), "thread_type"],
+            rows,
+        ));
+    }
+    if instruments {
+        let rows = setup::instruments_rows()
+            .into_iter()
+            .filter(|r| r[1] == wanted)
+            .map(|mut r| {
+                r.truncate(3);
+                r.remove(1);
+                r
+            })
+            .collect();
+        results.push(setup_result(
+            &[&format!("{state}_instruments"), "timed"],
+            rows,
+        ));
+    }
+    results.push(QueryResponse::Ok);
+    Ok(QueryResponse::MultiResult(results))
+}
+
+fn setup_control(
+    session: &mut SessionContext,
+    registry: &SessionRegistry,
+    name: &str,
+    args: &[Expr],
+) -> Result<QueryResponse, QueryError> {
+    let count = usize::from(name != "ps_setup_reload_saved");
+    if args.len() != count {
+        return Err(error(
+            crate::error::catalog::ER_SP_WRONG_NO_OF_ARGS,
+            format!("Incorrect number of arguments for PROCEDURE sys.{name}"),
+        ));
+    }
+    let arg = args
+        .first()
+        .map(super::expr::eval_const_runtime)
+        .transpose()?
+        .unwrap_or(Value::Null);
+    let mut results = Vec::new();
+    match name {
+        "ps_setup_save" => {
+            let timeout = if matches!(arg, Value::Null) {
+                0
+            } else {
+                super::expr::int_value(&arg)?
+            };
+            if timeout < 0 {
+                return Err(crate::error::catalog::ER_WRONG_ARGUMENTS
+                    .error("Negative ps_setup_save timeout"));
+            }
+            super::perf_setup::save(session, timeout as u64)?;
+        }
+        "ps_setup_reload_saved" => super::perf_setup::restore(session, false)?,
+        "ps_setup_reset_to_default" => {
+            super::perf_setup::restore(session, true)?;
+            if super::expr::truthy(&arg) {
+                for table in [
+                    "setup_actors",
+                    "setup_objects",
+                    "setup_consumers",
+                    "setup_instruments",
+                    "setup_threads",
+                ] {
+                    results.push(setup_result(
+                        &["status"],
+                        vec![vec![s(&format!("Resetting: {table}"))]],
+                    ));
+                }
+            }
+        }
+        _ => {
+            let on = name == "ps_setup_enable_thread";
+            let changed = if matches!(arg, Value::Null) {
+                false
+            } else {
+                u32::try_from(super::expr::int_value(&arg)?)
+                    .ok()
+                    .is_some_and(|id| registry.set_instrumented(id, on))
+            };
+            let action = if on { "Enabled" } else { "Disabled" };
+            results.push(setup_result(
+                &["summary"],
+                vec![vec![s(&format!(
+                    "{action} {}",
+                    if changed { "1 thread" } else { "0 threads" }
+                ))]],
+            ));
+        }
+    }
+    results.push(QueryResponse::Ok);
+    Ok(QueryResponse::MultiResult(results))
 }
 
 fn setup_toggle(
@@ -2460,7 +2808,11 @@ fn native_user_summary_rows(
     for process in &mut live {
         process.host = super::session_registry::normalize_status_host(&process.host);
     }
-    let retired = registry.retired_connection_snapshots();
+    let retired = registry.retired_connection_snapshots(if hosts {
+        super::session_registry::ConnectionDimension::Host
+    } else {
+        super::session_registry::ConnectionDimension::User
+    });
     for process in &live {
         summaries
             .entry(if hosts {
@@ -2635,4 +2987,60 @@ fn native_io_rows(view: &str, db: &Database) -> Result<Vec<Vec<Value>>, QueryErr
             .collect()
     })
     .collect())
+}
+
+fn global_memory_rows(view: &str) -> Vec<Vec<Value>> {
+    if !super::perf_setup::enabled() {
+        return Vec::new();
+    }
+    let raw = view.starts_with("x$");
+    let bytes = |v: i64| {
+        if raw {
+            Value::Int(v)
+        } else {
+            s(&super::expr::format_bytes(v as f64))
+        }
+    };
+    let avg = |n: i64, b: i64| {
+        let mean = if n == 0 { 0.0 } else { b as f64 / n as f64 };
+        if raw {
+            Value::Decimal(format!("{mean:.4}"))
+        } else {
+            s(&super::expr::format_bytes(mean))
+        }
+    };
+    let mut total = 0i64;
+    let mut rows = Vec::new();
+    for row in super::perf_schema::memory_summary_global_rows() {
+        let (Value::Int(n), Value::Int(high), Value::Int(current), Value::Int(peak)) =
+            (&row[6], &row[7], &row[9], &row[10])
+        else {
+            unreachable!("memory counters must be signed")
+        };
+        if *current == 0 {
+            continue;
+        }
+        total = total.saturating_add(*current);
+        rows.push((
+            *current,
+            vec![
+                row[0].clone(),
+                row[6].clone(),
+                bytes(*current),
+                avg(*n, *current),
+                row[7].clone(),
+                bytes(*peak),
+                avg(*high, *peak),
+            ],
+        ));
+    }
+    if view.ends_with("_total") {
+        return vec![vec![if raw {
+            Value::Decimal(total.to_string())
+        } else {
+            bytes(total)
+        }]];
+    }
+    rows.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+    rows.into_iter().map(|(_, r)| r).collect()
 }

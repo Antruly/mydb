@@ -142,12 +142,12 @@ pub const COM_BINLOG_DUMP_GTID: u8 = 0x1e;
 pub const COM_RESET_CONNECTION: u8 = 0x1f;
 
 const MYSQL_TYPE_DECIMAL: u8 = 0x00;
-const MYSQL_TYPE_LONG: u8 = 0x03;
+pub(crate) const MYSQL_TYPE_LONG: u8 = 0x03;
 const MYSQL_TYPE_FLOAT: u8 = 0x04;
-const MYSQL_TYPE_DOUBLE: u8 = 0x05;
+pub(crate) const MYSQL_TYPE_DOUBLE: u8 = 0x05;
 const MYSQL_TYPE_NULL: u8 = 0x06;
 pub(crate) const MYSQL_TYPE_TIMESTAMP: u8 = 0x07;
-const MYSQL_TYPE_LONGLONG: u8 = 0x08;
+pub(crate) const MYSQL_TYPE_LONGLONG: u8 = 0x08;
 /// 3-byte signed integer (MEDIUMINT). MySQL puts the value in 4 bytes
 /// LE on the wire, but advertises the column with the INT24 type byte
 /// so clients/JDBC pick the right column metadata width.
@@ -172,14 +172,14 @@ const MYSQL_TYPE_TINY: u8 = 0x01;
 /// and binary protocols (never a decimal integer).
 const MYSQL_TYPE_BIT: u8 = 0x10;
 const MYSQL_TYPE_NEWDECIMAL: u8 = 0xf6;
-const MYSQL_TYPE_ENUM: u8 = 0xf7;
+pub(crate) const MYSQL_TYPE_ENUM: u8 = 0xf7;
 const MYSQL_TYPE_SET: u8 = 0xf8;
 const MYSQL_TYPE_JSON: u8 = 0xf5;
 const MYSQL_TYPE_GEOMETRY: u8 = 0xff;
 const MYSQL_TYPE_VECTOR: u8 = 0xf2;
 const MYSQL_TYPE_TINY_BLOB: u8 = 0xf9;
 const MYSQL_TYPE_MEDIUM_BLOB: u8 = 0xfa;
-const MYSQL_TYPE_LONG_BLOB: u8 = 0xfb;
+pub(crate) const MYSQL_TYPE_LONG_BLOB: u8 = 0xfb;
 pub(crate) const MYSQL_TYPE_BLOB: u8 = 0xfc;
 pub(crate) const MYSQL_TYPE_VAR_STRING: u8 = 0xfd;
 pub(crate) const MYSQL_TYPE_STRING: u8 = 0xfe;
@@ -3123,6 +3123,45 @@ pub fn column_definition_packet_full_into_with_fallback(
     // 63 for BINARY/VARBINARY/BLOB). Without a catalog source: BLOB /
     // GEOMETRY wire types report binary so clients keep raw bytes,
     // everything else the connection's utf8mb4 collation.
+    let field_shape = if source.canonical_metadata_name && !source.org_table.is_empty() {
+        crate::engine::information_schema::system_field(
+            &source.schema,
+            &source.org_table,
+            &source.org_name,
+        )
+    } else {
+        None
+    };
+    let system_field = field_shape.filter(|field| field.tag != MYSQL_TYPE_NULL);
+    // Only literal-NULL projections may advertise MYSQL_TYPE_NULL. FILES
+    // also returns native names, sizes and times that MySQL leaves empty.
+    let null_projection = field_shape.is_some_and(|f| f.tag == MYSQL_TYPE_NULL)
+        && source.schema == "information_schema"
+        && matches!(
+            (source.org_table.as_str(), source.org_name.as_str()),
+            ("SCHEMATA", "SQL_PATH")
+                | ("STATISTICS", "PACKED")
+                | ("ROUTINES", "EXTERNAL_NAME" | "SQL_PATH")
+                | (
+                    "TRIGGERS",
+                    "ACTION_CONDITION"
+                        | "ACTION_REFERENCE_OLD_TABLE"
+                        | "ACTION_REFERENCE_NEW_TABLE"
+                )
+                | (
+                    "FILES",
+                    "FULLTEXT_KEYS"
+                        | "DELETED_ROWS"
+                        | "UPDATE_COUNT"
+                        | "CREATION_TIME"
+                        | "LAST_UPDATE_TIME"
+                        | "LAST_ACCESS_TIME"
+                        | "RECOVER_TIME"
+                        | "TRANSACTION_COUNTER"
+                        | "CHECK_TIME"
+                        | "CHECKSUM"
+                )
+        );
     let collation = if matches!(column_type, ColumnType::Json) {
         if source.org_table.is_empty() {
             DEFAULT_UTF8MB4_COLLATION
@@ -3144,6 +3183,7 @@ pub fn column_definition_packet_full_into_with_fallback(
             _ => BINARY_COLLATION,
         })
     };
+    let collation = system_field.map_or(collation, |field| field.charset);
     // Zero means character_set_results=NULL: retain the source encoding.
     // Binary fields never acquire the session's text result charset.
     let collation = if collation != BINARY_COLLATION && fallback_collation != 0 {
@@ -3167,7 +3207,16 @@ pub fn column_definition_packet_full_into_with_fallback(
             default_length
         }
     });
-    let wire_length = if matches!(
+    let wire_length = if let Some(field) = system_field {
+        if fallback_collation == 0 || collation == BINARY_COLLATION {
+            field.native_length
+        } else {
+            let width = crate::charset::resolve_collation_id(collation)
+                .and_then(|info| crate::charset::resolve_charset(info.charset).ok())
+                .map_or(1, |info| u32::from(info.max_len));
+            field.single_byte_length.saturating_mul(width)
+        }
+    } else if matches!(
         source.wire_type,
         Some(MYSQL_TYPE_BLOB | MYSQL_TYPE_MEDIUM_BLOB | MYSQL_TYPE_LONG_BLOB)
     ) && collation != BINARY_COLLATION
@@ -3184,33 +3233,39 @@ pub fn column_definition_packet_full_into_with_fallback(
         && source.org_table.is_empty()
         && source.decimals == Some(31);
     let group_concat_text_blob = computed_lob && collation != BINARY_COLLATION;
-    payload.push(source.wire_type.unwrap_or_else(|| match column_type {
-        ColumnType::Tiny => MYSQL_TYPE_TINY,
-        ColumnType::Short => MYSQL_TYPE_SHORT,
-        ColumnType::MediumInt => MYSQL_TYPE_INT24,
-        ColumnType::Long => MYSQL_TYPE_LONG,
-        ColumnType::LongLong => MYSQL_TYPE_LONGLONG,
-        ColumnType::Float => MYSQL_TYPE_FLOAT,
-        ColumnType::Double => MYSQL_TYPE_DOUBLE,
-        ColumnType::Decimal { .. } => MYSQL_TYPE_NEWDECIMAL,
-        ColumnType::Date => MYSQL_TYPE_DATE,
-        ColumnType::Time => MYSQL_TYPE_TIME,
-        ColumnType::DateTime => MYSQL_TYPE_DATETIME,
-        ColumnType::Timestamp => MYSQL_TYPE_TIMESTAMP,
-        ColumnType::Year => MYSQL_TYPE_YEAR,
-        ColumnType::Blob if group_concat_text_blob => MYSQL_TYPE_LONG_BLOB,
-        ColumnType::Blob if computed_lob && length <= 255 => MYSQL_TYPE_TINY_BLOB,
-        ColumnType::Blob if computed_lob && length <= 65_535 => MYSQL_TYPE_BLOB,
-        ColumnType::Blob if computed_lob && length <= 16_777_215 => MYSQL_TYPE_MEDIUM_BLOB,
-        ColumnType::Blob if computed_lob => MYSQL_TYPE_LONG_BLOB,
-        ColumnType::Blob => MYSQL_TYPE_BLOB,
-        ColumnType::Json => MYSQL_TYPE_JSON,
-        ColumnType::Geometry => MYSQL_TYPE_GEOMETRY,
-        ColumnType::Vector => MYSQL_TYPE_VECTOR,
-        ColumnType::Bit { .. } => MYSQL_TYPE_BIT,
-        ColumnType::VarString if source.flags & (ENUM_FLAG | SET_FLAG) != 0 => MYSQL_TYPE_STRING,
-        ColumnType::VarString => MYSQL_TYPE_VAR_STRING,
-    }));
+    payload.push(if null_projection {
+        MYSQL_TYPE_NULL
+    } else {
+        source.wire_type.unwrap_or_else(|| match column_type {
+            ColumnType::Tiny => MYSQL_TYPE_TINY,
+            ColumnType::Short => MYSQL_TYPE_SHORT,
+            ColumnType::MediumInt => MYSQL_TYPE_INT24,
+            ColumnType::Long => MYSQL_TYPE_LONG,
+            ColumnType::LongLong => MYSQL_TYPE_LONGLONG,
+            ColumnType::Float => MYSQL_TYPE_FLOAT,
+            ColumnType::Double => MYSQL_TYPE_DOUBLE,
+            ColumnType::Decimal { .. } => MYSQL_TYPE_NEWDECIMAL,
+            ColumnType::Date => MYSQL_TYPE_DATE,
+            ColumnType::Time => MYSQL_TYPE_TIME,
+            ColumnType::DateTime => MYSQL_TYPE_DATETIME,
+            ColumnType::Timestamp => MYSQL_TYPE_TIMESTAMP,
+            ColumnType::Year => MYSQL_TYPE_YEAR,
+            ColumnType::Blob if group_concat_text_blob => MYSQL_TYPE_LONG_BLOB,
+            ColumnType::Blob if computed_lob && length <= 255 => MYSQL_TYPE_TINY_BLOB,
+            ColumnType::Blob if computed_lob && length <= 65_535 => MYSQL_TYPE_BLOB,
+            ColumnType::Blob if computed_lob && length <= 16_777_215 => MYSQL_TYPE_MEDIUM_BLOB,
+            ColumnType::Blob if computed_lob => MYSQL_TYPE_LONG_BLOB,
+            ColumnType::Blob => MYSQL_TYPE_BLOB,
+            ColumnType::Json => MYSQL_TYPE_JSON,
+            ColumnType::Geometry => MYSQL_TYPE_GEOMETRY,
+            ColumnType::Vector => MYSQL_TYPE_VECTOR,
+            ColumnType::Bit { .. } => MYSQL_TYPE_BIT,
+            ColumnType::VarString if source.flags & (ENUM_FLAG | SET_FLAG) != 0 => {
+                MYSQL_TYPE_STRING
+            }
+            ColumnType::VarString => MYSQL_TYPE_VAR_STRING,
+        })
+    });
     // Source flags take precedence — they carry ENUM_FLAG / SET_FLAG /
     // UNSIGNED_FLAG / NOT_NULL_FLAG / PRI_KEY_FLAG / AUTO_INCREMENT_FLAG
     // computed from the catalog row. OR with type defaults so e.g. a
@@ -3245,11 +3300,24 @@ pub fn column_definition_packet_full_into_with_fallback(
     } else {
         flags
     };
+    // SQL view expressions may be nullable even when the registry declares
+    // a non-null column. Never re-add NOT_NULL after an outer join.
+    let flags = system_field.map_or(flags, |field| {
+        let flags = (flags & !UNSIGNED_FLAG) | field.unsigned;
+        if field.not_null {
+            flags
+        } else {
+            flags & !NOT_NULL_FLAG
+        }
+    });
     write_u16_le(payload, flags);
     // Decimals override: FLOAT(M,D)/DOUBLE(M,D)'s D, or TIME/DATETIME/
     // TIMESTAMP's fsp, replace the type-derived NOT_FIXED_DEC / 0. DECIMAL
     // is handled by ColumnType::Decimal.scale and never sets source.decimals.
-    let decimals = source.decimals.unwrap_or(decimals);
+    let decimals = system_field.map_or_else(
+        || source.decimals.unwrap_or(decimals),
+        |field| field.decimals,
+    );
     payload.push(decimals);
     payload.extend_from_slice(&[0_u8; 2]);
 }

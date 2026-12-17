@@ -3882,8 +3882,13 @@ impl StorageQueryEngine {
         self.memory_pressure_worker.shutdown();
         self.checkpointer.shutdown();
         record(crate::backup::shutdown_archiver(&self.db));
-        record(self.db.checkpoint_for_shutdown());
-        first_error.map_or(Ok(()), Err)
+        // Only a drained primary may fold counters. Backup restartpoints
+        // share the checkpoint routine and must never publish local changes.
+        if first_error.is_none() {
+            self.db.fold_shutdown_row_estimates();
+        }
+        let checkpoint = self.db.checkpoint_for_shutdown();
+        first_error.map_or(checkpoint, Err)
     }
 
     pub fn close_session(&self, session: &mut SessionContext) -> Result<(), QueryError> {
@@ -3895,6 +3900,9 @@ impl StorageQueryEngine {
     }
 
     pub fn reset_session(&self, session: &mut SessionContext) -> Result<(), QueryError> {
+        session.saved_setup = None;
+        session.digest_snapshot = None;
+        session.profiling = Default::default();
         *session.mdl_fast_cache.borrow_mut() = Default::default();
         session.current_graph = None;
         session.clear_sql_prepared_statements();

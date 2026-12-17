@@ -32,7 +32,7 @@ pub(in crate::parser) fn parse_show_engine(sql: &str) -> Result<Option<Statement
     }
 }
 
-fn profile_number(c: &mut Cursor<'_>, max: u64) -> Result<(), ParseError> {
+fn profile_number(c: &mut Cursor<'_>, max: u64) -> Result<u64, ParseError> {
     let token = c.next()?.ok_or_else(|| c.expected("unsigned integer"))?;
     let text = c.text(&token);
     if token.kind != SqlTokenKind::Number
@@ -41,7 +41,7 @@ fn profile_number(c: &mut Cursor<'_>, max: u64) -> Result<(), ParseError> {
     {
         return Err(c.expected("unsigned integer"));
     }
-    Ok(())
+    text.parse().map_err(|_| c.expected("unsigned integer"))
 }
 
 fn profile_type(c: &mut Cursor<'_>) -> Result<(), ParseError> {
@@ -66,6 +66,17 @@ fn profile_type(c: &mut Cursor<'_>) -> Result<(), ParseError> {
 
 /// Shared by parsing, execution and prepared-result metadata classification.
 pub(crate) fn validate_show_profile(sql: &str) -> Result<(), ParseError> {
+    profile_request(sql).map(|_| ())
+}
+#[derive(Default)]
+pub(crate) struct ProfileRequest {
+    pub extended: bool,
+    pub query: Option<u64>,
+    pub limit: Option<u64>,
+    pub offset: u64,
+}
+pub(crate) fn profile_request(sql: &str) -> Result<ProfileRequest, ParseError> {
+    let mut request = ProfileRequest::default();
     let mut c = Cursor::new(sql);
     c.expect_keyword(b"SHOW")?;
     c.expect_keyword(b"PROFILE")?;
@@ -75,6 +86,7 @@ pub(crate) fn validate_show_profile(sql: &str) -> Result<(), ParseError> {
                 .iter()
                 .any(|word| c.text(&token).eq_ignore_ascii_case(word))
     }) {
+        request.extended = true;
         profile_type(&mut c)?;
         while c.symbol(b',')? {
             profile_type(&mut c)?;
@@ -82,15 +94,22 @@ pub(crate) fn validate_show_profile(sql: &str) -> Result<(), ParseError> {
     }
     if c.keyword(b"FOR")? {
         c.expect_keyword(b"QUERY")?;
-        profile_number(&mut c, i32::MAX as u64)?;
+        request.query = Some(profile_number(&mut c, i32::MAX as u64)?);
     }
     if c.keyword(b"LIMIT")? {
-        profile_number(&mut c, u64::MAX)?;
-        if c.symbol(b',')? || c.keyword(b"OFFSET")? {
-            profile_number(&mut c, u64::MAX)?;
+        let n = profile_number(&mut c, u64::MAX)?;
+        if c.symbol(b',')? {
+            request.offset = n;
+            request.limit = Some(profile_number(&mut c, u64::MAX)?);
+        } else {
+            request.limit = Some(n);
+            if c.keyword(b"OFFSET")? {
+                request.offset = profile_number(&mut c, u64::MAX)?;
+            }
         }
     }
-    c.finish()
+    c.finish()?;
+    Ok(request)
 }
 
 pub(in crate::parser) fn parse_show_profile(sql: &str) -> Result<Option<Statement>, ParseError> {

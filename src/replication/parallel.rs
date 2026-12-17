@@ -497,7 +497,17 @@ impl Pool {
         let order = Arc::new(Turn::default());
         let mut sent = 0;
         let mut failure = None;
+        // A successful handoff measures dispatch, not completion of apply.
+        // Never hold an observation or status lock across a blocking send.
+        let observations = runner.runtime.status.lock().ok().map(|s| s.workers.clone());
         for (worker, task) in self.workers.iter().zip(tasks) {
+            if let Some(obs) = &observations {
+                let commit = match &task.boundary.op {
+                    RelayOp::TxnCommit { commit_ts, .. } => *commit_ts,
+                    _ => 0,
+                };
+                obs.dispatch_start(task.boundary.gtid.as_deref(), commit);
+            }
             if worker
                 .send
                 .as_ref()
@@ -505,8 +515,19 @@ impl Pool {
                 .send((task, order.clone()))
                 .is_err()
             {
-                failure = Some(ApplyFailure::from(relay_lock_error()));
+                let error = relay_lock_error();
+                if let Some(obs) = &observations {
+                    obs.dispatch_finish(Some(ReplThreadError {
+                        code: error.code(),
+                        message: error.message().to_owned(),
+                        at_unix_secs: chrono::Utc::now().timestamp().max(0) as u64,
+                    }));
+                }
+                failure = Some(ApplyFailure::from(error));
                 break;
+            }
+            if let Some(obs) = &observations {
+                obs.dispatch_finish(None);
             }
             sent += 1;
         }

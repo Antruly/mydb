@@ -339,10 +339,15 @@ pub(super) fn commit_session_txn(
 ) -> Result<(), QueryError> {
     if let Some(txn_id) = session.current_txn {
         if db.is_txn_active(txn_id) {
+            let counts = if session.pfs_tx_start.is_some() {
+                db.transaction_savepoint_counts(txn_id)
+            } else {
+                [0; 3]
+            };
             match db.commit_txn_with_unlock_hook(txn_id, || {
                 session.completion_admission.after_row_unlock()
             }) {
-                Ok(_) => {}
+                Ok(_) => crate::engine::perf_activity::finish_tx(session, txn_id, true, counts),
                 Err(err) if is_inactive_transaction_error(&err) && !db.is_txn_active(txn_id) => {}
                 Err(err) => return Err(err),
             }
@@ -381,10 +386,15 @@ pub(super) fn rollback_session_txn(
         .filter(|txn_id| Some(*txn_id) != session.current_txn);
     for txn_id in [session.current_txn, detached_xa].into_iter().flatten() {
         if db.is_txn_active(txn_id) {
+            let counts = if session.pfs_tx_start.is_some() {
+                db.transaction_savepoint_counts(txn_id)
+            } else {
+                [0; 3]
+            };
             match db.rollback_txn_with_unlock_hook(txn_id, || {
                 session.completion_admission.after_row_unlock()
             }) {
-                Ok(()) => {}
+                Ok(()) => crate::engine::perf_activity::finish_tx(session, txn_id, false, counts),
                 Err(err) if is_inactive_transaction_error(&err) && !db.is_txn_active(txn_id) => {}
                 Err(err) => return Err(err),
             }
@@ -747,6 +757,9 @@ pub(super) fn finish_statement_txn<T>(
                 let committed = txn_id.map_or(Ok(0), |id| db.commit_txn(id));
                 match committed {
                     Ok(_) => {
+                        if let Some(id) = txn_id {
+                            crate::engine::perf_activity::finish_tx(session, id, true, [0; 3]);
+                        }
                         cleanup_temp_tables_after_commit(db, session);
                         Ok(value)
                     }
@@ -754,7 +767,11 @@ pub(super) fn finish_statement_txn<T>(
                         // Published commits cannot be rolled back. Storage
                         // quarantines failures of their durability barrier.
                         if let Some(id) = txn_id.filter(|id| db.is_txn_active(*id)) {
-                            err = attach_compensation_failure(err, db.rollback_txn(id));
+                            let rollback = db.rollback_txn(id);
+                            if rollback.is_ok() {
+                                crate::engine::perf_activity::finish_tx(session, id, false, [0; 3]);
+                            }
+                            err = attach_compensation_failure(err, rollback);
                             err = attach_compensation_failure(
                                 err,
                                 rollback_temp_journal_to(db, session, 0),
@@ -766,7 +783,11 @@ pub(super) fn finish_statement_txn<T>(
             }
             Err(mut err) => {
                 if let Some(txn_id) = txn_id.filter(|id| db.is_txn_active(*id)) {
-                    err = attach_compensation_failure(err, db.rollback_txn(txn_id));
+                    let rollback = db.rollback_txn(txn_id);
+                    if rollback.is_ok() {
+                        crate::engine::perf_activity::finish_tx(session, txn_id, false, [0; 3]);
+                    }
+                    err = attach_compensation_failure(err, rollback);
                 }
                 err = attach_compensation_failure(err, rollback_temp_journal_to(db, session, 0));
                 Err(err)

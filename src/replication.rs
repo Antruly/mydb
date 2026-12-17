@@ -12538,6 +12538,13 @@ mod tests {
             assert_eq!(status.parallel_waves, 4);
             assert_eq!(status.parallel_width, 2);
             assert_eq!(status.parallel_transactions, 8);
+            let dispatch = status.workers.coordinator().expect("parallel dispatch");
+            assert!(dispatch.applying.is_empty());
+            assert_eq!(
+                dispatch.last_applied,
+                "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee:8"
+            );
+            assert!(dispatch.last_started_us > 0 && dispatch.ended_us >= dispatch.last_started_us);
             assert_eq!(after.wal_syncs - before.wal_syncs, 4);
         }
     }
@@ -12561,6 +12568,7 @@ mod tests {
         let end = enqueue_insert(&runner, 2, 2, "dup");
         assert_eq!(runner.sql_apply_available(end).unwrap_err().code(), 1062);
         assert_eq!(runner.status_snapshot().parallel_waves, 0);
+        assert!(runner.status_snapshot().workers.coordinator().is_none());
         assert_eq!(runner.status_snapshot().relay_log_pos, first);
         assert_eq!(replica_ids(&engine), vec![vec![Value::Int(1)]]);
     }

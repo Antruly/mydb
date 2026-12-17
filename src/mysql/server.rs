@@ -50,6 +50,7 @@ where
         tls_acceptor: Option<TlsAcceptor>,
         registry: Arc<SessionRegistry>,
     ) -> Self {
+        let _ = registry.tls_channel.set(tls_acceptor.is_some());
         Self {
             addr,
             engine,

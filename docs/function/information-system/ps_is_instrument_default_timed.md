@@ -18,7 +18,9 @@ PS_IS_INSTRUMENT_DEFAULT_TIMED(value)
 
 ## Return Value
 
-Returns the string YES or NO from the current setup_instruments TIMED flag, or NO for an unknown name; NULL input returns SQL NULL. Despite the function name, the implementation reads the current setup rows rather than an immutable historical default.
+The unqualified form returns the string YES or NO from the current setup_instruments TIMED flag, or NO for an unknown name; NULL input returns SQL NULL. Despite the function name, the implementation reads the current setup rows rather than an immutable historical default.
+
+The qualified form `sys.ps_is_instrument_default_timed(name)` reads the original timing default. Changes to setup_instruments do not change that answer.
 
 ## Examples
 

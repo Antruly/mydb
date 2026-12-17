@@ -5637,7 +5637,7 @@ pub(super) fn describe_statement_columns<'q>(
             Ok(crate::replication::sql::admin_result_columns(sql))
         }
         crate::parser::QueryRef::Other(Statement::BinlogAdmin { sql }) => {
-            crate::binlog::admin_result_columns(sql)
+            crate::binlog::session_admin_columns(sql, session)
         }
         crate::parser::QueryRef::Other(Statement::ShowPrivileges) => {
             Ok(show_privileges_result().columns())
@@ -8701,7 +8701,7 @@ fn system_count_filter_is_exact(expr: &Expr, table: &crate::parser::TableRef) ->
     visit(expr, table, &mut 0)
 }
 
-fn system_rows_capacity_bytes(rows: &Vec<Vec<Value>>) -> usize {
+pub(crate) fn system_rows_capacity_bytes(rows: &Vec<Vec<Value>>) -> usize {
     let mut bytes = rows
         .capacity()
         .saturating_mul(std::mem::size_of::<Vec<Value>>());
@@ -8729,6 +8729,8 @@ fn diagnostic_scan_request(
         .and_then(zone_map_diagnostic_filter)
         .unwrap_or_default();
     crate::engine::information_schema::SystemScanRequest {
+        column_identity_only: false,
+        table_identity_only: false,
         table_schema: filter.table_schema,
         table_name: filter.table_name,
         column_name: filter.column_name,
@@ -8785,6 +8787,15 @@ fn zone_map_diagnostic_filter(expr: &Expr) -> Option<ZoneMapDiagnosticFilter> {
                     return true;
                 };
                 let normalized = name.trim_matches('`').to_ascii_lowercase();
+                // Numeric equality against a name is coercive (e.g. "01" = 1).
+                // Never turn a bound number into a text lookup key.
+                if matches!(
+                    normalized.as_str(),
+                    "table_schema" | "table_name" | "column_name" | "variable_name"
+                ) && !matches!(value, Value::String(_) | Value::SmallString(_))
+                {
+                    return true;
+                }
                 filter.equalities.push((normalized.clone(), value.clone()));
                 match normalized.as_str() {
                     "table_schema" => filter.table_schema = Some(value.to_display_string()),
@@ -8946,8 +8957,24 @@ fn estimate_system_rows_capacity_bytes(
             .max(4 * 1024)
     };
     if schema.eq_ignore_ascii_case("performance_schema") {
-        if !request.equalities.is_empty() {
-            return estimate(4);
+        // Only discount constraints consumed by the producer. A residual
+        // predicate cannot reduce the size of the source snapshot.
+        if table.eq_ignore_ascii_case("variables_by_thread") {
+            let threads = if request
+                .equalities
+                .iter()
+                .any(|(k, v)| k == "thread_id" && matches!(v, Value::UInt(_) | Value::Int(0..)))
+            {
+                1
+            } else {
+                registry.session_count().saturating_add(1)
+            };
+            let vars = if request.equalities.iter().any(|(k, _)| k == "variable_name") {
+                1
+            } else {
+                crate::engine::sysvar::registry().iter().count()
+            };
+            return estimate(threads.saturating_mul(vars));
         }
         let exact_rows = match table.to_ascii_lowercase().as_str() {
             "setup_consumers" => Some(
@@ -8969,7 +8996,7 @@ fn estimate_system_rows_capacity_bytes(
             }
             "events_statements_histogram_global" => Some(450),
             "threads" | "processlist" | "accounts" | "hosts" | "users" => {
-                Some(registry.snapshot().len())
+                Some(registry.session_count())
             }
             _ => None,
         };
@@ -8984,6 +9011,13 @@ fn estimate_system_rows_capacity_bytes(
             // cardinality. Bound speculative admission; producers with large
             // live cardinality have exact cases above and grow before output.
             return estimate(usize::try_from(rows).unwrap_or(usize::MAX).min(10_000));
+        }
+    }
+    if schema.eq_ignore_ascii_case("mysql") {
+        if let Some((rows, bytes)) =
+            crate::engine::mysql_schema::help_estimate(&table.to_ascii_lowercase())
+        {
+            return estimate(rows).saturating_add(bytes);
         }
     }
     // Preserve the producer's exact-key fast path all the way through memory
@@ -9015,6 +9049,20 @@ fn estimate_system_rows_capacity_bytes(
             _ => 64,
         };
         return estimate(row_count);
+    }
+    if table.eq_ignore_ascii_case("tables") && schema.eq_ignore_ascii_case("information_schema") {
+        if let Ok(catalog) = db.catalog_read() {
+            let count = catalog.tables.len()
+                + catalog.views.len()
+                + crate::engine::information_schema::system_table_definitions().count();
+            return if request.table_identity_only {
+                count
+                    .saturating_mul(4 * std::mem::size_of::<Value>() + 256)
+                    .max(4096)
+            } else {
+                estimate(count)
+            };
+        }
     }
     let catalog = db.catalog();
     let row_count = match table.to_ascii_lowercase().as_str() {

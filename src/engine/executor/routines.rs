@@ -397,7 +397,7 @@ pub(super) fn execute_call(
     call: RoutineCall,
     registry: &SessionRegistry,
 ) -> Result<QueryResponse, QueryError> {
-    if let Some(result) = crate::engine::sys_schema::execute_call(db, session, &call) {
+    if let Some(result) = crate::engine::sys_schema::execute_call(db, session, &call, registry) {
         return result;
     }
     let mut caller_frame = None;
@@ -2683,7 +2683,15 @@ fn execute_routine(
     inherited_capabilities: Option<RoutineCapabilities>,
     program: Option<&Arc<RoutineProgram>>,
 ) -> Result<RoutineResult, QueryError> {
-    crate::util::stack::with_stack(
+    let kind = if routine.kind == RoutineKindSchema::Function {
+        "FUNCTION"
+    } else {
+        "PROCEDURE"
+    };
+    let observation = registry
+        .programs
+        .begin(session, kind, &routine.database, &routine.name);
+    let result = crate::util::stack::with_stack(
         crate::engine::executor::mem_budget::ControlledMemoryCategory::Executor,
         || {
             execute_routine_checked(
@@ -2697,7 +2705,11 @@ fn execute_routine(
                 program,
             )
         },
-    )?
+    )?;
+    if let Some(observation) = observation {
+        observation.finish(result.is_err());
+    }
+    result
 }
 
 fn execute_routine_checked(
@@ -7028,4 +7040,161 @@ mod audit1125_unwind_tests {
         assert_eq!(ROUTINE_DEPTH.with(|depth| depth.get()), depth);
         assert_eq!(ROUTINE_STACK.with(|stack| stack.borrow().clone()), stack);
     }
+}
+
+/// Run a transient SQL prepared statement in the caller's session. Never
+/// replace a user-owned name. The normal EXECUTE path checks authorization,
+/// tracks statement resources, and handles DDL binlogging.
+pub(crate) fn sys_prepared(
+    db: &Arc<Database>,
+    session: &mut SessionContext,
+    registry: &SessionRegistry,
+    sql: &str,
+) -> Result<QueryResponse, QueryError> {
+    use crate::parser::Statement;
+    let key = format!("__sys_execute_{}", session.connection_id);
+    if session.sql_prepared_statements.contains_key(&key) {
+        return Err(crate::error::catalog::ER_SIGNAL_EXCEPTION
+            .error("The temporary statement name is in use"));
+    }
+    super::dispatch::execute_sql_prepare(
+        db,
+        session,
+        key.clone(),
+        Expr::Literal(Literal::String(sql.into())),
+        registry,
+    )?;
+    let res = if matches!(
+        session
+            .sql_prepared_statements
+            .get(&key)
+            .map(|p| p.statement.as_ref()),
+        Some(Statement::Call(_) | Statement::ExecutePrepared { .. })
+    ) {
+        Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
+            .error("Nested dynamic CALL or EXECUTE is unsupported"))
+    } else {
+        super::execute_child_statement(
+            db,
+            session,
+            Statement::ExecutePrepared {
+                name: key.clone(),
+                using: vec![],
+            },
+            registry,
+            sql,
+        )
+    };
+    session.remove_sql_prepared_statement(&key);
+    res
+}
+
+pub(crate) fn create_synonym(
+    db: &Arc<Database>,
+    session: &mut SessionContext,
+    registry: &SessionRegistry,
+    source: &str,
+    target: &str,
+) -> Result<usize, QueryError> {
+    if !session.autocommit || session.in_transaction() || session.xa_branch.is_some() {
+        return Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
+            .error("Creating a synonym schema requires standalone DDL"));
+    }
+    if !db.database_exists(source) || db.database_exists(target) {
+        return Err(crate::error::catalog::ER_SIGNAL_EXCEPTION
+            .error("Unknown source database or synonym database already exists"));
+    }
+    let quote = |name: &str| format!("`{}`", name.replace('`', "``"));
+    let (src, dst) = (quote(source), quote(target));
+    let mut names = Vec::new();
+    {
+        let catalog = db.catalog_read()?;
+        for t in catalog.tables.values() {
+            if t.database.eq_ignore_ascii_case(source) && !t.system {
+                names.push(t.name.clone());
+            }
+        }
+        for v in catalog.views.values() {
+            if v.database.eq_ignore_ascii_case(source) && !v.invalid {
+                names.push(v.name.clone());
+            }
+        }
+    }
+    for d in crate::engine::information_schema::system_table_definitions() {
+        if !d.hidden && d.schema.eq_ignore_ascii_case(source) {
+            names.push(d.name.to_owned());
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    let count = names.len();
+    let mut statements = Vec::new();
+    let mut charge = crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
+        crate::engine::executor::mem_budget::ControlledMemoryCategory::SystemMetadata,
+        0,
+    )?;
+    let sql =
+        std::iter::once(format!("CREATE DATABASE {dst}")).chain(names.into_iter().map(|name| {
+            let name = quote(&name);
+            format!("CREATE SQL SECURITY INVOKER VIEW {dst}.{name} AS SELECT * FROM {src}.{name}")
+        }));
+    // Validate every statement and grant before the first DDL. The child
+    // operations retain normal implicit commits and publication barriers.
+    for text in sql {
+        crate::engine::cancel::check_cancelled()?;
+        charge.try_grow(4096 + text.len() * 4)?;
+        let statement = parse_statement(&text).map_err(|err| err.spec.error(err.message))?;
+        super::dispatch::authorize_statement(db, session, &statement)?;
+        statements.push((statement, text));
+    }
+    for (statement, text) in statements {
+        crate::engine::cancel::check_cancelled()?;
+        super::execute_child_statement(db, session, statement, registry, &text)?;
+    }
+    Ok(count)
+}
+
+/// Insert one snapshot as one statement. Only the quoted table name and
+/// fixed column names are parsed. SQL text from a sample is always data.
+pub(crate) fn insert_digest_snapshot(
+    db: &Arc<Database>,
+    session: &mut SessionContext,
+    registry: &SessionRegistry,
+    table: &str,
+    columns: &str,
+    snapshot: &crate::engine::perf_digest::ReportSnapshot,
+) -> Result<(), QueryError> {
+    let text = format!("INSERT INTO {table} ({columns}) VALUES (NULL)");
+    let mut stmt = parse_statement(&text).map_err(|e| e.spec.error(e.message))?;
+    super::dispatch::authorize_statement(db, session, &stmt)?;
+    if snapshot.len() == 0 {
+        return Ok(());
+    }
+    let _charge = super::mem_budget::ControlledMemoryCharge::try_new(
+        super::mem_budget::ControlledMemoryCategory::SystemMetadata,
+        snapshot
+            .len()
+            .saturating_mul(39 * std::mem::size_of::<Expr>() + 9216),
+    )?;
+    let crate::parser::Statement::Insert(ref mut insert) = stmt else {
+        unreachable!()
+    };
+    let mut values = Vec::with_capacity(snapshot.len());
+    for row in snapshot.rows() {
+        crate::engine::cancel::check_cancelled()?;
+        values.push(
+            row.into_iter()
+                .map(|v| {
+                    Expr::Literal(match v {
+                        Value::Null => Literal::Null,
+                        Value::String(s) => Literal::String(s),
+                        Value::UInt(u) => Literal::UInt(u),
+                        _ => unreachable!("digest field"),
+                    })
+                })
+                .collect(),
+        );
+    }
+    insert.source = crate::parser::InsertSource::Values(values);
+    super::execute_child_statement(db, session, stmt, registry, &text).map(|_| ())
 }
