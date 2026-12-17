@@ -235,6 +235,7 @@ pub(super) fn fetch(body: Statement, n: usize, ties: bool) -> Result<Statement, 
         name: "RANK".into(),
         args: vec![],
         spec: Box::new(WindowSpec {
+            modifier: None,
             partition_by: Vec::new(),
             order_by: order_by.clone(),
             frame: None,
