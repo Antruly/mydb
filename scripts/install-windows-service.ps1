@@ -207,7 +207,7 @@ function Get-ExistingServicePaths($Service) {
     if ($Service.StartName -ne $account) {
         throw "Service $Name has a different command or identity. Manage it manually."
     }
-    if ($Service.PathName -notmatch '^"([^"]+)\\wodenbase\.exe"\s+--windows-service\s+(\S+)\s+--config\s+"([^"]+)"$') {
+    if ($Service.PathName -notmatch '^"([^"]+\\wodenbase\.exe)"\s+--windows-service\s+(\S+)\s+--config\s+"([^"]+)"$') {
         throw "Service $Name has a different command or identity. Manage it manually."
     }
     $commandExe = $Matches[1]
