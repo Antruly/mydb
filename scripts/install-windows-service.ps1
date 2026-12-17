@@ -150,9 +150,9 @@ function Assert-SafeRootPassword([string]$Password) {
 }
 
 function Read-ConfigValues([string]$Path) {
-    $values = @{ host = '127.0.0.1'; port = '8738'; data_dir = $null }
+    $values = @{ host = '127.0.0.1'; port = '8738'; data_dir = $null; root_password = $null }
     foreach ($line in [IO.File]::ReadAllLines($Path)) {
-        if ($line -match '^\s*(host|port|data_dir)\s*=\s*(.+?)\s*$') {
+        if ($line -match '^\s*(host|port|data_dir|root_password)\s*=\s*(.+?)\s*$') {
             $key = $Matches[1].ToLowerInvariant()
             $value = $Matches[2]
             if ($value.Length -ge 2 -and
@@ -192,7 +192,8 @@ function Read-Confirmation([string]$Prompt, [bool]$DefaultYes) {
 function Read-ValidatedLine([string]$Prompt, [string]$Default, [scriptblock]$Validator) {
     while ($true) {
         $hint = if ([string]::IsNullOrEmpty($Default)) { '' } else { " [$Default]" }
-        $value = (Read-Host ($Prompt + $hint)).Trim()
+        $value = (Read-Host ("{0}{1} (0=back)" -f $Prompt, $hint)).Trim()
+        if ($value -eq '0') { return $null }
         if ($value -eq '' -and -not [string]::IsNullOrEmpty($Default)) { $value = $Default }
         try {
             & $Validator $value
@@ -200,6 +201,18 @@ function Read-ValidatedLine([string]$Prompt, [string]$Default, [scriptblock]$Val
         } catch {
             Write-Host $_.Exception.Message
         }
+    }
+}
+
+function Read-ConfirmationWithBack([string]$Prompt, [bool]$DefaultYes) {
+    $hint = if ($DefaultYes) { 'Y/n' } else { 'y/N' }
+    while ($true) {
+        $answer = (Read-Host ("{0} [{1}] (0=back)" -f $Prompt, $hint)).Trim().ToLowerInvariant()
+        if ($answer -eq '0') { return 'back' }
+        if ($answer -eq '') { return $(if ($DefaultYes) { 'yes' } else { 'no' }) }
+        if ($answer -in @('y','yes')) { return 'yes' }
+        if ($answer -in @('n','no')) { return 'no' }
+        Write-Host 'Please answer y or n, or 0 to go back.'
     }
 }
 
@@ -249,7 +262,8 @@ function Select-InstalledInstance {
         Write-Host ("  [{0}] {1}  ({2}, {3})" -f ($i + 1), $svc.Name, $svc.State, $svc.StartName)
     }
     while ($true) {
-        $selection = (Read-Host ("Select instance number or name [1]")).Trim()
+        $selection = (Read-Host ("Select instance number or name [1] (0=exit)")).Trim()
+        if ($selection -eq '0') { return $null }
         if ($selection -eq '') { $selection = '1' }
         $index = 0
         if ([int]::TryParse($selection, [ref]$index)) {
@@ -341,9 +355,23 @@ if ($Interactive -or $InteractiveUninstall) {
         }
         if ($menu -eq '3') { return }
         if ($menu -eq '2') {
-            $chosen = Select-InstalledInstance
-            if ([string]::IsNullOrEmpty($chosen)) { return }
-            $Name = $chosen
+            while ($true) {
+                $chosen = Select-InstalledInstance
+                if ([string]::IsNullOrEmpty($chosen)) { return }
+                $Name = $chosen
+                $mode = ''
+                while ($mode -notin @('0','1','2')) {
+                    Write-Host ''
+                    Write-Host "Selected instance: $Name"
+                    Write-Host 'Uninstall mode:'
+                    Write-Host '  [1] Keep configuration and data, stop the service and uninstall'
+                    Write-Host '  [2] Cancel'
+                    $mode = (Read-Host 'Select [1] (0=back to instance selection)').Trim()
+                    if ($mode -eq '') { $mode = '1' }
+                }
+                if ($mode -eq '1') { break }
+                if ($mode -eq '2') { return }
+            }
             $Uninstall = $true
         } else {
             $Name = Read-ValidatedLine 'Service instance name' $Name {
@@ -352,6 +380,7 @@ if ($Interactive -or $InteractiveUninstall) {
                     throw 'Use 1-64 ASCII letters, digits, hyphens or underscores, starting with a letter or digit.'
                 }
             }
+            if ([string]::IsNullOrEmpty($Name)) { return }
         }
     }
     $account = "NT SERVICE\$Name"
@@ -402,12 +431,29 @@ if ($existing) {
         Write-Host "  Data directory: $data"
         Write-Host "  Listener      : ${displayHost}:$displayPort"
         Write-Host ''
-        if (-not (Read-Confirmation 'Keep the existing configuration and data?' $true)) {
-            Write-Host 'Operation cancelled.'
-            return
+        $existingStep = 0
+        while ($existingStep -lt 3) {
+            switch ($existingStep) {
+                0 {
+                    $answer = Read-ConfirmationWithBack 'Keep the existing configuration and data?' $true
+                    if ($answer -eq 'back') { return }
+                    if ($answer -eq 'no') { Write-Host 'Operation cancelled.'; return }
+                    $existingStep = 1
+                }
+                1 {
+                    $answer = Read-ConfirmationWithBack 'Enable service auto-start (Automatic at boot)?' $false
+                    if ($answer -eq 'back') { $existingStep = 0; break }
+                    $Automatic = ($answer -eq 'yes')
+                    $existingStep = 2
+                }
+                2 {
+                    $answer = Read-ConfirmationWithBack 'Start the service now?' $true
+                    if ($answer -eq 'back') { $existingStep = 1; break }
+                    $Start = ($answer -eq 'yes')
+                    $existingStep = 3
+                }
+            }
         }
-        $Automatic = Read-Confirmation 'Enable service auto-start (Automatic at boot)?' $false
-        $Start = Read-Confirmation 'Start the service now?' $true
     }
     if ($Uninstall -and $script:InteractiveMode) {
         Write-Host ''
@@ -416,88 +462,147 @@ if ($existing) {
         Write-Host "  Server copy   : $($existingPaths.Exe)"
         Write-Host "  Configuration : $config"
         Write-Host "  Data directory: $data"
-        $mode = ''
-        while ($mode -notin @('1','2')) {
-            Write-Host ''
-            Write-Host 'Uninstall mode:'
-            Write-Host '  [1] Keep configuration and data, stop the service and uninstall'
-            Write-Host '  [2] Cancel'
-            $mode = (Read-Host 'Select [1]').Trim()
-            if ($mode -eq '') { $mode = '1' }
-        }
-        if ($mode -ne '1') {
-            Write-Host 'Uninstall cancelled.'
-            return
-        }
     }
 } elseif ($Interactive -and -not $Uninstall) {
     $defaultData = Join-Path $defaultState 'data'
-    $install = Read-ValidatedLine 'Install directory' $defaultInstall {
-        param($v)
-        Convert-ToAbsolutePath $v 'Install directory' | Out-Null
-    }
-    $configDir = Read-ValidatedLine 'Configuration directory' $install {
-        param($v)
-        Convert-ToAbsolutePath $v 'Configuration directory' | Out-Null
-    }
-    $data = Read-ValidatedLine 'Data directory' $defaultData {
-        param($v)
-        $p = Convert-ToAbsolutePath $v 'Data directory'
-        $parent = Split-Path -Parent $p
-        if ([string]::IsNullOrEmpty($parent) -or
-            [IO.Path]::GetPathRoot($parent).TrimEnd([char]'\') -ieq $parent.TrimEnd([char]'\')) {
-            throw 'Data directory must be inside a dedicated directory, for example D:\Wodenbase\data.'
+    $wInstall = $defaultInstall
+    $wConfig = $null
+    $wData = $defaultData
+    $wBind = '127.0.0.1'
+    $wPort = '8738'
+    $wAuto = $false
+    $wStart = $true
+    $passwordCandidate = ''
+    $step = 1
+    while ($step -lt 11) {
+        switch ($step) {
+            1 {
+                $v = Read-ValidatedLine 'Install directory' $wInstall {
+                    param($x)
+                    Convert-ToAbsolutePath $x 'Install directory' | Out-Null
+                }
+                if ($null -eq $v) { return }
+                $wInstall = $v
+                $step = 2
+            }
+            2 {
+                $defaultConfig = if ($null -ne $wConfig) { $wConfig } else { $wInstall }
+                $v = Read-ValidatedLine 'Configuration directory' $defaultConfig {
+                    param($x)
+                    Convert-ToAbsolutePath $x 'Configuration directory' | Out-Null
+                }
+                if ($null -eq $v) { $step = 1; break }
+                $wConfig = $v
+                $step = 3
+            }
+            3 {
+                $v = Read-ValidatedLine 'Data directory' $wData {
+                    param($x)
+                    $p = Convert-ToAbsolutePath $x 'Data directory'
+                    $parent = Split-Path -Parent $p
+                    if ([string]::IsNullOrEmpty($parent) -or
+                        [IO.Path]::GetPathRoot($parent).TrimEnd([char]'\') -ieq $parent.TrimEnd([char]'\')) {
+                        throw 'Data directory must be inside a dedicated directory, for example D:\Wodenbase\data.'
+                    }
+                }
+                if ($null -eq $v) { $step = 2; break }
+                $wData = $v
+                $step = 4
+            }
+            4 {
+                $v = Read-ValidatedLine 'Listen address' $wBind {
+                    param($x)
+                    Assert-SafeBindAddress $x
+                }
+                if ($null -eq $v) { $step = 3; break }
+                $wBind = $v
+                $step = 5
+            }
+            5 {
+                $v = Read-ValidatedLine 'Listen port' $wPort {
+                    param($x)
+                    $parsedPort = 0
+                    if (-not [int]::TryParse($x, [ref]$parsedPort) -or $parsedPort -lt 1 -or $parsedPort -gt 65535) {
+                        throw 'Port must be an integer between 1 and 65535.'
+                    }
+                }
+                if ($null -eq $v) { $step = 4; break }
+                $wPort = $v
+                $step = 6
+            }
+            6 {
+                $candidate = Read-PlainSecret 'Root password (leave blank to generate a random 48-hex password; 0=back)'
+                if ($candidate -eq '0') { $step = 5; break }
+                if ([string]::IsNullOrEmpty($candidate)) {
+                    $RootPassword = ''
+                    $passwordCandidate = ''
+                    $step = 8
+                    break
+                }
+                try { Assert-SafeRootPassword $candidate }
+                catch { Write-Host $_.Exception.Message; break }
+                $passwordCandidate = $candidate
+                $step = 7
+            }
+            7 {
+                $confirmation = Read-PlainSecret 'Confirm root password (0=back)'
+                if ($confirmation -eq '0') { $passwordCandidate = ''; $step = 6; break }
+                if ($passwordCandidate -cne $confirmation) {
+                    Write-Host 'Passwords do not match. Please enter the root password again.'
+                    $passwordCandidate = ''
+                    $step = 6
+                    break
+                }
+                $RootPassword = $passwordCandidate
+                $passwordCandidate = ''
+                $step = 8
+            }
+            8 {
+                $answer = Read-ConfirmationWithBack 'Enable service auto-start (Automatic at boot)?' $false
+                if ($answer -eq 'back') { $step = 6; break }
+                $wAuto = ($answer -eq 'yes')
+                $step = 9
+            }
+            9 {
+                $answer = Read-ConfirmationWithBack 'Start the service after installation?' $true
+                if ($answer -eq 'back') { $step = 8; break }
+                $wStart = ($answer -eq 'yes')
+                $step = 10
+            }
+            10 {
+                Write-Host ''
+                Write-Host 'Installation summary:'
+                Write-Host "  Service name       : $Name"
+                Write-Host "  Install directory  : $wInstall"
+                Write-Host "  Configuration dir  : $wConfig"
+                Write-Host "  Configuration file : $(Join-Path $wConfig 'wodenbase.cnf')"
+                Write-Host "  Data directory     : $wData"
+                Write-Host "  Listen address     : ${wBind}:$wPort"
+                if ([string]::IsNullOrEmpty($RootPassword)) {
+                    Write-Host '  Root password      : ******** (generated, stored in config)'
+                } else {
+                    Write-Host '  Root password      : ********'
+                }
+                Write-Host "  Service auto-start : $(if ($wAuto) { 'yes' } else { 'no' })"
+                Write-Host "  Start after install: $(if ($wStart) { 'yes' } else { 'no' })"
+                Write-Host ''
+                $answer = Read-ConfirmationWithBack 'Proceed with installation?' $true
+                if ($answer -eq 'back') { $step = 9; break }
+                if ($answer -ne 'yes') {
+                    Write-Host 'Installation cancelled.'
+                    return
+                }
+                $step = 11
+            }
         }
     }
-    $BindAddress = Read-ValidatedLine 'Listen address' '127.0.0.1' {
-        param($v)
-        Assert-SafeBindAddress $v
-    }
-    $Port = [int](Read-ValidatedLine 'Listen port' '8738' {
-        param($v)
-        $parsedPort = 0
-        if (-not [int]::TryParse($v, [ref]$parsedPort) -or $parsedPort -lt 1 -or $parsedPort -gt 65535) {
-            throw 'Port must be an integer between 1 and 65535.'
-        }
-    })
-    $customPassword = ''
-    while ($true) {
-        $candidate = Read-PlainSecret 'Root password (leave blank to generate a random 48-hex password)'
-        if ([string]::IsNullOrEmpty($candidate)) { break }
-        try { Assert-SafeRootPassword $candidate }
-        catch { Write-Host $_.Exception.Message; continue }
-        $confirmation = Read-PlainSecret 'Confirm root password'
-        if ($candidate -cne $confirmation) {
-            Write-Host 'Passwords do not match. Please enter the root password again.'
-            continue
-        }
-        $customPassword = $candidate
-        break
-    }
-    if (-not [string]::IsNullOrEmpty($customPassword)) { $RootPassword = $customPassword }
-    else { $RootPassword = '' }
-    $Automatic = Read-Confirmation 'Enable service auto-start (Automatic at boot)?' $false
-    $Start = Read-Confirmation 'Start the service after installation?' $true
-    Write-Host ''
-    Write-Host 'Installation summary:'
-    Write-Host "  Service name       : $Name"
-    Write-Host "  Install directory  : $install"
-    Write-Host "  Configuration dir  : $configDir"
-    Write-Host "  Configuration file : $(Join-Path $configDir 'wodenbase.cnf')"
-    Write-Host "  Data directory     : $data"
-    Write-Host "  Listen address     : ${BindAddress}:$Port"
-    if ([string]::IsNullOrEmpty($RootPassword)) {
-        Write-Host '  Root password      : ******** (generated, stored in config)'
-    } else {
-        Write-Host '  Root password      : ********'
-    }
-    Write-Host "  Service auto-start : $(if ($Automatic) { 'yes' } else { 'no' })"
-    Write-Host "  Start after install: $(if ($Start) { 'yes' } else { 'no' })"
-    Write-Host ''
-    if (-not (Read-Confirmation 'Proceed with installation?' $true)) {
-        Write-Host 'Installation cancelled.'
-        return
-    }
+    $install = $wInstall
+    $configDir = $wConfig
+    $data = $wData
+    $BindAddress = $wBind
+    $Port = [int]$wPort
+    $Automatic = $wAuto
+    $Start = $wStart
     $config = Join-Path $configDir 'wodenbase.cnf'
     $state = Split-Path -Parent $data
     $displayHost = $BindAddress
@@ -607,10 +712,20 @@ if (-not $known) {
     }
 }
 $replaceExe = $false
+$rewriteConfig = $false
+$preserved = $null
+$dataChanged = $false
 if ($known) {
     $hash = [IO.File]::ReadAllText($marker).Trim()
-    if (-not (Test-Path -LiteralPath $config) -or -not (Test-Path -LiteralPath $state)) {
-        if ($script:InteractiveMode -and -not $existing -and -not (Test-Path -LiteralPath $config)) {
+    $configExists = Test-Path -LiteralPath $config
+    if ($configExists) { $preserved = Read-ConfigValues $config }
+    $preservedData = if ($preserved -and -not [string]::IsNullOrWhiteSpace($preserved.data_dir)) {
+        $preserved.data_dir.Replace('/','\').TrimEnd([char]'\')
+    } else { $null }
+    $dataChanged = [string]::IsNullOrWhiteSpace($preservedData) -or
+                   ($preservedData -ine $data.TrimEnd([char]'\'))
+    if (-not $configExists) {
+        if ($script:InteractiveMode -and -not $existing) {
             Write-Host ''
             Write-Host "Installer record found at $install, but no configuration exists at $config."
             Write-Host 'A new configuration and data directory can be created there; existing files are left untouched.'
@@ -622,17 +737,55 @@ if ($known) {
         } else {
             throw 'Preserved configuration or data location is missing. Review manually.'
         }
+    } elseif (-not (Test-Path -LiteralPath $state)) {
+        if ($script:InteractiveMode -and -not $existing -and $dataChanged) {
+            Write-Host ''
+            Write-Host "Preserved configuration uses data directory $($preserved.data_dir), which is missing."
+            Write-Host "A new configuration will be written to use $data; existing files are left untouched."
+            if (-not (Read-Confirmation 'Rewrite the configuration for the new data directory?' $true)) {
+                Write-Host 'Installation cancelled.'
+                return
+            }
+            $rewriteConfig = $true
+        } else {
+            throw 'Preserved configuration or data location is missing. Review manually.'
+        }
+    }
+    if ($script:InteractiveMode -and -not $existing -and $configExists -and
+        -not $freshConfig -and -not $rewriteConfig) {
+        $hostMatches = ($BindAddress -ieq $preserved.host)
+        $portMatches = ([string]$Port -eq [string]$preserved.port)
+        $passwordChanged = -not [string]::IsNullOrEmpty($RootPassword)
+        if ($dataChanged -or -not $hostMatches -or -not $portMatches -or $passwordChanged) {
+            Write-Host ''
+            Write-Host 'Existing configuration differs from the selected values:'
+            Write-Host "  Listener : $($preserved.host):$($preserved.port) -> ${BindAddress}:$Port"
+            Write-Host "  Data dir : $($preserved.data_dir) -> $($data.Replace('\','/'))"
+            Write-Host 'The new configuration will overwrite the preserved configuration file; existing data files are left untouched.'
+            $answer = Read-ConfirmationWithBack 'Rewrite the configuration with the new values?' $true
+            if ($answer -eq 'back') { return }
+            if ($answer -ne 'yes') {
+                Write-Host 'Installation cancelled.'
+                return
+            }
+            $rewriteConfig = $true
+        }
+    }
+    if ($rewriteConfig -and $dataChanged -and (Test-Path -LiteralPath $data)) {
+        throw "Data directory already exists: $data. Choose a new directory or review it manually."
     }
     if (Test-Path -LiteralPath $exe) {
         $installedExeHash = (Get-FileHash -LiteralPath $exe).Hash
         if ($installedExeHash -ne $hash) {
-            if ($freshConfig) {
+            if ($freshConfig -or $rewriteConfig) {
                 $replaceExe = $true
             } else {
                 throw 'Installed executable changed. Review manually.'
             }
         }
     }
+} else {
+    $dataChanged = $true
 }
 if ($freshConfig) {
     if (Test-Path -LiteralPath $config) {
@@ -642,33 +795,34 @@ if ($freshConfig) {
         throw "Data directory already exists: $data. Choose a new directory or review it manually."
     }
 }
+if ($rewriteConfig -and $dataChanged -and (Test-Path -LiteralPath $data)) {
+    throw "Data directory already exists: $data. Choose a new directory or review it manually."
+}
+if ($known -and -not $freshConfig -and -not $rewriteConfig) {
+    $displayHost = $preserved.host
+    $displayPort = $preserved.port
+} else {
+    $displayHost = $BindAddress
+    $displayPort = [string]$Port
+}
 
 $source = (Get-Item -LiteralPath $Binary).FullName
 $sourceHash = (Get-FileHash -LiteralPath $source).Hash
-if ($known -and -not $freshConfig -and $sourceHash -ne $hash) { throw 'Different binary. Upgrade manually.' }
-if ($known -and -not $freshConfig -and
+if ($known -and -not $freshConfig -and -not $rewriteConfig -and
+    $sourceHash -ne $hash) {
+    throw 'Different binary. Upgrade manually.'
+}
+if ($known -and -not $freshConfig -and -not $rewriteConfig -and
     ($script:ExplicitPort -or $script:ExplicitBindAddress -or
      $script:ExplicitRootPassword)) {
     throw "Edit the preserved configuration ($config) instead of passing different install values."
 }
-if ($known -and -not $freshConfig) {
-    $preserved = Read-ConfigValues $config
-    if (-not [string]::IsNullOrWhiteSpace($preserved.data_dir) -and
-        $preserved.data_dir.Replace('/','\').TrimEnd([char]'\') -ine $data.TrimEnd([char]'\')) {
-        throw "Preserved configuration uses data directory $($preserved.data_dir); pass the same -DataDir or edit the configuration."
-    }
-    if ($script:InteractiveMode -and -not $existing) {
-        if ($BindAddress -ine $preserved.host -or ([string]$Port) -ne $preserved.port) {
-            throw "Preserved configuration uses ${($preserved.host)}:$($preserved.port); enter the same values to reuse it or edit $config."
-        }
-        if (-not [string]::IsNullOrEmpty($RootPassword)) {
-            throw "Preserved configuration already has a root password; leave it blank or edit $config."
-        }
-    }
-    $displayHost = $preserved.host
-    $displayPort = $preserved.port
-}
 $password = $RootPassword
+if ([string]::IsNullOrEmpty($password) -and $rewriteConfig -and
+    -not $dataChanged -and $preserved -and
+    -not [string]::IsNullOrEmpty($preserved.root_password)) {
+    $password = $preserved.root_password
+}
 if ([string]::IsNullOrEmpty($password)) {
     $bytes = New-Object byte[] 24
     $generator = [Security.Cryptography.RandomNumberGenerator]::Create()
@@ -676,7 +830,7 @@ if ([string]::IsNullOrEmpty($password)) {
     $password = [BitConverter]::ToString($bytes).Replace('-','')
 }
 if (-not $existing) {
-    if (-not $known -or $freshConfig) {
+    if (-not $known -or $freshConfig -or $rewriteConfig) {
         Show-Progress 10 "Preparing directories"
         New-PrivateDirectory $install
         if ($configDir -ine $install) { New-PrivateDirectory $configDir }
@@ -739,7 +893,7 @@ Write-Output "  Listen address: ${displayHost}:$displayPort"
 $finalService = Get-Instance
 Write-Output "  Service auto-start: $(if ($finalService.StartMode -eq 'Auto') { 'Automatic' } else { $finalService.StartMode })"
 Write-Output "  Service state : $($finalService.State)"
-if ($script:InteractiveMode -and -not $existing -and (-not $known -or $freshConfig)) {
+if ($script:InteractiveMode -and -not $existing -and (-not $known -or $freshConfig -or $rewriteConfig)) {
     Write-Output "  Root password : ******** (stored in $config)"
 }
 if ($Start) {
