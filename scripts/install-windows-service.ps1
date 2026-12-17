@@ -21,7 +21,8 @@ param(
     [Parameter(ParameterSetName='Install')][switch]$Automatic,
     [Parameter(ParameterSetName='Install')][switch]$Start,
     [Parameter(Mandatory,ParameterSetName='Remove')][switch]$Uninstall,
-    [Parameter(Mandatory,ParameterSetName='Interactive')][switch]$Interactive
+    [Parameter(Mandatory,ParameterSetName='Interactive')][switch]$Interactive,
+    [Parameter(Mandatory,ParameterSetName='InteractiveUninstall')][switch]$InteractiveUninstall
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -31,7 +32,7 @@ if (-not [Environment]::Is64BitProcess -or $env:OS -ne 'Windows_NT') {
 
 $account = "NT SERVICE\$Name"
 $sc = Join-Path ([Environment]::SystemDirectory) 'sc.exe'
-$script:InteractiveMode = [bool]$Interactive
+$script:InteractiveMode = [bool]$Interactive -or [bool]$InteractiveUninstall
 $script:ExplicitInstallDir = $PSBoundParameters.ContainsKey('InstallDir')
 $script:ExplicitConfigDir = $PSBoundParameters.ContainsKey('ConfigDir')
 $script:ExplicitDataDir = $PSBoundParameters.ContainsKey('DataDir')
@@ -312,28 +313,35 @@ function Wait-Instance([string]$Status) {
     } finally { $controller.Dispose() }
 }
 
-if ($Interactive) {
-    Write-Host 'Wodenbase Windows service installer'
-    Write-Host ''
-    Write-Host '  [1] Install or update a Windows service'
-    Write-Host '  [2] Uninstall a Windows service'
-    Write-Host '  [3] Exit'
-    $menu = ''
-    while ($menu -notin @('1','2','3')) {
-        $menu = (Read-Host 'Select an action [1]').Trim()
-        if ($menu -eq '') { $menu = '1' }
-    }
-    if ($menu -eq '3') { return }
-    if ($menu -eq '2') {
+if ($Interactive -or $InteractiveUninstall) {
+    if ($InteractiveUninstall) {
         $chosen = Select-InstalledInstance
         if ([string]::IsNullOrEmpty($chosen)) { return }
         $Name = $chosen
         $Uninstall = $true
     } else {
-        $Name = Read-ValidatedLine 'Service instance name' $Name {
-            param($v)
-            if ($v -notmatch '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$') {
-                throw 'Use 1-64 ASCII letters, digits, hyphens or underscores, starting with a letter or digit.'
+        Write-Host 'Wodenbase Windows service installer'
+        Write-Host ''
+        Write-Host '  [1] Install or update a Windows service'
+        Write-Host '  [2] Uninstall a Windows service'
+        Write-Host '  [3] Exit'
+        $menu = ''
+        while ($menu -notin @('1','2','3')) {
+            $menu = (Read-Host 'Select an action [1]').Trim()
+            if ($menu -eq '') { $menu = '1' }
+        }
+        if ($menu -eq '3') { return }
+        if ($menu -eq '2') {
+            $chosen = Select-InstalledInstance
+            if ([string]::IsNullOrEmpty($chosen)) { return }
+            $Name = $chosen
+            $Uninstall = $true
+        } else {
+            $Name = Read-ValidatedLine 'Service instance name' $Name {
+                param($v)
+                if ($v -notmatch '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$') {
+                    throw 'Use 1-64 ASCII letters, digits, hyphens or underscores, starting with a letter or digit.'
+                }
             }
         }
     }

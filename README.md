@@ -246,8 +246,10 @@ Start-Service wodenbase
 
 For guided installation double-click `install-windows-service.bat`; it prompts
 for the instance name, installation/configuration/data directories, listen
-address, port and root password, then shows a summary, progress and can start
-the service. The PowerShell installer accepts the same custom paths and
+address, port, root password and service auto-start, then shows a summary,
+progress and can start the service. `uninstall-windows-service.bat` guides
+instance selection and data-preserving removal. The PowerShell installer accepts
+the same custom paths and
 defaults through `-InstallDir`, `-ConfigDir`, `-DataDir`, `-BindAddress`,
 `-Port` and `-RootPassword`. Review the private configuration before starting.
 Installation creates a virtual service account and a new data directory. See

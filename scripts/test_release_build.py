@@ -263,19 +263,24 @@ class PackageLayoutTests(unittest.TestCase):
                     (payload / 'docs/configuration.md').write_text('full documentation')
                     write_runtime_readme(payload, '1.0.0', windows=windows, linux=linux)
                     contents = runtime_files(payload, windows=windows, linux=linux)
-                    self.assertEqual(len(contents), 8 if windows else (7 if linux else 6))
+                    self.assertEqual(len(contents), 9 if windows else (7 if linux else 6))
                     self.assertEqual('install-systemd.sh' in contents, linux)
                     installer = 'install-windows-service.ps1'
                     interactive = 'install-windows-service.bat'
+                    uninstaller = 'uninstall-windows-service.bat'
                     self.assertEqual(installer in contents, windows)
                     self.assertEqual(interactive in contents, windows)
+                    self.assertEqual(uninstaller in contents, windows)
                     if windows:
                         self.assertEqual(contents[installer].read_bytes(),
                                          Path(__file__).with_name(installer).read_bytes())
                         self.assertEqual(contents[interactive].read_bytes(),
                                          Path(__file__).with_name(interactive).read_bytes())
+                        self.assertEqual(contents[uninstaller].read_bytes(),
+                                         Path(__file__).with_name(uninstaller).read_bytes())
                         self.assertIn(installer, (payload / 'README.md').read_text())
                         self.assertIn(interactive, (payload / 'README.md').read_text())
+                        self.assertIn(uninstaller, (payload / 'README.md').read_text())
                     if linux:
                         self.assertEqual(contents['install-systemd.sh'].read_bytes(),
                                          Path(__file__).with_name('install-systemd.sh').read_bytes())

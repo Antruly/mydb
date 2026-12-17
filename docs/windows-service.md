@@ -18,11 +18,15 @@ Get-Service wodenbase
 
 Or double-click `install-windows-service.bat` (it requests elevation) for the
 guided installer. The guided flow prompts for the service instance name,
-installation/config/data directories, listen address, port and root password,
-shows an installation summary for confirmation, displays progress, verifies the
-result and can start the service when installation completes. Defaults are the
-current Program Files/ProgramData paths, `127.0.0.1:8738` and a generated
-48-hex root password.
+installation/config/data directories, listen address, port, root password and
+whether to enable service auto-start, shows an installation summary for
+confirmation, displays progress, verifies the result and can start the service
+when installation completes. Defaults are the current Program Files/ProgramData
+paths, `127.0.0.1:8738` and a generated 48-hex root password. A separate
+`uninstall-windows-service.bat` guides removal: it lists installed Wodenbase
+service instances, asks which instance to remove, keeps configuration and data,
+stops the service, removes it with a progress bar and reports the preserved
+paths.
 
 Installation leaves the service stopped with manual startup unless `-Start` or
 the guided flow starts it. Review the configuration before starting it. Default
@@ -111,10 +115,11 @@ installation still requires editing the preserved configuration.
 
 ### Guided uninstall
 
-`install-windows-service.bat` menu `[2]` first lists installed Wodenbase
-instances and asks which one to uninstall. It keeps configuration and data,
-stops the service, removes the registration and server copy with a progress
-bar, and reports the preserved paths. The non-interactive form is
+`uninstall-windows-service.bat` (or `install-windows-service.bat` menu `[2]`)
+first lists installed Wodenbase instances and asks which one to uninstall. It
+keeps configuration and data, stops the service, removes the registration and
+server copy with a progress bar, and reports the preserved paths. The
+non-interactive form is
 `./install-windows-service.ps1 -Name <instance> -Uninstall`.
 
 ## Configuration and lifecycle

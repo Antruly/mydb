@@ -68,15 +68,17 @@ Configuration, all database files, and the `wodenbase` account/group are preserv
 for a later reinstall. Modified service units require manual handling.
 '''
     if windows:
-        for installer in ('install-windows-service.ps1', 'install-windows-service.bat'):
+        for installer in ('install-windows-service.ps1', 'install-windows-service.bat', 'uninstall-windows-service.bat'):
             shutil.copy2(Path(__file__).with_name(installer), payload / installer)
         service = r'''
 ## Windows service
 
 From an elevated 64-bit PowerShell prompt in this directory, run
-`./install-windows-service.ps1` or launch `install-windows-service.bat` for
-the guided installer that prompts for the installation, configuration and data
-directories, listen address, port and root password. Review the private
+`./install-windows-service.ps1`, launch `install-windows-service.bat` for the
+guided installer, or launch `uninstall-windows-service.bat` for guided removal
+that selects an installed instance and keeps configuration and data. Install
+prompts for the installation, configuration and data directories, listen
+address, port, root password and service auto-start. Review the private
 configuration and initial password in
 `C:\Program Files\Wodenbase-wodenbase\wodenbase.cnf` unless custom paths
 were selected. Start with `Start-Service wodenbase`. New services use a virtual
@@ -146,6 +148,7 @@ def runtime_files(payload, *, windows=False, linux=False):
     if windows:
         names.append('install-windows-service.ps1')
         names.append('install-windows-service.bat')
+        names.append('uninstall-windows-service.bat')
     contents = {name: payload / name for name in names}
     for name, path in contents.items():
         if not path.is_file():
