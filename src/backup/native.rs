@@ -431,6 +431,7 @@ pub(super) fn finish(
     for key in [
         "WB_PROCESS_MEM_LIMIT_MB",
         "WB_MEMORY_TARGET",
+        "WB_MEMORY_LIMIT",
         "WB_BUFFER_POOL_PAGES",
         "WB_BUFFER_POOL_PCT",
         "WB_BUFFER_POOL_DECODED_CACHE",

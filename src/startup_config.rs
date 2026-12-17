@@ -575,6 +575,7 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: false,
         sensitive: false,
     },
+    spec!("memory_limit", "WB_MEMORY_LIMIT", OptionKind::Mebibytes),
     OptionSpec {
         name: "memory_target",
         env: "WB_MEMORY_TARGET",
@@ -1289,6 +1290,16 @@ pub fn bootstrap(args: &[String]) -> Result<StartupConfig, ConfigError> {
         .set(startup_environment(std::env::vars_os(), &resolved))
         .map_err(|_| ConfigError::new("startup configuration was initialized more than once"))?;
 
+    #[cfg(not(test))]
+    if !help {
+        crate::engine::memory_reclaimer::refresh_pressure_if_due();
+        if crate::engine::memory_reclaimer::sample_age_ms() == u64::MAX {
+            return Err(ConfigError::new(
+                "cannot obtain initial host and process memory sample",
+            ));
+        }
+    }
+
     let (mut sysvars, warnings) =
         resolve_sysvar_entries(&entries, &resolved, &env, config_path.as_deref())?;
     let cli_names = args
@@ -1847,9 +1858,19 @@ fn validate_spec(spec: &OptionSpec, raw: &str) -> Result<String, String> {
                 }
             }),
         OptionKind::Mebibytes => parse_scaled_u64(raw, 1024 * 1024)
-            .filter(|bytes| bytes % (1024 * 1024) == 0)
+            .filter(|&bytes| {
+                bytes % (1024 * 1024) == 0
+                    && (spec.env != "WB_MEMORY_LIMIT"
+                        || (bytes != 0 && usize::try_from(bytes).is_ok()))
+            })
             .map(|bytes| (bytes / (1024 * 1024)).to_string())
-            .ok_or_else(|| invalid("expected a whole number of MiB or a K/M/G/T size")),
+            .ok_or_else(|| {
+                invalid(if spec.env == "WB_MEMORY_LIMIT" {
+                    "expected a positive whole number of MiB or an equivalent K/M/G/T size"
+                } else {
+                    "expected a whole number of MiB or a K/M/G/T size"
+                })
+            }),
         OptionKind::NonNegativeFloat => raw
             .trim()
             .parse::<f64>()
@@ -1977,6 +1998,24 @@ mod tests {
         let error = reject_legacy_environment(["MYDB_ROOT_PASSWORD".into()]).unwrap_err();
         assert!(error.to_string().contains("use WB_ROOT_PASSWORD"));
         reject_legacy_environment(["WB_ROOT_PASSWORD".into(), "MYSQL_PWD".into()]).unwrap();
+    }
+
+    #[test]
+    fn memory_limit_normalizes_file_and_environment_and_rejects_invalid_sizes() {
+        let entries = parse(b"[wodenbase]\nmemory_limit=12G\n").unwrap();
+        let resolved = resolve_fixed_entries(&entries, &BTreeMap::new()).unwrap();
+        assert_eq!(resolved["WB_MEMORY_LIMIT"], "12288");
+        for (input, expected) in [("1024K", "1"), ("512", "512"), ("2G", "2048")] {
+            let env = BTreeMap::from([("WB_MEMORY_LIMIT".into(), input.into())]);
+            assert_eq!(
+                resolve_fixed_entries(&entries, &env).unwrap()["WB_MEMORY_LIMIT"],
+                expected
+            );
+        }
+        for bad in ["0", "0G", "-1", "1K", "18446744073709551615T"] {
+            let env = BTreeMap::from([("WB_MEMORY_LIMIT".into(), bad.into())]);
+            assert!(resolve_fixed_entries(&[], &env).is_err(), "{bad}");
+        }
     }
 
     #[test]

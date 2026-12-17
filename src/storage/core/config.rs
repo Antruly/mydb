@@ -119,9 +119,9 @@ pub fn resolve_buffer_pool_pages() -> u64 {
             crate::util::system_memory::default_memory_target_mb()
                 .saturating_mul(1024 * 1024)
         });
-    let target_bytes = crate::util::system_memory::effective_memory_limit_bytes()
-        .map(|limit| configured_target.min(limit))
-        .unwrap_or(configured_target);
+    let target_bytes = configured_target.min(
+        crate::engine::executor::mem_budget::stable_operational_limit_bytes() as u64,
+    );
     let explicit_pct = crate::util::env::var("WB_BUFFER_POOL_PCT")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())

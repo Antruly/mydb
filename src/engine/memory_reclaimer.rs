@@ -5,6 +5,8 @@
 //! module coalesces statement-completion notifications and performs allocator
 //! relief on one background thread, never on the client response path.
 
+use crate::util::cache_pad::CachePadded;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
@@ -68,11 +70,19 @@ const TIME_ONLY_RECLAIM_INTERVAL: Duration = Duration::from_secs(2);
 const TIME_ONLY_RECLAIM_GROWTH: u64 = 64 * 1024 * 1024;
 static HEADROOM_RECLAIM_PENDING: AtomicU8 = AtomicU8::new(0);
 static LAST_STATEMENT_RECLAIM: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
-#[cfg(not(test))]
-static PRESSURE_ALLOWANCE_BYTES: AtomicUsize = AtomicUsize::new(0);
+// High word is an invalidation generation, low word is the shared balance.
+static PRESSURE_ALLOWANCE: CachePadded<AtomicU64> = CachePadded::new(AtomicU64::new(0));
+static SAMPLE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+static SAMPLE_COUNT: AtomicU64 = AtomicU64::new(0);
+static SAMPLE_ERRORS: AtomicU64 = AtomicU64::new(0);
+static HOST_AVAILABLE: AtomicU64 = AtomicU64::new(0);
+static PENDING_GROWTH: AtomicU64 = AtomicU64::new(0);
+static HARD_DEFICIT: AtomicUsize = AtomicUsize::new(0);
+static HOST_CRITICAL: AtomicBool = AtomicBool::new(false);
+const PRESSURE_INTERVAL_MS: u64 = 1_000;
 static PHYSICAL_PRESSURE_REJECTIONS: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(test))]
-static PRESSURE_SAMPLE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static PRESSURE_SAMPLE_LOCK: OnceLock<Mutex<PressureLedger>> = OnceLock::new();
 static CACHE_HEADROOM_REQUESTED: AtomicUsize = AtomicUsize::new(0);
 /// Physical cache headroom is advisory and independent of SQL ownership.
 /// Clean active pages are reclaimable, but reclaim/refault contention can
@@ -618,28 +628,9 @@ fn should_notify_activity_start(previous_active: usize) -> bool {
     previous_active == 0
 }
 
-/// Minimum spacing between host/cgroup limit re-reads on the statement-start
-/// path. A low-concurrency client makes an idle -> active transition before
-/// nearly every statement, and each refresh reads `/proc/meminfo` plus the
-/// cgroup limit files. Limits change only through operator action, so a
-/// one-second staleness bound keeps resizes visible without per-statement I/O.
-#[cfg(not(test))]
-const STATEMENT_LIMIT_REFRESH_INTERVAL_MS: u64 = 1_000;
-
 #[cfg(not(test))]
 fn refresh_memory_limit_for_statement_start() {
-    static LAST_REFRESH_MS: AtomicU64 = AtomicU64::new(u64::MAX);
-    let now = crate::util::coarse_clock::coarse_elapsed_ms();
-    let last = LAST_REFRESH_MS.load(Ordering::Relaxed);
-    if last != u64::MAX && now.saturating_sub(last) < STATEMENT_LIMIT_REFRESH_INTERVAL_MS {
-        return;
-    }
-    if LAST_REFRESH_MS
-        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-        .is_ok()
-    {
-        crate::engine::executor::mem_budget::refresh_effective_memory_limit_bytes();
-    }
+    refresh_pressure_if_due();
 }
 
 impl Drop for StatementActivityGuard {
@@ -853,28 +844,204 @@ fn pressure_limit_after_runtime_reservation(limit: u64, reserved: u64) -> u64 {
     limit.saturating_sub(reserved)
 }
 
+fn invalidate(balance: &AtomicU64) -> u64 {
+    let previous = balance
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+            Some((old & !0xffff_ffff).wrapping_add(1 << 32))
+        })
+        .unwrap();
+    (previous & !0xffff_ffff).wrapping_add(1 << 32)
+}
+
 pub(crate) fn reset_pressure_allowance() {
-    #[cfg(not(test))]
-    PRESSURE_ALLOWANCE_BYTES.store(0, Ordering::Release);
+    invalidate(&PRESSURE_ALLOWANCE);
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn pressure_changed() {
+    SAMPLE_MS.store(u64::MAX, Ordering::Release);
+    reset_pressure_allowance();
+}
+
+pub(crate) fn sample_age_ms() -> u64 {
+    let stamp = SAMPLE_MS.load(Ordering::Acquire);
+    if stamp == u64::MAX {
+        return u64::MAX;
+    }
+    crate::util::coarse_clock::coarse_elapsed_ms().saturating_sub(stamp)
+}
+
+pub(crate) fn sample_count() -> u64 {
+    SAMPLE_COUNT.load(Ordering::Relaxed)
+}
+
+pub(crate) fn ordinary_limit_source() -> &'static str {
+    use crate::engine::executor::mem_budget;
+    if sample_age_ms() >= PRESSURE_INTERVAL_MS {
+        "sample_expired"
+    } else if HOST_CRITICAL.load(Ordering::Acquire) {
+        "critical_pressure"
+    } else if mem_budget::configured_memory_limit_bytes()
+        .is_some_and(|limit| limit == mem_budget::operational_memory_limit_bytes())
+    {
+        "memory_limit"
+    } else if mem_budget::dynamic_capacity_bytes() < mem_budget::effective_memory_limit_bytes() {
+        "available_memory"
+    } else {
+        "stable_capacity"
+    }
+}
+
+pub(crate) fn pressure_status() -> (u64, u64, u64, bool) {
+    (
+        HOST_AVAILABLE.load(Ordering::Relaxed),
+        PENDING_GROWTH.load(Ordering::Relaxed),
+        SAMPLE_ERRORS.load(Ordering::Relaxed),
+        HOST_CRITICAL.load(Ordering::Relaxed),
+    )
+}
+
+// Workers prepay small requests from the same shared balance. An unused
+// tail is discarded on invalidation or worker exit, never credited back.
+#[derive(Clone, Copy, Default)]
+struct LocalAllowance {
+    generation: u32,
+    stamp: u64,
+    remaining: usize,
 }
 
 #[cfg(not(test))]
-fn try_take_pressure_allowance(bytes: usize) -> bool {
-    let mut current = PRESSURE_ALLOWANCE_BYTES.load(Ordering::Acquire);
+thread_local! {
+    static LOCAL_ALLOWANCE: Cell<LocalAllowance> = const {
+        Cell::new(LocalAllowance { generation: 0, stamp: 0, remaining: 0 })
+    };
+}
+
+#[inline]
+fn take_allowance(
+    balance: &AtomicU64,
+    local: &Cell<LocalAllowance>,
+    bytes: usize,
+    stamp: u64,
+    now: u64,
+) -> bool {
+    if bytes >= MAX_PRESSURE_ALLOWANCE_BYTES
+        || stamp == u64::MAX
+        || now.saturating_sub(stamp) >= PRESSURE_INTERVAL_MS
+    {
+        return false;
+    }
+    let mut current = balance.load(Ordering::Acquire);
+    let mut credit = local.get();
+    if credit.generation == (current >> 32) as u32
+        && credit.stamp == stamp
+        && bytes <= credit.remaining
+    {
+        credit.remaining -= bytes;
+        local.set(credit);
+        return true;
+    }
     loop {
-        if current < bytes {
+        let available = current as u32 as usize;
+        if available < bytes {
             return false;
         }
-        match PRESSURE_ALLOWANCE_BYTES.compare_exchange_weak(
+        // Near the ceiling or for substantial requests, debit exactly.
+        let debit = if bytes <= 8 * 1024 && available >= 1024 * 1024 {
+            32 * 1024
+        } else {
+            bytes
+        };
+        match balance.compare_exchange_weak(
             current,
-            current - bytes,
+            current - debit as u64,
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
-            Ok(_) => return true,
+            Ok(_) => {
+                if debit > bytes {
+                    local.set(LocalAllowance {
+                        generation: (current >> 32) as u32,
+                        stamp,
+                        remaining: debit - bytes,
+                    });
+                }
+                return true;
+            }
             Err(observed) => current = observed,
         }
     }
+}
+
+#[inline]
+#[cfg(not(test))]
+fn try_take_pressure_allowance(bytes: usize) -> bool {
+    let stamp = SAMPLE_MS.load(Ordering::Acquire);
+    let now = crate::util::coarse_clock::coarse_elapsed_ms();
+    LOCAL_ALLOWANCE.with(|local| take_allowance(&PRESSURE_ALLOWANCE, local, bytes, stamp, now))
+}
+
+#[derive(Default)]
+struct PressureLedger {
+    footprint: u64,
+    live: u64,
+    pending: u64,
+    last: Option<crate::platform::memory::HostPressure>,
+}
+
+impl PressureLedger {
+    fn accept(
+        &mut self,
+        reading: Option<crate::platform::memory::HostPressure>,
+        critical: bool,
+    ) -> Option<crate::platform::memory::HostPressure> {
+        if reading.is_some() {
+            self.last = reading;
+        }
+        // Only compensation may use a stale reading. Never advance its time.
+        if critical {
+            self.last
+        } else {
+            reading
+        }
+    }
+
+    // Carry net reservations across samples until resident growth or a
+    // release accounts for them. Sampling alone never refunds a promise.
+    fn observe(&mut self, footprint: u64, live: u64) -> u64 {
+        self.pending = self
+            .pending
+            .saturating_add(live.saturating_sub(self.live))
+            .saturating_sub(self.live.saturating_sub(live))
+            .saturating_sub(footprint.saturating_sub(self.footprint))
+            .min(live);
+        self.live = live;
+        self.footprint = footprint;
+        self.pending
+    }
+}
+
+#[cfg(not(test))]
+pub(crate) fn refresh_pressure_if_due() {
+    if sample_age_ms() < PRESSURE_INTERVAL_MS {
+        return;
+    }
+    let lock = PRESSURE_SAMPLE_LOCK.get_or_init(Default::default);
+    let Ok(mut ledger) = lock.try_lock() else {
+        return;
+    };
+    if sample_age_ms() >= PRESSURE_INTERVAL_MS {
+        let generation = invalidate(&PRESSURE_ALLOWANCE);
+        if let Some(sample) = sample_pressure(&mut ledger, false, 0) {
+            // Reuse the periodic reading on the next allocation. The live
+            // counter already includes any concurrent provisional charges.
+            publish_allowance(generation, sample.limits.0.saturating_sub(sample.used));
+        }
+    }
+}
+
+pub(crate) fn periodic_deficit() -> usize {
+    HARD_DEFICIT.swap(0, Ordering::AcqRel)
 }
 
 pub(crate) struct PressureFailure {
@@ -890,6 +1057,7 @@ pub(crate) struct PressureFailure {
 /// see. Released logical reservations intentionally do not replenish the
 /// allowance because the allocator may retain their pages.
 #[cfg(not(test))]
+#[inline]
 pub(crate) fn try_reserve_process_headroom(
     bytes: usize,
     critical: bool,
@@ -898,8 +1066,18 @@ pub(crate) fn try_reserve_process_headroom(
     if bytes == 0 || try_take_pressure_allowance(bytes) {
         return Ok(());
     }
-    let sample_lock = PRESSURE_SAMPLE_LOCK.get_or_init(|| Mutex::new(()));
-    let _sample = sample_lock.lock().map_err(|_| PressureFailure {
+    reserve_process_headroom_slow(bytes, critical, record_rejection)
+}
+
+#[cfg(not(test))]
+#[cold]
+fn reserve_process_headroom_slow(
+    bytes: usize,
+    critical: bool,
+    record_rejection: bool,
+) -> Result<(), PressureFailure> {
+    let sample_lock = PRESSURE_SAMPLE_LOCK.get_or_init(Default::default);
+    let mut ledger = sample_lock.lock().map_err(|_| PressureFailure {
         error: crate::storage::error(
             crate::error::catalog::ER_OUTOFMEMORY,
             "memory pressure sampler is unavailable",
@@ -911,8 +1089,20 @@ pub(crate) fn try_reserve_process_headroom(
         return Ok(());
     }
 
-    PRESSURE_ALLOWANCE_BYTES.swap(0, Ordering::AcqRel);
-    let sample = sample_pressure(critical);
+    let generation = invalidate(&PRESSURE_ALLOWANCE);
+    let Some(sample) = sample_pressure(&mut ledger, critical, bytes) else {
+        if record_rejection {
+            PHYSICAL_PRESSURE_REJECTIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        return Err(PressureFailure {
+            error: crate::storage::error(
+                crate::error::catalog::ER_OUTOFMEMORY,
+                "process memory pressure limit exceeded: host memory sample unavailable",
+            ),
+            used: 0,
+            limit: 0,
+        });
+    };
     let effective = if critical {
         sample.limits.1
     } else {
@@ -956,11 +1146,20 @@ pub(crate) fn try_reserve_process_headroom(
     } else {
         shared_pressure_allowance(remaining, effective, ordinary_limit)
     };
-    PRESSURE_ALLOWANCE_BYTES.store(
-        shared.min(MAX_PRESSURE_ALLOWANCE_BYTES as u64) as usize,
-        Ordering::Release,
-    );
+    publish_allowance(generation, shared);
     Ok(())
+}
+
+#[cfg(not(test))]
+fn publish_allowance(generation: u64, shared: u64) {
+    // Runtime reservations and OS pressure callbacks can invalidate this
+    // sample while the sampler is reading host or controller counters.
+    let _ = PRESSURE_ALLOWANCE.compare_exchange(
+        generation,
+        generation | shared.min(MAX_PRESSURE_ALLOWANCE_BYTES as u64),
+        Ordering::Release,
+        Ordering::Relaxed,
+    );
 }
 
 struct PressureSample {
@@ -969,6 +1168,7 @@ struct PressureSample {
     cache: Option<(u64, u64)>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn pressure_limits(detected: usize, runtime: u64) -> (u64, u64) {
     use crate::engine::executor::mem_budget;
     (
@@ -983,27 +1183,86 @@ fn pressure_limits(detected: usize, runtime: u64) -> (u64, u64) {
     )
 }
 
-#[cfg(all(not(test), not(target_os = "linux")))]
-fn sample_pressure(_critical: bool) -> PressureSample {
-    let detected = crate::engine::executor::mem_budget::refresh_effective_memory_limit_bytes();
-    PressureSample {
-        limits: pressure_limits(detected, RESERVED_RUNTIME_CAPACITY.load(Ordering::Acquire)),
-        used: current_private_footprint_bytes().unwrap_or(0),
-        cache: None,
+#[cfg(not(test))]
+fn sample_pressure(
+    ledger: &mut PressureLedger,
+    critical: bool,
+    requested: usize,
+) -> Option<PressureSample> {
+    use crate::engine::executor::mem_budget;
+    let runtime = RESERVED_RUNTIME_CAPACITY.load(Ordering::Acquire);
+    // Exclude this provisional charge and stacks already covered by runtime.
+    let live =
+        (mem_budget::controlled_bytes().saturating_sub(requested) as u64).saturating_sub(runtime);
+    let reading = crate::platform::memory::host_pressure();
+    if reading.is_none() {
+        SAMPLE_ERRORS.fetch_add(1, Ordering::Relaxed);
     }
-}
-
-#[cfg(all(target_os = "linux", not(test)))]
-fn sample_pressure(critical: bool) -> PressureSample {
-    let levels = crate::util::cgroup_memory::current();
-    let (capacity, sample) = sample_hierarchy(
-        crate::util::system_memory::host_memory_bytes(),
-        &levels,
-        RESERVED_RUNTIME_CAPACITY.load(Ordering::Acquire),
+    let host = ledger.accept(reading, critical)?;
+    let pending = ledger.observe(host.footprint, live);
+    let reserved = runtime.saturating_add(pending);
+    #[cfg(target_os = "linux")]
+    let hierarchy = sample_hierarchy(
+        Some(host.total),
+        &crate::util::cgroup_memory::current(),
+        reserved,
         critical,
     );
-    crate::engine::executor::mem_budget::publish_effective_limit(capacity);
-    sample
+    #[cfg(target_os = "linux")]
+    let Some((stable, group)) = hierarchy
+    else {
+        SAMPLE_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    #[cfg(not(target_os = "linux"))]
+    let stable = usize::try_from(host.total).unwrap_or(usize::MAX);
+    mem_budget::publish_effective_limit(stable);
+    let capacity = host.capacity(stable);
+    if reading.is_some() {
+        SAMPLE_COUNT.fetch_add(1, Ordering::Relaxed);
+        mem_budget::publish_dynamic_capacity(capacity);
+        HOST_AVAILABLE.store(host.available, Ordering::Relaxed);
+        HOST_CRITICAL.store(host.critical, Ordering::Release);
+        SAMPLE_MS.store(
+            crate::util::coarse_clock::coarse_elapsed_ms(),
+            Ordering::Release,
+        );
+    }
+    PENDING_GROWTH.store(pending, Ordering::Release);
+    let (normal, rollback) = mem_budget::admission_limits(capacity);
+    let limits = (
+        if host.critical {
+            0
+        } else {
+            (normal as u64).saturating_sub(reserved)
+        },
+        (rollback as u64).saturating_sub(reserved),
+    );
+    // A shared cgroup includes other processes. Apply its own limits at
+    // each level, never charge siblings against this instance's user cap.
+    #[cfg(target_os = "linux")]
+    let (used, cache) = (
+        host.footprint.max(equivalent_pressure(
+            group.used,
+            limits,
+            group.limits,
+            critical,
+        )),
+        group.cache,
+    );
+    #[cfg(not(target_os = "linux"))]
+    let (used, cache) = (host.footprint, None);
+    if !critical {
+        HARD_DEFICIT.store(
+            used.saturating_sub(limits.0).min(usize::MAX as u64) as usize,
+            Ordering::Release,
+        );
+    }
+    Some(PressureSample {
+        limits,
+        used,
+        cache,
+    })
 }
 
 // Read each controller's usage and limit once. Reuse the same observations
@@ -1014,13 +1273,13 @@ fn sample_hierarchy(
     levels: &[crate::util::cgroup_memory::Level],
     runtime: u64,
     critical: bool,
-) -> (usize, PressureSample) {
+) -> Option<(usize, PressureSample)> {
     let mut readings = smallvec::SmallVec::<[_; 8]>::new();
     let mut capacity = host;
     let mut cache: Option<(u64, u64)> = None;
     for level in levels {
-        let (usage, ceiling) = level.sample();
-        if let Some(limit) = ceiling.filter(|value| *value != 0) {
+        let (usage, ceiling) = level.admission_sample()?;
+        if let Some(limit) = ceiling {
             capacity = Some(capacity.map_or(limit, |old| old.min(limit)));
             if let Some(current) = usage {
                 if cache.is_none_or(|(_, old)| limit < old) {
@@ -1054,14 +1313,15 @@ fn sample_hierarchy(
         };
         used = Some(used.unwrap_or(0).max(adjusted));
     }
-    (
+    Some((
         detected,
         PressureSample {
             limits,
-            used: used.or_else(current_private_footprint_bytes).unwrap_or(0),
+            // With no visible controller the process is checked directly.
+            used: used.unwrap_or(0),
             cache,
         },
-    )
+    ))
 }
 
 #[test]
@@ -1075,17 +1335,29 @@ fn memory_governance_hierarchy_samples_match_capacity_and_pressure() {
         std::fs::write(level.dir.join("memory.max"), limit.to_string()).unwrap();
         std::fs::write(level.dir.join("memory.current"), current.to_string()).unwrap();
     }
-    let (capacity, ordinary) = sample_hierarchy(Some(5000), &levels, 0, false);
+    let (capacity, ordinary) = sample_hierarchy(Some(5000), &levels, 0, false).unwrap();
     assert_eq!(capacity, 1000);
     assert_eq!(ordinary.limits, (800, 900));
     assert_eq!(ordinary.used, 780);
     assert_eq!(ordinary.cache, Some((200, 1000)));
-    assert_eq!(sample_hierarchy(None, &levels, 0, true).1.used, 680);
+    assert_eq!(
+        sample_hierarchy(None, &levels, 0, true).unwrap().1.used,
+        680
+    );
     std::fs::write(levels[0].dir.join("memory.max"), "max").unwrap();
-    let (capacity, changed) = sample_hierarchy(Some(5000), &levels, 0, false);
+    let (capacity, changed) = sample_hierarchy(Some(5000), &levels, 0, false).unwrap();
     assert_eq!(capacity, 2000);
     assert_eq!(changed.cache, Some((1580, 2000)));
     assert_eq!(changed.used, 1580);
+    std::fs::write(levels[1].dir.join("memory.max"), "800").unwrap();
+    let (capacity, shrunk) = sample_hierarchy(Some(5000), &levels, 0, false).unwrap();
+    assert_eq!(capacity, 800);
+    assert!(shrunk.used > shrunk.limits.0);
+    std::fs::remove_file(levels[1].dir.join("memory.current")).unwrap();
+    assert!(sample_hierarchy(Some(5000), &levels, 0, false).is_none());
+    std::fs::write(levels[1].dir.join("memory.current"), "1").unwrap();
+    std::fs::write(levels[1].dir.join("memory.max"), "malformed").unwrap();
+    assert!(sample_hierarchy(Some(5000), &levels, 0, false).is_none());
 }
 
 /// Express each ancestor's actual headroom against the effective ceiling.
@@ -1121,12 +1393,22 @@ pub(crate) fn process_headroom_reclaim_bytes(
     requested_bytes: usize,
     pressure_limit_bytes: usize,
 ) -> usize {
-    let effective = pressure_limit_after_runtime_reservation(
-        pressure_limit_bytes as u64,
-        RESERVED_RUNTIME_CAPACITY.load(Ordering::Acquire),
-    );
-    let used = current_nonreclaimable_pressure_bytes().unwrap_or(0);
-    headroom_reclaim_bytes_for_values(used, requested_bytes as u64, effective)
+    let lock = PRESSURE_SAMPLE_LOCK.get_or_init(Default::default);
+    let Ok(mut ledger) = lock.lock() else {
+        return requested_bytes;
+    };
+    let critical = pressure_limit_bytes
+        > crate::engine::executor::mem_budget::operational_memory_limit_bytes();
+    reset_pressure_allowance();
+    let Some(sample) = sample_pressure(&mut ledger, critical, 0) else {
+        return requested_bytes;
+    };
+    let limit = if critical {
+        sample.limits.1
+    } else {
+        sample.limits.0
+    };
+    headroom_reclaim_bytes_for_values(sample.used, requested_bytes as u64, limit)
         .min(usize::MAX as u64) as usize
 }
 
@@ -2514,4 +2796,135 @@ fn time_only_reclaim_is_coalesced_without_weakening_peak_or_pressure_checks() {
         target,
         None
     ));
+}
+
+#[cfg(test)]
+mod dynamic_admission_tests {
+    use super::*;
+    use crate::engine::executor::mem_budget;
+    use crate::platform::memory::HostPressure;
+
+    #[test]
+    fn memory_governance_external_pressure_and_recovery() {
+        let prior = mem_budget::effective_memory_limit_bytes();
+        let target = mem_budget::memory_target_bytes();
+        let version = mem_budget::budget_version();
+        let mut ledger = PressureLedger::default();
+        assert!(ledger.accept(None, true).is_none());
+        for (footprint, available, expected) in [
+            (800, 400, 960),
+            (900, 300, 960),
+            (900, 100, 800),
+            (900, 0, 720),
+            (800, 400, 960),
+        ] {
+            let host = HostPressure {
+                total: 6400,
+                footprint,
+                available,
+                critical: false,
+            };
+            let host = ledger.accept(Some(host), false).unwrap();
+            assert!(!host.critical);
+            assert!(ledger.accept(None, false).is_none());
+            assert_eq!(ledger.accept(None, true).unwrap().available, available);
+            let capacity = host.capacity(6400);
+            assert_eq!(host.capacity(500), 500);
+            mem_budget::publish_dynamic_capacity(capacity);
+            assert_eq!(mem_budget::operational_memory_limit_bytes(), expected);
+            assert_eq!(mem_budget::managed_memory_limit_bytes(), capacity * 9 / 10);
+            assert_eq!(mem_budget::effective_memory_limit_bytes(), prior);
+            assert_eq!(mem_budget::memory_target_bytes(), target);
+            assert_eq!(mem_budget::budget_version(), version);
+        }
+        mem_budget::publish_dynamic_capacity(usize::MAX);
+    }
+
+    #[test]
+    fn memory_governance_pending_growth_survives_refresh_and_releases() {
+        let mut ledger = PressureLedger::default();
+        assert_eq!(ledger.observe(800, 400), 0);
+        assert_eq!(ledger.observe(800, 600), 200);
+        assert_eq!(ledger.observe(800, 600), 200);
+        assert_eq!(ledger.observe(850, 600), 150);
+        assert_eq!(ledger.observe(850, 500), 50);
+        assert_eq!(ledger.observe(900, 500), 0);
+        assert_eq!(ledger.observe(900, 0), 0);
+    }
+
+    #[test]
+    fn memory_governance_prepaid_bytes_expire_and_follow_invalidation() {
+        let balance = AtomicU64::new(1 << 20);
+        let local = Cell::default();
+        assert!(take_allowance(&balance, &local, 1, 7, 7));
+        let shared = balance.load(Ordering::Acquire);
+        assert!(shared < (1 << 20) - 1);
+        assert!(take_allowance(&balance, &local, 1, 7, 1006));
+        assert_eq!(balance.load(Ordering::Acquire), shared);
+        assert_eq!(local.get().remaining + shared as usize + 2, 1 << 20);
+        assert!(!take_allowance(&balance, &local, 1, 7, 1007));
+        assert!(!take_allowance(&balance, &local, 1, u64::MAX, 8));
+        invalidate(&balance);
+        // Two samples can share a clock tick. Old credits must still fail.
+        assert!(!take_allowance(&balance, &local, 1, 7, 8));
+        balance.store(0, Ordering::Release);
+        assert!(!take_allowance(&balance, &local, 1, 8, 8));
+    }
+
+    #[test]
+    fn memory_governance_workers_cannot_multiply_pressure_allowance() {
+        let balance = AtomicU64::new(4 << 20);
+        std::thread::scope(|scope| {
+            let workers = (0..16)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let local = Cell::default();
+                        let mut bytes = 0;
+                        while take_allowance(&balance, &local, 1024, 1, 2) {
+                            bytes += 1024;
+                        }
+                        bytes
+                    })
+                })
+                .collect::<Vec<_>>();
+            let admitted: usize = workers.into_iter().map(|w| w.join().unwrap()).sum();
+            assert_eq!(admitted, 4 << 20);
+        });
+    }
+
+    #[test]
+    fn memory_governance_concurrent_allowance_expires_and_cannot_be_revived() {
+        let balance = AtomicU64::new(0);
+        let generation = invalidate(&balance);
+        balance.store(
+            generation | MAX_PRESSURE_ALLOWANCE_BYTES as u64,
+            Ordering::Release,
+        );
+        assert!(!take_allowance(
+            &balance,
+            &Cell::default(),
+            MAX_PRESSURE_ALLOWANCE_BYTES,
+            0,
+            0
+        ));
+        assert!(!take_allowance(&balance, &Cell::default(), 1, 0, 1000));
+        let won = std::thread::scope(|scope| {
+            let workers = (0..8)
+                .map(|_| {
+                    scope.spawn(|| take_allowance(&balance, &Cell::default(), 48 << 20, 0, 999))
+                })
+                .collect::<Vec<_>>();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap() as usize)
+                .sum::<usize>()
+        });
+        assert_eq!(won, 1);
+        let stale = invalidate(&balance);
+        invalidate(&balance);
+        assert!(balance
+            .compare_exchange(stale, stale | 64, Ordering::Release, Ordering::Relaxed)
+            .is_err());
+        assert!(!take_allowance(&balance, &Cell::default(), 1, 0, 0));
+    }
 }

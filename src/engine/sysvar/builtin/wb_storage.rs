@@ -451,7 +451,7 @@ pub(crate) fn register(reg: &mut Registry) {
             },
         )
         .with_doc(
-            "Advisory working-set target (MB) for caches and spill watermarks; hard SQL/process limits are 80%/90% of effective OS/cgroup memory.",
+            "Advisory working-set target (MB) for caches and spill watermarks; hard limits also account for memory_limit and dynamic OS pressure.",
         ),
         |_ctx| {
             SysVarValue::UInt(

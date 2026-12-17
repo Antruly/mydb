@@ -105,6 +105,7 @@ See [interface stability](configuration.md#interface-stability).
 | `mcp_max_inflight` | `WB_MCP_MAX_INFLIGHT` | `Integer 1..1073741824` | — | Yes |
 | `mcp_max_result_bytes` | `WB_MCP_MAX_RESULT_BYTES` | `Integer 8192..1073741824` | — | Yes |
 | `mcp_max_result_rows` | `WB_MCP_MAX_RESULT_ROWS` | `Integer 1..1073741824` | — | Yes |
+| `memory_limit` | `WB_MEMORY_LIMIT` | `MiB (bare number)` | — | No |
 | `memory_target` | `WB_MEMORY_TARGET` | `MiB (bare number)` | wb_memory_target_mb | No |
 | `min_examined_row_limit` | `WB_MIN_EXAMINED_ROW_LIMIT` | `Unsigned 64-bit integer` | — | Yes |
 | `mysql80_expression_compat` | `WB_MYSQL80_EXPRESSION_COMPAT` | `ON/OFF` | — | No |

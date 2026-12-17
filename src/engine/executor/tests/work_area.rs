@@ -152,6 +152,7 @@ fn memory_advisor_view_is_populated() {
                           'process_memory_reservation_rejections', \
                           'executor_terminal_oom_cancellations', \
                           'physical_memory_pressure_rejections', \
+                          'memory_limit_configured_bytes', 'dynamic_memory_capacity_bytes', \
                           'effective_memory_limit_bytes', \
                           'sql_memory_hard_limit_bytes', \
                           'process_memory_hard_limit_bytes', \
@@ -159,7 +160,7 @@ fn memory_advisor_view_is_populated() {
                           'active_spill_files', 'orphan_spill_bytes') \
          ORDER BY METRIC_NAME",
     );
-    assert_eq!(rows.len(), 14, "expected all selected advisor metrics");
+    assert_eq!(rows.len(), 16, "expected all selected advisor metrics");
     // memory_target_bytes must be positive (default 1 GiB or env override).
     let memory_target = rows
         .iter()
@@ -192,6 +193,15 @@ fn show_engine_status_has_work_area_summary() {
     for want in [
         "memory_target_bytes",
         "executor_memory_target_bytes",
+        "memory_limit_configured_bytes",
+        "dynamic_memory_capacity_bytes",
+        "memory_available_bytes",
+        "memory_pending_growth_bytes",
+        "memory_limit_source",
+        "memory_sample_count",
+        "memory_sample_age_ms",
+        "memory_sample_errors",
+        "memory_pressure_critical",
         "work_area_allocated_bytes",
         "work_area_optimal_grants",
         "work_area_spill_requests",

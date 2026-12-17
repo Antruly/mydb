@@ -15,6 +15,7 @@
 
 use crate::util::atomic_accounting::saturating_sub_usize as saturating_atomic_sub;
 use crate::util::atomic_accounting::try_add_usize as try_atomic_add_bounded;
+use crate::util::cache_pad::CachePadded;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -25,7 +26,7 @@ use crate::types::QueryError;
 // Layered memory targets (Oracle PGA-style)
 // ---------------------------------------------------------------------------
 //
-// Host/cgroup effective memory is the hard-limit base: ordinary governed SQL
+// Dynamic physical capacity and WB_MEMORY_LIMIT bound admission. Ordinary SQL
 // may use 80%, rollback/compensation may use up to 90%, and the final 10% is
 // left to stacks/runtime/allocator. WB_MEMORY_TARGET is independent advisory
 // working-set input for buffer/cache sizing and executor spill watermarks.
@@ -62,13 +63,6 @@ const DEFAULT_EXECUTOR_MEMORY_PCT: u32 = 30;
 // non-bypassable ceilings; additional concurrent queries spill or fail their
 // reservation normally.
 const DEFAULT_QUERY_MEM_QUOTA_PCT: u32 = 42;
-/// Critical governed work may consume at most this fraction of effective
-/// host/cgroup memory; the remainder belongs to runtime/allocator overhead.
-const MANAGED_MEMORY_PCT: usize = 90;
-/// Ordinary work must leave a bounded part of the managed budget available to
-/// transaction rollback. An allocation failure is recoverable only if the
-/// compensating path can still encode WAL/CLR records and read undo pages.
-const OPERATIONAL_MEMORY_PCT: usize = 80;
 /// Performance Schema histories and summaries are optional observability
 /// state. Cap them independently so lazy shard initialisation cannot consume
 /// all remaining process headroom at high connection counts.
@@ -96,7 +90,10 @@ pub(crate) fn budget_version() -> u64 {
 
 static MEMORY_TARGET_BYTES: AtomicUsize = AtomicUsize::new(0);
 static MEMORY_TARGET_EXPLICIT: AtomicBool = AtomicBool::new(false);
-static EFFECTIVE_MEMORY_LIMIT_BYTES: AtomicUsize = AtomicUsize::new(0);
+// An unknown dynamic sample must not replace a known zero-byte ceiling.
+static DYNAMIC_CAPACITY: AtomicUsize = AtomicUsize::new(usize::MAX);
+static EFFECTIVE_MEMORY_LIMIT_BYTES: CachePadded<AtomicUsize> =
+    CachePadded::new(AtomicUsize::new(0));
 static EXECUTOR_MEMORY_TARGET_BYTES: AtomicUsize = AtomicUsize::new(0);
 static QUERY_MEM_LIMIT_BYTES: AtomicUsize = AtomicUsize::new(0);
 static EXECUTOR_TARGET_RUNTIME: AtomicUsize = AtomicUsize::new(0);
@@ -146,23 +143,26 @@ pub enum ControlledMemoryCategory {
     PerformanceSchema,
 }
 
-static CONTROLLED_MEMORY_USED: AtomicUsize = AtomicUsize::new(0);
+// Mixed reads and writes update different categories. Keep the busiest
+// counters off each other's cache lines and away from read-mostly limits.
+static CONTROLLED_MEMORY_USED: CachePadded<AtomicUsize> = CachePadded::new(AtomicUsize::new(0));
 static CONTROLLED_MEMORY_PEAK: AtomicUsize = AtomicUsize::new(0);
 static CONTROLLED_BUFFER_USED: AtomicUsize = AtomicUsize::new(0);
 static CONTROLLED_BUFFER_RAW_LIMIT_BYTES: AtomicUsize = AtomicUsize::new(0);
 static CONTROLLED_BUFFER_LIMIT_BYTES: AtomicUsize = AtomicUsize::new(0);
 static CONTROLLED_BUFFER_RAW: AtomicUsize = AtomicUsize::new(0);
-static CONTROLLED_STORAGE_SCRATCH: AtomicUsize = AtomicUsize::new(0);
-static CONTROLLED_EXECUTOR: AtomicUsize = AtomicUsize::new(0);
+static CONTROLLED_STORAGE_SCRATCH: CachePadded<AtomicUsize> = CachePadded::new(AtomicUsize::new(0));
+static CONTROLLED_EXECUTOR: CachePadded<AtomicUsize> = CachePadded::new(AtomicUsize::new(0));
 static CONTROLLED_DERIVED_CACHE: AtomicUsize = AtomicUsize::new(0);
 static CONTROLLED_PARTITION_DML_BATCH: AtomicUsize = AtomicUsize::new(0);
 static CONTROLLED_PARTITION_DDL: AtomicUsize = AtomicUsize::new(0);
 static CONTROLLED_PARTITION_STATS: AtomicUsize = AtomicUsize::new(0);
 static CONTROLLED_DDL_COPY: AtomicUsize = AtomicUsize::new(0);
 static CONTROLLED_DDL_ONLINE_LOG: AtomicUsize = AtomicUsize::new(0);
-static CONTROLLED_SYSTEM_METADATA: AtomicUsize = AtomicUsize::new(0);
+static CONTROLLED_SYSTEM_METADATA: CachePadded<AtomicUsize> = CachePadded::new(AtomicUsize::new(0));
 static CONTROLLED_TEMPORAL_HISTORY: AtomicUsize = AtomicUsize::new(0);
-static CONTROLLED_PROTOCOL_TRANSIENT: AtomicUsize = AtomicUsize::new(0);
+static CONTROLLED_PROTOCOL_TRANSIENT: CachePadded<AtomicUsize> =
+    CachePadded::new(AtomicUsize::new(0));
 static CONTROLLED_BINLOG_TRANSIENT: AtomicUsize = AtomicUsize::new(0);
 static CONTROLLED_PARSER_TRANSIENT: AtomicUsize = AtomicUsize::new(0);
 static CONTROLLED_NATIVE_REPLICATION_TRANSIENT: AtomicUsize = AtomicUsize::new(0);
@@ -174,7 +174,10 @@ static RECLAIM_CACHE_BYTES: AtomicU64 = AtomicU64::new(0);
 static RECLAIM_BUFFER_BYTES: AtomicU64 = AtomicU64::new(0);
 static RECLAIM_ALLOCATOR_BYTES: AtomicU64 = AtomicU64::new(0);
 static RECLAIM_OOM_AFTER_RETRY: AtomicU64 = AtomicU64::new(0);
-static RECLAIM_ADMISSION: OnceLock<Mutex<()>> = OnceLock::new();
+// The mutex identifies the database which exhausted the last complete
+// small-request reclaim cycle. A weak reference cannot keep a database open.
+static RECLAIM_ADMISSION: OnceLock<Mutex<Weak<crate::storage::Database>>> = OnceLock::new();
+static SMALL_RECLAIM_EPOCH: AtomicU64 = AtomicU64::new(0);
 static CONTROLLED_REJECTIONS_BY_CATEGORY: [AtomicU64; 16] = [
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -511,11 +514,13 @@ fn charge_controlled_once(
             ));
         }
     }
-    let limit = if critical {
-        managed_memory_limit_bytes()
-    } else {
-        operational_memory_limit_bytes()
-    };
+    // Reserve against stable capacity first. The physical gate can then
+    // refresh an expired (including zero) dynamic ceiling before finalizing.
+    // The configured cap is immutable. Reuse it across the physical check,
+    // but always reload the live capacity before accepting the reservation.
+    let configured = configured_memory_limit_bytes();
+    let stable = effective_memory_limit_bytes();
+    let limit = reservation_limit(stable, configured, critical);
     let Some(total) = try_atomic_add_bounded(&CONTROLLED_MEMORY_USED, bytes, limit) else {
         if is_buffer {
             saturating_atomic_sub(&CONTROLLED_BUFFER_USED, bytes);
@@ -591,11 +596,13 @@ fn charge_controlled_once(
     .and_then(|()| {
         // The slow sampler may have discovered a tighter cgroup during this
         // very reservation. Roll back all provisional counters together.
+        let dynamic = DYNAMIC_CAPACITY.load(Ordering::Acquire);
         let effective = effective_memory_limit_bytes();
-        let fresh = if critical {
-            managed_limit_for_target(effective)
+        let capacity = dynamic.min(effective);
+        let fresh = if capacity == stable {
+            limit
         } else {
-            operational_limit_for_target(effective)
+            reservation_limit(capacity, configured, critical)
         };
         let pfs_limit = effective.saturating_mul(PERFORMANCE_SCHEMA_MEMORY_PCT) / 100;
         let (boundary, used, ceiling) = if total > fresh {
@@ -669,28 +676,83 @@ pub(crate) fn current_reclaim_database() -> Option<Arc<crate::storage::Database>
         })
 }
 
+fn small_reclaim_waiter(
+    category: ControlledMemoryCategory,
+    bytes: usize,
+    physical: bool,
+) -> Option<(u64, Weak<crate::storage::Database>)> {
+    if !physical
+        || bytes > 8 * 1024
+        || critical_memory_reservations_active()
+        || !matches!(
+            category,
+            ControlledMemoryCategory::Executor | ControlledMemoryCategory::ProtocolTransient
+        )
+    {
+        return None;
+    }
+    let epoch = SMALL_RECLAIM_EPOCH.load(Ordering::Acquire);
+    let database = current_reclaim_database()
+        .as_ref()
+        .map(Arc::downgrade)
+        .unwrap_or_default();
+    Some((epoch, database))
+}
+
+#[test]
+fn memory_governance_only_small_ordinary_requests_share_physical_reclaim() {
+    use ControlledMemoryCategory::*;
+    assert!(small_reclaim_waiter(Executor, 8192, true).is_some());
+    assert!(small_reclaim_waiter(ProtocolTransient, 1, true).is_some());
+    assert!(small_reclaim_waiter(Executor, 8193, true).is_none());
+    assert!(small_reclaim_waiter(BufferRaw, 1, true).is_none());
+    assert!(small_reclaim_waiter(Executor, 1, false).is_none());
+    with_critical_memory_reservations(|| {
+        assert!(small_reclaim_waiter(Executor, 1, true).is_none());
+    });
+}
+
+#[inline]
 fn charge_controlled_impl(
     category: ControlledMemoryCategory,
     bytes: usize,
     record_rejection: bool,
     honor_critical_scope: bool,
 ) -> Result<(), QueryError> {
-    let initial = charge_controlled_once(category, bytes, false, honor_critical_scope);
-    if initial.is_err() {
-        crate::engine::cache::reap_retired_charges();
+    if bytes == 0 {
+        return Ok(());
     }
-    let Err(initial_error) = initial else {
-        if bytes != 0 {
+    match charge_controlled_once(category, bytes, false, honor_critical_scope) {
+        Ok(()) => {
             reclaim_pending_clean_cache_headroom();
+            Ok(())
         }
-        return initial;
-    };
+        Err(error) => retry_controlled_admission(
+            category,
+            bytes,
+            record_rejection,
+            honor_critical_scope,
+            error,
+        ),
+    }
+}
+
+// Keep the reclamation loop and its stack frame off the successful path.
+#[cold]
+fn retry_controlled_admission(
+    category: ControlledMemoryCategory,
+    bytes: usize,
+    record_rejection: bool,
+    honor_critical_scope: bool,
+    initial_error: QueryError,
+) -> Result<(), QueryError> {
+    crate::engine::cache::reap_retired_charges();
+    if !record_rejection {
+        return Err(initial_error);
+    }
     let physical_pressure_failure = initial_error
         .message()
         .starts_with("process memory pressure limit exceeded");
-    if !record_rejection || bytes == 0 {
-        return Err(initial_error);
-    }
     if physical_pressure_failure {
         // Collect on the allocating thread before it waits for the global
         // admission lock. Mimalloc cannot collect a peer's heap: parking all
@@ -708,7 +770,8 @@ fn charge_controlled_impl(
         return charge_controlled_once(category, bytes, true, honor_critical_scope);
     }
 
-    let admission = RECLAIM_ADMISSION.get_or_init(|| Mutex::new(()));
+    let waiter = small_reclaim_waiter(category, bytes, physical_pressure_failure);
+    let admission = RECLAIM_ADMISSION.get_or_init(Default::default);
     #[cfg(test)]
     if let Some(started) = BEFORE_RECLAIM_LOCK.take() {
         let _ = started.send(());
@@ -716,6 +779,24 @@ fn charge_controlled_impl(
     let mut admission_guard = admission
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // A peer on the same database can complete all eight passes while
+    // we wait. Share that work only with overlapping small requests. The
+    // caller still makes its own fresh, fully accounted admission attempt.
+    if waiter.as_ref().is_some_and(|(epoch, db)| {
+        SMALL_RECLAIM_EPOCH.load(Ordering::Relaxed) != *epoch && db.ptr_eq(&admission_guard)
+    }) {
+        drop(admission_guard);
+        let retry = charge_controlled_once(category, bytes, true, honor_critical_scope);
+        if retry.is_ok() {
+            RECLAIM_RETRY_SUCCESSES.fetch_add(1, Ordering::Relaxed);
+        } else if retry
+            .as_ref()
+            .is_err_and(|error| error.is(crate::error::catalog::ER_OUTOFMEMORY))
+        {
+            RECLAIM_OOM_AFTER_RETRY.fetch_add(1, Ordering::Relaxed);
+        }
+        return retry;
+    }
     // A peer may have released memory while this caller waited.
     if charge_controlled_once(category, bytes, false, honor_critical_scope).is_ok() {
         RECLAIM_RETRY_SUCCESSES.fetch_add(1, Ordering::Relaxed);
@@ -780,6 +861,15 @@ fn charge_controlled_impl(
             Err(error) => {
                 if error.is(crate::error::catalog::ER_OUTOFMEMORY) {
                     RECLAIM_OOM_AFTER_RETRY.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some((_, database)) = waiter {
+                    if error
+                        .message()
+                        .starts_with("process memory pressure limit exceeded")
+                    {
+                        *admission_guard = database;
+                        SMALL_RECLAIM_EPOCH.fetch_add(1, Ordering::Release);
+                    }
                 }
                 return Err(decorate_reclaim_error(
                     error,
@@ -992,7 +1082,7 @@ pub(crate) fn reclaim_for_connection_admission(
         return Ok(());
     }
 
-    let admission = RECLAIM_ADMISSION.get_or_init(|| Mutex::new(()));
+    let admission = RECLAIM_ADMISSION.get_or_init(Default::default);
     let _guard = admission
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1019,7 +1109,7 @@ fn reclaim_pending_clean_cache_headroom() {
     let Some(database) = current_reclaim_database() else {
         return;
     };
-    let admission = RECLAIM_ADMISSION.get_or_init(|| Mutex::new(()));
+    let admission = RECLAIM_ADMISSION.get_or_init(Default::default);
     let Ok(_guard) = admission.try_lock() else {
         return;
     };
@@ -1107,6 +1197,9 @@ pub(crate) fn spawn_memory_pressure_worker(
         "wodenbase-memory-pressure",
         move |shutdown| {
             while !shutdown.wait_timeout(std::time::Duration::from_millis(200)) {
+                // Hard admission remains active with idle reclaim disabled.
+                #[cfg(not(test))]
+                crate::engine::memory_reclaimer::refresh_pressure_if_due();
                 if !crate::engine::memory_reclaimer::enabled() {
                     continue;
                 }
@@ -1121,16 +1214,13 @@ pub(crate) fn spawn_memory_pressure_worker(
                     // stall independent work-area/cache admission behind kernel IO.
                     reclaim_kernel_cache_headroom(&database, 0);
                 }
-                let hard_deficit = crate::engine::memory_reclaimer::process_headroom_reclaim_bytes(
-                    0,
-                    operational_memory_limit_bytes(),
-                );
+                let hard_deficit = crate::engine::memory_reclaimer::periodic_deficit();
                 let cache_deficit =
                     crate::engine::memory_reclaimer::cache_headroom_reclaim_bytes(0);
                 if hard_deficit == 0 && cache_deficit == 0 {
                     continue;
                 }
-                let admission = RECLAIM_ADMISSION.get_or_init(|| Mutex::new(()));
+                let admission = RECLAIM_ADMISSION.get_or_init(Default::default);
                 let Ok(_guard) = admission.try_lock() else {
                     continue;
                 };
@@ -1141,7 +1231,8 @@ pub(crate) fn spawn_memory_pressure_worker(
                 // Aim below the trigger to leave room for concurrent growth and
                 // avoid trimming on every sample. This is a reclaim target, never
                 // a change to configured limits or buffer-pool capacity.
-                let headroom = effective_memory_limit_bytes() / 5;
+                let headroom =
+                    (operational_memory_limit_bytes() / 4).min(ADMISSION_RECLAIM_HEADROOM_BYTES);
                 RECLAIM_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
                 let _ = reclaim_controlled_admission_once(
                     ControlledMemoryCategory::ProtocolTransient,
@@ -1294,7 +1385,7 @@ impl ControlledMemoryCharge {
                 return Some(charge);
             }
         }
-        let admission = RECLAIM_ADMISSION.get_or_init(|| Mutex::new(()));
+        let admission = RECLAIM_ADMISSION.get_or_init(Default::default);
         let _guard = admission.try_lock().ok()?;
         for _ in 0..3 {
             let (before, _, categories, _) = controlled_memory_snapshot();
@@ -1549,7 +1640,7 @@ pub fn set_controlled_buffer_limit_pages(pages: u64) {
 fn refresh_controlled_buffer_total_limit() {
     let raw = controlled_buffer_raw_limit_bytes();
     CONTROLLED_BUFFER_LIMIT_BYTES
-        .store(raw.min(operational_memory_limit_bytes()), Ordering::Release);
+        .store(raw.min(stable_operational_limit_bytes()), Ordering::Release);
 }
 
 pub(crate) fn controlled_buffer_raw_limit_bytes() -> usize {
@@ -1572,7 +1663,7 @@ pub(crate) fn controlled_buffer_limit_bytes() -> usize {
     if configured > 0 {
         return configured;
     }
-    controlled_buffer_raw_limit_bytes().min(operational_memory_limit_bytes())
+    controlled_buffer_raw_limit_bytes().min(stable_operational_limit_bytes())
 }
 
 pub(crate) fn controlled_buffer_used_bytes() -> usize {
@@ -1583,7 +1674,7 @@ pub fn validate_controlled_memory_split(buffer_pool_pages: u64) -> Result<(), Qu
     validate_controlled_memory_values(
         buffer_pool_pages,
         executor_memory_target_bytes(),
-        operational_memory_limit_bytes(),
+        stable_operational_limit_bytes(),
     )
 }
 
@@ -1626,7 +1717,7 @@ pub fn validate_memory_target_mb_with_buffer(
     validate_controlled_memory_values(
         buffer_pool_pages,
         executor_target_for_memory_target(checked_mib(mb, "wb_memory_target_mb")?),
-        operational_memory_limit_bytes(),
+        stable_operational_limit_bytes(),
     )
 }
 
@@ -1640,7 +1731,7 @@ pub fn validate_executor_target_mb_with_buffer(
     validate_controlled_memory_values(
         buffer_pool_pages,
         checked_mib(mb, "wb_executor_memory_target_mb")?,
-        operational_memory_limit_bytes(),
+        stable_operational_limit_bytes(),
     )
 }
 
@@ -1726,13 +1817,12 @@ fn checked_mib(mb: usize, variable: &str) -> Result<usize, QueryError> {
 }
 
 /// Advisory working-set target. Explicit WB_MEMORY_TARGET controls cache
-/// sizing and spill watermarks only; hard SQL/process ceilings always derive
-/// from [`effective_memory_limit_bytes`]. When unset the advisory target is
+/// sizing and spill watermarks only. When unset the advisory target is
 /// half the effective host/cgroup limit.
 pub fn memory_target_bytes() -> usize {
     let cur = MEMORY_TARGET_BYTES.load(Ordering::Acquire);
     if cur != 0 {
-        return cur.min(effective_memory_limit_bytes());
+        return cur.min(stable_operational_limit_bytes());
     }
     let _update = BUDGET_UPDATE.lock();
     let explicit = parse_mb_env("WB_MEMORY_TARGET");
@@ -1750,7 +1840,7 @@ pub fn memory_target_bytes() -> usize {
         .ok();
     MEMORY_TARGET_BYTES
         .load(Ordering::Relaxed)
-        .min(effective_memory_limit_bytes())
+        .min(stable_operational_limit_bytes())
 }
 
 pub fn configured_memory_target_bytes() -> Option<usize> {
@@ -1762,24 +1852,114 @@ pub fn configured_memory_target_bytes() -> Option<usize> {
 
 #[inline]
 pub(crate) fn managed_limit_for_target(target: usize) -> usize {
-    target.saturating_mul(MANAGED_MEMORY_PCT) / 100
+    // floor(90% of target), exact even at usize::MAX.
+    target - target.div_ceil(10)
 }
 
 #[inline]
 pub(crate) fn operational_limit_for_target(target: usize) -> usize {
-    target.saturating_mul(OPERATIONAL_MEMORY_PCT) / 100
+    // Reserve a fifth, including the rollback margin. Subtracting the
+    // rounded-up reserve avoids wide division on every governed charge.
+    target - target.div_ceil(5)
 }
 
-/// Critical rollback/process hard ceiling. The remaining 10% of effective
-/// host/cgroup memory belongs to stacks/runtime/allocator.
+#[inline]
+pub(crate) fn configured_memory_limit_bytes() -> Option<usize> {
+    static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
+    *LIMIT.get_or_init(|| parse_mb_env("WB_MEMORY_LIMIT"))
+}
+
+#[inline]
+fn reservation_limit(capacity: usize, configured: Option<usize>, critical: bool) -> usize {
+    if critical {
+        let limit = managed_limit_for_target(capacity);
+        configured.map_or(limit, |cap| limit.min(cap.saturating_add(cap / 8)))
+    } else {
+        let limit = operational_limit_for_target(capacity);
+        configured.map_or(limit, |cap| limit.min(cap))
+    }
+}
+
+#[inline]
+fn capped_limits(capacity: usize, configured: Option<usize>) -> (usize, usize) {
+    (
+        reservation_limit(capacity, configured, false),
+        reservation_limit(capacity, configured, true),
+    )
+}
+
+#[inline]
+pub(crate) fn admission_limits(capacity: usize) -> (usize, usize) {
+    capped_limits(capacity, configured_memory_limit_bytes())
+}
+
+// Buffer sizing and startup validation must not depend on transient pressure.
+#[inline]
+pub(crate) fn stable_operational_limit_bytes() -> usize {
+    reservation_limit(
+        effective_memory_limit_bytes(),
+        configured_memory_limit_bytes(),
+        false,
+    )
+}
+
+pub(crate) fn publish_dynamic_capacity(capacity: usize) {
+    // Most samples on an isolated host resolve to the same capacity.
+    if DYNAMIC_CAPACITY.load(Ordering::Relaxed) != capacity {
+        DYNAMIC_CAPACITY.store(capacity, Ordering::Release);
+    }
+}
+
+pub(crate) fn dynamic_capacity_bytes() -> usize {
+    DYNAMIC_CAPACITY
+        .load(Ordering::Acquire)
+        .min(effective_memory_limit_bytes())
+}
+
 pub fn managed_memory_limit_bytes() -> usize {
-    managed_limit_for_target(effective_memory_limit_bytes())
+    reservation_limit(
+        dynamic_capacity_bytes(),
+        configured_memory_limit_bytes(),
+        true,
+    )
 }
 
-/// Ordinary admission ceiling. The gap to the managed ceiling is reserved for
-/// rollback/compensation so a recoverable HY001 cannot become MVCC fail-stop.
 pub fn operational_memory_limit_bytes() -> usize {
-    operational_limit_for_target(effective_memory_limit_bytes())
+    reservation_limit(
+        dynamic_capacity_bytes(),
+        configured_memory_limit_bytes(),
+        false,
+    )
+}
+
+#[test]
+fn memory_limit_rounding_preserves_both_hard_limits() {
+    for capacity in (0..200).chain(usize::MAX - 200..=usize::MAX) {
+        for cap in [None, Some(0), Some(17), Some(1 << 30), Some(usize::MAX)] {
+            let ceiling = cap.unwrap_or(usize::MAX) as u128;
+            let normal = (capacity as u128 * 80 / 100).min(ceiling);
+            let rollback = (capacity as u128 * 90 / 100).min(ceiling + ceiling / 8);
+            assert_eq!(
+                capped_limits(capacity, cap),
+                (normal as usize, rollback as usize)
+            );
+        }
+    }
+}
+
+#[test]
+fn memory_limit_caps_ordinary_and_preserves_proportional_compensation() {
+    const G: usize = 1 << 30;
+    // A live configured cap must never override a zero pressure limit.
+    assert_eq!(admission_limits(0), (0, 0));
+    assert_eq!(
+        capped_limits(32 * G, Some(12 * G)),
+        (12 * G, 13 * G + G / 2)
+    );
+    assert_eq!(capped_limits(10 * G, Some(12 * G)), (8 * G, 9 * G));
+    assert_eq!(capped_limits(10 * G, None), (8 * G, 9 * G));
+    assert_eq!(capped_limits(0, Some(12 * G)), (0, 0));
+    assert_eq!(capped_limits(100, Some(usize::MAX)), (80, 90));
 }
 
 pub(crate) fn performance_schema_memory_limit_bytes() -> usize {
@@ -1831,7 +2011,7 @@ pub fn set_executor_memory_target_mb(mb: usize) -> Result<(), QueryError> {
 }
 
 /// Update the advisory working-set target at runtime (MiB). Hard SQL/process
-/// ceilings remain 80%/90% of effective OS/cgroup memory.
+/// ceilings are independent of the working-set target.
 pub fn set_memory_target_mb(mb: usize) -> Result<(), QueryError> {
     if mb == 0 {
         return Err(crate::storage::error(
@@ -3189,7 +3369,7 @@ mod tests {
 
     #[test]
     fn spill_preflight_rejects_without_waiting_on_global_reclaim_and_keeps_accounting() {
-        let admission = RECLAIM_ADMISSION.get_or_init(|| Mutex::new(()));
+        let admission = RECLAIM_ADMISSION.get_or_init(Default::default);
         let held = admission.lock().unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
         let worker = crate::util::thread_spawn::spawn(move || {
@@ -3656,7 +3836,7 @@ mod tests {
             operational_memory_limit_bytes(),
         )
         .unwrap();
-        let admission = RECLAIM_ADMISSION.get_or_init(|| Mutex::new(()));
+        let admission = RECLAIM_ADMISSION.get_or_init(Default::default);
         let held = admission.lock().unwrap();
         let before = admission_reclaim_snapshot();
         let (started, waiting) = std::sync::mpsc::channel();
@@ -3779,7 +3959,7 @@ mod tests {
             // This is the actual admission mutex: attempting reclaim from
             // the nested scope would deadlock, not merely change a counter.
             let _admission = RECLAIM_ADMISSION
-                .get_or_init(|| Mutex::new(()))
+                .get_or_init(Default::default)
                 .lock()
                 .unwrap();
             let outer = StorageLatchAdmissionScope::enter();
