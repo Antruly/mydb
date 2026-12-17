@@ -442,3 +442,142 @@ fn order_by_alias_not_treated_as_hidden_column() {
         ],
     );
 }
+
+/// Issue #362: an irrelevant derived sort must not move counts between buckets.
+#[test]
+fn grouped_derived_order_does_not_choose_the_representative() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute(
+            "CREATE TABLE inspections (id INT PRIMARY KEY, serial_no VARCHAR(10), \
+             line_no VARCHAR(10), created DATETIME)",
+        )
+        .unwrap();
+    engine
+        .execute(
+            "INSERT INTO inspections VALUES \
+             (1,'S1','line-1','2026-12-01 10:00:00'), \
+             (2,'S1','line-2','2026-12-16 10:00:00'), \
+             (3,'S2',NULL,'2026-12-10 10:00:00')",
+        )
+        .unwrap();
+    for order in ["", "ORDER BY created DESC"] {
+        let grouped = format!(
+            "SELECT id, serial_no, line_no FROM \
+            (SELECT * FROM inspections {order}) d GROUP BY serial_no"
+        );
+        assert_both(
+            &engine,
+            &format!("{grouped} ORDER BY serial_no DESC"),
+            &[
+                vec![Value::Int(3), Value::String("S2".into()), Value::Null],
+                vec![
+                    Value::Int(1),
+                    Value::String("S1".into()),
+                    Value::String("line-1".into()),
+                ],
+            ],
+        );
+        assert_both(
+            &engine,
+            &format!(
+                "SELECT g.line_no, COUNT(*) FROM inspections s \
+                 LEFT JOIN ({grouped}) g ON g.serial_no=s.serial_no \
+                 GROUP BY g.line_no ORDER BY g.line_no"
+            ),
+            &[
+                vec![Value::Null, Value::Int(1)],
+                vec![Value::String("line-1".into()), Value::Int(2)],
+            ],
+        );
+    }
+}
+
+#[test]
+fn grouped_derived_order_across_query_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    setup_p(&engine);
+    assert_both(
+        &engine,
+        "SELECT a, ROW_NUMBER() OVER (ORDER BY b) AS rn \
+         FROM (SELECT * FROM p ORDER BY a DESC) d GROUP BY b",
+        &[vec![Value::Int(1), Value::Int(1)]],
+    );
+    for sql in [
+        "SELECT a, COUNT(*) FROM (SELECT * FROM p ORDER BY a DESC) d",
+        "SELECT a, COUNT(*) FROM (SELECT * FROM p ORDER BY ABS(a) DESC) d GROUP BY b",
+        "SELECT a, COUNT(*) FROM (WITH c AS (SELECT * FROM p) SELECT * FROM c ORDER BY a DESC) d GROUP BY b",
+        "WITH c AS (SELECT * FROM p ORDER BY a DESC) SELECT a, COUNT(*) FROM c GROUP BY b",
+        "SELECT a, COUNT(*) FROM (SELECT * FROM (SELECT * FROM p ORDER BY a DESC) t) d GROUP BY b",
+        "SELECT d.a, COUNT(*) FROM p s JOIN (SELECT * FROM p ORDER BY a DESC) d ON s.a=1 GROUP BY d.b",
+        "WITH c AS (SELECT a, COUNT(*) AS n FROM (SELECT * FROM p ORDER BY a DESC) d GROUP BY b) SELECT * FROM c",
+        "SELECT a, COUNT(*) FROM (SELECT * FROM p ORDER BY a DESC) d GROUP BY b UNION ALL SELECT 0, 0 WHERE FALSE",
+    ] {
+        assert_both(&engine, sql, &[vec![Value::Int(1), Value::Int(2)]]);
+    }
+}
+
+#[test]
+fn grouped_derived_order_preserves_materialized_and_limited_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    setup_p(&engine);
+    assert_both(
+        &engine,
+        "SELECT /*+ NO_MERGE(d) */ a FROM (SELECT * FROM p ORDER BY a DESC) d GROUP BY b",
+        &[vec![Value::Int(2)]],
+    );
+    for inner in [
+        "SELECT * FROM p ORDER BY a DESC LIMIT 1",
+        "SELECT * FROM (SELECT * FROM p ORDER BY a DESC) t LIMIT 1",
+        "SELECT DISTINCT a,b FROM p ORDER BY a DESC",
+        "SELECT a,b FROM p GROUP BY a,b ORDER BY a DESC",
+        "SELECT a,b,ROW_NUMBER() OVER (ORDER BY a) AS rn FROM p ORDER BY a DESC",
+        "SELECT * FROM p UNION ALL SELECT * FROM p WHERE FALSE ORDER BY a DESC",
+    ] {
+        assert_both(
+            &engine,
+            &format!("SELECT a FROM ({inner}) d GROUP BY b"),
+            &[vec![Value::Int(2)]],
+        );
+    }
+    assert_both(
+        &engine,
+        "SELECT a FROM (SELECT * FROM p ORDER BY a DESC LIMIT 1 OFFSET 1) d GROUP BY b",
+        &[vec![Value::Int(1)]],
+    );
+    assert_both(
+        &engine,
+        "SELECT a FROM (SELECT * FROM p ORDER BY a DESC) d",
+        &[vec![Value::Int(2)], vec![Value::Int(1)]],
+    );
+}
+
+#[test]
+fn grouped_derived_order_keeps_binding_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    setup_p(&engine);
+    for (order, code) in [
+        ("missing", 1054),
+        ("3", 1054),
+        ("COUNT(*)", 3029),
+        ("missing_func(a)", 1305),
+    ] {
+        let sql = format!("SELECT a FROM (SELECT * FROM p ORDER BY {order}) d GROUP BY b");
+        let err = execute_permissive(&engine, &sql).unwrap_err();
+        assert_eq!(err.code(), code, "{sql}: {err:?}");
+    }
+    let err = execute_permissive(
+        &engine,
+        "SELECT a FROM (SELECT * FROM p ORDER BY missing) d GROUP BY b UNION ALL SELECT 0",
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), 1054, "{err:?}");
+    let err = engine
+        .execute("SELECT a FROM (SELECT * FROM p ORDER BY a DESC) d GROUP BY b")
+        .unwrap_err();
+    assert_eq!(err.code(), 1055, "{err:?}");
+}

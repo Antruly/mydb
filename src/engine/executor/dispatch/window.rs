@@ -110,6 +110,7 @@ fn materialize_window_sources(
     registry: &SessionRegistry,
 ) -> Result<HashMap<String, Arc<crate::engine::api::CteResult>>, QueryError> {
     use crate::engine::api::CteResult;
+    crate::engine::executor::select::prune_grouped_derived_order(db, stmt)?;
     // Scalar decorrelation adds JOIN-position derived sources. Run it before
     // those sources are spooled; the later inner-SELECT preparation would
     // otherwise create derived joins that nothing materializes.

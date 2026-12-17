@@ -3686,6 +3686,7 @@ fn plan_select_with_inline_derived_for_explain(
     use std::sync::Arc;
 
     crate::planner_decorrelate::derived::pushdown_derived_predicates_with_db(db, select);
+    super::prune_grouped_derived_order(db, select)?;
 
     let stub_inner = |alias: String,
                       sub: &crate::parser::SubQuery|

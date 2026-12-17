@@ -3342,6 +3342,95 @@ fn validate_bit_aggregate_operand_widths(
     Ok(())
 }
 
+fn validate_nonaggregate_order(db: &Database, stmt: &Select) -> Result<(), QueryError> {
+    if planner::select_order_has_aggregate(db, stmt) {
+        return Err(error(
+            crate::error::catalog::ER_AGGREGATE_ORDER_NON_AGG_QUERY,
+            "Expression in ORDER BY contains aggregate function and applies to a non-aggregated query",
+        ));
+    }
+    Ok(())
+}
+
+/// MySQL 8 ignores the output sort of a mergeable derived table feeding a
+/// grouped block. Otherwise materializing the sort first also changes which
+/// row supplies permissive GROUP BY's nonaggregated columns (issue #362).
+pub(super) fn prune_grouped_derived_order(
+    db: &Database,
+    select: &mut Select,
+) -> Result<(), QueryError> {
+    fn grouped(db: &Database, s: &Select) -> bool {
+        !s.group_by.is_empty()
+            || !s.grouping_sets.is_empty()
+            || s.group_by_modifier != crate::parser::GroupByModifier::None
+            || planner::select_has_aggregate(db, s)
+    }
+
+    fn prune_inputs(db: &Database, owner: &mut Select) -> Result<(), QueryError> {
+        if let (Some(table), Some(query)) = (owner.from.first(), &mut owner.derived) {
+            if !table.has_no_merge_hint(&owner.query_hints) {
+                prune_source(db, query)?;
+            }
+        }
+        for join in &mut owner.joins {
+            if let Some(query) = &mut join.derived {
+                if !join.lateral && !join.table.has_no_merge_hint(&owner.query_hints) {
+                    prune_source(db, query)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn prune_source(db: &Database, query: &mut SubQuery) -> Result<(), QueryError> {
+        let inner = match query {
+            SubQuery::Select(inner) => inner,
+            SubQuery::WithCte(with) => {
+                let stubs = super::cte::describe_definitions(&with.ctes, |query| {
+                    describe_subquery_columns(db, query)
+                })?;
+                return super::cte::with_cte_registry_extended(stubs, || {
+                    prune_source(db, &mut with.body)
+                });
+            }
+            SubQuery::SetOp(_) | SubQuery::Rrf(_) => return Ok(()),
+        };
+        // LIMIT selects rows. Other nonmergeable blocks have their own
+        // materialization boundary, including a window's input ordering.
+        if inner.limit.is_some()
+            || inner.offset.is_some()
+            || inner.no_merge
+            || inner.distinct
+            || inner.having.is_some()
+            || inner.for_update
+            || inner.lock_clause.is_some()
+            || grouped(db, inner)
+            || super::dispatch::select_has_window_functions(inner)
+            || inner.projection.iter().any(select_item_has_subquery)
+        {
+            return Ok(());
+        }
+        if !inner.order_by.is_empty() {
+            // CTE, window and set-operation paths can detach a source before
+            // normal SELECT preparation. Bind sort keys before discarding them.
+            planner::resolve_wildcard_order_ordinals(db, inner)?;
+            validate_nonaggregate_order(db, inner)?;
+            planner::validate_select_column_references(db, inner)?;
+            validate_select_static_collations(inner)?;
+            inner.order_by.clear();
+        }
+        // A plain projection can pass through order from another derived table.
+        prune_inputs(db, inner)
+    }
+
+    if (select.derived.is_some() || select.joins.iter().any(|j| j.derived.is_some()))
+        && grouped(db, select)
+    {
+        prune_inputs(db, select)?;
+    }
+    Ok(())
+}
+
 pub(super) fn prepare_select_for_planning(
     db: &Arc<Database>,
     stmt: &mut Select,
@@ -3430,25 +3519,14 @@ pub(super) fn prepare_select_for_planning(
     // single projected column instead of raising 1052.
     planner::resolve_order_by_output_refs(db, stmt)?;
     planner::resolve_having_aliases(stmt);
-    if stmt.group_by.is_empty()
-        && stmt.grouping_sets.is_empty()
-        && !planner::select_has_aggregate(db, &stmt)
-        && planner::select_order_has_aggregate(db, stmt)
-    {
-        return Err(error(
-            crate::error::catalog::ER_AGGREGATE_ORDER_NON_AGG_QUERY,
-            "Expression in ORDER BY contains aggregate function and applies to a non-aggregated query",
-        ));
-    }
-    if stmt.group_by.is_empty()
-        && stmt.grouping_sets.is_empty()
-        && planner::select_has_aggregate(db, &stmt)
-    {
-        // The query produces exactly one aggregate row. ORDER BY cannot alter
-        // that row's position, and retaining a base-column sort key until
-        // after aggregation incorrectly tries to resolve a column that is no
-        // longer present (`SELECT BIT_AND(c.pk) ... ORDER BY c.pk`).
-        stmt.order_by.clear();
+    if stmt.group_by.is_empty() && stmt.grouping_sets.is_empty() {
+        if planner::select_has_aggregate(db, stmt) {
+            // An implicit group has one row. Its input columns need not
+            // survive aggregation merely to sort that row.
+            stmt.order_by.clear();
+        } else {
+            validate_nonaggregate_order(db, stmt)?;
+        }
     }
     planner::bind_rollup_select_for_execution(db, stmt)?;
     // Enforce grouping legality before generic column validation. MySQL gives
@@ -3522,6 +3600,7 @@ pub(super) fn prepare_select_for_planning(
             "Invalid use of group function",
         ));
     }
+    prune_grouped_derived_order(db, stmt)?;
     fold_select_constants(stmt);
     if let Some(mut flattened) = try_flatten_locking_derived_select(db, stmt)
         .or_else(|| try_flatten_simple_derived_select(stmt))
