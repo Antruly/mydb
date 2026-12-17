@@ -1332,6 +1332,36 @@ pub(in crate::engine::executor::select) fn inlj_runtime_chunk_rows(max_rows: usi
         .unwrap_or(max_rows)
 }
 
+/// Promote repeated ranges only after the complete visible payload fits.
+/// A refused admission discards the partial copy without failing the query.
+struct RangeCapture {
+    rows: Vec<PlanRow>,
+    charge: crate::engine::executor::mem_budget::ScopedCharge,
+}
+impl RangeCapture {
+    fn start(enabled: bool, len: usize) -> Option<Self> {
+        (enabled && len <= 128).then(|| Self {
+            rows: Vec::new(),
+            charge: crate::engine::executor::mem_budget::ScopedCharge::new(0),
+        })
+    }
+    fn retain(capture: &mut Option<Self>, row: &PlanRow) {
+        let Some(state) = capture else { return };
+        let bytes =
+            materialized_plan_row_charge(row).saturating_add(std::mem::size_of::<PlanRow>());
+        let cap = state
+            .charge
+            .charged()
+            .saturating_add(state.charge.remaining())
+            .min(256 * 1024);
+        if state.charge.add_within(bytes, cap) {
+            state.rows.push(row.clone());
+        } else {
+            *capture = None;
+        }
+    }
+}
+
 /// WS-N5 MRR LRU shared across chunks: hoist the entries / ids caches to the
 /// InljChunkStream level so lookups with identical bounds are reused across chunks.
 /// Capacity follows `WB_INLJ_MRR_CACHE_MAX` (default 8192); with
@@ -1339,7 +1369,7 @@ pub(in crate::engine::executor::select) fn inlj_runtime_chunk_rows(max_rows: usi
 pub(in crate::engine::executor::select) struct InljMrrSharedCaches {
     pub(super) entries: MrrBoundsCache<Arc<Vec<(IndexKey, RowId)>>>,
     pub(super) ids: MrrBoundsCache<Arc<Vec<RowId>>>,
-    global_rows: MrrBoundsCache<Arc<Vec<PlanRow>>>,
+    visible_rows: MrrBoundsCache<Arc<Vec<PlanRow>>>,
 }
 
 impl InljMrrSharedCaches {
@@ -1353,7 +1383,7 @@ impl InljMrrSharedCaches {
         Self {
             entries: MrrBoundsCache::with_initial_capacity(cap, use_lru, initial),
             ids: MrrBoundsCache::with_initial_capacity(cap, use_lru, initial),
-            global_rows: MrrBoundsCache::with_initial_capacity(cap, use_lru, initial),
+            visible_rows: MrrBoundsCache::with_initial_capacity(cap, use_lru, initial),
         }
     }
 }
@@ -1581,7 +1611,7 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
     if right_index.is_global() {
         let mut local_cache;
         let cache = if let Some(shared) = shared_mrr {
-            &mut shared.global_rows
+            &mut shared.visible_rows
         } else {
             local_cache =
                 MrrBoundsCache::with_initial_capacity(8192, true, left_rows.len().min(1024));
@@ -1679,14 +1709,56 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
     // interpreter fallback below must carry (db, txn) so they execute.
     let mut eval_ctx = EvalQueryContext::default();
 
+    // The same bound may occur with different outer residuals. Promote only
+    // repeated, small ranges to visible rows, never cache predicate results.
+    // Global and local indexes are exclusive for the lifetime of this cache.
+    let reuse_range = plan.range.is_some()
+        && !txn.dirty_read
+        && !semi_or_anti
+        && !crate::engine::rls::statement_security_enabled(db, &right_table.schema)?;
     for left_row in left_rows {
+        crate::engine::cancel::check_cancelled()?;
         let bounds_opt = build_bounds_from_plan(&plan, left_row)?;
         let mut matched = false;
-        if right_covering {
+        let mut capture = None;
+        let cached = bounds_opt
+            .as_ref()
+            .filter(|_| reuse_range)
+            .and_then(|b| caches.visible_rows.get(b))
+            .cloned();
+        if let Some(rows) = &cached {
+            for right_row in rows.iter().cloned() {
+                if right_only_residual
+                    .as_ref()
+                    .map(|residual| {
+                        eval_plan_bool_with_db(db, txn, residual, &right_row, &mut eval_ctx)
+                    })
+                    .transpose()?
+                    .is_some_and(|keep| !keep)
+                {
+                    continue;
+                }
+                emit_inlj_pair!(
+                    db,
+                    txn,
+                    join_type,
+                    semi_or_anti,
+                    joined_residual,
+                    residual_pre,
+                    join_lk,
+                    left_row,
+                    right_row,
+                    out,
+                    matched,
+                    eval_ctx
+                );
+            }
+        } else if right_covering {
             let entries: Arc<Vec<(IndexKey, RowId)>> = match &bounds_opt {
                 None => Arc::new(Vec::new()),
                 Some(bounds) => {
                     if let Some(cached) = entries_cache.get(bounds) {
+                        capture = RangeCapture::start(reuse_range, cached.len());
                         Arc::clone(cached)
                     } else {
                         let (low, high) = bounds.clone();
@@ -1748,6 +1820,7 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
                 else {
                     continue;
                 };
+                RangeCapture::retain(&mut capture, &right_row);
                 if right_only_residual
                     .as_ref()
                     .map(|residual| {
@@ -1778,6 +1851,7 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
                 None => Arc::new(Vec::new()),
                 Some(bounds) => {
                     if let Some(cached) = ids_cache.get(bounds) {
+                        capture = RangeCapture::start(reuse_range, cached.len());
                         Arc::clone(cached)
                     } else {
                         let (low, high) = bounds.clone();
@@ -1848,6 +1922,7 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
                     };
                     stored_row_to_plan_row(right_table, row.values)?
                 };
+                RangeCapture::retain(&mut capture, &right_row);
                 if right_only_residual
                     .as_ref()
                     .map(|residual| {
@@ -1873,6 +1948,11 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
                     eval_ctx
                 );
             }
+        }
+        if let (Some(RangeCapture { rows, charge }), Some(bounds)) = (capture, bounds_opt) {
+            let bytes = charge.charged();
+            drop(charge);
+            caches.visible_rows.insert(bounds, Arc::new(rows), bytes);
         }
         if !matched {
             match join_type {

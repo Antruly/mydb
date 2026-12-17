@@ -15,13 +15,11 @@ pub const MAX_DECIMAL_SCALE: u8 = 30;
 /// Fractional scratch words retained by exact expression division.
 /// Display scale remains a separate bound expression property.
 pub fn division_intermediate_scale(left: u8, right: u8, increment: u8) -> u8 {
-    // Unused places in the operands' final fractional words already
-    // contribute guard digits. Only allocate words for the excess increment.
-    let left = u16::from(left);
-    let right = u16::from(right);
-    let words = (left.div_ceil(9) + right.div_ceil(9))
-        .max((left + right + u16::from(increment)).div_ceil(9));
-    (words * 9).min(u16::from(MAX_DECIMAL_INTERMEDIATE_SCALE)) as u8
+    let words = u16::from(left).div_ceil(9) + u16::from(right).div_ceil(9);
+    // Unused digits in each operand's last word count towards the
+    // precision increment. Divide to a whole number of base-1e9 words.
+    let digits = u16::from(left) + u16::from(right) + u16::from(increment);
+    (digits.div_ceil(9).max(words) * 9).min(u16::from(MAX_DECIMAL_INTERMEDIATE_SCALE)) as u8
 }
 /// MySQL's maximum DECIMAL precision.
 pub const MAX_DECIMAL_PRECISION: u8 = 65;

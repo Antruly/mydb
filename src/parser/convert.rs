@@ -4659,6 +4659,18 @@ fn literal_bytes_to_u64(bytes: &[u8]) -> u64 {
         .fold(0u64, |value, byte| (value << 8) | u64::from(*byte))
 }
 
+// Approximate numeric functions and unary minus consume the numeric
+// magnitude of a bit string through the DOUBLE domain, unlike arithmetic.
+fn real_literal_operand(expr: &mut Expr) {
+    if let Expr::Literal(Literal::HexBytes(bytes) | Literal::BitBytes(bytes)) = expr {
+        if bytes.len() <= 8 {
+            *expr = Expr::Literal(Literal::Float(literal_bytes_to_u64(bytes) as f64));
+            return;
+        }
+    }
+    numeric_literal_operand(expr);
+}
+
 fn is_hexbit_literal(expr: &Expr) -> bool {
     matches!(
         expr,
@@ -4845,6 +4857,17 @@ fn convert_expr_checked(expr: &SqlExpr) -> Result<Expr, ParseError> {
             parsed.spec = crate::error::catalog::ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT;
             parsed
         })?;
+        // A literal path is a property of the expression, independent
+        // of the document, ON ERROR and whether any row reaches execution.
+        if name.eq_ignore_ascii_case("JSON_VALUE") {
+            if let Some(Expr::Literal(Literal::String(path))) = args.get(1) {
+                crate::engine::func_cache::cached_json_path(path).map_err(|error| {
+                    let mut parsed = ParseError::at_zero(error.message());
+                    parsed.spec = crate::error::catalog::ER_INVALID_JSON_PATH;
+                    parsed
+                })?;
+            }
+        }
     }
     if matches!(&converted, Expr::Function { name, args, .. }
         if name.eq_ignore_ascii_case("NULLIF") && args.len() == 2 && nullif_compares_numerically(args))
@@ -4871,6 +4894,16 @@ fn convert_expr_checked(expr: &SqlExpr) -> Result<Expr, ParseError> {
     }
     if has_numeric_literal_children(&converted) {
         match &mut converted {
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                expr,
+            } if matches!(expr.as_ref(),Expr::Literal(Literal::HexBytes(b)) if b.len()<=8 && literal_bytes_to_u64(b)<=i64::MAX as u64) => {
+                numeric_literal_operand(expr)
+            }
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                expr,
+            } => real_literal_operand(expr),
             Expr::Unary { expr, .. } => numeric_literal_operand(expr),
             Expr::Binary { left, op, right } => {
                 // Hex literals already evaluate numerically in arithmetic and
@@ -4915,7 +4948,17 @@ fn convert_expr_checked(expr: &SqlExpr) -> Result<Expr, ParseError> {
             Expr::Function { name, args, .. } => {
                 for (index, arg) in args.iter_mut().enumerate() {
                     if function_numeric_arg(name, index) {
-                        numeric_literal_operand(arg);
+                        if index == 0
+                            && is_hexbit_literal(arg)
+                            && matches!(
+                                name.to_ascii_uppercase().as_str(),
+                                "ABS" | "CEIL" | "CEILING" | "FLOOR" | "ROUND" | "TRUNCATE"
+                            )
+                        {
+                            real_literal_operand(arg);
+                        } else {
+                            numeric_literal_operand(arg);
+                        }
                     }
                 }
             }
@@ -5371,6 +5414,8 @@ fn convert_expr_inner(expr: &SqlExpr) -> Result<Expr, ParseError> {
             })
         }
         SqlExpr::Function(function) => {
+            let ignore_nulls =
+                function.null_treatment == Some(sqlparser::ast::NullTreatment::IgnoreNulls);
             let name = scalar_call_name(function, function_object_name(&function.name)?)?;
             if name.eq_ignore_ascii_case("PERCENTILE_CONT") {
                 return analytics::percentile(function);
@@ -5380,9 +5425,14 @@ fn convert_expr_inner(expr: &SqlExpr) -> Result<Expr, ParseError> {
             } else {
                 name
             };
-            if function.null_treatment == Some(sqlparser::ast::NullTreatment::IgnoreNulls)
-                || (!function.within_group.is_empty()
-                    && (!name.eq_ignore_ascii_case("JSON_ARRAYAGG") || function.over.is_some()))
+            if (!function.within_group.is_empty()
+                && (!name.eq_ignore_ascii_case("JSON_ARRAYAGG") || function.over.is_some()))
+                || (ignore_nulls
+                    && (function.over.is_none()
+                        || !matches!(
+                            name.to_ascii_uppercase().as_str(),
+                            "LEAD" | "LAG" | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE"
+                        )))
             {
                 let mut err = parse_error_at_zero("IGNORE NULLS / WITHIN GROUP is not supported");
                 err.spec = crate::error::catalog::ER_NOT_SUPPORTED_YET;
@@ -5400,6 +5450,11 @@ fn convert_expr_inner(expr: &SqlExpr) -> Result<Expr, ParseError> {
                 }
             }
             let mut args = convert_function_args(&function.args)?;
+            if name.eq_ignore_ascii_case("JSON_VALUE") {
+                if let Some(Expr::Literal(Literal::String(target))) = args.get(2) {
+                    validate_json_value_target(target)?;
+                }
+            }
             if name.eq_ignore_ascii_case("DEFAULT") {
                 if let [Expr::CompoundIdentifier(parts)] = args.as_slice() {
                     return Ok(Expr::DefaultQualified(parts.clone()));
@@ -5604,6 +5659,13 @@ fn convert_expr_inner(expr: &SqlExpr) -> Result<Expr, ParseError> {
             }
             if let Some(over) = &function.over {
                 use sqlparser::ast::WindowType;
+                let modifier = if ignore_nulls {
+                    Some(crate::parser::WindowModifier::IgnoreNulls)
+                } else if function_args_distinct(&function.args) {
+                    Some(crate::parser::WindowModifier::Distinct)
+                } else {
+                    None
+                };
                 match over {
                     WindowType::NamedWindow(window_name) => {
                         return Ok(Expr::WindowFunction {
@@ -5614,6 +5676,7 @@ fn convert_expr_inner(expr: &SqlExpr) -> Result<Expr, ParseError> {
                                 order_by: Vec::new(),
                                 frame: None,
                                 inherits: Some(window_name.value.clone()),
+                                modifier,
                                 direct_reference: true,
                             }),
                         });
@@ -5633,6 +5696,7 @@ fn convert_expr_inner(expr: &SqlExpr) -> Result<Expr, ParseError> {
                                 order_by,
                                 frame,
                                 inherits,
+                                modifier,
                                 direct_reference: false,
                             }),
                         });
@@ -6462,7 +6526,14 @@ fn validate_function_syntax(
                 "wildcard argument is not allowed for {name}"
             )));
         }
-        if over.is_some() && list.duplicate_treatment == Some(DuplicateTreatment::Distinct) {
+        if over.is_some()
+            && list.duplicate_treatment == Some(DuplicateTreatment::Distinct)
+            && (list.args.len() != 1
+                || !matches!(
+                    name.to_ascii_uppercase().as_str(),
+                    "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
+                ))
+        {
             return Err(parse_error_with_spec_at_zero(
                 crate::error::catalog::ER_NOT_SUPPORTED_YET,
                 format!(
@@ -6508,6 +6579,35 @@ fn validate_function_syntax(
         }
     }
     Ok(())
+}
+
+fn validate_json_value_target(target: &str) -> Result<(), ParseError> {
+    use crate::error::catalog::{ER_M_BIGGER_THAN_D, ER_TOO_BIG_PRECISION, ER_TOO_BIG_SCALE};
+    let Some((name, params)) = target.split_once('(') else {
+        return Ok(());
+    };
+    let mut values = params.trim_end_matches(')').split(',');
+    let precision = values
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(u64::MAX);
+    let scale = values
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let spec = match name {
+        "DECIMAL" if precision > 65 => ER_TOO_BIG_PRECISION,
+        "DECIMAL" if scale > 30 => ER_TOO_BIG_SCALE,
+        "DECIMAL" if scale > precision => ER_M_BIGGER_THAN_D,
+        "DATETIME" | "TIME" if precision > 6 => ER_TOO_BIG_PRECISION,
+        "FLOAT" if precision > 53 => ER_TOO_BIG_PRECISION,
+        "CHAR" if precision > u32::MAX as u64 => ER_TOO_BIG_PRECISION,
+        _ => return Ok(()),
+    };
+    Err(parse_error_with_spec_at_zero(
+        spec,
+        format!("Invalid JSON_VALUE return type {target}"),
+    ))
 }
 
 fn convert_function_args(args: &FunctionArguments) -> Result<Vec<Expr>, ParseError> {
@@ -7525,10 +7625,12 @@ fn convert_table_factor(
                     .to_owned()
                     .into());
             }
-            let alias_name = alias
-                .as_ref()
-                .map(table_alias_name)
-                .unwrap_or_else(|| "json_table".to_string());
+            let alias_name = alias.as_ref().map(table_alias_name).ok_or_else(|| {
+                parse_error_with_spec_at_zero(
+                    crate::error::catalog::ER_TF_MUST_HAVE_ALIAS,
+                    "Every table function must have an alias",
+                )
+            })?;
             let source = JsonTableSource {
                 expr: convert_expr(json_expr)?,
                 path: json_table_path_value(json_path)?,
@@ -7630,8 +7732,11 @@ fn convert_json_table_columns(
                 })
             }
             sqlparser::ast::JsonTableColumn::Named(named) => {
-                let (data_type, unsigned) =
+                let (mut data_type, unsigned) =
                     convert_data_type_with_unsigned("", named.r#type.clone())?;
+                data_type
+                    .resolve_enum_set_literals("utf8mb4")
+                    .map_err(|_| parse_error_at_zero("Invalid JSON_TABLE ENUM or SET"))?;
                 Ok(JsonTableColumnDef::Named {
                     name: named.name.value.clone(),
                     data_type,
@@ -8744,12 +8849,9 @@ fn create_table_options(
                         sql: sql.to_string(),
                     }));
                 }
-                // wodenbase is single-engine. Accept ANY engine name (InnoDB,
-                // MyISAM, MEMORY, …) as metadata: recorded for SHOW CREATE
-                // round-trip, physically served by wodenbase's MVCC engine —
-                // the same accept+ignore treatment metadata-only options
-                // get. Rejecting a specific engine name would cascade-fail
-                // every upstream test that declares e.g. ENGINE=MyISAM.
+                // Preserve the declaration for storage-layer validation.
+                // Native aliases round-trip; MyISAM is converted with a
+                // warning and unsupported engines return 1286.
                 if !engine.is_empty() {
                     parsed.engine = Some(engine.to_string());
                 }
@@ -9916,10 +10018,15 @@ fn generate_series_args(table_args: &TableFunctionArgs) -> Result<Vec<Expr>, Tab
 }
 
 fn json_table_path_value(value: &SqlValue) -> Result<String, ParseError> {
-    value
+    let path = value
         .clone()
         .into_string()
-        .ok_or_else(|| parse_error_at_zero("JSON_TABLE path must be a string literal"))
+        .ok_or_else(|| parse_error_at_zero("JSON_TABLE path must be a string literal"))?;
+    // PREPARE may only request a descriptor and never build a physical plan.
+    crate::engine::func_cache::cached_json_path(&path).map_err(|err| {
+        parse_error_with_spec_at_zero(crate::error::catalog::ER_INVALID_JSON_PATH, err.to_string())
+    })?;
+    Ok(path)
 }
 
 fn is_dual_table(table: &TableRef) -> bool {

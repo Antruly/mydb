@@ -581,6 +581,9 @@ fn unix_timestamp_arg_uses_session_time_zone() {
         &mut s,
         "SELECT UNIX_TIMESTAMP('1970-01-02 00:00:00.5')",
     );
+    assert_eq!(row[0], Value::DecimalCompact(576_005, 1));
+    engine.execute_with_session(&mut s,"CREATE TABLE epoch_text(v VARCHAR(30)); INSERT INTO epoch_text VALUES('1970-01-02 00:00:00.5')").unwrap();
+    let row = one_row_s(&engine, &mut s, "SELECT UNIX_TIMESTAMP(v) FROM epoch_text");
     assert_eq!(row[0], Value::DecimalCompact(57_600_500_000, 6));
 }
 

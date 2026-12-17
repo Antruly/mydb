@@ -3098,8 +3098,23 @@ fn conv_columns_keep_all_bases_unsigned_limits_and_ordered_diagnostic_fallback()
         let mut digits = Vec::new();
         crate::engine::expr::append_conv_digits(u64::MAX, from, &mut digits);
         let maximum = String::from_utf8(digits).unwrap();
+        let mut signed_digits = Vec::new();
+        crate::engine::expr::append_conv_digits(i64::MAX as u64, from, &mut signed_digits);
+        let signed_max = String::from_utf8(signed_digits).unwrap();
         for to in [2, 8, 10, 16, 36, -2, -10, -16, -36] {
             for from in [from, -from] {
+                if from < 0 {
+                    let (program, schema) =
+                        compile(&format!("CONV(x,{from},{to})"), ColumnType::VarString);
+                    for overflow in [maximum.clone(), format!("-{maximum}")] {
+                        let batch = Batch::new(
+                            schema.clone(),
+                            vec![ColumnVector::from_values(vec![Value::String(overflow)])],
+                        );
+                        assert!(program.try_eval_column(&batch).is_none());
+                    }
+                }
+                let maximum = if from < 0 { &signed_max } else { &maximum };
                 checked_legacy_column(
                     &format!("CONV(x,{from},{to})"),
                     schema.clone(),
@@ -3127,7 +3142,15 @@ fn conv_columns_keep_all_bases_unsigned_limits_and_ordered_diagnostic_fallback()
             Value::UInt(u64::MAX),
         ])],
     );
-    for value in ["", " ", "1z", "-", "18446744073709551616", "文"] {
+    checked_legacy_column(
+        "CONV(x,10,16)",
+        schema.clone(),
+        vec![ColumnVector::from_values(vec![
+            Value::String("1z".into()),
+            Value::String("1e15".into()),
+        ])],
+    );
+    for value in ["", " ", "z1", "-", "18446744073709551616", "文"] {
         let (program, schema) = compile("CONV(x,10,16)", ColumnType::VarString);
         let batch = Batch::new(
             schema,
@@ -5624,5 +5647,70 @@ fn replacement_octet_length_counts_literal_and_empty_matches() {
                 Value::Null,
             ],
         );
+    }
+}
+
+#[test]
+fn selected_workspace_rejects_stale_parameters_and_keeps_alignment() {
+    let (program, schema) = compile("CONCAT(x,?)", ColumnType::VarString);
+    let batch = Batch::new(
+        schema,
+        vec![ColumnVector::from_values(vec![
+            Value::String("first".into()),
+            Value::Null,
+            Value::String("last".into()),
+        ])],
+    )
+    .with_selection(crate::engine::executor::vec::batch::Selection::Indices(
+        vec![2, 1, 2],
+    ));
+    crate::engine::params::with_params(vec![Value::String("!".into())], || {
+        let prepared = program.prepare_column(&batch).unwrap();
+        let column = prepared.evaluate().unwrap();
+        assert_eq!(column.value_at(2), Value::String("last!".into()));
+        assert_eq!(column.value_at(1), Value::Null);
+        let prepared = program.prepare_column(&batch).unwrap();
+        crate::engine::params::with_params(vec![Value::String("new".into())], || {
+            assert!(prepared.evaluate().is_none());
+        });
+    });
+}
+
+#[test]
+fn case_slice_preserves_selected_offsets_and_unicode_fallback() {
+    use crate::engine::executor::vec::batch::Selection;
+    for sql in [
+        "UPPER(LEFT(x,3))",
+        "LOWER(RIGHT(x,4))",
+        "UPPER(SUBSTR(x,-3,2))",
+    ] {
+        let (program, schema) = compile(sql, ColumnType::VarString);
+        let source = vec![
+            Value::String("abCd".into()),
+            Value::String("ä猫D".into()),
+            Value::Null,
+            Value::String("Y".into()),
+            Value::String("".into()),
+        ];
+        let batch = Batch::new(schema, vec![ColumnVector::from_values(source.clone())]);
+        let expected = oracle(&program, &batch).unwrap();
+        for indices in [vec![0, 2, 3, 4], vec![4, 1, 3, 1, 0], vec![]] {
+            let selected = batch
+                .clone()
+                .with_selection(Selection::Indices(indices.clone()));
+            let actual = program.try_eval_column(&selected).unwrap();
+            for (row, v) in expected.iter().enumerate() {
+                let wanted = if indices.contains(&(row as u32)) {
+                    v.clone()
+                } else {
+                    Value::Null
+                };
+                assert_eq!(
+                    textual(actual.value_at(row)),
+                    textual(wanted),
+                    "{sql} {row}"
+                );
+            }
+        }
     }
 }

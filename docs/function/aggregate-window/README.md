@@ -61,9 +61,17 @@ RANGE offset domains are errors. Temporal RANGE offsets use compatible INTERVAL
 units. Supported EXCLUDE forms omit the current row, peers or ties; these extensions
 should not be assumed portable to MySQL 8.0.
 
-RESPECT NULLS is the default. IGNORE NULLS is not implemented and returns an error.
-DISTINCT inside a window aggregate is rejected with an unsupported-context error.
-For distinct window input, deduplicate in a pure inner query before applying OVER. GROUP_CONCAT and ST_COLLECT
+RESPECT NULLS is the default. As an extension, FIRST_VALUE, LAST_VALUE and NTH_VALUE accept IGNORE NULLS within the effective frame after exclusions. With IGNORE NULLS, LAG and LEAD count non-NULL values in the partition. Offset zero uses the current row. The default expression is used only when no target exists.
+
+COUNT, SUM, AVG, MIN and MAX accept DISTINCT on one argument as an extension. Deduplication uses the argument collation and starts afresh for each frame. Empty frames return zero for COUNT and NULL for the other functions. Operand storage, navigation indexes and distinct sets are charged to query memory. Moving frames can require a fresh scan of the frame.
+
+```sql
+SELECT i, LAG(v) IGNORE NULLS OVER (ORDER BY i),
+       COUNT(DISTINCT v) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
+FROM t;
+```
+
+Multi-argument COUNT(DISTINCT ...) is unavailable with OVER. GROUP_CONCAT and ST_COLLECT
 have no window form. ANY_VALUE alone preserves input row count. In grouped
 queries, the row supplying its sample value is unspecified.
 

@@ -25,6 +25,10 @@ REGEXP_REPLACE(expr, pat, repl [, pos [, occurrence [, match_type]]])
 
 Returns text after replacing the selected matches. No match preserves the source text; SQL NULL input returns SQL NULL.
 
+An empty subject produces an empty result even for a zero-width pattern.
+The pattern and start position are still validated. A nonempty subject can
+match at its end, so `REGEXP_REPLACE('a','$','x')` returns `ax`.
+
 ## Examples
 
 ```sql

@@ -863,6 +863,9 @@ fn eval_plan_in_list(
                         .transpose()
                 },
                 |value, item, index| {
+                    if crate::engine::expr::dynamic_in_matches(value, item, list) {
+                        return Ok(Some(std::cmp::Ordering::Equal));
+                    }
                     crate::engine::expr::with_numeric_comparison_context(
                         expr,
                         &list[index],
@@ -1214,12 +1217,7 @@ fn eval_plan_expr_legacy_inner(expr: &Expr, row: &PlanRow) -> Result<Value, Quer
                 BinaryOp::Sub,
             )?;
             crate::engine::expr::duplicate_negated_int_div_zero_warning(expr, &value);
-            let evaluate = || {
-                crate::engine::expr::eval_negate_typed(
-                    value,
-                    crate::engine::expr::negate_uses_runtime_integer_domain(expr),
-                )
-            };
+            let evaluate = || crate::engine::expr::eval_negate_expression(value, expr);
             if plan_expr_uses_silent_implicit_string_conversion(expr, row) {
                 crate::engine::expr::with_suppressed_expression_warnings(evaluate)
             } else {
@@ -1615,7 +1613,15 @@ pub(super) fn validate_plan_string_combinator(
 /// key is safe and turns N×M re-evaluations into N (one per distinct
 /// outer-key combination).
 type SubqueryCacheKey = (usize, Vec<ValueKey>);
+/// One integer per distinct non-null RHS value. Keep the NULL bit separate
+/// so an empty subquery is distinguishable from a set containing NULL only.
+struct IntegerMembership {
+    keys: hashbrown::HashSet<i64, ahash::RandomState>,
+}
+
 struct InSubqueryValueSet {
+    integers: Option<IntegerMembership>,
+    has_null: bool,
     keys: hashbrown::HashSet<ValueKey, ahash::RandomState>,
     values: Vec<Value>,
     class: Option<InSubqueryHashClass>,
@@ -1955,6 +1961,11 @@ const SUBQUERY_CACHE_MAX_ENTRIES: usize = 4096;
 
 impl AllocatedBytes for InSubqueryValueSet {
     fn allocated_bytes(&self) -> usize {
+        if let Some(set) = &self.integers {
+            return crate::engine::executor::memory_footprint::hash_table_capacity_bytes::<i64>(
+                set.keys.capacity(),
+            );
+        }
         let keys = crate::engine::executor::memory_footprint::hash_table_capacity_bytes::<ValueKey>(
             self.keys.capacity(),
         );
@@ -2368,11 +2379,50 @@ fn in_subquery_result_3vl(
         .then(|| crate::engine::expr::coerce_hex_bytes_to_uint(value.clone()));
     let value = numeric_probe.as_ref().unwrap_or(value);
     let value_is_null = matches!(value, Value::Null);
-    let set_has_null = values.keys.contains(&ValueKey::Null);
-    let had_rows = !values.values.is_empty();
+    let set_has_null = values.has_null;
+    let had_rows = values
+        .integers
+        .as_ref()
+        .map_or(!values.values.is_empty(), |set| {
+            set_has_null || !set.keys.is_empty()
+        });
+    let rhs = match subquery.projection.first() {
+        Some(SelectItem::Expr { expr, .. }) => expr,
+        _ => &Expr::Literal(crate::parser::Literal::Null),
+    };
+    let compare = |candidate: &Value| -> Result<bool, QueryError> {
+        Ok(
+            crate::engine::expr::with_compare_collation(values.collation, || {
+                crate::engine::expr::with_numeric_comparison_context(
+                    probe,
+                    rhs,
+                    value,
+                    candidate,
+                    || crate::engine::expr::compare_values(value, candidate),
+                )
+            })? == Ordering::Equal,
+        )
+    };
     let mut found = false;
     if !value_is_null {
-        if values.class.is_some() && values.class == in_subquery_hash_class(value) {
+        if let Some(set) = &values.integers {
+            found = match value {
+                Value::Int(n) => set.keys.contains(n),
+                Value::UInt(n) => i64::try_from(*n).is_ok_and(|n| set.keys.contains(&n)),
+                // A dynamically typed input can change domain across batches.
+                // Compare the exact original signed values in that case.
+                _ => {
+                    let mut hit = false;
+                    for &n in &set.keys {
+                        if compare(&Value::Int(n))? {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    hit
+                }
+            };
+        } else if values.class.is_some() && values.class == in_subquery_hash_class(value) {
             found = values
                 .keys
                 .contains(&ValueKey::from_with_collation(value, values.collation));
@@ -2380,22 +2430,8 @@ fn in_subquery_result_3vl(
             // Mixed domains cannot use the hash key. Preserve the same
             // numeric context as a scalar comparison, including exact
             // DECIMAL/string comparisons beyond double precision.
-            let rhs = match subquery.projection.first() {
-                Some(SelectItem::Expr { expr, .. }) => expr,
-                _ => &Expr::Literal(crate::parser::Literal::Null),
-            };
             for candidate in &values.values {
-                if !matches!(candidate, Value::Null)
-                    && crate::engine::expr::with_compare_collation(values.collation, || {
-                        crate::engine::expr::with_numeric_comparison_context(
-                            probe,
-                            rhs,
-                            value,
-                            candidate,
-                            || crate::engine::expr::compare_values(value, candidate),
-                        )
-                    })? == Ordering::Equal
-                {
+                if !matches!(candidate, Value::Null) && compare(candidate)? {
                     found = true;
                     break;
                 }
@@ -2620,17 +2656,43 @@ fn eval_plan_expr_with_db_inner(
             );
             let collation =
                 crate::engine::expr_type::checked_branch_types(left_type, right_type)?.collation_id;
-            let raw: Vec<Value> = result
+            let mut raw: Vec<Value> = result
                 .rows
                 .into_iter()
                 .filter_map(|row| row.into_iter().next())
                 .collect();
+            let has_null = raw.iter().any(|v| matches!(v, Value::Null));
+            let integers = if *negated
+                && is_uncorrelated
+                && use_cache
+                && matches!(
+                    left_type.kind,
+                    crate::engine::expr_type::ExprTypeKind::Integer { .. }
+                )
+                && matches!(
+                    right_type.kind,
+                    crate::engine::expr_type::ExprTypeKind::Integer { .. }
+                )
+                && raw.iter().all(|v| matches!(v, Value::Int(_) | Value::Null))
+            {
+                let mut keys = hashbrown::HashSet::with_hasher(ahash::RandomState::new());
+                for v in std::mem::take(&mut raw) {
+                    if let Value::Int(n) = v {
+                        keys.insert(n);
+                    }
+                }
+                Some(IntegerMembership { keys })
+            } else {
+                None
+            };
             let class = common_in_subquery_hash_class(&raw);
             let keys = raw
                 .iter()
                 .map(|v| ValueKey::from_with_collation(v, collation))
                 .collect();
             let values = InSubqueryValueSet {
+                integers,
+                has_null,
                 keys,
                 values: raw,
                 class,
@@ -2956,12 +3018,7 @@ fn eval_plan_expr_with_db_inner(
                     eval_plan_expr_with_db(db, txn, expr, row, eval_ctx)?,
                     BinaryOp::Sub,
                 )?;
-                let evaluate = || {
-                    crate::engine::expr::eval_negate_typed(
-                        value,
-                        crate::engine::expr::negate_uses_runtime_integer_domain(expr),
-                    )
-                };
+                let evaluate = || crate::engine::expr::eval_negate_expression(value, expr);
                 if eval_ctx
                     .row_expr_metadata(expr, row)
                     .silent_implicit_string_conversion
@@ -3266,12 +3323,7 @@ fn eval_aggregate_expr_inner(
                     eval_aggregate_expr(expr, group, row)?,
                     BinaryOp::Sub,
                 )?;
-                let evaluate = || {
-                    crate::engine::expr::eval_negate_typed(
-                        value,
-                        crate::engine::expr::negate_uses_runtime_integer_domain(expr),
-                    )
-                };
+                let evaluate = || crate::engine::expr::eval_negate_expression(value, expr);
                 if plan_expr_uses_silent_implicit_string_conversion(expr, row) {
                     crate::engine::expr::with_suppressed_expression_warnings(evaluate)
                 } else {

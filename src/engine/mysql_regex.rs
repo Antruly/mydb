@@ -40,6 +40,7 @@ pub(crate) struct Regex {
     can_fold: bool,
     fold_ascii: bool,
     line_assertions: bool,
+    lookahead: bool,
 }
 
 impl Regex {
@@ -69,7 +70,12 @@ impl Regex {
             can_fold,
             fold_ascii,
             line_assertions: anchors,
+            lookahead: false,
         })
+    }
+    pub(crate) fn as_lookahead(mut self, enabled: bool) -> Self {
+        self.lookahead = enabled;
+        self
     }
     pub(crate) fn extra_bytes(&self) -> usize {
         self.lines
@@ -164,7 +170,7 @@ impl Regex {
         self.find_at(s, 0)
     }
     pub(crate) fn find_at<'a>(&self, s: &'a str, at: usize) -> Option<Match<'a>> {
-        if self.needs_lines(s) {
+        if self.lookahead || self.needs_lines(s) {
             self.captures_at(s, at)?.get(0)
         } else {
             self.fast.find_at(s, at).map(|m| Match {
@@ -175,6 +181,19 @@ impl Regex {
         }
     }
     pub(crate) fn captures_at<'a>(&self, s: &'a str, at: usize) -> Option<Captures<'a>> {
+        if self.lookahead {
+            // Keep the full match position but consume no characters.
+            let start = if self.needs_lines(s) {
+                self.slow_captures(s, at)?[0]?
+            } else {
+                self.fast.find_at(s, at)?.start()
+            };
+            return Some(Captures::Slow {
+                s,
+                slots: smallvec::smallvec![Some(start), Some(start)],
+                names: Default::default(),
+            });
+        }
         if self.needs_lines(s) {
             Some(Captures::Slow {
                 s,
@@ -192,7 +211,7 @@ impl Regex {
         }
     }
     pub(crate) fn find_iter<'r, 'a>(&'r self, s: &'a str) -> Matches<'r, 'a> {
-        if self.needs_lines(s) {
+        if self.lookahead || self.needs_lines(s) {
             Matches::Slow {
                 re: self,
                 s,

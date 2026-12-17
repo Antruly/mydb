@@ -40,7 +40,12 @@ for candidate filtering and exact predicate checks.
 | [`ST_ASTEXT`](st_astext.md) | Serializes a geometry to WKT. |
 | [`ST_ASWKB`](st_aswkb.md) | Serializes a geometry to WKB; an alias of `ST_ASBINARY`. |
 | [`ST_ASWKT`](st_aswkt.md) | Serializes a geometry to WKT; an alias of `ST_ASTEXT`. |
-| [`ST_BUFFER_STRATEGY`](st_buffer_strategy.md) | Constructs a MySQL-compatible buffer strategy token; `ST_BUFFER` itself is unsupported. |
+| [`ST_BUFFER`](st_buffer.md) | Builds the region within a distance of a planar geometry. |
+| [`ST_UNION`](st_union.md) | Combines the points covered by either input. |
+| [`ST_INTERSECTION`](st_intersection.md) | Returns the part shared by both geometries. |
+| [`ST_DIFFERENCE`](st_difference.md) | Removes the second geometry from the first. |
+| [`ST_SYMDIFFERENCE`](st_symdifference.md) | Returns the parts that belong to only one input. |
+| [`ST_BUFFER_STRATEGY`](st_buffer_strategy.md) | Creates a strategy token for ST_BUFFER. |
 | [`ST_CENTROID`](st_centroid.md) | Returns the centroid of a geometry. |
 | [`ST_CONTAINS`](st_contains.md) | Determines whether the first geometry topologically contains the second. |
 | [`ST_CONVEXHULL`](st_convexhull.md) | Returns the convex hull of a geometry. |
@@ -123,8 +128,11 @@ for candidate filtering and exact predicate checks.
 | [`ST_X`](st_x.md) | Returns the X coordinate of a point, or returns the point with the X coordinate set. |
 | [`ST_Y`](st_y.md) | Returns the Y coordinate of a point, or returns the point with the Y coordinate set. |
 
-`ST_BUFFER`, `ST_UNION`, `ST_INTERSECTION`, `ST_DIFFERENCE`, and `ST_SYMDIFFERENCE` currently provide only recognizable entry points; executing them returns a clear not-supported error, so they are not listed in the table above as available functions.
+### Planar constructive functions
 
+All inputs must be valid and share a non-geographic SRID. The result keeps that SRID. An empty set yields an empty geometry collection. SQL NULL propagates. Overlay accepts points and multipoints, polygon and multipolygon pairs, and line clipping by a polygon. Line overlays retain isolated intersections and subtract collinear overlap intervals. Unsupported combinations raise an error. A polygon intersection returns the area when present, or the shared edges and points when the area is empty. Vertex order, ring orientation and floating-point rounding may differ from MySQL.
+
+The workspace limit is 1,048,576 units per operation. For two inputs of N and M vertices the bound is N + M + N × M. Buffer expansion uses the input vertex count times the greater of 32 and the requested resolution. The query memory budget can reject smaller operations.
 
 ## Spatial inputs and diagnostics
 
@@ -159,9 +167,9 @@ than silently degraded results:
 | Geographic ST_AREA/ST_LENGTH/ST_DISTANCE | Explicit unsupported error |
 | ST_DISTANCE_SPHERE | Spherical Point/MultiPoint calculation; default radius 6370986 metres |
 | ST_TRANSFORM | Nonidentity 4326 to/from 3857; other pairs rejected |
-| ST_BUFFER and geometric UNION/INTERSECTION/DIFFERENCE/SYMDIFFERENCE | Explicit unsupported error |
-| ST_BUFFER_STRATEGY | Binary token construction only; does not enable ST_BUFFER |
-| ST_ASGEOJSON precision/options | Explicit unsupported error |
+| ST_BUFFER and geometric UNION/INTERSECTION/DIFFERENCE/SYMDIFFERENCE | Planar inputs within the limits described above |
+| ST_BUFFER_STRATEGY | Binary strategy token for ST_BUFFER |
+| ST_ASGEOJSON precision/options | Coordinate rounding, bounding boxes and short or long CRS names |
 
 Projected SRS unit metadata can support named-unit conversion. SRID 0 has no known
 linear unit conversion. Query `information_schema.ST_SPATIAL_REFERENCE_SYSTEMS`

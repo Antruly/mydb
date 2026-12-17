@@ -34,6 +34,8 @@ Result:
 
 ## Notes
 
+- Approximate numbers are read from their displayed numeric text. When the text uses scientific notation, conversion stops at the first character outside the input radix. For example, the decimal prefix of `1e-20` is `1`.
+
 - See [numeric domains and diagnostics](README.md#domains-and-diagnostics) for conversion, domain, and overflow rules.
 
 ## Related Functions

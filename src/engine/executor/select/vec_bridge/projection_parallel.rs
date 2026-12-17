@@ -102,11 +102,10 @@ fn project(
         .map(|item| match item {
             VecResultProjection::Expr(program) => {
                 let prepared = program.prepare_column(&batch);
-                let reserve = match &prepared {
-                    Some(prepared) => prepared.retained_bound(),
-                    None => program.column_retained_bound(&batch),
-                }
-                .unwrap_or(0);
+                let reserve = prepared
+                    .as_ref()
+                    .and_then(|p| p.retained_bound())
+                    .unwrap_or(0);
                 retained.add_force(reserve)?;
                 let column = expr_batch::eval_to_column_prepared(program, &batch, prepared)?;
                 let actual = column.memory_bytes();

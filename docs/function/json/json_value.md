@@ -24,6 +24,10 @@ JSON_VALUE(json_doc, path [RETURNING type] [on_empty] [on_error])
 
 Returns the selected scalar converted to RETURNING type, default CHAR(512). No match uses ON EMPTY (default NULL); non-scalar/conversion failures use ON ERROR (default NULL). SQL NULL document returns NULL. Invalid document/path and SQL errors are not all caught by ON ERROR.
 
+A malformed literal path raises error 3143 before document evaluation,
+including for SQL NULL, an invalid document or a query that returns no rows.
+The `ON ERROR` clause cannot suppress this syntax error.
+
 ## Examples
 
 ```sql
@@ -50,6 +54,16 @@ without a conversion warning.
 - RETURNING JSON preserves JSON result metadata even for SQL NULL or missing
   values. JSON_ARRAYAGG and JSON_OBJECTAGG likewise retain JSON result metadata
   in ordinary, empty and windowed aggregates.
+
+The parser validates RETURNING before evaluating the document. DECIMAL
+precision cannot exceed 65. Its scale cannot exceed 30 or the precision.
+TIME and DATETIME allow 0 through 6 fractional digits. SIGNED and UNSIGNED
+do not accept a width. Each response clause may occur once. The internal
+seven-field representation is not a SQL calling convention.
+
+An empty string converted to FLOAT or DOUBLE follows ON ERROR. A date-only
+string can convert to DATETIME at midnight. Out-of-range unsigned numbers
+follow the error policy without wrapping to a signed negative number.
 
 ## Related Functions
 

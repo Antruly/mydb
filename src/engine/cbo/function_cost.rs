@@ -20,13 +20,16 @@ pub fn function_call_cost(name: &str) -> f64 {
 /// discriminator so an unqualified native call cannot be captured merely
 /// because a same-named stored function exists in the current schema.
 pub(crate) fn is_known_builtin_function(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    name.eq_ignore_ascii_case("GET_FORMAT")
-        || crate::engine::builtin_catalog::is_declared_builtin(&name.to_ascii_uppercase())
-        || function_class(&lower) != FunctionClass::Unknown
-        || crate::engine::expr_type::builtin_spec(&name.to_ascii_uppercase()).is_some()
-        || crate::engine::geo::sql::is_geo_function(&name.to_ascii_uppercase())
-        || crate::engine::vector::sql::is_vec_function(&name.to_ascii_uppercase())
+    let normalized = crate::engine::sys_schema::NormalizedFuncName::uppercase(name);
+    known_uppercase_builtin(normalized.as_str())
+}
+
+pub(crate) fn known_uppercase_builtin(upper: &str) -> bool {
+    upper == "GET_FORMAT"
+        || crate::engine::builtin_catalog::is_declared_builtin(upper)
+        || crate::engine::expr_type::builtin_spec(upper).is_some()
+        || crate::engine::geo::sql::is_geo_function(upper)
+        || crate::engine::vector::sql::is_vec_function(upper)
 }
 
 use crate::engine::builtin_catalog::CostClass as FunctionClass;
@@ -35,7 +38,7 @@ crate::engine::builtin_catalog::declare_cost_class!();
 /// Cost-unit multiplier per function class. Multiplied by
 /// `cbo_cpu_operator_cost` to get the per-call cost.
 fn function_multiplier(name: &str) -> f64 {
-    match function_class(&name.to_ascii_lowercase()) {
+    match function_class(crate::engine::sys_schema::NormalizedFuncName::uppercase(name).as_str()) {
         FunctionClass::IntegerArith | FunctionClass::CheapString => 1.0,
         FunctionClass::DateTimeImmutable | FunctionClass::DateTimeStable => 2.0,
         FunctionClass::SessionDependent => 1.0,
@@ -77,8 +80,6 @@ mod tests {
 
     #[test]
     fn case_insensitive_matching() {
-        // The public API lowercases the input internally. The
-        // private `function_class` requires already-lowercased input.
         assert_eq!(function_call_cost("UPPER"), function_call_cost("upper"));
     }
 

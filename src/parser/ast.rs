@@ -1569,11 +1569,10 @@ pub struct CreateTable {
     /// hints. Keys are canonical uppercase; values are validated at
     /// parse time (see `accept_generic_table_option`).
     pub table_options: Vec<(String, String)>,
-    /// The requested storage engine name from `ENGINE=...`, if any. wodenbase
-    /// is single-engine, so this is metadata only — recorded so SHOW
-    /// CREATE TABLE / SHOW TABLE STATUS echo the declared engine while
-    /// every table physically uses wodenbase's MVCC engine. `None` = no ENGINE
-    /// clause.
+    /// The requested storage engine name from `ENGINE=...`, if any. Storage
+    /// validates native aliases, converts MyISAM to InnoDB with a warning,
+    /// and rejects unsupported names. Every accepted table uses the native
+    /// MVCC engine. `None` means no ENGINE clause.
     pub engine: Option<String>,
 }
 
@@ -3016,8 +3015,8 @@ pub enum JoinType {
     Right,
     /// `FULL [OUTER] JOIN` — emit matched rows plus unmatched rows from *both*
     /// sides (with the other side's columns NULL). Standard SQL (MySQL itself
-    /// lacks it); wodenbase routes it through the in-memory join path, which already
-    /// tracks unmatched rows on both sides.
+    /// lacks it). Both in-memory execution and Grace replay must track
+    /// unmatched rows on both sides.
     Full,
     Cross,
     /// Phase B #B1: Semi-join — emit each LEFT row at most once if at
@@ -3217,8 +3216,16 @@ pub struct Delete {
     pub returning: Option<ReturningClause>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum WindowModifier {
+    IgnoreNulls,
+    Distinct,
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WindowSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modifier: Option<WindowModifier>,
     pub partition_by: Vec<Expr>,
     pub order_by: Vec<OrderBy>,
     pub frame: Option<WindowFrame>,

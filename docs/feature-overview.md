@@ -41,7 +41,7 @@ for current behavior and physical compatibility requirements.
 - TABLESPACE and RESOURCE GROUP are currently unsupported. Related DDL/SET statements, named tablespace options, and dedicated catalog views explicitly return 1235; no name or attribute catalog is maintained.
 - [Composite property indexes and directional edge ranges](graph-queries.md) and node/edge property projections build online with concurrent reads and writes. Published projections remain current through transactional per-element overlays. See [graph DDL semantics and limits](graph-rag.md#online-graph-ddl-operations).
 
-wodenbase has a single native transactional storage engine. `ENGINE=InnoDB` and `ENGINE=wodenbase` use the same implementation; any other name not registered in `SHOW ENGINES` returns MySQL error 1286, and a physical engine promise is never silently downgraded to metadata.
+wodenbase has a single native transactional storage engine. `ENGINE=InnoDB` and `ENGINE=wodenbase` use the same implementation. `ENGINE=MyISAM` declarations are accepted by default for logical imports, converted to native storage with warning 1235, and reported and binlogged as `InnoDB`. MyISAM storage, nontransactional behavior, and file formats are not implemented; native transaction, locking, and foreign-key rules apply. `SHOW ENGINES` advertises only wodenbase and its InnoDB alias; other engine names return 1286. See [engine conversion](statement/ddl/create-table.md#engine-conversion-for-logical-imports).
 
 ### 2.2 DML
 
@@ -55,7 +55,7 @@ wodenbase also offers a PostgreSQL 18-style `INSERT|UPDATE|DELETE ... RETURNING`
 
 ### 2.3 Queries
 
-- INNER/LEFT/RIGHT/CROSS/NATURAL JOIN with USING; derived tables and implicitly lateral `JSON_TABLE`. The wodenbase extension `generate_series` supports integers, exact fixed-point numbers, DATETIME+INTERVAL, scalar-subquery arguments, implicit/explicit lateral INNER/CROSS/LEFT joins, `WITH ORDINALITY`, and vectorized generation. See [generate_series](generate-series.md) for execution and resource boundaries.
+- INNER/LEFT/RIGHT/CROSS/NATURAL JOIN, USING, FULL OUTER JOIN, derived tables and implicitly lateral `JSON_TABLE`. The wodenbase extension `generate_series` supports integers, exact fixed-point numbers, DATETIME+INTERVAL, scalar-subquery arguments, implicit/explicit lateral INNER/CROSS/LEFT joins, `WITH ORDINALITY`, and vectorized generation. See [generate_series](generate-series.md) for execution and resource boundaries.
 - Scalar, IN, EXISTS, and ANY/ALL subqueries; correlated subqueries can be rewritten into semi/anti/join or materialized plans, with a correct correlated execution path retained when rewriting does not apply.
 - `UNION`, `INTERSECT`, `EXCEPT`, and their ALL variants.
 - Plain CTEs, recursive CTEs, shared materialization, predicate pushdown, projection pruning, and result cache invalidation.
@@ -115,7 +115,9 @@ a conservative proof that the query implies the predicate; hints cannot bypass i
 - Scan paths include sequential scans, primary/secondary index lookups and ranges, covering/index-only scans, index merge, FULLTEXT, SPATIAL, Zone Map, and vector indexes.
 - Full Zone Map rebuilds can use recent equality and IN probes to select membership filters. [REPAIR ZONE MAP](statement/admin/repair-zone-map.md) rebuilds a heap or a range of zones without refreshing optimizer statistics.
 - Zone Map v8 uses 16 KiB buffer-pool pages (page version 3), typed endpoints, selective membership summaries, physical full-page images and WAL page deltas, and background partition-level rebuilds. Missing, type-incompatible, untrusted, or inadmissible optional summaries cause conservative heap scanning; summaries cannot exclude visible qualifying rows, including a transaction's own changes. Incompatible physical formats and storage failures retain their admission/recovery checks. See [Zone Maps](zone-maps.md).
-- Joins include Hash Join, Grace Hash Join, Nested Loop, Index Nested Loop, semi/anti, and outer joins, with adaptive selection where appropriate.
+- Joins include Hash Join, Grace Hash Join, Nested Loop, Index Nested Loop, semi/anti, and outer joins. Adaptive Join is opt-in with `WB_ADAPTIVE_JOIN=1`. Hash build selection considers estimated width when the two inputs differ substantially in width or straddle the planning memory budget.
+- Eligible integer equality joins in multi-table UPDATE and DELETE use a bounded, statement-local lookup over visible rows. The executor preserves source order, rechecks ON and WHERE, and retains target deduplication and locking.
+- Repeated small index ranges can reuse visible inner rows within a statement. Each outer row still evaluates its residual predicates. Uncorrelated single-column integer `NOT IN` can use a compact membership set in Apply, preserving empty-set and NULL semantics.
 - Sort, Top-N, Hash Aggregate, Hash Join, DISTINCT, window, and CTE operators support budget-bounded in-memory execution with disk spill.
 - `WB_VECTORIZED=off|on|auto` selects scalar or typed/vector kernels inside the same batch operator graph; `off` does not force the legacy row executor. The row-wise evaluator remains the semantic oracle, and expressions unsupported by compiled kernels use the scalar lane before consuming input.
 - Parallel scan, join, aggregation, window, and sort operators use a unified statement context to propagate parameters, session semantics, cancellation, timeouts, memory budgets, and EXPLAIN ANALYZE metrics.

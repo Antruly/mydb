@@ -1359,28 +1359,28 @@ pub(super) fn estimate_statement_cost(
         Statement::Select(select) if select.from.is_empty() && select.derived.is_none() => {
             // A scalar subquery can hide an arbitrarily large scan. Such a
             // statement needs the complete graph and takes the fallback lane.
-            let nested = crate::parser::collect_statement_function_names(statement);
-            let unsafe_function = nested
-                .iter()
-                .any(|name| !crate::engine::cbo::function_cost::is_known_builtin_function(name));
-            struct Nested(usize);
-            impl crate::parser::visit::AstVisitor for Nested {
+            // The namespace collector above deduplicates names. Charge
+            // every invocation here, including repeated and nested calls.
+            struct ScalarCost {
+                selects: usize,
+                calls: f64,
+            }
+            impl crate::parser::visit::AstVisitor for ScalarCost {
                 fn enter_select(&mut self, _: &Select) {
-                    self.0 += 1;
+                    self.selects += 1;
+                }
+                fn enter_expr(&mut self, expr: &crate::parser::Expr) {
+                    if let crate::parser::Expr::Function { name, .. } = expr {
+                        self.calls += crate::engine::cbo::function_call_cost(name);
+                    }
                 }
             }
-            let mut queries = Nested(0);
-            crate::parser::visit::visit_statement(&mut queries, statement);
-            if unsafe_function || queries.0 > 1 {
-                None
-            } else {
-                Some(
-                    1.0 + nested
-                        .iter()
-                        .map(|name| crate::engine::cbo::function_call_cost(name))
-                        .sum::<f64>(),
-                )
-            }
+            let mut cost = ScalarCost {
+                selects: 0,
+                calls: 0.0,
+            };
+            crate::parser::visit::visit_statement(&mut cost, statement);
+            (cost.selects <= 1).then_some(1.0 + cost.calls)
         }
         Statement::ShowStatus { .. }
         | Statement::ShowEngineWbStatus

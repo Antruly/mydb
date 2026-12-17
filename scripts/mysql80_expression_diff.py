@@ -20,7 +20,7 @@ import re
 import shlex
 import subprocess
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Iterable
 
 
@@ -277,7 +277,17 @@ def main(argv: Iterable[str]) -> int:
     for case in CASES:
         expected = run_case(mysql, case, materialize=args.materialize)
         actual = run_case(wodenbase, case, materialize=args.materialize)
-        equal = expected == actual
+        # Each client connects to a separate server. Preserve both raw IDs
+        # in the report and validate their domain before comparing metadata.
+        if case.name == "connection_id_type":
+            def valid_id(outcome: Outcome) -> bool:
+                return (outcome.status == "ok" and len(outcome.result) == 2
+                        and outcome.result[1].isascii() and outcome.result[1].isdecimal()
+                        and 0 < int(outcome.result[1]) <= 0xFFFFFFFFFFFFFFFF)
+            equal = (valid_id(expected) and valid_id(actual)
+                     and replace(expected, result=expected.result[:1]) == replace(actual, result=actual.result[:1]))
+        else:
+            equal = expected == actual
         failed += not equal
         report.append(
             {

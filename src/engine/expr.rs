@@ -1103,28 +1103,53 @@ pub(crate) fn resolved_stored_function_type(
         if resolved.is_empty() {
             return None;
         }
-        let routine = &resolved.get(&name.to_ascii_lowercase())?.routine;
-        let data_type = routine.return_type.as_ref()?;
-        let collation = crate::charset::resolve_collation(&routine.database_collation).ok();
-        let max_octets = match data_type {
-            crate::storage::DataTypeKind::Char { len }
-            | crate::storage::DataTypeKind::VarChar { len } => {
-                let mbmaxlen = collation
-                    .and_then(|collation| crate::charset::resolve_charset(collation.charset).ok())
-                    .map_or(1, |charset| u32::from(charset.max_len));
-                len.and_then(|len| u32::try_from(len).ok())
-                    .map(|len| len.saturating_mul(mbmaxlen))
-            }
-            _ => None,
-        };
-        Some(crate::engine::expr_type::ExprType::from_data_type(
-            data_type,
-            routine.return_unsigned,
-            true,
-            max_octets,
-            collation.map(|c| c.id),
-        ))
+        resolved
+            .get(&name.to_ascii_lowercase())?
+            .program
+            .return_domain
     })
+}
+
+/// Isolate temporary metadata bindings from other definitions being
+/// revalidated by the same DDL. This never evaluates the function body.
+pub(crate) fn with_function_description<T>(work: impl FnOnce() -> T) -> T {
+    struct Restore(HashMap<String, ResolvedStoredFunction>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RESOLVED_STORED_FUNCTIONS.with(|r| r.replace(std::mem::take(&mut self.0)));
+        }
+    }
+    let _restore = Restore(RESOLVED_STORED_FUNCTIONS.with(|r| r.take()));
+    work()
+}
+
+pub(crate) fn stored_function_domain(
+    routine: &crate::storage::RoutineSchema,
+) -> Option<crate::engine::expr_type::ExprType> {
+    let data_type = routine.return_type.as_ref()?;
+    let collation = crate::engine::information_schema::routine_declared_collation(
+        routine,
+        data_type,
+        routine.return_type_sql.as_deref().unwrap_or_default(),
+    );
+    let max_octets = match data_type {
+        crate::storage::DataTypeKind::Char { len }
+        | crate::storage::DataTypeKind::VarChar { len } => {
+            let mbmaxlen = collation
+                .and_then(|collation| crate::charset::resolve_charset(collation.charset).ok())
+                .map_or(1, |charset| u32::from(charset.max_len));
+            len.and_then(|len| u32::try_from(len).ok())
+                .map(|len| len.saturating_mul(mbmaxlen))
+        }
+        _ => None,
+    };
+    Some(crate::engine::expr_type::ExprType::from_data_type(
+        data_type,
+        routine.return_unsigned,
+        true,
+        max_octets,
+        collation.map(|c| c.id),
+    ))
 }
 
 /// Evaluate user-defined stored function `name` with already-evaluated
@@ -2356,7 +2381,7 @@ pub(crate) fn session_no_unsigned_subtraction() -> bool {
 }
 
 #[inline]
-fn strict_sql_mode() -> bool {
+pub(crate) fn strict_sql_mode() -> bool {
     let bits = session_temporal_sql_mode_bits();
     bits & crate::engine::api::TEMPORAL_MODE_STRICT != 0
         || bits & crate::engine::api::TEMPORAL_MODE_EXPLICIT == 0
@@ -2456,6 +2481,9 @@ fn numeric_zero_date(value: &Value) -> bool {
 }
 
 pub(crate) fn cast_value_to_date(value: &Value) -> Result<Value, QueryError> {
+    if let Some(normalized) = normalize_sql_date_delimiters(value) {
+        return cast_value_to_date(&normalized);
+    }
     if let Value::Json(bytes) = value {
         return cast_value_to_date(&Value::String(crate::engine::json::unquote_text(bytes)));
     }
@@ -2486,7 +2514,14 @@ pub(crate) fn cast_value_to_date(value: &Value) -> Result<Value, QueryError> {
             return Ok(warn_invalid_temporal_cast("date", value));
         }
     }
-    if let Ok(dt) = parse_datetime(date_input) {
+    if let Ok(dt) = parse_datetime_raw(date_input) {
+        // A recognized datetime that rounds past year 9999 must not fall
+        // back to the date-only prefix of the original text.
+        let dt = match datetime_to_microseconds(dt, date_input) {
+            Ok(dt) => dt,
+            Err(e) if strict_dml_expression() => return Err(e),
+            Err(_) => return Ok(warn_invalid_temporal_cast("datetime", value)),
+        };
         let base = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
         return Ok(Value::Date(
             dt.date().signed_duration_since(base).num_days() as i32,
@@ -2568,6 +2603,9 @@ pub(crate) fn temporal_comparison_key(value: Value) -> Result<Value, QueryError>
 }
 
 pub(crate) fn cast_value_to_datetime(value: &Value, fsp: u8) -> Result<Value, QueryError> {
+    if let Some(normalized) = normalize_sql_date_delimiters(value) {
+        return cast_value_to_datetime(&normalized, fsp);
+    }
     if let Value::Json(bytes) = value {
         return cast_value_to_datetime(
             &Value::String(crate::engine::json::unquote_text(bytes)),
@@ -2619,7 +2657,7 @@ pub(crate) fn cast_value_to_datetime(value: &Value, fsp: u8) -> Result<Value, Qu
             return Ok(warn_invalid_temporal_cast("datetime", value));
         }
     }
-    if let Ok(dt) = parse_datetime(value) {
+    if let Ok(dt) = parse_datetime_raw(value) {
         let unit = 10u32.pow(9 - u32::from(fsp.min(6)));
         // Compact temporal parsing stores microseconds. Retain the source
         // fraction until FSP quantization so its seventh digit can carry.
@@ -4760,7 +4798,7 @@ fn eval_const_inner(expr: &Expr) -> Result<Value, QueryError> {
         } => {
             let value = prepared_arithmetic_expr_value(expr, eval_const(expr)?, BinaryOp::Sub)?;
             duplicate_negated_int_div_zero_warning(expr, &value);
-            eval_negate_typed(value, negate_uses_runtime_integer_domain(expr))
+            eval_negate_expression(value, expr)
         }
         Expr::Unary {
             op: UnaryOp::Not,
@@ -5165,7 +5203,7 @@ fn eval_expr_legacy_inner(
                 BinaryOp::Sub,
             )?;
             duplicate_negated_int_div_zero_warning(expr, &value);
-            let evaluate = || eval_negate_typed(value, negate_uses_runtime_integer_domain(expr));
+            let evaluate = || eval_negate_expression(value, expr);
             if table_expr_uses_silent_implicit_string_conversion(expr, table) {
                 with_suppressed_expression_warnings(evaluate)
             } else {
@@ -5226,7 +5264,7 @@ fn eval_expr_legacy_inner(
             let mut iter = list.iter();
             with_constant_in_warning_dedup(list, || {
                 with_compare_collation(collation_id, || {
-                    eval_in_list(value, *negated, || match iter.next() {
+                    eval_ast_in_list(value, list, *negated, || match iter.next() {
                         Some(item) => {
                             let v = bind_binary_comparison_value(
                                 item,
@@ -6150,7 +6188,11 @@ pub(crate) fn eval_field_values(
         }
         let matched = match domain {
             FieldComparisonDomain::ExactNumeric => {
-                compare_values(&values[0], value)? == Ordering::Equal
+                (integer_bits_equal(&values[0], value)
+                    && values
+                        .iter()
+                        .all(|v| matches!(v, Value::Null | Value::Int(_) | Value::UInt(_))))
+                    || compare_values(&values[0], value)? == Ordering::Equal
             }
             FieldComparisonDomain::Double => numeric_target == numeric(value)?,
             FieldComparisonDomain::Strings if binary => {
@@ -6183,8 +6225,8 @@ pub(crate) fn json_unquote_value(value: &Value) -> Result<Value, QueryError> {
         value,
         Value::String(_) | Value::SmallString(_) | Value::Bytes(_)
     ) {
-        return Err(crate::error::catalog::ER_INVALID_TYPE_FOR_JSON
-            .error("Invalid data type for JSON data in argument 1 to function json_unquote"));
+        return Err(crate::error::catalog::ER_INCORRECT_TYPE
+            .error("Incorrect type for argument 1 in function json_unquote"));
     }
     if matches!(value, Value::Bytes(_)) {
         return Err(crate::engine::json::binary_charset_error());
@@ -7244,15 +7286,7 @@ fn eval_function_inner(
                 Value::String(_) | Value::SmallString(_) | Value::Bytes(_)
             ) && !matches!(args[0], Expr::Literal(_) | Expr::BoundValue(_));
             null_or(value, |value| {
-                let result = eval_unix_timestamp_scalar_value(&value)?;
-                if dynamic_text {
-                    return Ok(match result {
-                        Value::Int(seconds) => Value::Decimal(format!("{seconds}.000000")),
-                        Value::Double(seconds) => Value::Decimal(format!("{seconds:.6}")),
-                        other => other,
-                    });
-                }
-                Ok(result)
+                eval_unix_timestamp_scalar_value(&value, dynamic_text)
             })
         }
         "FROM_UNIXTIME" => {
@@ -7342,10 +7376,14 @@ fn eval_function_inner(
                         &string_value(&values[1]),
                     )));
                 }
-                // Fractional precision of the output mirrors the textual
-                // precision of the argument (MySQL: FROM_UNIXTIME(x.123)
-                // → '… .123').
-                let fsp = text_fsp(&values[0]);
+                let fsp = match &values[0] {
+                    Value::Float(_)
+                    | Value::Double(_)
+                    | Value::String(_)
+                    | Value::SmallString(_)
+                    | Value::Bytes(_) => 6,
+                    value => text_fsp(value),
+                };
                 Ok(datetime_value_fsp(dt, fsp))
             })
         }
@@ -8319,20 +8357,7 @@ fn eval_function_inner(
                 }
                 let needle = string_value(&values[0]);
                 let haystack = string_value(&values[1]);
-                if needle.is_empty() && haystack.is_empty() {
-                    return Ok(Value::Int(0));
-                }
-                let pos = haystack
-                    .split(',')
-                    .position(|s| {
-                        if binary {
-                            s == needle
-                        } else {
-                            find_in_set_strings_equal(s, &needle, current_compare_collation_id())
-                        }
-                    })
-                    .map(|p| p + 1)
-                    .unwrap_or(0);
+                let pos = find_in_set_text(&needle, &haystack, current_compare_collation_id());
                 Ok(Value::Int(pos as i64))
             })
         }
@@ -8705,8 +8730,6 @@ fn eval_function_inner(
                         values[0],
                         Value::Int(_)
                             | Value::UInt(_)
-                            | Value::Float(_)
-                            | Value::Double(_)
                             | Value::Decimal(_)
                             | Value::DecimalCompact(..)
                             | Value::Decimal128(..)
@@ -8714,10 +8737,6 @@ fn eval_function_inner(
                     ) {
                     let negative = matches!(&values[0],
                         Value::Int(value) if *value < 0)
-                        || matches!(&values[0],
-                            Value::Float(value) if *value < 0.0)
-                        || matches!(&values[0],
-                            Value::Double(value) if *value < 0.0)
                         || matches!(&values[0],
                             Value::DecimalCompact(value, _) if *value < 0)
                         || matches!(&values[0],
@@ -8761,7 +8780,7 @@ fn eval_function_inner(
                 } else {
                     n_str
                 };
-                Ok(eval_conv(&n_str, from_base.unsigned_abs() as u32, to_base))
+                Ok(eval_conv(&n_str, from_base, to_base))
             })
         }
         "CRC32" => {
@@ -8908,7 +8927,7 @@ fn eval_function_inner(
             let value = eval_one(name, args, &mut eval_arg)?;
             null_or(value, |value| {
                 let day_number = int_value(&value)?;
-                if day_number <= 365 {
+                if !(366..3_652_500).contains(&day_number) {
                     return Ok(Value::Date(crate::types::ZERO_DATE));
                 }
                 let Some(days_from_ce) = day_number.checked_sub(365) else {
@@ -9700,13 +9719,14 @@ fn eval_function_inner(
                     } else {
                         compiler_keyword
                     };
-                    let document_location = format!("#{}", failure.instance_path());
+                    let document_location =
+                        json_schema_location(&failure.instance_path().to_string());
                     let mut schema_path = failure.schema_path().to_string();
                     let keyword_suffix = format!("/{compiler_keyword}");
                     if schema_path.ends_with(&keyword_suffix) {
                         schema_path.truncate(schema_path.len() - keyword_suffix.len());
                     }
-                    let schema_location = format!("#{schema_path}");
+                    let schema_location = json_schema_location(&schema_path);
                     serde_json::json!({
                         "valid": false,
                         "reason": format!(
@@ -9849,6 +9869,7 @@ fn eval_function_inner(
             }
             checked_json_value(crate::engine::json::build_object(&pairs))
         }
+        "__JSON_OBJECTAGG_KEY" => json_objectagg_key(eval_one(name, args, &mut eval_arg)?),
         "__JSON_AGG_VALUE" => eval_one(name, args, &mut eval_arg),
         "JSON_ARRAY" => {
             let mut nodes: Vec<Vec<u8>> = Vec::with_capacity(args.len());
@@ -9993,33 +10014,7 @@ where
                 Ok(Value::String(out))
             })
         }
-        "FROM_BASE64" => {
-            let value = eval_one(name, args, eval_arg)?;
-            null_or(value, |value| {
-                use base64::Engine;
-                // MySQL 8.0 FROM_BASE64 ignores ASCII whitespace (space,
-                // \n, \r, \t) inside the input — this is what makes it
-                // decode the line-wrapped output of TO_BASE64. Strip
-                // whitespace before decoding with the standard alphabet.
-                let input = string_value(&value);
-                let cleaned: Vec<u8> = input
-                    .as_bytes()
-                    .iter()
-                    .copied()
-                    .filter(|&b| !b.is_ascii_whitespace() && b != 0x0b)
-                    .collect();
-                let config = base64::engine::general_purpose::GeneralPurposeConfig::new()
-                    .with_decode_allow_trailing_bits(true);
-                let decoder = base64::engine::general_purpose::GeneralPurpose::new(
-                    &base64::alphabet::STANDARD,
-                    config,
-                );
-                match decoder.decode(&cleaned) {
-                    Ok(bytes) => Ok(Value::Bytes(bytes)),
-                    Err(_) => Ok(Value::Null),
-                }
-            })
-        }
+        "FROM_BASE64" => eval_from_base64(&eval_one(name, args, eval_arg)?),
         "EXPORT_SET" => {
             expect_arg_range(name, args, 3, 5)?;
             let values = eval_args(args, eval_arg)?;
@@ -10247,19 +10242,7 @@ where
                 Ok(Value::Null)
             })
         }
-        "BIT_COUNT" => {
-            let value = eval_one(name, args, eval_arg)?;
-            null_or(value, |value| {
-                if let Value::Bytes(bytes) = &value {
-                    return Ok(Value::Int(
-                        bytes.iter().map(|byte| byte.count_ones() as i64).sum(),
-                    ));
-                }
-                Ok(Value::Int(
-                    bit_aggregate_int_value(&value)?.count_ones() as i64
-                ))
-            })
-        }
+        "BIT_COUNT" => eval_bit_count(&eval_one(name, args, eval_arg)?),
         "DIV" => {
             expect_arg_count(name, args, 2)?;
             let values = eval_args(args, eval_arg)?;
@@ -10516,28 +10499,7 @@ where
         "JSON_MERGE_PATCH" | "JSON_MERGE_PRESERVE" => eval_json_merge(upper, name, args, eval_arg),
         "JSON_OVERLAPS" => eval_json_overlaps(name, args, eval_arg),
         "JSON_PRETTY" => eval_json_pretty(name, args, eval_arg),
-        "JSON_QUOTE" => {
-            let value = eval_one(name, args, eval_arg)?;
-            null_or(value, |value| {
-                if matches!(value, Value::Bytes(_)) {
-                    return Err(crate::error::catalog::ER_INVALID_JSON_CHARSET.error(
-                        "Cannot create a JSON value from a string with CHARACTER SET 'binary'.",
-                    ));
-                }
-                if !matches!(
-                    value,
-                    Value::String(_) | Value::SmallString(_) | Value::Bytes(_)
-                ) {
-                    return Err(error(
-                        crate::error::catalog::ER_INCORRECT_TYPE,
-                        "Incorrect type for argument 1 in function JSON_QUOTE",
-                    ));
-                }
-                Ok(Value::String(crate::engine::json::quote_text(
-                    &string_value_for_connection(&value)?,
-                )))
-            })
-        }
+        "JSON_QUOTE" => eval_json_quote(&eval_one(name, args, eval_arg)?),
         "JSON_SEARCH" => eval_json_search(name, args, eval_arg),
         "JSON_VALUE" => eval_json_value(name, args, eval_arg),
         "UUID_TO_BIN" => eval_uuid_to_bin(name, args, eval_arg),
@@ -10557,9 +10519,9 @@ where
         "IS_IPV4" | "IS_IPV4_COMPAT" | "IS_IPV4_MAPPED" | "IS_IPV6" => {
             eval_ip_predicate(upper, name, args, eval_arg)
         }
-        "COMPRESS" => eval_compress(name, args, eval_arg),
-        "UNCOMPRESS" => eval_uncompress(name, args, eval_arg),
-        "UNCOMPRESSED_LENGTH" => eval_uncompressed_length(name, args, eval_arg),
+        "COMPRESS" => eval_compress(&eval_one(name, args, eval_arg)?),
+        "UNCOMPRESS" => eval_uncompress(&eval_one(name, args, eval_arg)?),
+        "UNCOMPRESSED_LENGTH" => eval_uncompressed_length(&eval_one(name, args, eval_arg)?),
         "AES_ENCRYPT" => eval_aes(true, name, args, eval_arg),
         "AES_DECRYPT" => eval_aes(false, name, args, eval_arg),
         "RANDOM_BYTES" => {
@@ -10948,6 +10910,7 @@ where
                 return Ok(Value::Int(-1));
             }
             let target = &values[0];
+            let mut target_number = None;
             let mut idx: i64 = 0;
             for value in values.iter().skip(1) {
                 if matches!(value, Value::Null) {
@@ -10959,9 +10922,15 @@ where
                 }
                 let order = match try_exact_numeric_cmp(value, target) {
                     Some(order) => order,
-                    None => numeric(value)?
-                        .partial_cmp(&numeric(target)?)
-                        .unwrap_or(Ordering::Greater),
+                    None => {
+                        let number = match target_number {
+                            Some(number) => number,
+                            None => *target_number.insert(numeric(target)?),
+                        };
+                        numeric(value)?
+                            .partial_cmp(&number)
+                            .unwrap_or(Ordering::Greater)
+                    }
                 };
                 if order != Ordering::Greater {
                     idx += 1;
@@ -12106,29 +12075,35 @@ fn make_int_from_i128(mag: i128) -> Value {
 /// (`'1a' DIV 2` is 0, not 1), and a string with no numeric prefix publishes
 /// the additional 1366 conversion diagnostic before the usual 1292 warning.
 fn coerce_div_operand(value: &Value) -> Result<Value, QueryError> {
-    if let Value::Float(value) = value {
-        if value.is_finite() && f64::from(value.abs()) >= 1.0e65 {
-            let text = value.to_string();
-            let mantissa = text.split(['e', 'E']).next().unwrap_or(&text);
-            crate::engine::api::push_statement_warning(
-                crate::error::ConditionLevel::Warning,
-                crate::error::catalog::ER_TRUNCATED_WRONG_VALUE,
-                format!("Truncated incorrect DECIMAL value: '{mantissa}'"),
-            );
+    // DIV truncates the quotient of the decimal operands. Converting the
+    // other operand to f64 first loses integers above 2^53 and can move
+    // an exact quotient below the truncation boundary.
+    if matches!(value, Value::Float(_) | Value::Double(_)) {
+        let mut buffer = ryu::Buffer::new();
+        let text = match value {
+            Value::Float(n) if n.is_finite() => buffer.format_finite(*n),
+            Value::Double(n) if n.is_finite() && n.abs() < 1.0e65 => buffer.format_finite(*n),
+            Value::Double(n) if n.is_finite() => {
+                let text = n.to_string();
+                let mantissa = text.split(['e', 'E']).next().unwrap_or(&text);
+                crate::engine::api::push_statement_warning(
+                    crate::error::ConditionLevel::Warning,
+                    crate::error::catalog::ER_TRUNCATED_WRONG_VALUE,
+                    format!("Truncated incorrect DECIMAL value: '{mantissa}'"),
+                );
+                return Ok(value.clone());
+            }
+            _ => return Ok(value.clone()),
+        };
+        if let Some((magnitude, scale)) = crate::util::decimal::parse_exact_decimal_str(text) {
+            return Ok(make_exact_decimal_value(magnitude, scale));
         }
-        return Ok(Value::Float(*value));
-    }
-    if let Value::Double(value) = value {
-        if value.is_finite() && value.abs() >= 1.0e65 {
-            let text = value.to_string();
-            let mantissa = text.split(['e', 'E']).next().unwrap_or(&text);
-            crate::engine::api::push_statement_warning(
-                crate::error::ConditionLevel::Warning,
-                crate::error::catalog::ER_TRUNCATED_WRONG_VALUE,
-                format!("Truncated incorrect DECIMAL value: '{mantissa}'"),
-            );
+        if let Some((magnitude, scale)) = crate::util::decimal::parse_exact_decimal_big(text) {
+            return Ok(Value::from_exact_decimal(
+                crate::util::decimal::ExactDecimal::Big(magnitude, scale),
+            ));
         }
-        return Ok(Value::Double(*value));
+        return Ok(value.clone());
     }
     let text = match value {
         Value::String(text) | Value::Decimal(text) => text.as_str(),
@@ -12150,30 +12125,14 @@ fn coerce_div_operand(value: &Value) -> Result<Value, QueryError> {
         return Ok(Value::Decimal(text.trim().to_string()));
     }
 
-    let parsed = crate::util::decimal::parse_lenient_f64(text);
-    if parsed.clean {
-        // Empty/all-whitespace strings convert to zero without a warning.
-        return Ok(Value::DecimalCompact(0, 0));
+    // An invalid prefix (including empty text) is one DECIMAL conversion
+    // condition. The field-assignment diagnostic belongs to the DML layer.
+    let condition = crate::error::catalog::ER_TRUNCATED_WRONG_VALUE
+        .error(format!("Truncated incorrect DECIMAL value: '{text}'"));
+    if strict_dml_expression() {
+        return Err(condition);
     }
-    let trimmed = text.trim_matches(|character: char| character.is_ascii_whitespace());
-    let unsigned = trimmed
-        .strip_prefix('+')
-        .or_else(|| trimmed.strip_prefix('-'))
-        .unwrap_or(trimmed);
-    let mantissa = unsigned.strip_prefix('.').unwrap_or(unsigned);
-    let has_numeric_prefix = mantissa.as_bytes().first().is_some_and(u8::is_ascii_digit);
-    if !has_numeric_prefix {
-        crate::engine::api::push_statement_warning(
-            crate::error::ConditionLevel::Warning,
-            crate::error::catalog::ER_TRUNCATED_WRONG_VALUE_FOR_FIELD,
-            "Incorrect DECIMAL value: '0' for column '' at row -1",
-        );
-    }
-    crate::engine::api::push_statement_warning(
-        crate::error::ConditionLevel::Warning,
-        crate::error::catalog::ER_TRUNCATED_WRONG_VALUE,
-        format!("Truncated incorrect DECIMAL value: '{text}'"),
-    );
+    crate::engine::api::push_statement_condition(crate::error::ConditionLevel::Warning, &condition);
     let prefix = crate::util::decimal::numeric_prefix(text);
     if let Some((magnitude, scale)) = crate::util::decimal::parse_exact_decimal_str(prefix) {
         return Ok(make_exact_decimal_value(magnitude, scale));
@@ -12220,8 +12179,11 @@ pub(crate) fn eval_int_div_values(left: &Value, right: &Value) -> Result<Value, 
 
 fn eval_int_div_values_inner(left: &Value, right: &Value) -> Result<Value, QueryError> {
     let left = coerce_div_operand(left)?;
+    if matches!(left, Value::Null) {
+        return Ok(Value::Null);
+    }
     let right = coerce_div_operand(right)?;
-    if matches!(left, Value::Null) || matches!(right, Value::Null) {
+    if matches!(right, Value::Null) {
         return Ok(Value::Null);
     }
     match (&left, &right) {
@@ -12246,6 +12208,9 @@ fn eval_int_div_values_inner(left: &Value, right: &Value) -> Result<Value, Query
         (Value::Int(left), Value::Int(right)) => {
             if *right == 0 {
                 return division_by_zero_value();
+            }
+            if *left == i64::MIN && *right == 1 {
+                return Err(integer_overflow_error(false));
             }
             return left
                 .checked_div(*right)
@@ -12473,10 +12438,7 @@ fn div_character_operands_use_decimal_conversion_diagnostics() {
             .iter()
             .map(|warning| warning.code())
             .collect::<Vec<_>>(),
-        vec![
-            crate::error::catalog::ER_TRUNCATED_WRONG_VALUE_FOR_FIELD.code(),
-            crate::error::catalog::ER_TRUNCATED_WRONG_VALUE.code(),
-        ]
+        vec![crate::error::catalog::ER_TRUNCATED_WRONG_VALUE.code()]
     );
 }
 
@@ -12599,20 +12561,27 @@ fn warn_invalid_logarithm() -> Value {
     Value::Null
 }
 
-/// MySQL `CONV(N, from_base, to_base)`: 64-bit unsigned arithmetic. The
-/// digit prefix of `n` is parsed in `from_base` (warning 1292 on trailing
-/// garbage), saturating at u64::MAX; a leading `-` wraps two's-complement.
-/// A negative `to_base` formats the value as signed.
-pub(crate) fn parse_conv(n: &str, from_base: u32) -> Option<(u64, bool)> {
-    let trimmed = n.trim();
-    if trimmed.is_empty() {
+/// Parse the longest digit prefix. Missing digits or saturation warn,
+/// while a suffix after a valid prefix terminates conversion silently.
+/// Negative input bases select the signed 64-bit range before formatting.
+pub(crate) fn parse_conv(n: &str, from_base: i64) -> Option<(u64, bool)> {
+    if n.is_empty() {
         return None;
     }
+    let trimmed = n.trim_start();
     let (negative, body) = match trimmed.as_bytes().first() {
         Some(b'-') => (true, &trimmed[1..]),
         Some(b'+') => (false, &trimmed[1..]),
         _ => (false, trimmed),
     };
+    let limit = if from_base > 0 {
+        u64::MAX
+    } else if negative {
+        i64::MIN.unsigned_abs()
+    } else {
+        i64::MAX as u64
+    };
+    let radix = from_base.unsigned_abs();
     let mut magnitude: u64 = 0;
     let mut consumed = 0usize;
     let mut saturated = false;
@@ -12623,17 +12592,17 @@ pub(crate) fn parse_conv(n: &str, from_base: u32) -> Option<(u64, bool)> {
             b'A'..=b'Z' => (b - b'A' + 10) as u64,
             _ => break,
         };
-        if digit >= from_base as u64 {
+        if digit >= radix {
             break;
         }
         magnitude = match magnitude
-            .checked_mul(from_base as u64)
+            .checked_mul(radix)
             .and_then(|m| m.checked_add(digit))
         {
-            Some(m) => m,
-            None => {
+            Some(m) if m <= limit => m,
+            _ => {
                 saturated = true;
-                u64::MAX
+                limit
             }
         };
         consumed += 1;
@@ -12641,15 +12610,14 @@ pub(crate) fn parse_conv(n: &str, from_base: u32) -> Option<(u64, bool)> {
             break;
         }
     }
-    if saturated {
-        magnitude = u64::MAX;
-    }
-    let value = if negative && !saturated {
+    let value = if saturated && negative && from_base > 0 {
+        0
+    } else if negative {
         0u64.wrapping_sub(magnitude)
     } else {
         magnitude
     };
-    Some((value, saturated || consumed < body.len() || consumed == 0))
+    Some((value, saturated || consumed == 0))
 }
 
 /// Append radix digits without allocating an intermediate per-row string.
@@ -12682,6 +12650,9 @@ pub(crate) fn append_conv_digits(value: u64, to_base: i64, out: &mut Vec<u8>) {
 // BIN/OCT consume decimal digits from text. A real prepared parameter
 // instead has the numeric domain inferred during preparation.
 fn radix_string_prefix(value: &Value, expr: &Expr) -> Option<u64> {
+    if matches!(value, Value::Float(_) | Value::Double(_)) {
+        return parse_conv(&string_value(value), 10).map(|(n, _)| n);
+    }
     if !value_is_stringish(value)
         || (matches!(expr, Expr::Placeholder(_))
             && !crate::engine::params::auto_parameterized_active())
@@ -12693,10 +12664,19 @@ fn radix_string_prefix(value: &Value, expr: &Expr) -> Option<u64> {
     if !digits.as_bytes().first().is_some_and(u8::is_ascii_digit) {
         return None;
     }
-    parse_conv(&text, 10).map(|(n, _)| n)
+    parse_conv(&text, 10).map(|(n, warning)| {
+        if warning && digits.bytes().all(|b| b.is_ascii_digit()) {
+            crate::engine::api::push_statement_warning(
+                crate::error::ConditionLevel::Warning,
+                crate::error::catalog::ER_TRUNCATED_WRONG_VALUE,
+                format!("Truncated incorrect INTEGER value: '{text}'"),
+            );
+        }
+        n
+    })
 }
 
-fn eval_conv(n: &str, from_base: u32, to_base: i64) -> Value {
+fn eval_conv(n: &str, from_base: i64, to_base: i64) -> Value {
     let Some((value, warning)) = parse_conv(n, from_base) else {
         return Value::Null;
     };
@@ -12955,23 +12935,6 @@ pub(crate) fn extract_datetime_part(
         return Ok(Value::Int(0));
     }
 
-    if reject_zero_date_text(value) {
-        return Ok(warn_invalid_temporal_cast("date", value));
-    }
-    // MySQL's zero date: YEAR()/MONTH()/DAYOFMONTH() (and the time
-    // parts, which are all zero) extract 0; units that identify a real
-    // calendar day (weekday, day-of-year, week) are NULL.
-    if is_zero_datetime_value(value) {
-        return Ok(match part.as_str() {
-            "YEAR" | "YEARS" => Value::Int(0),
-            "MONTH" | "MONTHS" | "DAY" | "DAYS" | "DAYOFMONTH" | "HOUR" | "HOURS" | "MINUTE"
-            | "MINUTES" | "SECOND" | "SECONDS" | "MICROSECOND" | "MICROSECONDS" | "QUARTER" => {
-                Value::Int(0)
-            }
-            "DATE" => Value::String("0000-00-00".to_string()),
-            _ => Value::Null,
-        });
-    }
     // Invalid/incomplete DATE values retain their declared components in a
     // tagged payload. Interpreting that payload as epoch days/micros produces
     // unrelated negative years and disagrees with typed column extraction.
@@ -12998,6 +12961,53 @@ pub(crate) fn extract_datetime_part(
         if let Some(component) = component {
             return Ok(Value::Int(i64::from(component)));
         }
+    }
+    if matches!(
+        part.as_str(),
+        "HOUR"
+            | "HOURS"
+            | "MINUTE"
+            | "MINUTES"
+            | "SECOND"
+            | "SECONDS"
+            | "MICROSECOND"
+            | "MICROSECONDS"
+    ) {
+        return match parse_time_value_components(value) {
+            Ok((negative, h, m, s, us)) => Ok(Value::Int(
+                (if negative && name.eq_ignore_ascii_case("EXTRACT") {
+                    -1
+                } else {
+                    1
+                }) * i64::from(match part.as_str() {
+                    "HOUR" | "HOURS" => h,
+                    "MINUTE" | "MINUTES" => m,
+                    "SECOND" | "SECONDS" => s,
+                    _ => us,
+                }),
+            )),
+            Err(err) => Ok(warn_invalid_temporal_function("time", value, err)),
+        };
+    }
+    if let Some(normalized) = normalize_sql_date_delimiters(value) {
+        return extract_datetime_part(name, &part, &normalized);
+    }
+    if reject_zero_date_text(value) {
+        return Ok(warn_invalid_temporal_cast("date", value));
+    }
+    // MySQL's zero date: YEAR()/MONTH()/DAYOFMONTH() (and the time
+    // parts, which are all zero) extract 0; units that identify a real
+    // calendar day (weekday, day-of-year, week) are NULL.
+    if is_zero_datetime_value(value) {
+        return Ok(match part.as_str() {
+            "YEAR" | "YEARS" => Value::Int(0),
+            "MONTH" | "MONTHS" | "DAY" | "DAYS" | "DAYOFMONTH" | "HOUR" | "HOURS" | "MINUTE"
+            | "MINUTES" | "SECOND" | "SECONDS" | "MICROSECOND" | "MICROSECONDS" | "QUARTER" => {
+                Value::Int(0)
+            }
+            "DATE" => Value::String("0000-00-00".to_string()),
+            _ => Value::Null,
+        });
     }
     let partial = match value {
         Value::String(_) | Value::SmallString(_) | Value::Bytes(_) | Value::Decimal(_) => {
@@ -13026,33 +13036,6 @@ pub(crate) fn extract_datetime_part(
             "YEAR_MONTH" => Value::Int((p.year * 100 + p.month) as i64),
             _ => Value::Null,
         });
-    }
-    if matches!(
-        part.as_str(),
-        "HOUR"
-            | "HOURS"
-            | "MINUTE"
-            | "MINUTES"
-            | "SECOND"
-            | "SECONDS"
-            | "MICROSECOND"
-            | "MICROSECONDS"
-    ) {
-        return match parse_time_value_components(value) {
-            Ok((negative, h, m, s, us)) => Ok(Value::Int(
-                (if negative && name.eq_ignore_ascii_case("EXTRACT") {
-                    -1
-                } else {
-                    1
-                }) * i64::from(match part.as_str() {
-                    "HOUR" | "HOURS" => h,
-                    "MINUTE" | "MINUTES" => m,
-                    "SECOND" | "SECONDS" => s,
-                    _ => us,
-                }),
-            )),
-            Err(err) => Ok(warn_invalid_temporal_function("time", value, err)),
-        };
     }
     let duration_domain = matches!(
         part.as_str(),
@@ -13434,6 +13417,7 @@ pub(crate) struct BitAggregateState {
 }
 
 impl BitAggregateState {
+    #[cfg(test)]
     pub(crate) fn new(mode: &'static str) -> Self {
         Self {
             mode,
@@ -13566,6 +13550,12 @@ impl BitAggregateState {
     pub(crate) fn finish(self) -> Result<Value, QueryError> {
         if let Some(err) = self.error {
             return Err(err);
+        }
+        if self.value.is_none() && self.empty_binary_width.is_some_and(|n| n > 511) {
+            return Err(error(
+                crate::error::catalog::ER_INVALID_BITWISE_AGGREGATE_OPERANDS_SIZE,
+                "Binary operands of bitwise aggregate functions must not exceed 511 bytes",
+            ));
         }
         Ok(self.value.unwrap_or_else(|| {
             if let Some(width) = self.empty_binary_width {
@@ -13953,7 +13943,19 @@ pub(crate) fn mysql_case_char(c: char, upper: bool) -> char {
 /// Full-string equality under the default collation, for the
 /// set-membership functions (`FIND_IN_SET` / `FIELD`). Binary-string
 /// operands must stay on byte equality at the call site.
-pub(crate) fn find_in_set_strings_equal(left: &str, right: &str, collation: Option<u16>) -> bool {
+pub(crate) fn find_in_set_text(needle: &str, haystack: &str, collation: Option<u16>) -> usize {
+    // This byte-length check precedes collation matching and applies to
+    // the complete list, including its delimiters.
+    if haystack.is_empty() || needle.len() > haystack.len() {
+        return 0;
+    }
+    haystack
+        .split(',')
+        .position(|part| find_in_set_strings_equal(part, needle, collation))
+        .map_or(0, |i| i + 1)
+}
+
+fn find_in_set_strings_equal(left: &str, right: &str, collation: Option<u16>) -> bool {
     let mut info = *collation
         .and_then(crate::charset::resolve_collation_id)
         .unwrap_or_else(crate::charset::default_collation_info);
@@ -14787,8 +14789,13 @@ fn reject_zero_date_text(value: &Value) -> bool {
 }
 
 pub(crate) fn eval_date_format_values(v: &Value, fmt: &Value) -> Result<Value, QueryError> {
+    if let Some(normalized) = normalize_sql_date_delimiters(v) {
+        return eval_date_format_values(&normalized, fmt);
+    }
     if value_is_numeric(v) && numeric(v).is_ok_and(|n| (0.0..1.0).contains(&n)) {
-        warn_invalid_temporal_cast("datetime", v);
+        if !numeric_zero_date(v) {
+            warn_invalid_temporal_cast("datetime", v);
+        }
         return Ok(Value::String(mysql_date_format_components(
             (0, 0, 0, 0, 0, 0, 0),
             &str_value(fmt),
@@ -14803,7 +14810,11 @@ pub(crate) fn eval_date_format_values(v: &Value, fmt: &Value) -> Result<Value, Q
         Value::String(_) | Value::SmallString(_) | Value::Bytes(_) | Value::Decimal(_)
     ) {
         if let Some(dt) = parse_datetime_text_fast(str_value(v).trim()) {
-            return Ok(Value::String(mysql_date_format(&dt, &format)));
+            return match datetime_to_microseconds(dt, v) {
+                Ok(dt) => Ok(Value::String(mysql_date_format(&dt, &format))),
+                Err(e) if strict_dml_expression() => Err(e),
+                Err(_) => Ok(warn_invalid_temporal_cast("datetime", v)),
+            };
         }
     }
     let tagged = match v {
@@ -14969,6 +14980,19 @@ fn mysql_date_format_components(
     out
 }
 
+// Startup-scoped so plans and folded expressions cannot cross modes.
+pub(crate) fn mysql80_expression_compat() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        crate::startup_config::var("WB_MYSQL80_EXPRESSION_COMPAT").is_ok_and(|value| {
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "on" | "1" | "true" | "yes"
+            )
+        })
+    })
+}
+
 /// `UNIX_TIMESTAMP()` — epoch seconds, honouring `SET timestamp`.
 pub(crate) fn eval_unix_timestamp_noarg() -> Value {
     let now = session_utc_now();
@@ -14983,6 +15007,9 @@ pub(crate) fn eval_unix_timestamp_value(v: &Value) -> Result<Value, QueryError> 
             return Ok(Value::Int(0));
         }
         let secs = micros.div_euclid(1_000_000);
+        if secs > 32_536_771_199 && mysql80_expression_compat() {
+            return Ok(Value::Int(0));
+        }
         let frac = micros.rem_euclid(1_000_000) as u32;
         if secs < 0 {
             return Ok(Value::Int(0));
@@ -15009,7 +15036,9 @@ pub(crate) fn eval_unix_timestamp_value(v: &Value) -> Result<Value, QueryError> 
     let epoch = tz.utc_from_local(local_epoch);
     let micros = dt.and_utc().timestamp_subsec_micros();
     // MySQL clamps out-of-range (pre-1970) to 0.
-    if !(0..=crate::types::MAX_TIMESTAMP_SECONDS).contains(&epoch) {
+    if !(0..=crate::types::MAX_TIMESTAMP_SECONDS).contains(&epoch)
+        || (epoch > 32_536_771_199 && mysql80_expression_compat())
+    {
         return Ok(Value::Int(0));
     }
     Ok(if micros == 0 {
@@ -15034,6 +15063,10 @@ fn unix_timestamp_text_parts(text: &str) -> Option<crate::util::temporal::DateTi
 
 fn unix_timestamp_text_fsp(text: &str) -> u8 {
     let Some(parts) = unix_timestamp_text_parts(text) else {
+        if text.contains(':') && date_context_colon_value(&Value::String(text.to_owned())).is_some()
+        {
+            return 0;
+        }
         return 6;
     };
     text.rsplit_once('.').map_or(0, |(main, fraction)| {
@@ -15045,24 +15078,53 @@ fn unix_timestamp_text_fsp(text: &str) -> u8 {
     })
 }
 
-pub(crate) fn eval_unix_timestamp_scalar_value(v: &Value) -> Result<Value, QueryError> {
-    match eval_unix_timestamp_value(v) {
-        Ok(value) => Ok(value),
+pub(crate) fn eval_unix_timestamp_scalar_value(
+    v: &Value,
+    dynamic: bool,
+) -> Result<Value, QueryError> {
+    let normalized = normalize_sql_date_delimiters(v);
+    let v = normalized.as_ref().unwrap_or(v);
+    let result = match eval_unix_timestamp_value(v) {
+        Ok(value) => value,
         Err(err) if !strict_dml_expression() => {
-            warn_invalid_temporal_function("datetime", v, err);
-            let fsp = if matches!(v, Value::String(_) | Value::SmallString(_)) {
-                unix_timestamp_text_fsp(&str_value(v))
-            } else {
-                0
-            };
-            Ok(if fsp == 0 {
-                Value::Int(0)
-            } else {
-                Value::DecimalCompact(0, fsp)
-            })
+            if !(numeric_zero_date(v)
+                || is_zero_datetime_value(v)
+                || unix_timestamp_text_parts(&str_value(v))
+                    .is_some_and(|p| p.month == 0 || p.day == 0))
+            {
+                warn_invalid_temporal_function("datetime", v, err);
+            }
+            Value::Int(0)
         }
-        Err(err) => Err(err),
+        Err(err) => return Err(err),
+    };
+    // A dynamic character field has a six-place result even when the
+    // particular row is integral. Literals have a fixed, inferred scale.
+    let fsp = match v {
+        Value::String(_) | Value::SmallString(_) | Value::Bytes(_) if dynamic => 6,
+        Value::String(_) | Value::SmallString(_) => unix_timestamp_text_fsp(&str_value(v)),
+        Value::DecimalCompact(_, s) | Value::Decimal128(_, s) => (*s).min(6),
+        Value::Decimal(_) | Value::DecimalWide(_) => {
+            v.exact_decimal().map_or(0, |d| d.scale().min(6))
+        }
+        _ => 0,
+    };
+    if fsp > 0 {
+        if let Value::Int(sec) = result {
+            return Ok(make_exact_decimal_value(
+                i128::from(sec) * 10_i128.pow(u32::from(fsp)),
+                fsp,
+            ));
+        }
+        if let Some(d) = result.exact_decimal() {
+            if d.scale() != fsp {
+                return Ok(Value::from_exact_decimal(
+                    crate::util::decimal::rescale_exact(d, fsp, false),
+                ));
+            }
+        }
     }
+    Ok(result)
 }
 
 fn temporal_month_component(v: &Value) -> Result<Option<u32>, QueryError> {
@@ -15149,6 +15211,9 @@ pub(crate) fn eval_dayofyear_value(v: &Value) -> Result<Value, QueryError> {
 }
 
 pub(crate) fn eval_last_day_value(v: &Value) -> Result<Value, QueryError> {
+    if let Some(normalized) = normalize_sql_date_delimiters(v) {
+        return eval_last_day_value(&normalized);
+    }
     if let Some(parts) =
         crate::util::temporal::parse_delimited_datetime_components(&string_value(v))
     {
@@ -15550,6 +15615,20 @@ pub(crate) fn eval_date_add_values(
 /// date to NULL (anything that needs a real calendar day: weekday
 /// names, day-of-year, week numbers, date arithmetic). Returns
 /// `Ok(None)` for the zero date so the caller can yield `Value::Null`.
+// Recognize a deprecated separator only in date contexts. Parsing for
+// metadata and speculative conversions must never emit a diagnostic.
+fn normalize_sql_date_delimiters(value: &Value) -> Option<Value> {
+    let normalized = date_context_colon_value(value)?;
+    let text = str_value(value);
+    let pos = text.find(':')?;
+    crate::engine::api::push_statement_warning(
+        crate::error::ConditionLevel::Warning,
+        crate::error::catalog::ER_WARN_DEPRECATED_DATETIME_DELIMITER,
+        format!("Delimiter ':' in position {pos} in datetime value '{text}' at row 1 is deprecated. Prefer the standard '-'."),
+    );
+    Some(normalized)
+}
+
 fn date_context_colon_value(value: &Value) -> Option<Value> {
     let text = match value {
         Value::String(s) => s.as_str(),
@@ -15559,7 +15638,11 @@ fn date_context_colon_value(value: &Value) -> Option<Value> {
     if !text.contains(':') || text.contains([' ', 'T', '-', '.']) {
         return None;
     }
-    let normalized = text.replace(':', "-");
+    let normalized = if text == "00:00:00" {
+        "0000-00-00".to_owned()
+    } else {
+        text.replace(':', "-")
+    };
     crate::util::temporal::parse_delimited_datetime_components(&normalized)?;
     Some(Value::String(normalized))
 }
@@ -15688,6 +15771,47 @@ pub(crate) fn parse_datetime_text_fast(text: &str) -> Option<NaiveDateTime> {
 }
 
 pub(crate) fn parse_datetime(value: &Value) -> Result<NaiveDateTime, QueryError> {
+    let datetime = parse_datetime_raw(value)?;
+    if matches!(
+        value,
+        Value::Date(_) | Value::DateTime(_) | Value::Timestamp(_) | Value::Time(_)
+    ) {
+        return Ok(datetime);
+    }
+    datetime_to_microseconds(datetime, value)
+}
+
+// Normalize before extracting calendar fields. CAST(... AS DATETIME(fsp))
+// and comparisons have their own rounding rules and consume the raw input.
+fn datetime_to_microseconds(dt: NaiveDateTime, value: &Value) -> Result<NaiveDateTime, QueryError> {
+    let nanos = dt.nanosecond() % 1000;
+    // Compact datetime parsing can already have discarded the seventh
+    // digit. Avoid a second conversion for typed temporal inputs.
+    let round = nanos >= 500 || (nanos == 0 && comparison_fraction_rounds_up(value));
+    if nanos == 0 && !round {
+        return Ok(dt);
+    }
+    let carry = round
+        && session_temporal_sql_mode_bits()
+            & crate::engine::api::TEMPORAL_MODE_TIME_TRUNCATE_FRACTIONAL
+            == 0;
+    chrono::DateTime::from_timestamp_micros(dt.and_utc().timestamp_micros() + i64::from(carry))
+        .map(|v| v.naive_utc())
+        .filter(|v| v.year() <= 9999)
+        .ok_or_else(|| {
+            crate::engine::api::push_statement_warning(
+                crate::error::ConditionLevel::Warning,
+                crate::error::catalog::ER_DATETIME_FUNCTION_OVERFLOW,
+                "Datetime function: datetime field overflow",
+            );
+            error(
+                crate::error::catalog::ER_TRUNCATED_WRONG_VALUE,
+                "incorrect datetime value",
+            )
+        })
+}
+
+fn parse_datetime_raw(value: &Value) -> Result<NaiveDateTime, QueryError> {
     // Binary temporal fast path — a `Value::DateTime` / `Value::Date`
     // straight off a column decode converts numerically instead of the
     // format-to-text + chrono-reparse round trip. The zero sentinels
@@ -16013,7 +16137,7 @@ fn parse_datetime_for_comparison(value: &Value) -> Result<NaiveDateTime, QueryEr
             ));
         }
     }
-    let datetime = parse_datetime(value)?;
+    let datetime = parse_datetime_raw(value)?;
     let round_up = datetime.nanosecond() % 1000 >= 500 || comparison_fraction_rounds_up(value);
     let micros = datetime.and_utc().timestamp_micros() + i64::from(round_up);
     chrono::DateTime::from_timestamp_micros(micros)
@@ -17906,9 +18030,10 @@ pub(crate) fn hex_value(value: &Value) -> Result<Value, QueryError> {
         // unsigned two's-complement representation, matching CONV.
         Value::Int(v) => Ok(Value::String(format!("{:X}", *v as u64))),
         Value::UInt(v) => Ok(Value::String(format!("{:X}", v))),
-        Value::Float(_)
-        | Value::Double(_)
-        | Value::Decimal(_)
+        Value::Float(_) | Value::Double(_) => {
+            Ok(Value::String(format!("{:X}", to_u64_bitwise(value)?)))
+        }
+        Value::Decimal(_)
         | Value::DecimalCompact(_, _)
         | Value::Decimal128(..)
         | Value::DecimalWide(..) => {
@@ -18146,8 +18271,8 @@ pub(crate) fn eval_regexp_like_values(values: &[Value]) -> Result<Value, QueryEr
     if regexp_binary::binary_operands(values, 2)? {
         return regexp_binary::evaluate("REGEXP_LIKE", values);
     }
-    let re = mysql_regex_for_operand(&string_value(&values[1]), values.get(2), false)?;
-    let text = string_value(&values[0]);
+    let re = mysql_regex_for_operand(&str_value(&values[1]), values.get(2), false)?;
+    let text = str_value(&values[0]);
     if re.accepts_fast_positive(text.as_bytes()) {
         if re.is_match_line_free(&text) {
             return Ok(Value::Int(1));
@@ -18579,6 +18704,11 @@ pub(crate) fn eval_regexp_replace_values(values: Vec<Value>) -> Result<Value, Qu
         let re = mysql_regex_for_operand(&pat, values.get(5), binary)?;
         let _memory = re.search_scope(&expr)?;
         let start_byte = regexp_start_byte_allow_end(&expr, pos)?;
+        // Validate the pattern and start position even on empty input.
+        // Replacement references are evaluated only for a real subject.
+        if expr.is_empty() {
+            return Ok(Value::String(String::new()));
+        }
         let mut parsed_replacement = None;
         let mut bytes = Vec::new();
         let mut copied = 0;
@@ -19101,6 +19231,13 @@ fn resolve_tz_spec_uncached(trimmed: &str) -> Result<TzSpec, QueryError> {
     }
 }
 
+pub(crate) fn json_objectagg_key(value: Value) -> Result<Value, QueryError> {
+    if matches!(value, Value::Bytes(_) | Value::Geometry(_)) {
+        return Err(crate::engine::json::binary_charset_error());
+    }
+    Ok(value)
+}
+
 fn json_doc_arg(
     value: &Value,
     arg: usize,
@@ -19128,6 +19265,21 @@ fn json_doc_arg(
     }
 }
 
+// The validator returns a JSON Pointer. Escape its UTF-8 bytes as a URI
+// fragment without escaping the pointer separators or tilde sequences.
+fn json_schema_location(pointer: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::from("#");
+    for byte in pointer.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
 /// Preserve schema-before-document parsing errors on a miss. A text cache
 /// hit already proves the schema valid, so only the document needs decoding.
 fn json_schema_validator_and_document(
@@ -19142,6 +19294,22 @@ fn json_schema_validator_and_document(
     QueryError,
 > {
     use crate::engine::func_cache::JsonSchemaInput;
+    use crate::engine::json::schema_numbers;
+    if schema_numbers::needs_exact(schema_value) || schema_numbers::needs_exact(document_value) {
+        let schema = json_doc_bytes(schema_value, 1, function)?;
+        let document = json_doc_bytes(document_value, 2, function)?;
+        let (schema, document) = schema_numbers::project(&schema, &document)?;
+        if !schema.is_object() {
+            return Err(crate::error::catalog::ER_INVALID_JSON_TYPE
+                .error("The JSON Schema document must be an object."));
+        }
+        // The projected bounds may depend on the document. Only the
+        // canonical schema cache may be used, never a raw-input alias.
+        return Ok((
+            crate::engine::func_cache::cached_json_schema(&schema)?,
+            document,
+        ));
+    }
     let input = match schema_value {
         Value::String(text) => Some(JsonSchemaInput::Text(text)),
         Value::SmallString(text) => std::str::from_utf8(text).ok().map(JsonSchemaInput::Text),
@@ -19266,7 +19434,7 @@ fn json_doc_strict_bytes(value: &Value, arg: usize, function: &str) -> Result<Ve
     match value {
         Value::Json(bytes) => Ok(bytes.clone()),
         Value::String(_) | Value::SmallString(_) => {
-            crate::engine::json::parse_text(&string_value(value), arg, function)
+            crate::engine::json::parse_text(&str_value(value), arg, function)
         }
         Value::Bytes(_) => Err(crate::engine::json::binary_charset_error()),
         _ => Err(error(
@@ -19320,24 +19488,30 @@ fn json_extract_binary<P: AsRef<str>>(doc_bytes: &[u8], paths: &[P]) -> Result<V
         }
     }
     let mut matched = smallvec::SmallVec::<[JsonbRef<'_>; 8]>::new();
-    let mut wrap = paths.len() > 1;
+    let mut previous: Option<
+        std::sync::Arc<crate::engine::func_cache::Governed<crate::engine::json::JsonPath>>,
+    > = None;
+    let mut parent = None;
     for p in paths {
         let path = match single.take() {
             Some(path) => path,
             None => crate::engine::func_cache::cached_json_path(p.as_ref())?,
         };
         if path.has_wildcard {
-            wrap = true;
-        }
-        for node in path.eval(root) {
-            matched.push(node);
+            matched.extend(path.eval(root));
+            previous = None;
+        } else {
+            let (prefix, node) =
+                path.eval_sibling(root, previous.as_deref().map(|p| (&**p, parent)));
+            if let Some(node) = node {
+                matched.push(node);
+            }
+            previous = Some(path);
+            parent = prefix;
         }
     }
     if matched.is_empty() {
         return Ok(Value::Null);
-    }
-    if matched.len() == 1 && !wrap {
-        return Ok(Value::Json(matched[0].to_owned_bytes()));
     }
     let mut bytes = Vec::new();
     crate::engine::json::append_borrowed_array(&matched, &mut bytes)?;
@@ -19407,7 +19581,8 @@ where
             &append_value,
             expr_is_boolean_typed(&pair[1]),
         ))?;
-        let segments = parse_json_path(&path)?;
+        let parsed = crate::engine::func_cache::cached_json_path(&path)?;
+        let segments = parsed.concrete_legs()?;
         json_array_append_at_path(&mut doc, &segments, append_val);
     }
     checked_json_value(doc.encode())
@@ -19429,7 +19604,7 @@ fn json_array_append_at_path(
         return true;
     };
     match first {
-        JsonPathSegment::Key(key) => value
+        JsonPathSegment::Member(key) => value
             .object_get_mut(key)
             .is_some_and(|next| json_array_append_at_path(next, rest, append_value)),
         _ if matches!(value, OwnedJsonb::Array(_)) => {
@@ -19479,7 +19654,7 @@ where
             return Ok(Value::Null);
         }
         let jp = crate::engine::func_cache::cached_json_path(&json_path_text(path)?)?;
-        if jp.eval(root).is_empty() {
+        if jp.first_matches(root, 1).is_empty() {
             all_hit = false;
             if one {
                 continue;
@@ -19646,21 +19821,69 @@ where
     })
 }
 
+// Sort borrowed nodes only when repeated scans would dominate. The
+// comparator also handles equal numbers with distinct JSONB tags.
+fn json_sorted_members(
+    indexed: crate::engine::json::JsonbRef<'_>,
+    probes: crate::engine::json::JsonbRef<'_>,
+    all: bool,
+) -> Option<bool> {
+    use crate::engine::json::{compare_nodes, JsonbRef};
+    let len = indexed.container_len()?;
+    if len < 32 || probes.container_len()? < 32 {
+        return None;
+    }
+    let mut charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+    charge
+        .add_non_spillable(len.checked_mul(std::mem::size_of::<JsonbRef>())?)
+        .ok()?;
+    let mut sorted = Vec::with_capacity(len);
+    for n in indexed.array_iter() {
+        // A nested element can contain a candidate without equalling it.
+        if all && (n.is_array() || n.is_object()) {
+            return None;
+        }
+        sorted.push(n);
+    }
+    sorted.sort_unstable_by(|a, b| compare_nodes(*a, *b));
+    let found = |candidate| {
+        sorted
+            .binary_search_by(|v| compare_nodes(*v, candidate))
+            .is_ok()
+    };
+    Some(if all {
+        probes.array_iter().all(found)
+    } else {
+        probes.array_iter().any(found)
+    })
+}
+
 pub(crate) fn json_overlaps(
     left: crate::engine::json::JsonbRef<'_>,
     right: crate::engine::json::JsonbRef<'_>,
 ) -> bool {
     let equal = |a, b| crate::engine::json::compare_nodes(a, b) == std::cmp::Ordering::Equal;
     if left.is_array() && right.is_array() {
-        left.array_iter()
-            .any(|a| right.array_iter().any(|b| equal(a, b)))
+        let (small, large) = if left.container_len() <= right.container_len() {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let mut candidates = large.array_iter();
+        let Some(first) = candidates.next() else {
+            return false;
+        };
+        if small.array_iter().any(|v| equal(v, first)) {
+            return true;
+        }
+        json_sorted_members(small, large, false)
+            .unwrap_or_else(|| candidates.any(|a| small.array_iter().any(|b| equal(a, b))))
     } else if left.is_array() {
         left.array_iter().any(|a| equal(a, right))
     } else if right.is_array() {
         right.array_iter().any(|b| equal(left, b))
     } else if left.is_object() && right.is_object() {
-        left.object_iter()
-            .any(|(key, value)| right.get(key).is_some_and(|other| equal(value, other)))
+        json_object_members(right, left, false)
     } else {
         equal(left, right)
     }
@@ -20075,7 +20298,7 @@ where
         }
     };
     let path = crate::engine::func_cache::cached_json_path(&path_text)?;
-    let nodes = path.eval(crate::engine::json::JsonbRef::new(&doc)?);
+    let nodes = path.first_matches(crate::engine::json::JsonbRef::new(&doc)?, 2);
     if nodes.len() > 1 {
         if on_error.eq_ignore_ascii_case("ERROR") {
             return Err(crate::error::catalog::ER_MULTIPLE_JSON_VALUES
@@ -20513,87 +20736,153 @@ where
         .evaluate(&value, None)
 }
 
-fn eval_compress<F>(name: &str, args: &[Expr], eval_arg: &mut F) -> Result<Value, QueryError>
-where
-    F: FnMut(&Expr) -> Result<Value, QueryError>,
-{
-    let value = eval_one(name, args, eval_arg)?;
-    null_or(value, |value| {
-        let input = value_bytes_ref(&value);
-        if input.is_empty() {
-            return Ok(Value::Bytes(Vec::new()));
+pub(crate) fn eval_bit_count(value: &Value) -> Result<Value, QueryError> {
+    if matches!(value, Value::Null) {
+        return Ok(Value::Null);
+    }
+
+    if let Value::Bytes(bytes) = value {
+        return Ok(Value::Int(
+            bytes.iter().map(|byte| byte.count_ones() as i64).sum(),
+        ));
+    }
+    let bits = match value {
+        Value::Float(_) | Value::Double(_) | Value::String(_) | Value::SmallString(_) => {
+            to_u64_bitwise(value)?
         }
-        compression::compress(&input).map(Value::Bytes)
-    })
+        _ => bit_aggregate_int_value(value)?,
+    };
+    Ok(Value::Int(bits.count_ones() as i64))
 }
 
-fn eval_uncompress<F>(name: &str, args: &[Expr], eval_arg: &mut F) -> Result<Value, QueryError>
-where
-    F: FnMut(&Expr) -> Result<Value, QueryError>,
-{
-    let value = eval_one(name, args, eval_arg)?;
-    null_or(value, |value| {
-        let bytes = value_bytes_ref(&value);
-        if bytes.is_empty() {
-            return Ok(Value::Bytes(Vec::new()));
-        }
-        if bytes.len() < 4 {
+pub(crate) fn eval_from_base64(value: &Value) -> Result<Value, QueryError> {
+    if matches!(value, Value::Null) {
+        return Ok(Value::Null);
+    }
+
+    use base64::Engine;
+    // MySQL 8.0 FROM_BASE64 ignores ASCII whitespace (space,
+    // \n, \r, \t) inside the input — this is what makes it
+    // decode the line-wrapped output of TO_BASE64. Strip
+    // whitespace before decoding with the standard alphabet.
+    let text = str_value(value);
+    let input = text.as_bytes();
+    let skip = |b: &u8| b.is_ascii_whitespace() || *b == 0x0b;
+    let cleaned;
+    let input = if input.iter().any(skip) {
+        cleaned = input
+            .iter()
+            .copied()
+            .filter(|b| !skip(b))
+            .collect::<Vec<_>>();
+        &cleaned[..]
+    } else {
+        input
+    };
+    let config = base64::engine::general_purpose::GeneralPurposeConfig::new()
+        .with_decode_allow_trailing_bits(true);
+    let decoder =
+        base64::engine::general_purpose::GeneralPurpose::new(&base64::alphabet::STANDARD, config);
+    match decoder.decode(input) {
+        Ok(bytes) => Ok(Value::Bytes(bytes)),
+        Err(_) => Ok(Value::Null),
+    }
+}
+
+pub(crate) fn eval_json_quote(value: &Value) -> Result<Value, QueryError> {
+    if matches!(value, Value::Null) {
+        return Ok(Value::Null);
+    }
+
+    if matches!(value, Value::Bytes(_)) {
+        return Err(crate::error::catalog::ER_INVALID_JSON_CHARSET
+            .error("Cannot create a JSON value from a string with CHARACTER SET 'binary'."));
+    }
+    if !matches!(
+        value,
+        Value::String(_) | Value::SmallString(_) | Value::Bytes(_)
+    ) {
+        return Err(error(
+            crate::error::catalog::ER_INCORRECT_TYPE,
+            "Incorrect type for argument 1 in function JSON_QUOTE",
+        ));
+    }
+    Ok(Value::String(crate::engine::json::quote_text(
+        &string_value_for_connection(value)?,
+    )))
+}
+
+pub(crate) fn eval_compress(value: &Value) -> Result<Value, QueryError> {
+    if matches!(value, Value::Null) {
+        return Ok(Value::Null);
+    }
+
+    let input = value_bytes_ref(value);
+    if input.is_empty() {
+        return Ok(Value::Bytes(Vec::new()));
+    }
+    compression::compress(&input).map(Value::Bytes)
+}
+
+pub(crate) fn eval_uncompress(value: &Value) -> Result<Value, QueryError> {
+    if matches!(value, Value::Null) {
+        return Ok(Value::Null);
+    }
+
+    let bytes = value_bytes_ref(value);
+    if bytes.is_empty() {
+        return Ok(Value::Bytes(Vec::new()));
+    }
+    if bytes.len() < 4 {
+        crate::engine::api::push_statement_warning(
+            crate::error::ConditionLevel::Warning,
+            crate::error::catalog::ER_ZLIB_Z_DATA_ERROR,
+            "ZLIB: Input data corrupted",
+        );
+        return Ok(Value::Null);
+    }
+    let expected = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if expected > 64 * 1024 * 1024 {
+        crate::engine::api::push_statement_warning(
+            crate::error::ConditionLevel::Warning,
+            crate::error::catalog::ER_TOO_BIG_FOR_UNCOMPRESS,
+            "Uncompressed data size too large",
+        );
+        return Ok(Value::Null);
+    }
+    match compression::uncompress(&bytes[4..], expected)? {
+        Some(out) => Ok(Value::Bytes(out)),
+        None => {
             crate::engine::api::push_statement_warning(
                 crate::error::ConditionLevel::Warning,
                 crate::error::catalog::ER_ZLIB_Z_DATA_ERROR,
                 "ZLIB: Input data corrupted",
             );
-            return Ok(Value::Null);
+            Ok(Value::Null)
         }
-        let expected = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-        if expected > 64 * 1024 * 1024 {
-            crate::engine::api::push_statement_warning(
-                crate::error::ConditionLevel::Warning,
-                crate::error::catalog::ER_TOO_BIG_FOR_UNCOMPRESS,
-                "Uncompressed data size too large",
-            );
-            return Ok(Value::Null);
-        }
-        match compression::uncompress(&bytes[4..], expected)? {
-            Some(out) => Ok(Value::Bytes(out)),
-            None => {
-                crate::engine::api::push_statement_warning(
-                    crate::error::ConditionLevel::Warning,
-                    crate::error::catalog::ER_ZLIB_Z_DATA_ERROR,
-                    "ZLIB: Input data corrupted",
-                );
-                Ok(Value::Null)
-            }
-        }
-    })
+    }
 }
 
-fn eval_uncompressed_length<F>(
-    name: &str,
-    args: &[Expr],
-    eval_arg: &mut F,
-) -> Result<Value, QueryError>
-where
-    F: FnMut(&Expr) -> Result<Value, QueryError>,
-{
-    let value = eval_one(name, args, eval_arg)?;
-    null_or(value, |value| {
-        let bytes = value_bytes_ref(&value);
-        if bytes.is_empty() {
-            Ok(Value::UInt(0))
-        } else if bytes.len() <= 4 {
-            crate::engine::api::push_statement_warning(
-                crate::error::ConditionLevel::Warning,
-                crate::error::catalog::ER_ZLIB_Z_DATA_ERROR,
-                "ZLIB: Input data corrupted",
-            );
-            Ok(Value::UInt(0))
-        } else {
-            Ok(Value::UInt(
-                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64,
-            ))
-        }
-    })
+pub(crate) fn eval_uncompressed_length(value: &Value) -> Result<Value, QueryError> {
+    if matches!(value, Value::Null) {
+        return Ok(Value::Null);
+    }
+
+    let bytes = value_bytes_ref(value);
+    if bytes.is_empty() {
+        Ok(Value::UInt(0))
+    } else if bytes.len() <= 4 {
+        crate::engine::api::push_statement_warning(
+            crate::error::ConditionLevel::Warning,
+            crate::error::catalog::ER_ZLIB_Z_DATA_ERROR,
+            "ZLIB: Input data corrupted",
+        );
+        Ok(Value::UInt(0))
+    } else {
+        Ok(Value::UInt(
+            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64,
+        ))
+    }
 }
 
 /// MySQL key folding: XOR the user key cyclically into a buffer of the
@@ -21884,6 +22173,23 @@ pub(super) fn function_metadata_decimals(name: &str, args: &[Expr]) -> Option<u8
             Some(Expr::Literal(Literal::String(text))) => Some(unix_timestamp_text_fsp(text)),
             _ => args.first().and_then(literal_fsp),
         },
+        "FROM_UNIXTIME"
+            if matches!(
+                args.first(),
+                Some(
+                    Expr::Literal(Literal::String(_) | Literal::Float(_))
+                        | Expr::BoundValue(
+                            Value::Float(_)
+                                | Value::Double(_)
+                                | Value::String(_)
+                                | Value::SmallString(_)
+                                | Value::Bytes(_)
+                        )
+                )
+            ) =>
+        {
+            Some(6)
+        }
         "FROM_UNIXTIME" | "SEC_TO_TIME" | "TIME" | "__TIMESTAMP_LITERAL" => {
             args.first().and_then(literal_fsp)
         }
@@ -22171,6 +22477,18 @@ fn expr_collation_checked(
     if let Expr::Function { name, args, .. } = expr {
         if name.eq_ignore_ascii_case("JSON_UNQUOTE") {
             return Some(JSON_UNQUOTE_COLLATION);
+        }
+        if let Some(ty) = resolved_stored_function_type(name) {
+            if let Some(info) = ty
+                .collation_id
+                .and_then(crate::charset::resolve_collation_id)
+            {
+                return Some(ExprCollation {
+                    charset: info.charset,
+                    collation_id: info.id,
+                    coercibility: 2,
+                });
+            }
         }
         if name.eq_ignore_ascii_case("__TYPED_CONST") {
             let ty = crate::engine::expr_type::typed_constant_descriptor(args)?;
@@ -23078,7 +23396,18 @@ fn is_date_lane(value: &Value) -> bool {
     )
 }
 
+// CASE, FIELD and a dynamic multi-item IN use the integer comparator's
+// 64-bit representation. Ordinary equality and sorted constant IN lists
+// keep their signed-aware ordering, as do comparisons promoted to DECIMAL.
+#[inline]
+pub(crate) fn integer_bits_equal(left: &Value, right: &Value) -> bool {
+    matches!((left, right), (Value::Int(i), Value::UInt(u)) | (Value::UInt(u), Value::Int(i)) if *i < 0 && *i as u64 == *u)
+}
+
 pub(crate) fn compare_case_values(left: &Value, right: &Value) -> Result<Ordering, QueryError> {
+    if integer_bits_equal(left, right) {
+        return Ok(Ordering::Equal);
+    }
     match (left, right) {
         (Value::Bytes(_), Value::String(_) | Value::SmallString(_)) => {
             let left = Value::String(string_value_for_connection(left)?);
@@ -23848,6 +24177,17 @@ fn binary_operand_collation_id(left: &Expr, right: &Expr, table: &TableSchema) -
     None
 }
 
+pub(crate) fn compare_routine_case(
+    left: &Expr,
+    right: &Expr,
+    a: &Value,
+    b: &Value,
+) -> Result<Value, QueryError> {
+    let collation =
+        aggregate_expr_collations([left, right].into_iter(), empty_expr_schema(), "comparison")?;
+    with_compare_collation(collation, || null_cmp_binary(a, BinaryOp::Eq, b))
+}
+
 pub(crate) fn null_cmp_binary(l: &Value, op: BinaryOp, r: &Value) -> Result<Value, QueryError> {
     if op == BinaryOp::NullSafeEq {
         return Ok(Value::Int(null_safe_eq(l, r)? as i64));
@@ -23975,6 +24315,30 @@ fn fold_integer_comparison_constant(value: &Value, literal: bool) -> Option<Valu
         .ok()
         .map(Value::Int)
         .or_else(|| text.parse::<u64>().ok().map(Value::UInt))
+}
+
+pub(crate) fn dynamic_in_matches(left: &Value, right: &Value, list: &[Expr]) -> bool {
+    list.len() > 1
+        && integer_bits_equal(left, right)
+        && !list.iter().all(expr_is_constant_for_binding)
+}
+
+pub(crate) fn eval_ast_in_list<F>(
+    value: Value,
+    list: &[Expr],
+    negated: bool,
+    next_item: F,
+) -> Result<Value, QueryError>
+where
+    F: FnMut() -> Result<Option<Value>, QueryError>,
+{
+    eval_in_list_compared(value, negated, next_item, |a, b, _| {
+        if dynamic_in_matches(a, b, list) {
+            Ok(Some(Ordering::Equal))
+        } else {
+            compare_nullable_values(a, b)
+        }
+    })
 }
 
 pub(crate) fn eval_in_list<F>(
@@ -24819,11 +25183,47 @@ fn fold_constant_subexprs_inner_checked(expr: &mut Expr) {
         // Preserve a constant function's declared domain even when its value
         // is NULL, without disabling value folding and repeating JSON work
         // for every source row.
-        let preserve_json_type = match expr {
+        // A folded string has a concrete value, but its declared width
+        // and strict-mode nullability still belong to the function.
+        let preserve_function_type = match expr {
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                expr,
+            } => crate::engine::expr_type::negation_requires_decimal(expr),
+            Expr::Unary {
+                op: UnaryOp::BitNot,
+                ..
+            } => true,
+            Expr::Binary { left, right, .. }
+                if [left.as_ref(), right.as_ref()].iter().any(|e| {
+                    matches!(
+                        e,
+                        Expr::Unary {
+                            op: UnaryOp::BitNot,
+                            ..
+                        }
+                    )
+                }) =>
+            {
+                true
+            }
             Expr::Function { name, .. }
                 if matches!(
                     name.to_ascii_uppercase().as_str(),
-                    "JSON_QUOTE" | "TO_BASE64" | "SOUNDEX"
+                    "REGEXP_REPLACE"
+                        | "ST_GEOMETRYTYPE"
+                        | "WEIGHT_STRING"
+                        | "WEIGHT_STRING_TYPED"
+                        | "JSON_QUOTE"
+                        | "TO_BASE64"
+                        | "SOUNDEX"
+                        | "LEFT"
+                        | "RIGHT"
+                        | "SUBSTRING"
+                        | "SUBSTR"
+                        | "MID"
+                        | "CONCAT"
+                        | "CONCAT_WS"
                 ) =>
             {
                 true
@@ -24837,18 +25237,32 @@ fn fold_constant_subexprs_inner_checked(expr: &mut Expr) {
             }
             _ => false,
         };
-        let typed_domain = (contains_typed_constant(expr) || preserve_json_type).then(|| {
-            let no_column = |_: &Expr| None;
-            let no_placeholder = |_: usize| None;
-            crate::engine::expr_type::infer_expr_type(
-                expr,
-                &crate::engine::expr_type::TypeContext::context_free(&no_column, &no_placeholder),
-            )
-        });
         if let Ok(value) = eval_const(expr) {
+            // Keep the declared type of a folded NULL. Evaluating the
+            // original AST again would publish conversion warnings twice.
+            let preserve_domain = matches!(value, Value::Null)
+                || contains_typed_constant(expr)
+                || preserve_function_type;
+            let typed_domain = preserve_domain.then(|| {
+                crate::engine::expr_type::infer_expr_type(
+                    expr,
+                    &crate::engine::expr_type::TypeContext::context_free(&|_| None, &|_| None),
+                )
+            });
             *expr = if let Some(descriptor) = typed_domain {
                 let mut source = crate::types::ColumnSource::default();
                 descriptor.apply_to_source(&mut source);
+                if descriptor.column_type() == ColumnType::Long
+                    && crate::engine::expr_type::computed_int_uses_bigint_wire(expr)
+                {
+                    source.wire_type = Some(8);
+                }
+                if let Some((wire, length)) =
+                    crate::engine::expr_type::string_wire_override(expr, descriptor.column_type())
+                {
+                    source.wire_type = Some(wire);
+                    source.length = length.or(source.length);
+                }
                 source.collation_coercibility = Some(descriptor.coercibility);
                 crate::engine::expr_type::typed_constant(
                     Expr::BoundValue(value),
@@ -26557,6 +26971,19 @@ pub(crate) fn eval_arithmetic(
     let result = if let Some(integer) = try_integer_arithmetic(left, op, right) {
         integer
     } else if matches!(left, Value::Null) || matches!(right, Value::Null) {
+        // Real arithmetic still performs both conversions. Their warnings
+        // can be errors in a strict write, even if the result is NULL.
+        let other = if matches!(left, Value::Null) {
+            right
+        } else {
+            left
+        };
+        if matches!(
+            other,
+            Value::String(_) | Value::SmallString(_) | Value::Bytes(_)
+        ) {
+            numeric(other)?;
+        }
         Ok(Value::Null)
     } else if matches!(
         left,
@@ -27508,6 +27935,21 @@ pub(crate) fn eval_negate(value: Value) -> Result<Value, QueryError> {
     eval_negate_typed(value, false)
 }
 
+// Small unsigned literals are printed as hexadecimal tokens. Preserve
+// their round-trippable AST and select the real domain only at binding.
+pub(crate) fn negated_hex_real(expr: &Expr) -> Option<f64> {
+    match expr {
+        Expr::Literal(Literal::UInt(n)) if *n <= i64::MAX as u64 => Some(*n as f64),
+        _ => None,
+    }
+}
+pub(crate) fn eval_negate_expression(value: Value, expr: &Expr) -> Result<Value, QueryError> {
+    if let Some(real) = negated_hex_real(expr) {
+        return Ok(Value::Double(-real));
+    }
+    eval_negate_typed(value, negate_uses_runtime_integer_domain(expr))
+}
+
 /// Keep the literal exception before folding erases nested unary syntax.
 pub(crate) fn negate_uses_runtime_integer_domain(expr: &Expr) -> bool {
     !matches!(expr, Expr::Literal(Literal::Int(_) | Literal::UInt(_)))
@@ -27837,30 +28279,8 @@ fn to_u64_bitwise_with_string_mode(
             }
             crate::engine::json::coerce_i64(bytes) as u64
         }
-        Value::Float(number) => {
-            let number = f64::from(*number).round_ties_even();
-            if number >= i64::MAX as f64 {
-                warn_integer_overflow(&number.to_string());
-                i64::MAX as u64
-            } else if number <= i64::MIN as f64 {
-                warn_integer_overflow(&number.to_string());
-                i64::MIN as u64
-            } else {
-                number as i64 as u64
-            }
-        }
-        Value::Double(number) => {
-            let rounded = number.round_ties_even();
-            if rounded >= i64::MAX as f64 {
-                warn_integer_overflow(&number.to_string());
-                i64::MAX as u64
-            } else if rounded <= i64::MIN as f64 {
-                warn_integer_overflow(&number.to_string());
-                i64::MIN as u64
-            } else {
-                rounded as i64 as u64
-            }
-        }
+        Value::Float(number) => f64::from(*number).round_ties_even() as i64 as u64,
+        Value::Double(number) => number.round_ties_even() as i64 as u64,
         // Temporal values flow through the shared numeric coercion.
         other => numeric(other)?.round() as i64 as u64,
     })
@@ -27882,6 +28302,10 @@ pub(crate) fn eval_bitwise_with_string_modes(
     suppress_left_string_truncation: bool,
     suppress_right_string_truncation: bool,
 ) -> Result<Value, QueryError> {
+    if matches!(right, Value::Null) && !matches!(left, Value::Null | Value::Bytes(_)) {
+        to_u64_bitwise_with_string_mode(&left, suppress_left_string_truncation)?;
+        return Ok(Value::Null);
+    }
     if matches!(left, Value::Null) || matches!(right, Value::Null) {
         return Ok(Value::Null);
     }
@@ -27908,10 +28332,7 @@ pub(crate) fn eval_bitwise_with_string_modes(
     }
     if let Value::Bytes(bytes) = &left {
         if matches!(op, BinaryOp::ShiftLeft | BinaryOp::ShiftRight) {
-            let count = to_u64_bitwise_with_string_mode(
-                &right,
-                suppress_right_string_truncation || matches!(right, Value::Bytes(_)),
-            )?;
+            let count = to_u64_bitwise_with_string_mode(&right, suppress_right_string_truncation)?;
             return Ok(Value::Bytes(shift_binary_string(
                 bytes,
                 count,
@@ -27989,6 +28410,10 @@ fn shift_binary_string(input: &[u8], count: u64, left: bool) -> Vec<u8> {
 /// Logical `XOR` with MySQL three-valued logic: NULL if either operand is
 /// NULL, otherwise `1` when exactly one operand is truthy, else `0`.
 pub(crate) fn eval_logical_xor(left: &Value, right: &Value) -> Result<Value, QueryError> {
+    if matches!(right, Value::Null) && !matches!(left, Value::Null) {
+        let _ = predicate_truthy(left);
+        return Ok(Value::Null);
+    }
     if matches!(left, Value::Null) || matches!(right, Value::Null) {
         return Ok(Value::Null);
     }
@@ -28181,6 +28606,26 @@ pub(crate) fn exact_numeric_string_operand(value: &Value) -> Option<Value> {
 /// bounded wide-literal rules.  Carry provenance applies only to +/-; MOD has
 /// its own scratch-operand path. Destination coercion remains independent of
 /// these expression intermediates and enforces DECIMAL(65,30) on storage.
+// For a VARCHAR field MySQL 8.0.46 also accepts exactly two bytes
+// after the parsed prefix. Literals and strict DML retain diagnostics.
+pub(crate) fn field_real_operand(value: &Value) -> Option<Value> {
+    let s = match value {
+        Value::String(s) => s.as_str(),
+        Value::SmallString(b) => std::str::from_utf8(b).ok()?,
+        _ => return None,
+    };
+    if s.len() < 2 || strict_numeric_conversion_is_error() || !mysql80_expression_compat() {
+        return None;
+    }
+    let trimmed = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let prefix = crate::util::decimal::numeric_prefix(trimmed);
+    if trimmed.len() - prefix.len() != 2 {
+        return None;
+    }
+    let parsed = crate::util::decimal::parse_lenient_f64(prefix);
+    parsed.clean.then_some(Value::Double(parsed.value))
+}
+
 pub(crate) fn eval_arithmetic_expression(
     left_expr: &Expr,
     right_expr: &Expr,
@@ -28194,8 +28639,15 @@ pub(crate) fn eval_arithmetic_expression(
         temporal_arithmetic_operand(right, expression_metadata_decimals(right_expr).unwrap_or(0));
     let left = temporal_left.as_ref().unwrap_or(left);
     let right = temporal_right.as_ref().unwrap_or(right);
-    let prepared_left = prepared_numeric_operand(left_expr);
-    let prepared_right = prepared_numeric_operand(right_expr);
+    let prepare = |expr: &Expr, value: &Value| {
+        if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+            field_real_operand(value)
+        } else {
+            prepared_numeric_operand(expr)
+        }
+    };
+    let prepared_left = prepare(left_expr, left);
+    let prepared_right = prepare(right_expr, right);
     let left = prepared_left.as_ref().unwrap_or(left);
     let right = prepared_right.as_ref().unwrap_or(right);
     match op {
@@ -30783,7 +31235,11 @@ pub(crate) fn decimal_result_value<'a>(
             Value::DecimalWide(value) => Some(value.scale),
             _ => None,
         };
-        if runtime_scale == Some(scale) {
+        // A selected integer branch carries no fractional digits. A decimal
+        // quotient still requires rounding to the advertised result scale.
+        if runtime_scale == Some(scale)
+            || (matches!(value, Value::Int(_) | Value::UInt(_)) && mysql80_expression_compat())
+        {
             return std::borrow::Cow::Borrowed(value);
         }
         if let Some(exact) = value.exact_decimal() {
@@ -30862,6 +31318,12 @@ pub(crate) fn coerce_result_to_expr_type(
         ExprTypeKind::Decimal {
             precision, scale, ..
         } => {
+            if scale > 0
+                && matches!(value, Value::Int(_) | Value::UInt(_))
+                && mysql80_expression_compat()
+            {
+                return Ok(value);
+            }
             if scale == 0 && compact_integral_value(&value).is_some() {
                 cast_to_decimal(&value, precision, scale)
             } else if value
@@ -31316,6 +31778,9 @@ fn eval_between_truth_with_provenance(
     negated: bool,
     provenance: Option<[ComparisonProvenance; 2]>,
 ) -> Result<Option<bool>, QueryError> {
+    if matches!(value, Value::Null) {
+        return Ok(None);
+    }
     // One BETWEEN has one comparison domain. Only genuine hex/bit
     // literal results acquire their big-endian numeric meaning; arbitrary
     // BLOB values retain ordinary string-to-number conversion.
@@ -31904,37 +32369,9 @@ pub(crate) fn eval_json_arrow(doc: Value, path: Value, unquote: bool) -> Result<
 
 // -- JSON helper functions --
 
-/// A concrete JSON-path navigation leg over a serde DOM. Paths are parsed by
-/// the single binary [`JsonPath`](crate::engine::json::JsonPath) engine and
-/// mapped here via [`parse_json_path`]; the legacy hand-rolled parser (which
-/// silently ignored wildcards and lacked `[last-N]`) has been removed.
-#[derive(Debug)]
-enum JsonPathSegment {
-    Key(String),
-    /// `[N]` counted from the start of the array.
-    Index(usize),
-    /// `[last]` (offset 0) / `[last - N]` counted from the end.
-    IndexFromLast(usize),
-}
-
-/// Parse a MySQL JSON path that must address at most one location — the case
-/// for the mutators (JSON_SET/INSERT/REPLACE/REMOVE/ARRAY_APPEND/ARRAY_INSERT),
-/// JSON_CONTAINS, JSON_VALUE and JSON_SEARCH's scope arguments. Delegates to
-/// the cached binary path engine so path parsing has a single source of truth:
-/// malformed input raises error 3143, a wildcard / `**` / `[*]` raises error
-/// 3149 (never a silent no-op, unlike the old weak parser).
-fn parse_json_path(path: &str) -> Result<Vec<JsonPathSegment>, QueryError> {
-    use crate::engine::json::ConcreteLeg;
-    let legs = crate::engine::func_cache::cached_json_path(path)?.concrete_legs()?;
-    Ok(legs
-        .into_iter()
-        .map(|leg| match leg {
-            ConcreteLeg::Member(k) => JsonPathSegment::Key(k),
-            ConcreteLeg::Index(i) => JsonPathSegment::Index(i),
-            ConcreteLeg::IndexFromLast(off) => JsonPathSegment::IndexFromLast(off),
-        })
-        .collect())
-}
+// Keep the parsed path alive while mutating a document. Only insertion
+// of a new object member needs to copy a key into the owned result.
+use crate::engine::json::ConcreteLeg as JsonPathSegment;
 
 /// Resolve an array index leg against an array of `len` elements. `Key` legs
 /// (object members) yield `None`.
@@ -31942,7 +32379,7 @@ fn resolve_dom_index(seg: &JsonPathSegment, len: usize) -> Option<usize> {
     match seg {
         JsonPathSegment::Index(i) => Some(*i),
         JsonPathSegment::IndexFromLast(off) => len.checked_sub(1)?.checked_sub(*off),
-        JsonPathSegment::Key(_) => None,
+        JsonPathSegment::Member(_) => None,
     }
 }
 
@@ -31999,6 +32436,8 @@ pub(crate) fn expr_is_boolean_typed(expr: &Expr) -> bool {
                 | "JSON_CONTAINS_PATH"
                 | "JSON_OVERLAPS"
                 | "JSON_VALID"
+                | "JSON_SCHEMA_VALID"
+                | "__MEMBER_OF"
                 | "ST_CONTAINS"
                 | "ST_WITHIN"
                 | "ST_EQUALS"
@@ -32133,26 +32572,62 @@ pub(crate) fn value_to_json(val: &Value) -> serde_json::Value {
     }
 }
 
+// Stored object keys are unique and ordered by byte length, then bytes.
+// A single forward pass serves recursive containment and exact overlap.
+fn json_object_members(
+    target: crate::engine::json::JsonbRef<'_>,
+    candidate: crate::engine::json::JsonbRef<'_>,
+    all: bool,
+) -> bool {
+    use crate::engine::json::{compare_nodes, key_order};
+    let mut entries = target.object_iter().peekable();
+    for (key, wanted) in candidate.object_iter() {
+        while entries
+            .peek()
+            .is_some_and(|(k, _)| key_order(k.as_bytes(), key.as_bytes()).is_lt())
+        {
+            entries.next();
+        }
+        let Some((_, value)) = entries.next_if(|(k, _)| *k == key) else {
+            if all {
+                return false;
+            }
+            continue;
+        };
+        if all {
+            if !json_contains(value, wanted) {
+                return false;
+            }
+        } else if compare_nodes(value, wanted).is_eq() {
+            return true;
+        }
+    }
+    all
+}
+
 fn json_contains(
     target: crate::engine::json::JsonbRef<'_>,
     candidate: crate::engine::json::JsonbRef<'_>,
 ) -> bool {
     if target.is_array() {
         if candidate.is_array() {
-            candidate
-                .array_iter()
-                .all(|value| target.array_iter().any(|item| json_contains(item, value)))
+            let mut values = candidate.array_iter();
+            let Some(first) = values.next() else {
+                return true;
+            };
+            if !target.array_iter().any(|item| json_contains(item, first)) {
+                return false;
+            }
+            json_sorted_members(target, candidate, true).unwrap_or_else(|| {
+                values.all(|value| target.array_iter().any(|item| json_contains(item, value)))
+            })
         } else {
             target
                 .array_iter()
                 .any(|item| json_contains(item, candidate))
         }
     } else if target.is_object() && candidate.is_object() {
-        candidate.object_iter().all(|(key, value)| {
-            target
-                .get(key)
-                .is_some_and(|item| json_contains(item, value))
-        })
+        json_object_members(target, candidate, true)
     } else {
         crate::engine::json::compare_nodes(target, candidate) == std::cmp::Ordering::Equal
     }
@@ -32200,7 +32675,8 @@ fn json_path_set(
     new_val: OwnedJsonb,
     mode: &str,
 ) -> Result<(), QueryError> {
-    let segments = parse_json_path(path)?;
+    let parsed = crate::engine::func_cache::cached_json_path(path)?;
+    let segments = parsed.concrete_legs()?;
     if segments.is_empty() {
         if mode != "JSON_INSERT" {
             *doc = new_val;
@@ -32212,13 +32688,13 @@ fn json_path_set(
         let is_last = i == segments.len() - 1;
         if is_last {
             match segment {
-                JsonPathSegment::Key(key) => {
+                JsonPathSegment::Member(key) => {
                     if let OwnedJsonb::Object(map) = current {
-                        let position = map.iter().position(|(candidate, _)| candidate == key);
+                        let position = map.iter().position(|(candidate, _)| candidate == *key);
                         match mode {
                             "JSON_INSERT" => {
                                 if position.is_none() {
-                                    map.push((key.clone(), new_val));
+                                    map.push(((*key).to_owned(), new_val));
                                 }
                             }
                             "JSON_REPLACE" => {
@@ -32230,7 +32706,7 @@ fn json_path_set(
                                 if let Some(position) = position {
                                     map[position].1 = new_val;
                                 } else {
-                                    map.push((key.clone(), new_val));
+                                    map.push(((*key).to_owned(), new_val));
                                 }
                             }
                         }
@@ -32279,7 +32755,7 @@ fn json_path_set(
             return Ok(());
         }
         match segment {
-            JsonPathSegment::Key(key) => {
+            JsonPathSegment::Member(key) => {
                 if !matches!(current, OwnedJsonb::Object(_)) {
                     return Ok(());
                 }
@@ -32304,18 +32780,20 @@ fn json_path_set(
 }
 
 fn json_path_remove(doc: &mut OwnedJsonb, path: &str) -> Result<(), QueryError> {
-    let segments = parse_json_path(path)?;
+    let parsed = crate::engine::func_cache::cached_json_path(path)?;
+    let segments = parsed.concrete_legs()?;
     if segments.is_empty() {
         return Err(crate::error::catalog::ER_JSON_VACUOUS_PATH
             .error("The path expression '$' is not allowed in this context."));
     }
     // Resolve auto-wrapped scalar indices without inventing parent containers.
     // The physical path can then delete the target from its actual parent.
-    let mut physical = Vec::with_capacity(segments.len());
+    let mut physical =
+        smallvec::SmallVec::<[&JsonPathSegment<'_>; 8]>::with_capacity(segments.len());
     let mut current = &*doc;
     for segment in &segments {
         match segment {
-            JsonPathSegment::Key(key) => {
+            JsonPathSegment::Member(key) => {
                 let Some(next) = current.object_get(key) else {
                     return Ok(());
                 };
@@ -32343,13 +32821,13 @@ fn json_path_remove(doc: &mut OwnedJsonb, path: &str) -> Result<(), QueryError> 
     let mut parent = doc;
     for segment in parents {
         parent = match segment {
-            JsonPathSegment::Key(key) => parent.object_get_mut(key).expect("resolved member"),
+            JsonPathSegment::Member(key) => parent.object_get_mut(key).expect("resolved member"),
             _ => json_owned_array_get_mut(parent, segment).expect("resolved array element"),
         };
     }
     match (last, parent) {
-        (JsonPathSegment::Key(key), OwnedJsonb::Object(map)) => {
-            map.retain(|(candidate, _)| candidate != key)
+        (JsonPathSegment::Member(key), OwnedJsonb::Object(map)) => {
+            map.retain(|(candidate, _)| candidate != *key)
         }
         (segment, OwnedJsonb::Array(array)) => {
             if let Some(index) = resolve_dom_index(segment, array.len()) {
@@ -32745,13 +33223,17 @@ fn parse_time_value_components_inner(
         ));
     }
     let text = str_value(value);
-    if value_is_stringish(value) && date_only_time_prefix(&text).is_some() {
+    if let Some(prefix) = value_is_stringish(value)
+        .then(|| date_only_time_prefix(&text))
+        .flatten()
+    {
+        let parsed = parse_time_components(prefix)?;
         crate::engine::api::push_statement_warning(
             crate::error::ConditionLevel::Warning,
             crate::error::catalog::ER_TRUNCATED_WRONG_VALUE,
             format!("Truncated incorrect time value: '{text}'"),
         );
-        return parse_time_components(date_only_time_prefix(&text).expect("checked date prefix"));
+        return Ok(parsed);
     }
 
     let main = text
@@ -32776,7 +33258,8 @@ fn parse_time_value_components_inner(
     {
         return parse_time_components(&text);
     }
-    if let Ok(dt) = parse_datetime(value) {
+    // TIME rounds the duration below, including hours beyond midnight.
+    if let Ok(dt) = parse_datetime_raw(value) {
         return Ok((
             false,
             dt.hour(),
@@ -32906,7 +33389,8 @@ where
             &inserted_value,
             expr_is_boolean_typed(&pair[1]),
         ))?;
-        let mut segments = parse_json_path(&path)?;
+        let parsed = crate::engine::func_cache::cached_json_path(&path)?;
+        let mut segments = parsed.concrete_legs()?;
         // JSON_ARRAY_INSERT requires the path to end in an array cell `[N]`;
         // a path to the root or an object member raises 3165 (never a silent
         // no-op, which the old weak-parser path produced).
@@ -32952,7 +33436,7 @@ fn json_path_lookup_array_parent_mut<'a>(
     let mut current = value;
     for segment in segments {
         current = match segment {
-            JsonPathSegment::Key(key) => current.object_get_mut(key)?,
+            JsonPathSegment::Member(key) => current.object_get_mut(key)?,
             _ => {
                 if !matches!(current, OwnedJsonb::Array(_)) {
                     return None;
@@ -33039,10 +33523,21 @@ fn truncate_statement(sql: &str, limit: usize) -> String {
 }
 
 fn format_sys_path(path: &str) -> String {
+    let data_dir = crate::engine::sysvar::builtin::server::detect_datadir();
+    let data_dir = data_dir.trim_end_matches(['/', '\\']);
+    if !data_dir.is_empty() {
+        if let Some(rest) = path.strip_prefix(data_dir) {
+            if rest.is_empty() || rest.starts_with(['/', '\\']) {
+                return format!("@@datadir/{}", rest.trim_start_matches(['/', '\\']));
+            }
+        }
+    }
     let home = std::env::var("HOME").unwrap_or_default();
     if !home.is_empty() {
         if let Some(rest) = path.strip_prefix(&home) {
-            return format!("~{rest}");
+            if rest.is_empty() || rest.starts_with(['/', '\\']) {
+                return format!("~{rest}");
+            }
         }
     }
     path.to_string()

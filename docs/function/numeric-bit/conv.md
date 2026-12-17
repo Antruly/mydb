@@ -36,6 +36,11 @@ Result:
 
 ## Notes
 
+- A nonempty input with no valid digits produces 0 and warning 1292. A valid prefix followed by other characters stops without a warning. Empty input yields NULL.
+- Negative input bases limit the signed value to the BIGINT range. A value beyond that range saturates with warning 1292. For example, `CONV('9223372036854775808',-10,16)` returns `7FFFFFFFFFFFFFFF`.
+
+- Approximate numbers are read from their displayed numeric text. When the text uses scientific notation, conversion stops at the first character outside the input radix. For example, the decimal prefix of `1e-20` is `1`.
+
 - See [numeric domains and diagnostics](README.md#domains-and-diagnostics) for conversion, domain, and overflow rules.
 
 - The result is text. Negative input is represented using the selected signed/unsigned 64-bit conversion rules; invalid bases return NULL. Trailing non-digit content can produce conversion diagnostics. Use a negative output base when signed output is required.

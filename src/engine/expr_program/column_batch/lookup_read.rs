@@ -276,7 +276,7 @@ impl<'a> LookupRead<'a> {
                                 if self.kind == Kind::FieldDouble {
                                     value as f64 == first as f64
                                 } else {
-                                    value == first
+                                    value as u64 == first as u64
                                 }
                             })
                         })

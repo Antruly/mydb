@@ -14,7 +14,7 @@ Assigns a single-row SELECT result to local or user variables.
 
 ## Behavior and Limitations
 
-- The column count must equal the number of targets; more than one row returns 1172.
+- The column count must equal the number of targets. Inside a stored program the first row is assigned before checking for a second. A handler for 1172 can read those first-row values.
 - Zero rows raise the NOT FOUND condition, which a handler can catch.
 
 ## Context, Errors, and Lifecycle

@@ -103,7 +103,7 @@ fn audit_function_modifiers_have_explicit_capabilities() {
         "GROUP_CONCAT(x LIMIT 1)",
         "COUNT(DISTINCT *)",
         "JSON_ARRAYAGG(DISTINCT x)",
-        "COUNT(DISTINCT x) OVER ()",
+        "COUNT(DISTINCT x,y) OVER ()",
     ] {
         rejects(&format!("SELECT {expr} FROM t"));
     }

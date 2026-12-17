@@ -30,10 +30,10 @@ def write_runtime_readme(payload, version, *, windows=False, linux=False):
     client = f'{command}wodenbase-cli{suffix}'
     backup = f'{command}wodenbase-backup{suffix}'
     shell = 'powershell' if windows else 'sh'
-    systemd = ''
+    service = ''
     if linux:
         shutil.copy2(Path(__file__).with_name('install-systemd.sh'), payload / 'install-systemd.sh')
-        systemd = '''
+        service = '''
 ## Linux systemd service
 
 From the extracted directory, install the server and service unit:
@@ -67,6 +67,22 @@ disables the service and removes its unit and installed server executable.
 Configuration, all database files, and the `wodenbase` account/group are preserved
 for a later reinstall. Modified service units require manual handling.
 '''
+    if windows:
+        installer = 'install-windows-service.ps1'
+        shutil.copy2(Path(__file__).with_name(installer), payload / installer)
+        service = r'''
+## Windows service
+
+From an elevated 64-bit PowerShell prompt in this directory, run
+`./install-windows-service.ps1`. Review the private configuration and random
+initial password in `C:\Program Files\Wodenbase-wodenbase\wodenbase.cnf`.
+Start with `Start-Service wodenbase`. New services use a virtual account,
+a new data directory, loopback port 8738 and manual startup. Use
+`-Automatic` to enable startup at boot. Manage restarts with
+`Restart-Service wodenbase`. Run `./install-windows-service.ps1 -Uninstall`
+to stop and remove the service while retaining configuration and data.
+See the [service guide](https://github.com/yzsind/wodenbase/blob/main/docs/windows-service.md).
+'''
     (payload / 'README.md').write_text(f'''# wodenbase {version}
 
 A MySQL-protocol-compatible database. Use a fresh data directory for a new
@@ -90,7 +106,7 @@ Connect from another terminal in the same directory:
 A fresh data directory creates the loopback-only `root@localhost` account with
 password `root`. Set the `WB_ROOT_PASSWORD` environment variable before the
 first startup to choose a different password. TLS is advertised by default.
-{systemd}
+{service}
 
 ## Included tools
 
@@ -123,6 +139,8 @@ def runtime_files(payload, *, windows=False, linux=False):
     names += ['README.md', 'LICENSE']
     if linux:
         names.append('install-systemd.sh')
+    if windows:
+        names.append('install-windows-service.ps1')
     contents = {name: payload / name for name in names}
     for name, path in contents.items():
         if not path.is_file():

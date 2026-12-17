@@ -279,15 +279,10 @@ fn infer_column_type_checked<const SCHEMA: bool>(
         Expr::Unary {
             op: crate::parser::UnaryOp::Neg,
             expr,
-        } if matches!(expr.as_ref(), Expr::Literal(Literal::Int(i64::MIN)))
-            || matches!(expr.as_ref(),Expr::Unary {op:UnaryOp::Neg,expr}
-                if matches!(expr.as_ref(),Expr::Literal(Literal::UInt(v)) if *v==(i64::MAX as u64)+1)) =>
-        {
-            ColumnType::Decimal {
-                precision: 20,
-                scale: 0,
-            }
-        }
+        } if super::negation_requires_decimal(expr) => ColumnType::Decimal {
+            precision: 20,
+            scale: 0,
+        },
         Expr::Unary {
             op: crate::parser::UnaryOp::Neg,
             expr,
@@ -305,34 +300,23 @@ fn infer_column_type_checked<const SCHEMA: bool>(
         },
         Expr::Unary { expr, .. } => recurse(expr),
         Expr::Binary { left, op, right } => {
-            // A hex/bit literal becomes an unsigned integer in arithmetic
-            // context. MySQL retains the smallest native integer family for
-            // literals up to four bytes (`0x9999 + 0` -> INT UNSIGNED) and
-            // widens five-to-eight-byte values to BIGINT UNSIGNED.
-            let hexbit_numeric_type = |operand: &Expr| match operand {
-                Expr::Literal(Literal::HexBytes(bytes) | Literal::BitBytes(bytes))
-                    if bytes.len() <= 4 =>
-                {
-                    Some(ColumnType::Long)
-                }
-                Expr::Literal(Literal::HexBytes(bytes) | Literal::BitBytes(bytes))
-                    if bytes.len() <= 8 =>
-                {
-                    Some(ColumnType::LongLong)
-                }
-                _ => None,
-            };
-            if !SCHEMA
-                && matches!(
-                    op,
-                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Mod
-                )
+            if matches!(
+                op,
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Mod | BinaryOp::Div
+            ) && (crate::engine::expr::expr_is_numeric_hexbit_literal(left)
+                || crate::engine::expr::expr_is_numeric_hexbit_literal(right))
             {
-                if let Some(integer_type) =
-                    hexbit_numeric_type(left).or_else(|| hexbit_numeric_type(right))
-                {
-                    return integer_type;
+                if !matches!(op, BinaryOp::Div) && super::narrow_hex_arithmetic(left, *op, right) {
+                    return ColumnType::Long;
                 }
+                let mut operand = |e: &Expr| {
+                    if crate::engine::expr::expr_is_numeric_hexbit_literal(e) {
+                        ColumnType::LongLong
+                    } else {
+                        recurse(e)
+                    }
+                };
+                return binary_expression_result_type(*op, operand(left), operand(right));
             }
             binary_expression_result_type(*op, recurse(left), recurse(right))
         }

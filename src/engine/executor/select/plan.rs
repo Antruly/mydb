@@ -3286,6 +3286,7 @@ pub(super) fn execute_plan_rows_inner(
             output_projection,
             ..
         } => execute_hash_join(
+            super::analyze_stats::plan_key(plan),
             db,
             txn,
             left,

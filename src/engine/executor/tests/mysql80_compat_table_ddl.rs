@@ -3954,15 +3954,83 @@ fn column_charset_synonym_matches_character_set() {
 }
 
 /// MySQL resolves ENGINE names against SHOW ENGINES. wodenbase advertises only
-/// wodenbase and its InnoDB compatibility alias, so every other name must return
-/// ER_UNKNOWN_STORAGE_ENGINE (1286); accepting and merely echoing a physical
-/// engine promise is not compatible or safe.
+/// wodenbase and its InnoDB compatibility alias. MyISAM is converted with a
+/// warning; unsupported names return ER_UNKNOWN_STORAGE_ENGINE (1286).
+#[test]
+fn myisam_import_compatibility_accepts_create_table_and_normalizes_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute_with_session(
+            &mut session,
+            "CREATE TABLE e_myisam_import (id INT PRIMARY KEY) ENGINE=MyISAM",
+        )
+        .unwrap();
+
+    let warning_text = "ENGINE=MyISAM is converted to Wodenbase native transactional storage";
+    assert!(
+        session
+            .warnings
+            .iter()
+            .any(|warning| warning.message().contains(warning_text)),
+        "missing compatibility warning: {:?}",
+        session.warnings
+    );
+    let QueryResponse::ResultSet(shown) = engine
+        .execute_with_session(&mut session, "SHOW WARNINGS")
+        .unwrap()
+    else {
+        panic!("expected warnings result set");
+    };
+    assert!(
+        shown.rows.iter().any(|row| {
+            matches!(row.get(2), Some(Value::String(message)) if message.contains(warning_text))
+        }),
+        "SHOW WARNINGS did not expose the compatibility warning: {:?}",
+        shown.rows
+    );
+
+    // Persisted metadata must report the native engine, never MyISAM.
+    let create = show_create(&engine, "e_myisam_import");
+    assert!(create.contains("ENGINE=InnoDB"), "{create}");
+    assert!(!create.contains("MyISAM"), "{create}");
+
+    let QueryResponse::ResultSet(status) = engine
+        .execute("SHOW TABLE STATUS LIKE 'e_myisam_import'")
+        .unwrap()
+    else {
+        panic!("expected SHOW TABLE STATUS result set");
+    };
+    assert_eq!(status.rows[0][1], Value::String("InnoDB".into()));
+
+    let QueryResponse::ResultSet(tables) = engine
+        .execute(
+            "SELECT engine FROM information_schema.tables \
+             WHERE table_schema='test' AND table_name='e_myisam_import'",
+        )
+        .unwrap()
+    else {
+        panic!("expected information_schema result set");
+    };
+    assert_eq!(tables.rows[0][0], Value::String("InnoDB".into()));
+
+    // Partitioned tables normalize the table-level declaration too.
+    engine
+        .execute(
+            "CREATE TABLE e_myisam_partitioned (id INT) ENGINE=MyISAM \
+             PARTITION BY HASH(id) PARTITIONS 2",
+        )
+        .unwrap();
+    assert!(show_create(&engine, "e_myisam_partitioned").contains("ENGINE=InnoDB"));
+}
+
 #[test]
 fn create_table_rejects_unadvertised_engine_and_round_trips_supported_aliases() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open_test_engine(dir.path());
 
-    for name in ["MyISAM", "unknown_engine_xyz"] {
+    for name in ["MEMORY", "CSV", "ARCHIVE", "unknown_engine_xyz"] {
         let err = exec_err(
             &engine,
             &format!("CREATE TABLE e_bad_{name} (a INT) ENGINE={name}"),

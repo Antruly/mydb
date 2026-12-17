@@ -16,6 +16,7 @@ Selects a stored program branch by value or search condition.
 
 ## Behavior and Limitations
 
+- Simple CASE evaluates the operand once and compares each WHEN using SQL equality and the applicable collation. NULL does not match WHEN NULL. Use a searched CASE with IS NULL for that branch.
 - With an operand, the operand is compared against each WHEN; without an operand, each WHEN is a Boolean condition.
 - When nothing matches and there is no ELSE, error 1339 (CASE not found) is raised.
 

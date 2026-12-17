@@ -251,6 +251,14 @@ pub(crate) fn estimate_filter_rows(table: &TableSchema, expr: &Expr, total_rows:
     estimate_bound_filter_rows(table, expr, total_rows)
 }
 
+fn estimate_null_rows(table: &TableSchema, expr: &Expr, total_rows: f64) -> f64 {
+    expr_column_name(expr)
+        .and_then(|column| table.stats.columns.get(&normalize_expr_column(column)))
+        .map(|stats| stats.null_count as f64 * stats_scale(table, total_rows))
+        .unwrap_or_else(|| total_rows * 0.10)
+        .clamp(0.0, total_rows)
+}
+
 fn estimate_bound_filter_rows(table: &TableSchema, expr: &Expr, total_rows: f64) -> f64 {
     if total_rows <= 0.0 {
         return 0.0;
@@ -366,11 +374,17 @@ fn estimate_bound_filter_rows(table: &TableSchema, expr: &Expr, total_rows: f64)
                 default_filter_rows(total_rows)
             }
         }
-        Expr::IsNull(expr) => expr_column_name(expr)
-            .and_then(|column| table.stats.columns.get(&normalize_expr_column(column)))
-            .map(|stats| stats.null_count as f64 * stats_scale(table, total_rows))
-            .unwrap_or_else(|| total_rows * 0.10)
-            .clamp(0.0, total_rows),
+        Expr::IsNull(expr) => estimate_null_rows(table, expr, total_rows),
+        Expr::Function {
+            name,
+            args,
+            distinct: false,
+        } if name.eq_ignore_ascii_case("ISNULL")
+            && args.len() == 1
+            && expr_column_name(&args[0]).is_some() =>
+        {
+            estimate_null_rows(table, &args[0], total_rows)
+        }
         Expr::IsNotNull(expr) => expr_column_name(expr)
             .and_then(|column| table.stats.columns.get(&normalize_expr_column(column)))
             .map(|stats| {
@@ -2941,10 +2955,28 @@ pub(super) fn estimate_hash_join_operator_cost(
 ) -> (crate::engine::cbo::Cost, BuildSide, f64) {
     use crate::engine::cbo::operator_cost;
 
+    let left_width = left.output_width();
+    let right_width = right.output_width();
+    // Preserve the cost fallback for unreliable cardinalities and the
+    // existing direction bias for nearly equal footprints. A large width
+    // differential or crossing the spill threshold warrants a byte comparison.
+    let lb = operator_cost::hash_build_bytes(left_rows, left_width);
+    let rb = operator_cost::hash_build_bytes(right_rows, right_width);
+    let budget = ctx.planning_mem_budget_bytes as f64;
+    let (left_weight, right_weight) = if left_rows > 1.0
+        && right_rows > 1.0
+        && ((lb > budget) != (rb > budget)
+            || (left_width + 64.0) > 2.0 * (right_width + 64.0)
+            || (right_width + 64.0) > 2.0 * (left_width + 64.0))
+    {
+        (lb, rb)
+    } else {
+        (left_rows, right_rows)
+    };
     let build_side = choose_build_side_with_costs(
         join_type,
-        left_rows,
-        right_rows,
+        left_weight,
+        right_weight,
         Some(plan_cost_total(left)),
         Some(plan_cost_total(right)),
     );
@@ -2952,8 +2984,7 @@ pub(super) fn estimate_hash_join_operator_cost(
         estimate_equijoin_rows(left, right, left_keys, right_keys, left_rows, right_rows);
     let left_cost = plan_cost(left);
     let right_cost = plan_cost(right);
-    let left_width = left.output_width();
-    let right_width = right.output_width();
+
     let (build_cost, probe_cost, build_rows, probe_rows, build_width, probe_plan) = match build_side
     {
         BuildSide::Right => (

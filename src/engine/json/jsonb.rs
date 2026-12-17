@@ -281,7 +281,7 @@ pub(super) fn write_text_scalar(tag: u8, text: &str, out: &mut Vec<u8>) {
 
 /// MySQL object-key ordering: shorter keys first, ties broken by raw bytes.
 #[inline]
-pub(super) fn key_order(a: &[u8], b: &[u8]) -> Ordering {
+pub(crate) fn key_order(a: &[u8], b: &[u8]) -> Ordering {
     a.len().cmp(&b.len()).then_with(|| a.cmp(b))
 }
 
@@ -290,15 +290,15 @@ pub(super) fn key_order(a: &[u8], b: &[u8]) -> Ordering {
 /// `JSON_ARRAY(...)` directly (so decimal / temporal elements keep their tag
 /// instead of degrading through a serde DOM).
 pub(crate) fn build_array(nodes: &[Vec<u8>]) -> Vec<u8> {
-    let mut payload = Vec::new();
-    write_uvarint(&mut payload, nodes.len() as u64);
-    for n in nodes {
-        payload.extend_from_slice(n);
-    }
-    let mut out = Vec::with_capacity(payload.len() + 5);
+    let payload =
+        super::uvarint_len(nodes.len() as u64) + nodes.iter().map(Vec::len).sum::<usize>();
+    let mut out = Vec::with_capacity(1 + super::uvarint_len(payload as u64) + payload);
     out.push(T_ARRAY);
-    write_uvarint(&mut out, payload.len() as u64);
-    out.extend_from_slice(&payload);
+    write_uvarint(&mut out, payload as u64);
+    write_uvarint(&mut out, nodes.len() as u64);
+    for n in nodes {
+        out.extend_from_slice(n);
+    }
     out
 }
 
@@ -308,26 +308,25 @@ pub(crate) fn build_array(nodes: &[Vec<u8>]) -> Vec<u8> {
 /// [`encode`] produces for the same object, so decimal / temporal values
 /// keep their tag without a serde round-trip.
 pub(crate) fn build_object(pairs: &[(String, Vec<u8>)]) -> Vec<u8> {
-    let mut entries: Vec<(&str, &[u8])> = Vec::with_capacity(pairs.len());
-    for (k, v) in pairs {
-        if let Some(slot) = entries.iter_mut().find(|(ek, _)| *ek == k.as_str()) {
-            slot.1 = v.as_slice(); // last-wins
-        } else {
-            entries.push((k.as_str(), v.as_slice()));
-        }
-    }
-    entries.sort_by(|(a, _), (b, _)| key_order(a.as_bytes(), b.as_bytes()));
-    let mut payload = Vec::new();
-    write_uvarint(&mut payload, entries.len() as u64);
-    for (key, val) in entries {
-        write_uvarint(&mut payload, key.len() as u64);
-        payload.extend_from_slice(key.as_bytes());
-        payload.extend_from_slice(val);
-    }
-    let mut out = Vec::with_capacity(payload.len() + 5);
+    // Stable sorting in reverse input order keeps the final value for
+    // each key without a quadratic search over previously seen keys.
+    let mut entries: Vec<_> = pairs.iter().rev().collect();
+    entries.sort_by(|a, b| key_order(a.0.as_bytes(), b.0.as_bytes()));
+    entries.dedup_by(|a, b| a.0 == b.0);
+    let payload = super::uvarint_len(entries.len() as u64)
+        + entries
+            .iter()
+            .map(|(k, v)| super::uvarint_len(k.len() as u64) + k.len() + v.len())
+            .sum::<usize>();
+    let mut out = Vec::with_capacity(1 + super::uvarint_len(payload as u64) + payload);
     out.push(T_OBJECT);
-    write_uvarint(&mut out, payload.len() as u64);
-    out.extend_from_slice(&payload);
+    write_uvarint(&mut out, payload as u64);
+    write_uvarint(&mut out, entries.len() as u64);
+    for (key, val) in entries {
+        write_uvarint(&mut out, key.len() as u64);
+        out.extend_from_slice(key.as_bytes());
+        out.extend_from_slice(val);
+    }
     out
 }
 
@@ -423,7 +422,7 @@ impl<'a> JsonbRef<'a> {
     }
 
     /// Total on-disk byte length of the node at the start of `b`.
-    fn node_len(b: &[u8]) -> Result<usize, QueryError> {
+    pub(crate) fn node_len(b: &[u8]) -> Result<usize, QueryError> {
         let tag = *b.first().ok_or_else(|| {
             json_err(
                 crate::error::catalog::ER_INVALID_JSON_TEXT,
@@ -672,6 +671,14 @@ impl<'a> JsonbRef<'a> {
         }
     }
 
+    /// Byte range of the concatenated elements, relative to this node.
+    pub(crate) fn array_payload(&self) -> std::ops::Range<usize> {
+        if !self.is_array() {
+            return 0..0;
+        }
+        self.array_iter().pos..self.bytes.len()
+    }
+
     /// Iterate array elements. Empty for non-arrays.
     pub(crate) fn array_iter(&self) -> ArrayIter<'a> {
         let mut p = 1;
@@ -740,8 +747,7 @@ impl<'a> JsonbRef<'a> {
 
     // ---- conversions ----
 
-    /// Decode this node into a serde_json DOM. Used by the structural
-    /// mutators that are simpler to express on a tree.
+    /// Decode a node for consumers requiring a serde DOM.
     pub(crate) fn to_serde(&self) -> Result<Json, QueryError> {
         self.validate()?;
         self.to_serde_inner()
@@ -759,7 +765,7 @@ impl<'a> JsonbRef<'a> {
             T_F64 => serde_json::Number::from_f64(self.as_f64().unwrap_or(0.0))
                 .map(Json::Number)
                 .unwrap_or(Json::Null),
-            // serde has no decimal/temporal: the DOM-based mutators degrade a
+            // serde has no decimal/temporal: the DOM conversion degrades a
             // decimal to a JSON number (best-effort, may lose precision) and a
             // temporal to its canonical text string. Read/compare paths never
             // take this route — they stay on the binary form.

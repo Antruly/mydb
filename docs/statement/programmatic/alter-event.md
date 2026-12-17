@@ -19,12 +19,14 @@ Modifies an event's schedule, state, name, attributes, or routine body.
 
 ## Behavior and Limitations
 
-- Unspecified attributes keep their current values; the new schedule and routine body are validated first and then updated atomically.
+- For a new schedule with a past AT or expired ENDS, PRESERVE disables the event with note 1544. NOT PRESERVE raises 1589 and leaves the previous definition in place.
+- Replacing the body with DO captures the altering session’s SQL mode, client character set and connection collation. Changing only the comment retains the body’s settings.
+- An omitted DEFINER defaults to the altering account. Other omitted attributes retain their values. The new schedule and routine body are validated first and then updated atomically.
 - Disabling an event does not delete its definition; renames and attribute changes update the data dictionary.
 
 ## Context, Errors, and Lifecycle
 
-Requires EVENT on the schema; naming another definer has its own privilege check. This is an implicit-commit DDL operation. The [CREATE EVENT schedule](create-event.md) defines interval values/units and timestamp validation. At least the new requested definition must be valid before publication; omitted fields are retained. ENABLE makes a definition eligible, not proof the global scheduler is ON. A renamed/disabled/dropped definition does not roll back already committed event work.
+Requires EVENT on the schema; naming another definer has its own privilege check. This is an implicit-commit DDL operation. The [CREATE EVENT schedule](create-event.md) defines interval values/units and timestamp validation. At least the new requested definition must be valid before publication. ENABLE makes a definition eligible, not proof the global scheduler is ON. A renamed/disabled/dropped definition does not roll back already committed event work.
 
 ## Examples
 

@@ -69,13 +69,15 @@ fn join_key_collations(
         .iter()
         .zip(probe_keys)
         .map(|(&build, &probe)| {
-            crate::engine::executor::select::plan::common_hash_join_collation(
-                build_template
-                    .get(build)
-                    .and_then(|field| field.source.collation_id),
-                probe_template
-                    .get(probe)
-                    .and_then(|field| field.source.collation_id),
+            let descriptor = |field: &PlanField| {
+                crate::engine::expr_type::ExprType::from_column_type(
+                    field.column_type,
+                    &field.source,
+                )
+            };
+            crate::engine::executor::select::plan::hash_comparison_collation(
+                descriptor(&build_template[build]),
+                descriptor(&probe_template[probe]),
             )
         })
         .collect()
@@ -1808,13 +1810,17 @@ impl HashJoinBatchOperator<'_> {
             .then(|| {
                 vec_hash_join::StreamingProbe::new(&payload, &self.probe_keys, &self.key_collations)
             });
-            // Only the constant-key inner NLJ has a single Cartesian bucket.
-            let ordered_range = if self.build_plan.is_none()
-                && self.join_type == JoinType::Inner
+            // NLJ has a constant bucket. An equijoin can have many sorted buckets.
+            let ordered_range = if self.join_type == JoinType::Inner
                 && !self.build_is_left
+                && self.build_keys.len() == 1
             {
                 self.residual.as_ref().and_then(|(program, schema)| {
-                    OrderedRange::bind(program, schema, &payload, *self.build_keys.first()?)
+                    if self.build_plan.is_none() {
+                        OrderedRange::bind(program, schema, &payload, self.build_keys[0])
+                    } else {
+                        OrderedRange::bind_grouped(program, schema, &payload)
+                    }
                 })
             } else {
                 None
@@ -1875,6 +1881,10 @@ impl HashJoinBatchOperator<'_> {
             .ordered_range
             .as_ref()
             .and_then(|bound| bound.for_batch(&state.payload.columns, &batch));
+        let cuts = state
+            .ordered_range
+            .as_ref()
+            .map_or(&[][..], OrderedRange::cuts);
         let mut flush = |pair_build: &mut Vec<u32>,
                          pair_probe: &mut Vec<u32>,
                          match_rows: &mut u64|
@@ -1910,15 +1920,24 @@ impl HashJoinBatchOperator<'_> {
                 analyze_stats::add_pending_runtime_filter_rejected(1);
             }
             if let Some(hits) = hits {
-                let hits = match &range {
-                    Some(bounds) => &hits[bounds(probe_row)],
-                    None => hits,
-                };
-                for &build_row in hits {
-                    pair_build.push(build_row);
-                    pair_probe.push(probe_row as u32);
-                    if pair_build.len() == DEFAULT_BATCH_ROWS {
-                        flush(&mut pair_build, &mut pair_probe, &mut match_rows)?;
+                let mut start = 0;
+                for end in cuts.iter().copied().chain(std::iter::once(hits.len())) {
+                    let run = &hits[start..end];
+                    start = end;
+                    let mut selected = match &range {
+                        Some(bounds) => &run[bounds(probe_row, run)],
+                        None => run,
+                    };
+                    // Append contiguous row IDs in bulk. Both arrays stay
+                    // bounded and flush at the same logical pair boundaries.
+                    while !selected.is_empty() {
+                        let count = selected.len().min(DEFAULT_BATCH_ROWS - pair_build.len());
+                        pair_build.extend_from_slice(&selected[..count]);
+                        pair_probe.resize(pair_probe.len() + count, probe_row as u32);
+                        selected = &selected[count..];
+                        if pair_build.len() == DEFAULT_BATCH_ROWS {
+                            flush(&mut pair_build, &mut pair_probe, &mut match_rows)?;
+                        }
                     }
                 }
             }

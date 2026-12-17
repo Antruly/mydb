@@ -763,6 +763,11 @@ static OPTION_SPECS: &[OptionSpec] = &[
         "WB_VECTORIZED",
         OptionKind::Enum(&["off", "on", "auto"])
     ),
+    spec!(
+        "mysql80_expression_compat",
+        "WB_MYSQL80_EXPRESSION_COMPAT",
+        OptionKind::Bool
+    ),
     spec!("plan_cache", "WB_PLAN_CACHE", OptionKind::Bool),
     spec!("hnsw_query_memo", "WB_HNSW_QUERY_MEMO", OptionKind::Bool),
     OptionSpec {

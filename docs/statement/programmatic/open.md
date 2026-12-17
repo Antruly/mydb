@@ -16,7 +16,7 @@ Opens a declared stored program cursor.
 
 ## Context, Errors, and Lifecycle
 
-Opening an already open cursor returns 1325; fetching/closing a declared unopened cursor returns 1326. The query reads the current routine parameter/local values at OPEN and follows the owning transaction's read-view rules. After CLOSE, OPEN starts a fresh scan. If query execution fails, do not assume an initialized fetch state. See [complete example](../examples.md#complete-stored-cursor-example).
+Opening an already open cursor returns 1325; fetching/closing a declared unopened cursor returns 1326. The query reads the current values at OPEN from the scope where the cursor was declared. An inner block opening the cursor cannot substitute its own same-named local. The query follows the owning transaction's read-view rules. After CLOSE, OPEN starts a fresh scan. If query execution fails, do not assume an initialized fetch state. See [complete example](../examples.md#complete-stored-cursor-example).
 
 ## Examples
 

@@ -4,7 +4,7 @@
 //! Finalized values are indexed by the canonical aggregate key in PlanRow.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use super::plan::PlanField;
 use crate::engine::executor::sort::{compare_value_for_sort, SortField};
@@ -304,21 +304,6 @@ impl AggregateKind {
     }
 }
 
-thread_local! {
-    static BIT_AGGREGATE_WIDTH_HINTS: std::cell::RefCell<HashMap<u64, usize>> =
-        std::cell::RefCell::new(HashMap::new());
-}
-
-pub(super) fn clear_bit_aggregate_width_hints() {
-    BIT_AGGREGATE_WIDTH_HINTS.with(|hints| hints.borrow_mut().clear());
-}
-
-pub(super) fn register_bit_aggregate_width_hint(key: u64, width: usize) {
-    BIT_AGGREGATE_WIDTH_HINTS.with(|hints| {
-        hints.borrow_mut().insert(key, width);
-    });
-}
-
 impl AggregateSlot {
     pub(super) fn bind_spill(&mut self, dir: &std::path::Path) {
         if self.distinct && self.name.eq_ignore_ascii_case("GROUP_CONCAT") {
@@ -484,8 +469,7 @@ impl AggregateSlot {
                     separator,
                     is_count_star,
                     order_by,
-                    binary_width_hint: BIT_AGGREGATE_WIDTH_HINTS
-                        .with(|hints| hints.borrow().get(&aggregate_key(expr)).copied()),
+                    binary_width_hint: None,
                 })
             }
             _ => None,
@@ -605,7 +589,11 @@ pub(crate) fn json_objectagg_key_expr(expr: &Expr) -> Expr {
     Expr::Function {
         name: "CAST".into(),
         args: vec![
-            expr.clone(),
+            Expr::Function {
+                name: "__JSON_OBJECTAGG_KEY".into(),
+                args: vec![expr.clone()],
+                distinct: false,
+            },
             Expr::Literal(crate::parser::Literal::String("CHAR".into())),
         ],
         distinct: false,
@@ -620,29 +608,59 @@ pub(crate) fn json_aggregate_value_expr(expr: &Expr) -> Expr {
     }
 }
 
-/// Walk one or more expressions and return a deduplicated list of
-/// aggregate slots. Order matches first-seen order.
-pub(super) fn bind_slot_comparisons_for_row(
-    slots: &mut [AggregateSlot],
-    row: &super::plan::PlanRow,
-) {
-    if !slots
-        .iter()
-        .any(|slot| matches!(slot.kind(), Some(AggregateKind::Min | AggregateKind::Max)))
-    {
-        return;
+impl AggregateSlot {
+    fn requires_input_domain(&self) -> bool {
+        matches!(
+            self.kind(),
+            Some(
+                AggregateKind::Min
+                    | AggregateKind::Max
+                    | AggregateKind::BitAnd
+                    | AggregateKind::BitOr
+                    | AggregateKind::BitXor
+            )
+        )
     }
-    let schema = super::eval::input_schema_for_plan_row(row);
-    for slot in slots {
-        if matches!(slot.kind(), Some(AggregateKind::Min | AggregateKind::Max)) {
-            slot.comparison_collation = slot.args.first().and_then(|expr| {
-                crate::engine::expr_program::input_expr_type(expr, &schema).collation_id
-            });
+
+    // Keep the input domain with the slot through caching, spill and worker
+    // handoff. An empty group has no sample value from which to recover it.
+    pub(super) fn bind_input_domain(
+        &mut self,
+        resolve: impl FnOnce(&Expr) -> crate::engine::expr_type::ExprType,
+    ) {
+        if !self.requires_input_domain() {
+            return;
+        }
+        let Some(expr) = self.args.first() else {
+            return;
+        };
+        let ty = resolve(expr);
+        match self.kind() {
+            Some(AggregateKind::Min | AggregateKind::Max) => {
+                self.comparison_collation = ty.collation_id
+            }
+            _ => {
+                if let Some(width) = crate::engine::expr_type::bit_aggregate_binary_width(ty) {
+                    self.binary_width_hint = Some(width);
+                }
+            }
         }
     }
 }
 
-/// Bind comparison domains once, before creating groups or parallel partials.
+pub(super) fn bind_slot_comparisons_for_row(
+    slots: &mut [AggregateSlot],
+    row: &super::plan::PlanRow,
+) {
+    if !slots.iter().any(AggregateSlot::requires_input_domain) {
+        return;
+    }
+    let schema = super::eval::input_schema_for_plan_row(row);
+    for slot in slots {
+        slot.bind_input_domain(|expr| crate::engine::expr_program::input_expr_type(expr, &schema));
+    }
+}
+
 pub(super) fn bind_slot_comparisons(
     slots: &mut [AggregateSlot],
     input: &crate::planner::PhysicalPlan,
@@ -650,15 +668,12 @@ pub(super) fn bind_slot_comparisons(
 ) {
     for slot in slots {
         slot.bind_spill(data_dir);
-        if matches!(slot.kind(), Some(AggregateKind::Min | AggregateKind::Max)) {
-            slot.comparison_collation = slot
-                .args
-                .first()
-                .and_then(|arg| super::plan::physical_expr_type(input, arg).collation_id);
-        }
+        slot.bind_input_domain(|arg| super::plan::physical_expr_type(input, arg));
     }
 }
 
+/// Walk one or more expressions and return a deduplicated list of
+/// aggregate slots. Order matches first-seen order.
 pub(super) fn collect_aggregate_slots(exprs: &[&Expr]) -> Vec<AggregateSlot> {
     // Slot key population per query is typically <100 so a HashMap is
     // overkill, but ahash keeps it cheap. The legacy std HashMap (SipHash)
@@ -3335,8 +3350,11 @@ impl Accumulator for JsonObjectAggAcc {
         if matches!(value, Value::Null) {
             return Ok(());
         }
-        // The planner feeds each row as a typed JSONB `JSON_ARRAY(key, value)`.
-        let encoded = value_to_jsonb_typed(&value, false);
+        // Consume the typed JSON_ARRAY(key, value) without cloning the pair.
+        let encoded = match value {
+            Value::Json(bytes) => bytes,
+            other => value_to_jsonb_typed(&other, false),
+        };
         let root = crate::engine::json::JsonbRef::new(&encoded)?;
         let mut items = root.array_iter();
         let Some(key_node) = items.next() else {
@@ -3352,27 +3370,26 @@ impl Accumulator for JsonObjectAggAcc {
             return Err(crate::error::catalog::ER_JSON_DOCUMENT_NULL_KEY
                 .error("JSON documents may not contain NULL member names."));
         }
-        let key = key_node
-            .as_str()
-            .map(str::to_string)
-            .unwrap_or_else(|| crate::engine::json::unquote_text(&key_node.to_owned_bytes()));
+        let key = match key_node.as_str() {
+            Some(key) => std::borrow::Cow::Borrowed(key),
+            None => std::borrow::Cow::Owned(crate::engine::json::unquote_text(key_node.as_bytes())),
+        };
         let json_value = value_node.to_owned_bytes();
-        // Inserting an equal key replaces only the value. Preserve the
-        // capacity of the key already owned by the map, including after clone.
-        let (key_bytes, prior_cost) =
-            self.map
-                .get_key_value(&key)
-                .map_or((key.capacity(), 0), |(key, prior)| {
-                    (
-                        key.capacity(),
-                        key.capacity().saturating_add(prior.capacity()),
-                    )
-                });
-        let entry_cost = key_bytes.saturating_add(json_value.capacity());
+        // Keep the original key allocation for duplicates. Only the value
+        // changes, so its capacity is the entire delta to the memory budget.
+        if let Some(prior) = self.map.get_mut(key.as_ref()) {
+            self.payload_bytes = self
+                .payload_bytes
+                .saturating_sub(prior.capacity())
+                .saturating_add(json_value.capacity());
+            *prior = json_value;
+            return Ok(());
+        }
+        let key = key.into_owned();
         self.payload_bytes = self
             .payload_bytes
-            .saturating_sub(prior_cost)
-            .saturating_add(entry_cost);
+            .saturating_add(key.capacity())
+            .saturating_add(json_value.capacity());
         self.map.insert(key, json_value);
         Ok(())
     }
@@ -3575,7 +3592,7 @@ impl VarianceAcc {
         let delta = value - self.mean;
         self.mean += delta / self.n as f64;
         let delta_after = value - self.mean;
-        self.m2 += delta * delta_after;
+        self.m2 = delta.mul_add(delta_after, self.m2);
     }
 }
 impl Accumulator for VarianceAcc {

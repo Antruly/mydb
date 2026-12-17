@@ -7,6 +7,30 @@ common limitations currently executable in wodenbase. See
 MySQL 8.0.46 as its primary compatibility goal; unsupported forms return explicit errors and
 are never silently ignored.
 
+## Computed columns in CREATE TABLE AS SELECT
+
+A literal length bounds the declared result of `LEFT`, `RIGHT`, `SUBSTRING`,
+`SUBSTR`, and `MID` in bytes for binary input and in characters for character
+input. For example, `HEX(LEFT(_binary 0xC380FF61,2))` creates a `VARCHAR(4)`.
+In non-strict mode this expression is non-nullable. With `STRICT_TRANS_TABLES`
+or `STRICT_ALL_TABLES`, string slicing, `HEX`, `CONCAT`, and `CONCAT_WS` report
+nullable results even for non-null literal inputs.
+Non-null computed `VARCHAR` and `VARBINARY` columns receive an empty default.
+`SHOW COLUMNS` displays a zero-byte binary default as an empty string.
+Direct references to catalog columns keep their source defaults.
+For a temporary table, `SHOW COLUMNS` and `SHOW FULL COLUMNS` display the
+text `NULL` when the `Extra` field would otherwise be empty.
+
+## Mixed integer comparison domains
+
+Ordinary equality and singleton `IN` compare signed and unsigned integers by
+numeric value. A sorted constant list also preserves that distinction. In a
+simple `CASE`, an integer-only `FIELD`, or a multi-item scalar `IN` with a
+row-dependent list, the integer comparator matches identical 64-bit patterns.
+For example, if `n = -1` and `u` is an unsigned column containing
+18446744073709551615, `n = u` returns 0 and `n IN (u, 0)` returns 1.
+This rule does not change decimal comparison or tuple comparison.
+
 ## 1. Where Expressions Can Appear
 
 Expressions compute values or evaluate conditions; common locations include:
@@ -113,6 +137,27 @@ Ordinary arithmetic yields `NULL` when any operand is SQL `NULL`. With a zero di
 warning 1365 is recorded and may be promoted to an error in strict DML contexts. Result types
 and overflow boundaries for integers, unsigned integers, `DECIMAL`, and floating point are
 covered in [`data-types.md`](data-types.md#12-type-conversion-and-sql_mode).
+
+An arithmetic operator interprets a hexadecimal or bit literal as an unsigned
+number. The other operand still participates in type inference. For example,
+`0x41 + 2.5` yields the exact decimal `67.5` and `'2.5' + 0x41` yields the
+double `67.5`. This distinction also applies to columns created by
+`CREATE TABLE ... AS SELECT`.
+
+For `DIV`, finite floating inputs within the supported decimal range are converted
+to decimal before division. The quotient is truncated towards zero. For example,
+`0.3e0 DIV 0.1` returns `3`. Exact `/` retains intermediate fractional digits in
+nine-digit groups. With `div_precision_increment=4`, `1.00000/6` returns
+`0.166666666` and multiplying that quotient by six gives `0.999999996`.
+
+A NULL result can still carry a conversion diagnostic. For example, `NULL + 'a'`
+returns NULL with warning 1292. Strict writes can reject the conversion.
+`NULL DIV 'a'` skips conversion of the divisor.
+
+When upgrading, compare existing stored generated columns with a fresh
+evaluation of their expressions. Check expression indexes, partition keys and
+check constraints that depend on these conversions before rebuilding affected
+objects on a verified copy. Existing stored values are not rewritten on startup.
 
 Date-times with `INTERVAL` use dedicated rules:
 

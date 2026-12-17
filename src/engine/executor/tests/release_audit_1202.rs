@@ -496,5 +496,5 @@ fn release1202_find_in_set_native_binary_set_uses_exact_member_names() {
     e.execute("CREATE TABLE native_sets(id INT PRIMARY KEY,b SET('a','b') COLLATE utf8mb4_bin,v VARCHAR(20) COLLATE utf8mb4_general_ci)").unwrap();
     e.execute("INSERT INTO native_sets VALUES(1,'a','s'),(2,NULL,NULL)")
         .unwrap();
-    assert_eq!(rows(&e,"SELECT FIND_IN_SET('a',b),FIND_IN_SET('A',b),FIND_IN_SET('ä',b),FIND_IN_SET(NULL,b),FIND_IN_SET('ß',v) FROM native_sets ORDER BY id"),vec![vec!["1","0","0","NULL","1"],vec!["NULL","NULL","NULL","NULL","NULL"]]);
+    assert_eq!(rows(&e,"SELECT FIND_IN_SET('a',b),FIND_IN_SET('A',b),FIND_IN_SET('ä',b),FIND_IN_SET(NULL,b),FIND_IN_SET('ß',v),FIND_IN_SET('ß',CONCAT(v,',x')) FROM native_sets ORDER BY id"),vec![vec!["1","0","0","NULL","0","1"],vec!["NULL","NULL","NULL","NULL","NULL","NULL"]]);
 }

@@ -32,16 +32,16 @@
 
 use super::plan::{
     bloom_from_buckets, build_join_buckets, collect_plan_fields, compute_join_key_with_plan,
-    estimate_rows_bytes, execute_plan_rows, execute_plan_rows_inner, execute_plan_stream,
+    estimate_rows_bytes, execute_hash_join_from_rows, execute_plan_rows, execute_plan_stream,
     hash_join_limits, hash_join_residual_precheck_disabled, hash_join_typed_key_disabled,
     increment_hash_join_count, inject_runtime_filters_from_hash_build, intern_col_meta,
     is_int_join_column_type, join_rows, join_rows_projected, new_join_lookup,
     probe_unmatched_must_output, project_joined_row_in_place, record_hash_join_bloom_built,
     record_hash_join_bloom_filtered, record_hash_join_build_rows, record_hash_join_probe_rows,
     record_hash_join_residual_precheck, record_hash_join_typed_key_fast,
-    resolve_hash_join_key_index, split_hash_join_residual_for_fields, AdaptiveBloomSampler,
-    BucketMatches, ColMeta, HashJoinKey, HashJoinKeyPlan, IntKeyOut, JoinBuckets,
-    MaterializedStream, PlanField, PlanRow, PlanStream, RowSchema, SplitHashResidual,
+    split_hash_join_residual_for_fields, AdaptiveBloomSampler, BucketMatches, ColMeta, HashJoinKey,
+    HashJoinKeyPlan, IntKeyOut, JoinBuckets, MaterializedStream, PlanField, PlanRow, PlanStream,
+    RowSchema, SplitHashResidual,
 };
 use super::plan::{int_key_at, JoinedResidualPre};
 use super::*;
@@ -688,11 +688,55 @@ fn open_levels(
     let build_too_big = build_rows.len() as u64 > limits.max_build_rows
         || estimate_rows_bytes(&build_rows) > limits.mem_limit_bytes;
     if build_too_big {
-        // Rare (planning already intercepts by estimate): this level falls back entirely to the materialized waterfall
-        // (grace spill etc.), upper levels keep streaming. The already-materialized build is dropped; the cost is one build scan.
+        // Keep the actual build direction (which can differ from the estimate)
+        // and consume every prebuilt lower level exactly once.
         HASH_JOIN_STREAM_FALLBACK.fetch_add(1, Ordering::Relaxed);
-        drop(build_rows);
-        let rows = execute_plan_rows_inner(db, txn, &level.fallback_plan)?;
+        let PhysicalPlan::HashJoin {
+            left,
+            right,
+            left_keys,
+            right_keys,
+            ..
+        } = &level.fallback_plan
+        else {
+            unreachable!("only hash joins form chain levels")
+        };
+        let mut probe_rows = Vec::new();
+        let mut reservation = super::super::mem_budget::ScopedCharge::new(0);
+        let mut stream = open_levels(
+            db,
+            txn,
+            levels,
+            tail,
+            tail_display_keys,
+            pipelined,
+            prebuilt,
+        )?;
+        while let Some(row) = stream.next()? {
+            reservation.add_non_spillable(super::plan::materialized_plan_row_charge(&row))?;
+            probe_rows.push(row);
+        }
+        drop(stream);
+        increment_hash_join_count();
+        let rows = execute_hash_join_from_rows(
+            db,
+            txn,
+            left,
+            right,
+            level.join_type,
+            left_keys,
+            right_keys,
+            &level.null_safe,
+            if level.build_is_left {
+                BuildSide::Left
+            } else {
+                BuildSide::Right
+            },
+            level.residual.as_ref(),
+            build_rows,
+            probe_rows,
+            level.output_projection.as_deref().map(Vec::as_slice),
+        )?;
         return Ok(Box::new(MaterializedStream::new(rows)));
     }
     increment_hash_join_count();
@@ -716,22 +760,12 @@ fn open_levels(
     };
 
     // 3) Key plan (pure column references compiled to field indices) + int-specialization gate.
-    let build_lookup = FieldLookup::build(&level.build_metas);
-    let probe_lookup = FieldLookup::build(&level.probe_metas);
-    let mut build_key_plan =
-        key_plan_from_lookup(&level.build_keys, &build_lookup, &level.build_metas);
-    let mut probe_key_plan =
-        key_plan_from_lookup(&level.probe_keys, &probe_lookup, &level.probe_metas);
-    if let (Some(build), Some(probe)) = (&mut build_key_plan, &mut probe_key_plan) {
-        for i in 0..build.collation_ids.len().min(probe.collation_ids.len()) {
-            let common = super::plan::common_hash_join_collation(
-                build.collation_ids[i],
-                probe.collation_ids[i],
-            )?;
-            build.collation_ids[i] = common;
-            probe.collation_ids[i] = common;
-        }
-    }
+    let (build_key_plan, probe_key_plan) = super::plan::compile_hash_key_pair(
+        &level.build_metas,
+        &level.build_keys,
+        &level.probe_metas,
+        &level.probe_keys,
+    )?;
     let typed_pair = (!level.null_safe.iter().any(|&bit| bit))
         .then(|| {
             typed_gate_from_metas(
@@ -861,25 +895,6 @@ fn open_levels(
     Ok(Box::new(ChainCore::new(db, runtime, upstream)))
 }
 
-fn key_plan_from_lookup(
-    keys: &[Expr],
-    lookup: &FieldLookup,
-    metas: &[ColMeta],
-) -> Option<HashJoinKeyPlan> {
-    let mut field_indices = smallvec::SmallVec::with_capacity(keys.len());
-    let mut collation_ids = smallvec::SmallVec::with_capacity(keys.len());
-    for key in keys {
-        let idx = resolve_hash_join_key_index(key, lookup)?;
-        field_indices.push(idx);
-        collation_ids.push(metas.get(idx).and_then(|meta| meta.source.collation_id));
-    }
-    Some(HashJoinKeyPlan {
-        field_indices,
-        source_collation_ids: collation_ids.clone(),
-        collation_ids,
-    })
-}
-
 /// Metadata-only typed integer-key gate shared by every key arity.
 fn typed_gate_from_metas(
     build_key_plan: Option<&HashJoinKeyPlan>,
@@ -951,6 +966,36 @@ struct LevelRuntime {
     analyze_started: Option<(std::time::Instant, (u64, u64))>,
 }
 
+/// Owned position only. Do not keep a borrow into the hash map across pulls.
+enum BucketPosition {
+    Chain(u32),
+    Slice(HashJoinKey, usize),
+}
+impl BucketPosition {
+    fn advance(&mut self, buckets: &JoinBuckets) -> Option<usize> {
+        match (self, buckets) {
+            (
+                Self::Chain(cursor),
+                JoinBuckets::Int { next, .. }
+                | JoinBuckets::IntComposite { next, .. }
+                | JoinBuckets::GenChained { next, .. },
+            ) => {
+                if *cursor == u32::MAX {
+                    return None;
+                }
+                let idx = *cursor as usize;
+                *cursor = next[idx];
+                Some(idx)
+            }
+            (Self::Slice(key, pos), JoinBuckets::Gen(map)) => {
+                let result = *map.get(&*key)?.get(*pos)?;
+                *pos += 1;
+                Some(result)
+            }
+            _ => unreachable!("bucket storage is stable within a probe"),
+        }
+    }
+}
 struct ChainCore {
     db: Arc<Database>,
     rt: LevelRuntime,
@@ -963,7 +1008,7 @@ struct ChainCore {
     build_null_fields: Vec<PlanField>,
     probe_null_fields: Vec<PlanField>,
     upstream: Box<dyn PlanStream>,
-    pending: VecDeque<PlanRow>,
+    resume: Option<(PlanRow, BucketPosition)>,
     upstream_done: bool,
     unmatched_cursor: usize,
     join_lk: std::sync::Arc<RowSchema>,
@@ -1032,7 +1077,7 @@ impl ChainCore {
             build_null_fields: null_fields(&rt.build_metas),
             probe_null_fields: null_fields(&rt.probe_metas),
             upstream,
-            pending: VecDeque::new(),
+            resume: None,
             upstream_done: false,
             unmatched_cursor: 0,
             join_lk: new_join_lookup(),
@@ -1111,9 +1156,8 @@ impl ChainCore {
         row
     }
 
-    /// Processes one probe row: hits go into `pending`. Aligned branch by branch with
-    /// the probe loop of `do_in_memory_hash_join` (and its int specialization).
-    fn process_probe(&mut self, probe_row: PlanRow) -> Result<(), QueryError> {
+    /// Deliver one hit at a time, even when a single probe hits the entire build.
+    fn process_probe(&mut self, probe_row: PlanRow) -> Result<Option<PlanRow>, QueryError> {
         self.probe_rows_in += 1;
         self.tick = self.tick.wrapping_add(1);
         if self.tick & 0x3FF == 0 {
@@ -1122,9 +1166,9 @@ impl ChainCore {
         if let Some(expr) = self.rt.probe_only.as_ref() {
             if !eval_plan_bool(expr, &probe_row)? {
                 if self.rt.join_type == JoinType::Anti {
-                    self.pending.push_back(self.project_semi_anti(probe_row));
+                    return Ok(Some(self.project_semi_anti(probe_row)));
                 }
-                return Ok(());
+                return Ok(None);
             }
         }
 
@@ -1167,7 +1211,6 @@ impl ChainCore {
             }
         };
 
-        let mut probe_matched = false;
         if !matches!(key, KeyOut::Null) {
             let bloom_hit = match (&self.rt.bloom, &key) {
                 (Some(bf), KeyOut::Int(k)) => bf.contains(k),
@@ -1203,95 +1246,111 @@ impl ChainCore {
                 }
             }
             if let Some(matches) = matches {
-                for bi in matches {
-                    let build_row = &self.rt.build_rows[bi];
-                    let mut prebuilt: Option<PlanRow> = None;
-                    let passes = if let Some(pre) = self.residual_pre.as_ref() {
-                        pre.eval_build_probe(self.rt.build_is_left, build_row, &probe_row)?
-                    } else {
-                        let joined = if self.rt.build_is_left {
+                let cursor = match matches {
+                    BucketMatches::Chain { cursor, .. } => BucketPosition::Chain(cursor),
+                    BucketMatches::Slice(_) => {
+                        let KeyOut::Gen(key) = key else {
+                            unreachable!()
+                        };
+                        BucketPosition::Slice(key, 0)
+                    }
+                };
+                return self.scan_matches(probe_row, cursor, false);
+            }
+        }
+        Ok(self.no_match(probe_row))
+    }
+
+    fn no_match(&self, probe: PlanRow) -> Option<PlanRow> {
+        if self.rt.join_type == JoinType::Anti {
+            Some(self.project_semi_anti(probe))
+        } else if self.probe_preserved && !self.semi_or_anti {
+            Some(self.null_extend_probe(probe))
+        } else {
+            None
+        }
+    }
+
+    fn scan_matches(
+        &mut self,
+        probe_row: PlanRow,
+        mut cursor: BucketPosition,
+        already_matched: bool,
+    ) -> Result<Option<PlanRow>, QueryError> {
+        while let Some(bi) = cursor.advance(&self.rt.buckets) {
+            self.tick = self.tick.wrapping_add(1);
+            if self.tick & 1023 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
+            let build_row = &self.rt.build_rows[bi];
+            let mut prebuilt: Option<PlanRow> = None;
+            let passes = if let Some(pre) = self.residual_pre.as_ref() {
+                pre.eval_build_probe(self.rt.build_is_left, build_row, &probe_row)?
+            } else {
+                let joined = if self.rt.build_is_left {
+                    join_rows(build_row, &probe_row, &self.join_lk)
+                } else {
+                    join_rows(&probe_row, build_row, &self.join_lk)
+                };
+                let ok = self
+                    .rt
+                    .joined_residual
+                    .as_ref()
+                    .map(|expr| eval_plan_bool(expr, &joined))
+                    .transpose()?
+                    .unwrap_or(true);
+                if ok {
+                    prebuilt = Some(joined);
+                }
+                ok
+            };
+            if !passes {
+                continue;
+            }
+            if self.semi_or_anti {
+                return Ok((self.rt.join_type == JoinType::Semi)
+                    .then(|| self.project_semi_anti(probe_row)));
+            }
+            if self.build_preserved {
+                self.build_matched[bi] = true;
+            }
+            // S2 projection: when the residual pre-evaluation hits (or there is no residual), assemble
+            // the narrow row from the kept columns directly; the legacy "join-fully-then-evaluate" path
+            // already holds the full-width row and narrows it in place.
+            let joined = match prebuilt {
+                Some(mut full) => {
+                    if let Some(projection) = self.rt.output_projection.as_deref() {
+                        project_joined_row_in_place(&mut full, projection);
+                    }
+                    full
+                }
+                None => match self.rt.output_projection.as_deref() {
+                    Some(projection) => {
+                        if self.rt.build_is_left {
+                            join_rows_projected(build_row, &probe_row, &self.join_lk, projection)
+                        } else {
+                            join_rows_projected(&probe_row, build_row, &self.join_lk, projection)
+                        }
+                    }
+                    None => {
+                        if self.rt.build_is_left {
                             join_rows(build_row, &probe_row, &self.join_lk)
                         } else {
                             join_rows(&probe_row, build_row, &self.join_lk)
-                        };
-                        let ok = self
-                            .rt
-                            .joined_residual
-                            .as_ref()
-                            .map(|expr| eval_plan_bool(expr, &joined))
-                            .transpose()?
-                            .unwrap_or(true);
-                        if ok {
-                            prebuilt = Some(joined);
                         }
-                        ok
-                    };
-                    if !passes {
-                        continue;
                     }
-                    probe_matched = true;
-                    if self.semi_or_anti {
-                        if self.rt.join_type == JoinType::Semi {
-                            self.pending
-                                .push_back(self.project_semi_anti(probe_row.clone()));
-                        }
-                        break;
-                    }
-                    if self.build_preserved {
-                        self.build_matched[bi] = true;
-                    }
-                    // S2 projection: when the residual pre-evaluation hits (or there is no residual), assemble
-                    // the narrow row from the kept columns directly; the legacy "join-fully-then-evaluate" path
-                    // already holds the full-width row and narrows it in place.
-                    let joined = match prebuilt {
-                        Some(mut full) => {
-                            if let Some(projection) = self.rt.output_projection.as_deref() {
-                                project_joined_row_in_place(&mut full, projection);
-                            }
-                            full
-                        }
-                        None => match self.rt.output_projection.as_deref() {
-                            Some(projection) => {
-                                if self.rt.build_is_left {
-                                    join_rows_projected(
-                                        build_row,
-                                        &probe_row,
-                                        &self.join_lk,
-                                        projection,
-                                    )
-                                } else {
-                                    join_rows_projected(
-                                        &probe_row,
-                                        build_row,
-                                        &self.join_lk,
-                                        projection,
-                                    )
-                                }
-                            }
-                            None => {
-                                if self.rt.build_is_left {
-                                    join_rows(build_row, &probe_row, &self.join_lk)
-                                } else {
-                                    join_rows(&probe_row, build_row, &self.join_lk)
-                                }
-                            }
-                        },
-                    };
-                    self.pending.push_back(joined);
-                }
+                },
+            };
+            if !matches!(cursor, BucketPosition::Chain(u32::MAX)) {
+                self.resume = Some((probe_row, cursor));
             }
+            return Ok(Some(joined));
         }
-        if !probe_matched {
-            if self.semi_or_anti {
-                if self.rt.join_type == JoinType::Anti {
-                    self.pending.push_back(self.project_semi_anti(probe_row));
-                }
-            } else if self.probe_preserved {
-                let extended = self.null_extend_probe(probe_row);
-                self.pending.push_back(extended);
-            }
-        }
-        Ok(())
+        Ok(if already_matched {
+            None
+        } else {
+            self.no_match(probe_row)
+        })
     }
 
     /// Semi/Anti output = the probe (left) row; the projection index space is the left field order.
@@ -1306,7 +1365,10 @@ impl ChainCore {
 impl PlanStream for ChainCore {
     fn next(&mut self) -> Result<Option<PlanRow>, QueryError> {
         loop {
-            if let Some(row) = self.pending.pop_front() {
+            if let Some((probe, cursor)) = self.resume.take() {
+                let Some(row) = self.scan_matches(probe, cursor, true)? else {
+                    continue;
+                };
                 self.rows_out += 1;
                 return Ok(Some(row));
             }
@@ -1314,6 +1376,9 @@ impl PlanStream for ChainCore {
                 if self.build_preserved {
                     while self.unmatched_cursor < self.rt.build_rows.len() {
                         let bi = self.unmatched_cursor;
+                        if bi % 1024 == 0 {
+                            crate::engine::cancel::check_cancelled()?;
+                        }
                         self.unmatched_cursor += 1;
                         if !self.build_matched[bi] {
                             let row = self.null_extend_build(bi);
@@ -1328,7 +1393,12 @@ impl PlanStream for ChainCore {
                 None => {
                     self.upstream_done = true;
                 }
-                Some(probe_row) => self.process_probe(probe_row)?,
+                Some(probe_row) => {
+                    if let Some(row) = self.process_probe(probe_row)? {
+                        self.rows_out += 1;
+                        return Ok(Some(row));
+                    }
+                }
             }
         }
     }
@@ -1532,5 +1602,90 @@ mod stream_build_side_tests {
                 BuildSide::Right
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn hash_join_stream_resumes_hot_hits_and_consumes_the_supplied_build_once() {
+    use crate::engine::executor::select::plan::ColMetaRef;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = StorageQueryEngine::open_with_storage_config_without_background_workers(
+        dir.path(),
+        crate::engine::executor::tests::memory_test_storage_config(),
+    )
+    .unwrap();
+    for sql in [
+        "CREATE TABLE p(k INT)",
+        "CREATE TABLE b(k INT,v INT)",
+        "INSERT INTO p VALUES(1),(2)",
+        "INSERT INTO b VALUES(1,10)",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let db = engine.db_for_tests();
+    let txn = db.begin_read_only_txn().unwrap();
+    let Statement::Select(select) = crate::parser::parse_statement(
+        "SELECT /*+ ORDERED HASH_JOIN(p,b) */ p.k,b.v FROM p LEFT JOIN b ON p.k=b.k",
+    )
+    .unwrap() else {
+        panic!()
+    };
+    let plan = crate::planner::plan_select(db, &select).unwrap().physical;
+    let mut hash = None;
+    plan.walk(|node| {
+        if matches!(node, PhysicalPlan::HashJoin { .. }) {
+            hash = Some(node.clone())
+        }
+    });
+    let hash = hash.expect("expected a hash join");
+    for (copies, cap) in [(4096, "8192"), (6, "2")] {
+        let mut levels = VecDeque::new();
+        let (tail, _) = decompose(hash.clone(), &mut levels, true, None);
+        assert_eq!(levels.len(), 1);
+        let mut source = execute_plan_rows(db, txn, &levels[0].build_plan).unwrap();
+        assert_eq!(source.len(), 1);
+        let mut row = source.pop().unwrap();
+        // A shared metadata handle lets the test count live copies of the
+        // build payload after one pull, independently of the cursor layout.
+        let payload = row.fields.iter_mut().find(|f| f.column == "v").unwrap();
+        let meta = Arc::new((*payload.meta).clone());
+        payload.meta = ColMetaRef::Owned(meta.clone());
+        let build = vec![row; copies];
+        let before = Arc::strong_count(&meta);
+        let fallback = HASH_JOIN_STREAM_FALLBACK.load(Ordering::Relaxed);
+        crate::util::env::with_vars(&[("WB_HASH_JOIN_MAX_BUILD_ROWS", Some(cap))], || {
+            let mut stream =
+                open_levels(db, txn, levels, tail, None, false, VecDeque::from([build])).unwrap();
+            let mut hits = 0;
+            let mut misses = 0;
+            while let Some(output) = stream.next().unwrap() {
+                let value = output
+                    .fields
+                    .iter()
+                    .find(|f| f.column == "v")
+                    .unwrap()
+                    .value_ref();
+                if value == &Value::Null {
+                    misses += 1;
+                } else {
+                    assert_eq!(value, &Value::Int(10));
+                    hits += 1;
+                    if hits == 1 && copies == 4096 {
+                        assert!(
+                            Arc::strong_count(&meta) <= before + 4,
+                            "queued an entire hit bucket"
+                        );
+                    }
+                }
+            }
+            // Reopening b would produce just one hit and one miss.
+            assert_eq!((hits, misses), (copies, 1));
+        });
+        assert_eq!(
+            HASH_JOIN_STREAM_FALLBACK.load(Ordering::Relaxed) - fallback,
+            u64::from(copies == 6)
+        );
+        assert_eq!(Arc::strong_count(&meta), 1);
     }
 }

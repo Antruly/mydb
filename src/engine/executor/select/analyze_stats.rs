@@ -299,6 +299,7 @@ pub(crate) struct NodeStats {
     /// the owning operator's output.
     pub runtime_filter_rejected: u64,
     pub build_rows: u64,
+    pub join_leaf_pairs: u64,
     pub probe_rows: u64,
     pub match_rows: u64,
     pub index_entries_examined: u64,
@@ -761,6 +762,7 @@ thread_local! {
     static PENDING_RUNTIME_FILTER_REJECTED: Cell<u64> = const { Cell::new(0) };
     /// Spill produced by the generic hash-join kernel before control returns
     /// to the enclosing stable plan-node wrapper.
+    static PENDING_HASH_JOIN_READ:Cell<u64>=const { Cell::new(0) };
     static PENDING_HASH_JOIN_SPILL_BYTES: Cell<u64> = const { Cell::new(0) };
     static PENDING_HASH_JOIN_SPILL_PARTITIONS: Cell<u64> = const { Cell::new(0) };
     static PENDING_SETOP_SPILL_BYTES: Cell<u64> = const { Cell::new(0) };
@@ -1122,10 +1124,11 @@ pub(super) fn take_pending_runtime_filter_rejected() -> u64 {
     PENDING_RUNTIME_FILTER_REJECTED.with(|cell| cell.replace(0))
 }
 
-pub(crate) fn add_pending_hash_join_spill(bytes: u64, partitions: u64) {
+pub(crate) fn add_pending_hash_join_spill(bytes: u64, partitions: u64, read: u64) {
     if !is_recording() {
         return;
     }
+    PENDING_HASH_JOIN_READ.with(|cell| cell.set(cell.get().saturating_add(read)));
     PENDING_HASH_JOIN_SPILL_BYTES.with(|cell| {
         cell.set(cell.get().saturating_add(bytes));
     });
@@ -1202,10 +1205,14 @@ pub(super) fn add_setop_spill_runtime(
     });
 }
 
-pub(super) fn take_pending_hash_join_spill() -> (u64, u64) {
+pub(super) fn take_pending_hash_join_spill() -> (u64, u64, u64) {
     let bytes = PENDING_HASH_JOIN_SPILL_BYTES.with(|cell| cell.replace(0));
     let partitions = PENDING_HASH_JOIN_SPILL_PARTITIONS.with(|cell| cell.replace(0));
-    (bytes, partitions)
+    (
+        bytes,
+        partitions,
+        PENDING_HASH_JOIN_READ.with(|cell| cell.replace(0)),
+    )
 }
 
 pub(crate) fn add_pending_expression_rows(native_rows: u64, scalar_rows: u64) {
@@ -1252,6 +1259,17 @@ pub(super) fn take_pending_join_runtime() -> (u64, u64, u64) {
     let probe = PENDING_JOIN_PROBE_ROWS.with(|cell| cell.replace(0));
     let matches = PENDING_JOIN_MATCH_ROWS.with(|cell| cell.replace(0));
     (build, probe, matches)
+}
+
+pub(super) fn add_join_leaf_pairs(key: PlanNodeId, pairs: u64) {
+    STATS_COLLECTOR.with(|cell| {
+        if let Some(collector) = cell.borrow().as_ref() {
+            if let Ok(mut stats) = collector.stats.lock() {
+                let entry = stats.entry(key).or_default();
+                entry.join_leaf_pairs = entry.join_leaf_pairs.saturating_add(pairs);
+            }
+        }
+    });
 }
 
 pub(super) fn add_join_runtime_key(
@@ -2130,6 +2148,8 @@ pub(super) fn mirror_key(from_key: PlanNodeId, to_key: PlanNodeId) {
                     entry.runtime_filter_rejected = entry
                         .runtime_filter_rejected
                         .saturating_add(stats.runtime_filter_rejected);
+                    entry.join_leaf_pairs =
+                        entry.join_leaf_pairs.saturating_add(stats.join_leaf_pairs);
                     entry.build_rows = entry.build_rows.saturating_add(stats.build_rows);
                     entry.probe_rows = entry.probe_rows.saturating_add(stats.probe_rows);
                     entry.match_rows = entry.match_rows.saturating_add(stats.match_rows);
@@ -2434,6 +2454,9 @@ pub(super) fn format_tree_suffix(stats: Option<NodeStats>) -> String {
                     " runtime_filter_rejected={}",
                     s.runtime_filter_rejected
                 ));
+            }
+            if s.join_leaf_pairs > 0 {
+                suffix.push_str(&format!(" actual_leaf_pairs={}", s.join_leaf_pairs));
             }
             if s.build_rows > 0 {
                 suffix.push_str(&format!(" build_rows={}", s.build_rows));

@@ -36,6 +36,8 @@ Result:
 
 ## Notes
 
+- The single-argument form uses six fractional digits for string and approximate numeric inputs. Exact decimals retain their scale up to six digits. Integer seconds have no fractional part.
+
 - See [temporal inputs and precision](README.md#temporal-inputs-and-precision) for SQL mode, input conversion, fractional seconds, and range diagnostics.
 - wodenbase accepts Unix seconds from zero through `253402300799.999999`.
   This is an intentional extension beyond MySQL's function upper bound near
