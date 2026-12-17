@@ -825,8 +825,8 @@ impl Database {
                 Ok(false)
             };
             if scan_policy == ScanCachePolicy::Bulk && !full_scan.is_some_and(|scan| scan.buffered) {
-                heap.scan_mvcc_payloads_direct_range_reusing_until(
-                    columns, page_lo, page_hi, scratch, &mut scan,
+                heap.scan_projected_range(
+                    columns, &[], page_lo, page_hi, scratch, &mut scan,
                 )
             } else {
                 heap.scan_mvcc_payloads_range_until_with_policy(
@@ -949,8 +949,9 @@ impl Database {
                 Ok(false)
             };
             if scan_policy == ScanCachePolicy::Bulk {
-                heap.scan_mvcc_payloads_direct_range_reusing_until(
+                heap.scan_projected_range(
                     predicate_columns,
+                    payload_output_columns,
                     page_lo,
                     page_hi,
                     scratch,

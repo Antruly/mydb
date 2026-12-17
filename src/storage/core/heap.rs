@@ -2620,63 +2620,82 @@ impl HeapFile {
         let missing_plan = RowDecodePlan::compile_with_codec(missing_columns, &self.codec);
         let mut predicate_values = Vec::with_capacity(predicate_columns.len());
         let mut missing_values = Vec::with_capacity(missing_columns.len());
-        let mut consume_page = |rows: &[RowId], page: Option<HeapPageView<'_>>| {
-            let Some(page) = page else {
-                return Ok(());
+        let projection = self.cached_projection_prefix(&predicate_plan, missing_columns);
+        // Decode the missing outputs only for rows that survived the
+        // predicate, regardless of which page representation supplied them.
+        let mut consume_row = |row_id: RowId, payload: &[u8], projected: Option<RowHeader>| {
+            let decode = |plan: &RowDecodePlan, values: &mut Vec<Value>| {
+                if let Some(header) = projected {
+                    let count = decode_row_schema_columns_into_with_plan_ext_for_layout(
+                        payload,
+                        &self.codec,
+                        self.codec.active_layout_id,
+                        plan,
+                        values,
+                        false,
+                    )?;
+                    Ok(HeapPayloadOutcome::Row(header, count))
+                } else {
+                    decode_heap_payload_columns_into_with_plan(payload, plan, &self.codec, values)
+                }
             };
-            for &row_id in rows {
-                let Some(payload) = page.payload(row_id.slot_id as usize)? else {
-                    continue;
-                };
-                let (header, stored_count) = match decode_heap_payload_columns_into_with_plan(
-                    payload,
-                    &predicate_plan,
-                    &self.codec,
-                    &mut predicate_values,
-                )? {
-                    HeapPayloadOutcome::Row(header, stored_count) => (header, stored_count),
+            let (header, stored_count) = match decode(&predicate_plan, &mut predicate_values)? {
+                HeapPayloadOutcome::Row(header, stored_count) => (header, stored_count),
+                HeapPayloadOutcome::Forward(_) => {
+                    deferred.push(row_id);
+                    return Ok(());
+                }
+                HeapPayloadOutcome::Skip => return Ok(()),
+            };
+            match predicate(row_id, header, &predicate_values, stored_count)? {
+                PredicateFirstDecision::Reject => return Ok(()),
+                PredicateFirstDecision::Defer => {
+                    deferred.push(row_id);
+                    return Ok(());
+                }
+                PredicateFirstDecision::Accept => {}
+            }
+            let output_stored_count = if missing_columns.is_empty() {
+                stored_count
+            } else {
+                match decode(&missing_plan, &mut missing_values)? {
+                    HeapPayloadOutcome::Row(_, stored_count) => stored_count,
                     HeapPayloadOutcome::Forward(_) => {
                         deferred.push(row_id);
-                        continue;
+                        return Ok(());
                     }
-                    HeapPayloadOutcome::Skip => continue,
-                };
-                match predicate(row_id, header, &predicate_values, stored_count)? {
-                    PredicateFirstDecision::Reject => continue,
-                    PredicateFirstDecision::Defer => {
-                        deferred.push(row_id);
-                        continue;
-                    }
-                    PredicateFirstDecision::Accept => {}
+                    HeapPayloadOutcome::Skip => return Ok(()),
                 }
-                let output_stored_count = if missing_columns.is_empty() {
-                    stored_count
-                } else {
-                    match decode_heap_payload_columns_into_with_plan(
-                        payload,
-                        &missing_plan,
-                        &self.codec,
-                        &mut missing_values,
-                    )? {
-                        HeapPayloadOutcome::Row(_, stored_count) => stored_count,
-                        HeapPayloadOutcome::Forward(_) => {
-                            deferred.push(row_id);
-                            continue;
-                        }
-                        HeapPayloadOutcome::Skip => continue,
-                    }
-                };
-                let mut values = Vec::with_capacity(output_columns.len());
-                for source in output_sources {
-                    values.push(match source {
-                        OutputSource::Predicate(index) => predicate_values[*index].clone(),
-                        OutputSource::Missing(index) => missing_values[*index].clone(),
-                    });
-                }
-                out.push((row_id, header, values, output_stored_count));
+            };
+            let mut values = Vec::with_capacity(output_columns.len());
+            for source in output_sources {
+                values.push(match source {
+                    OutputSource::Predicate(index) => predicate_values[*index].clone(),
+                    OutputSource::Missing(index) => missing_values[*index].clone(),
+                });
             }
-            Ok(())
+            out.push((row_id, header, values, output_stored_count));
+            Ok::<_, QueryError>(())
         };
+        let mut consume_page =
+            |rows: &[RowId], page: Option<HeapPageView<'_>>, required: Option<usize>| {
+                if let Some(required) = required {
+                    return self
+                        .visit_projected_page(rows, required, &predicate_plan, |row| {
+                            consume_row(row.row_id, row.payload, Some(row.header))?;
+                            Ok(true)
+                        })
+                        .map(|consumed| consumed.is_some());
+                }
+                if let Some(page) = page {
+                    for &row_id in rows {
+                        if let Some(payload) = page.payload(row_id.slot_id as usize)? {
+                            consume_row(row_id, payload, None)?;
+                        }
+                    }
+                }
+                Ok(false)
+            };
         // Predicate-first probes have the same physical page locality as the
         // ordinary projected reader. Reuse its bounded direct-read policy
         // instead of admitting every cold page merely to evaluate a residual.
@@ -2720,6 +2739,7 @@ impl HeapFile {
                             consume_page(
                                 &row_ids[position..row_end],
                                 Some(HeapPageView::from_validated(page_bytes)),
+                                None,
                             )?;
                         }
                         position = row_end;
@@ -2766,6 +2786,11 @@ impl HeapFile {
                 start = end;
                 continue;
             }
+            if projection.is_some() && consume_page(&row_ids[start..end], None, projection)? {
+                start = end;
+                page_group += 1;
+                continue;
+            }
             // Consume resident pages from their authoritative image once.
             // Ordered loading is only useful after a cache miss; applying it
             // to every hot probe repeats page lookup/pin/recency work and
@@ -2773,11 +2798,21 @@ impl HeapFile {
             let cached = self.buffer_pool.with_cached_heap_view_ref(
                 self.page_key_ref(first.page_id as u64),
                 self.verified_direct_checksums.as_ref(),
-                |page| consume_page(&row_ids[start..end], page),
+                |page| consume_page(&row_ids[start..end], page, None),
             )?;
             if cached.is_none() {
                 if unique_pages.len() > 1 && page_group >= loaded_through {
-                    let target = (page_group + load_window).min(unique_pages.len());
+                    let mut target = (page_group + load_window).min(unique_pages.len());
+                    // A single miss must not pull a covered suffix back
+                    // into raw frames. Stop the prefetch at the next hit.
+                    if let Some(required) = projection {
+                        for i in page_group + 1..target {
+                            if self.has_projected_page(unique_pages[i], required) {
+                                target = i;
+                                break;
+                            }
+                        }
+                    }
                     if ordered_mrr {
                         loaded_from = page_group;
                         self.load_ordered_probe_pages(&unique_pages[page_group..target])?;
@@ -2792,7 +2827,7 @@ impl HeapFile {
                 )?;
                 pinned.with_heap_raw_bytes_cached(
                     self.verified_direct_checksums.as_ref(),
-                    |page| consume_page(&row_ids[start..end], page),
+                    |page| consume_page(&row_ids[start..end], page, None),
                 )?;
             }
             start = end;
@@ -2843,6 +2878,7 @@ impl HeapFile {
         missing: &mut Vec<RowId>,
     ) -> Result<(), QueryError> {
         let page_count = self.page_count()?;
+        let projection = self.cached_projection_prefix(plan, &[]);
         let mut start = 0usize;
         while start < row_ids.len() {
             let first = row_ids[start];
@@ -2854,6 +2890,25 @@ impl HeapFile {
             if (first.page_id as u64) >= page_count {
                 start = end;
                 continue;
+            }
+            if let Some(required) = projection {
+                let cached = self.visit_projected_page(page_rows, required, plan, |row| {
+                    let mut values = Vec::with_capacity(plan.out_len);
+                    let stored = decode_row_schema_columns_into_with_plan_ext_for_layout(
+                        row.payload,
+                        row.codec,
+                        row.layout_id,
+                        plan,
+                        &mut values,
+                        false,
+                    )?;
+                    hits.push((row.row_id, row.header, values, stored));
+                    Ok(true)
+                })?;
+                if cached.is_some() {
+                    start = end;
+                    continue;
+                }
             }
             let cached = self.buffer_pool.with_cached_heap_view_ref(
                 self.page_key_ref(first.page_id as u64),
@@ -2921,6 +2976,36 @@ impl HeapFile {
         &self,
         row_ids: &[RowId],
         columns: &[usize],
+        visit: F,
+    ) -> Result<usize, QueryError>
+    where
+        F: FnMut(PayloadMvccStoredRow<'_>) -> Result<bool, QueryError>,
+    {
+        self.visit_payload_prefix_inner::<LOAD_MISSING, _>(row_ids, columns, None, visit)
+    }
+
+    /// Both the predicate and output plans must fit in the cached prefix.
+    /// Callers that borrow arbitrary slot fields keep the full-slot reader.
+    pub(crate) fn visit_projected_payloads<F>(
+        &self,
+        row_ids: &[RowId],
+        columns: &[usize],
+        outputs: &[usize],
+        visit: F,
+    ) -> Result<bool, QueryError>
+    where
+        F: FnMut(PayloadMvccStoredRow<'_>) -> Result<bool, QueryError>,
+    {
+        let count =
+            self.visit_payload_prefix_inner::<false, _>(row_ids, columns, Some(outputs), visit)?;
+        Ok(count == row_ids.len())
+    }
+
+    fn visit_payload_prefix_inner<const LOAD_MISSING: bool, F>(
+        &self,
+        row_ids: &[RowId],
+        columns: &[usize],
+        outputs: Option<&[usize]>,
         mut visit: F,
     ) -> Result<usize, QueryError>
     where
@@ -2931,6 +3016,7 @@ impl HeapFile {
         }
         let page_count = self.page_count()?;
         let plan = self.decode_plan(columns);
+        let projection = outputs.and_then(|cols| self.cached_projection_prefix(&plan, cols));
         let mut admit_cold = LOAD_MISSING;
         let mut start = 0usize;
         while start < row_ids.len() {
@@ -2942,6 +3028,17 @@ impl HeapFile {
             if first.page_id as u64 >= page_count {
                 start = end;
                 continue;
+            }
+            if let Some(required) = projection {
+                if let Some(count) =
+                    self.visit_projected_page(&row_ids[start..end], required, &plan, &mut visit)?
+                {
+                    if start + count != end {
+                        return Ok(start + count);
+                    }
+                    start = end;
+                    continue;
+                }
             }
             let consumed = self.buffer_pool.with_cached_heap_view_ref(
                 self.page_key_ref(first.page_id as u64),
@@ -4551,6 +4648,12 @@ impl HeapFile {
         let page_count = self.page_count()?;
         let scan_end = page_hi.min(page_count);
         let plan = RowDecodePlan::compile_with_codec(columns, &self.codec);
+        // Coalesce consecutive misses for long small-table scans too.
+        // Keep SmallScan's promotion semantics on resident hits.
+        let batch = policy == ScanCachePolicy::Bulk
+            || (scan_end.saturating_sub(page_lo) >= 16
+                && self.durability() != DurabilityMode::Memory
+                && self.remote.is_none());
         let mut prefetch_horizon = HeapReadAhead::default();
         let mut loaded = Vec::new();
         let mut forwarding = Vec::new();
@@ -4601,11 +4704,11 @@ impl HeapFile {
                 }
                 Ok(false)
             };
-            let stop = if policy == ScanCachePolicy::Bulk {
+            let stop = if batch {
                 let pinned = self.buffer_pool.pin_batched_scan_page(
                     self.page_key_ref(page_id),
                     scan_end,
-                    AccessIntent::Scan,
+                    policy.access_intent(),
                     &mut loaded,
                 )?;
                 pinned
@@ -4838,6 +4941,12 @@ impl HeapFile {
                     usize::MAX
                 });
             let batch = &mut page_buf[..count.saturating_mul(PAGE_SIZE)];
+            let projection = if !coherent && count >= scan_cache::PAGES {
+                self.projection_cache()
+                    .map(|cache| (cache, cache.stamp(&self.file_key)))
+            } else {
+                None
+            };
             if coherent
                 && self.buffer_pool.try_read_cold_heap_range(
                     &self.file_key,
@@ -4952,6 +5061,9 @@ impl HeapFile {
                 )? {
                     return Ok(());
                 }
+            }
+            if let Some((cache, stamp)) = projection {
+                cache.remember(self, batch_start, batch, stamp);
             }
             batch_start += count as u64;
         }

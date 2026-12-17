@@ -1115,3 +1115,38 @@ fn rebuilt_btree_reuses_private_file_with_capture_handle_open() {
         );
     }
 }
+
+#[test]
+fn routed_cold_siblings_batch_reads_and_keep_key_offsets() {
+    let make = |n: i64| IndexKey::from(vec![KeyPart::String(format!("{n:08}-{}", "x".repeat(96)))]);
+    let (_dir, index) =
+        index_fixture_with_durability((0..8192).map(make).collect(), DurabilityMode::Relaxed);
+    index.buffer_pool.flush_and_evict_all().unwrap();
+    let before = index.buffer_pool.snapshot().batch_read_pages;
+    let keys = (-5..8200).step_by(29).map(make).collect::<Vec<_>>();
+    let actual = index
+        .lookup_entries_many_sorted_keyed(&keys, true, false)
+        .unwrap();
+    let expected = (-5..8200)
+        .step_by(29)
+        .enumerate()
+        .filter(|(_, n)| (0..8192).contains(n))
+        .map(|(offset, n)| {
+            (
+                offset as u32,
+                RowId {
+                    page_id: (n / 32) as u32,
+                    slot_id: (n % 32) as u16,
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+    if HeapFile::ordered_probe_reads_enabled() {
+        assert!(index.buffer_pool.snapshot().batch_read_pages > before);
+    }
+    assert!(index
+        .lookup_entries_many_sorted_keyed_bounded(&keys, true, false, 10)
+        .unwrap()
+        .is_none());
+}

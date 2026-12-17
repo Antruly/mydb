@@ -872,9 +872,9 @@ pub(crate) struct ProjectedMvccStoredRow<'a> {
 pub(crate) struct PayloadMvccStoredRow<'a> {
     pub row_id: RowId,
     pub header: RowHeader,
-    /// Full slot bytes (header + body). The body offset starts at
-    /// `body_offset` so the layout-id varint can be skipped by the
-    /// scan loop before handing the slice to the sink decoder.
+    /// Full slot bytes for heap scans. SQL projection scans can supply
+    /// just the value section at offset zero. Only columns covered by
+    /// the requested decode plans are available in that case.
     pub payload: &'a [u8],
     /// Offset within `payload` where the row body's value section
     /// starts (i.e., past the MVCC header AND the layout-id varint).
@@ -3915,7 +3915,10 @@ struct PrefetchRequest {
     scan_progress: Option<Arc<AtomicU64>>,
 }
 
+mod scan_cache;
+
 struct BufferPool {
+    scan_cache: OnceLock<scan_cache::ScanCache>,
     capacity_pages: AtomicU64,
     /// Percentage of the buffer pool used to classify a physical SQL scan as
     /// SmallScan. Zero disables the policy. Runtime-settable.

@@ -238,16 +238,37 @@ impl HashJoinBatchOperator<'_> {
             let Some(keys) = key_column.as_i64_slice() else {
                 continue;
             };
-            let nonnull = sources
-                .iter()
-                .map(|source| match source {
-                    None | Some(vec_hash_agg::DirectJoinColumn::Build(_)) => true,
-                    Some(vec_hash_agg::DirectJoinColumn::Probe(column)) => {
-                        let column = &batch.columns()[*column];
-                        column.count_non_null() == column.len()
+            let nonnull = |source: &Option<vec_hash_agg::DirectJoinColumn>| match source {
+                None | Some(vec_hash_agg::DirectJoinColumn::Build(_)) => true,
+                Some(vec_hash_agg::DirectJoinColumn::Probe(column)) => {
+                    let column = &batch.columns()[*column];
+                    column.count_non_null() == column.len()
+                }
+            };
+            // Uniqueness has already been verified. If the span has no
+            // holes, a range check proves membership. A single non-null
+            // COUNT lane then needs no per-row aggregate dispatch.
+            if rows == span
+                && sources.len() == 1
+                && batch.selection().is_none()
+                && key_column.count_non_null() == keys.len()
+                && nonnull(&sources[0])
+            {
+                let lane = &mut counts[0];
+                for &key in &keys[..batch.num_rows()] {
+                    // The difference of two signed keys fits in u64 when
+                    // nonnegative. Negative offsets wrap outside this span.
+                    let offset = key.wrapping_sub(min) as u64;
+                    if offset < span as u64 {
+                        let slot = offset as usize;
+                        lane[slot] = lane[slot].saturating_add(1);
+                        matched[slot / 64] |= 1 << (slot % 64);
+                        match_rows += 1;
                     }
-                })
-                .collect::<Vec<_>>();
+                }
+                continue;
+            }
+            let nonnull = sources.iter().map(nonnull).collect::<Vec<_>>();
             for row in batch.visible_indices() {
                 if key_column.is_null(row) {
                     continue;

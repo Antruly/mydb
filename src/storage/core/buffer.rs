@@ -611,6 +611,7 @@ impl BufferPool {
             )
         };
         let pool = Arc::new(Self {
+            scan_cache: OnceLock::new(),
             capacity_pages: AtomicU64::new(capacity_pages.max(1)),
             small_scan_pct: AtomicU64::new(
                 crate::util::env::var("WB_BUFFER_POOL_SMALL_SCAN_PCT")
@@ -872,7 +873,10 @@ impl BufferPool {
         while crate::engine::executor::mem_budget::controlled_memory_snapshot().0 > target_bytes
             && started.elapsed() < timeout
         {
-            if self.discard_one_recycled_raw_page() {
+            // Advisory pressure can release cold projections and ordinary
+            // clean pages. Reserve eviction of recently used projections
+            // for hard admission or an explicit capacity reduction.
+            if self.discard_one_recycled_raw_page() || self.age_scan_block() {
                 continue;
             }
             let start = self.eviction_hand.fetch_add(1, Ordering::Relaxed);
@@ -913,7 +917,7 @@ impl BufferPool {
             if current_used() <= target_bytes {
                 return Ok(());
             }
-            if self.discard_one_recycled_raw_page() {
+            if self.discard_one_recycled_raw_page() || self.release_scan_blocks(PAGE_SIZE) {
                 continue;
             }
             if !self.evict_one_with_policy(true, None)? {
@@ -1128,7 +1132,10 @@ impl BufferPool {
 
             // A slot can be free while its raw allocation is still held by
             // another loader. Keep the same scan policy at both admission gates.
-            if self.evict_one_with_policy(true, scan_file)? {
+            if self.age_scan_block()
+                || self.evict_one_with_policy(true, scan_file)?
+                || self.release_scan_blocks(PAGE_SIZE)
+            {
                 continue;
             }
             if started.elapsed() >= self.lock_wait {
@@ -1214,6 +1221,7 @@ impl BufferPool {
     /// discarded as stale on pop and the page drops out of age cleaning for
     /// good, pinning the checkpoint redo floor at its recLSN.
     fn publish_dirty_mark(&self, frame: &Frame, mark: DirtyMark, dirty_lsn: u64) {
+        self.invalidate_scan_block(&frame.key);
         match mark {
             DirtyMark::NewlyDirty => {
                 self.dirty_pages.fetch_add(1, Ordering::Relaxed);
@@ -3400,6 +3408,7 @@ impl BufferPool {
             self.used_pages.fetch_add(1, Ordering::Relaxed);
             self.note_kind_added(shard_idx, &key);
             self.dirty_pages.fetch_add(1, Ordering::Relaxed);
+            self.invalidate_scan_block(&key);
             self.note_dirty(&key, dirty_lsn);
             if admission.admits_cold() {
                 self.observe_new_scan_origin(shard_idx, &frame);
@@ -3819,6 +3828,7 @@ impl BufferPool {
             if matches!(key.file.kind, BufferPageFileKind::Heap { .. }) {
                 shard.heap_scan_epoch.fetch_add(1, Ordering::Release);
             }
+            self.invalidate_scan_block(key);
             let removed = if let Some(frame) = frames.remove(key) {
                 frame.publish_io_state(FrameIoState::Discarded);
                 if frame.dirty.swap(false, Ordering::AcqRel) {
@@ -3866,6 +3876,9 @@ impl BufferPool {
                     "injected buffer page discard failure",
                 ));
             }
+        }
+        if let Some(cache) = self.scan_cache.get() {
+            cache.discard(target);
         }
         // Remove tombstones after publishing a globally unique replacement
         // generation. A later re-open gets another unique value, so stale
@@ -3935,6 +3948,7 @@ impl BufferPool {
     }
 
     pub(crate) fn flush_and_evict_all(&self) -> Result<(), QueryError> {
+        self.release_scan_blocks(usize::MAX);
         let started = Instant::now();
         let result = (|| -> Result<u64, QueryError> {
             if self.durability == DurabilityMode::Memory {
@@ -4149,6 +4163,11 @@ impl BufferPool {
     }
 
     fn discard_file(&self, file: &BufferPageFileKey) -> Result<(), QueryError> {
+        if matches!(file.kind, BufferPageFileKind::Heap { .. }) {
+            if let Some(cache) = self.scan_cache.get() {
+                cache.discard(&file.path);
+            }
+        }
         if let Ok(mut generations) = self.file_generations.write() {
             if let Some(cell) = generations.remove(file) {
                 cell.store(self.allocate_file_generation(), Ordering::Release);
