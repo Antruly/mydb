@@ -83,11 +83,16 @@ The installer accepts optional parameters for non-default locations and
 configuration values. Each path must be an absolute local-drive path (UNC,
 network and drive-root paths are rejected). Directories created by the
 installer receive private ACLs and the `NT SERVICE\<Name>` account receives
-access as described above. Existing directories without an installer record are
-rejected unless they are the dedicated parent of a custom data directory.
-The data directory must be separate from the installation and configuration
-directories and must be inside a dedicated parent directory (for example
-`D:\Wodenbase\data`, not `D:\data`).
+access as described above. Existing installation and configuration directories
+without an installer record are rejected unless they are the dedicated parent of
+a custom data directory. If the selected data directory already exists, nothing
+is deleted: an empty directory is used as-is, a non-empty directory asks for
+confirmation in the guided installer (or requires `-AllowExistingDataDir` in
+unattended mode), and the service account is granted access to the existing
+files. This supports reusing an existing Wodenbase data directory or retrying
+after an interrupted installation. The data directory must be separate from the
+installation and configuration directories and must be inside a dedicated
+parent directory (for example `D:\Wodenbase\data`, not `D:\data`).
 
 | Parameter | Default | Description |
 | --- | --- | --- |
@@ -97,6 +102,7 @@ directories and must be inside a dedicated parent directory (for example
 | `-BindAddress` | `127.0.0.1` | IPv4 or IPv6 listen address written to `host` |
 | `-Port` | `8738` | TCP listen port |
 | `-RootPassword` | random 48-hex value | Initial root password, 8–128 printable characters without whitespace, quotes or backslashes; the guided installer asks for it twice and masks it in summaries |
+| `-AllowExistingDataDir` | off | Unattended install: reuse an existing data directory without prompting (guided installer asks interactively instead) |
 
 ```powershell
 .\install-windows-service.ps1 -Name wodenbase `

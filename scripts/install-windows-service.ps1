@@ -20,6 +20,7 @@ param(
     [string]$RootPassword,
     [Parameter(ParameterSetName='Install')][switch]$Automatic,
     [Parameter(ParameterSetName='Install')][switch]$Start,
+    [Parameter(ParameterSetName='Install')][switch]$AllowExistingDataDir,
     [Parameter(Mandatory,ParameterSetName='Remove')][switch]$Uninstall,
     [Parameter(Mandatory,ParameterSetName='Interactive')][switch]$Interactive,
     [Parameter(Mandatory,ParameterSetName='InteractiveUninstall')][switch]$InteractiveUninstall
@@ -47,6 +48,8 @@ $script:ExplicitDataDir = $PSBoundParameters.ContainsKey('DataDir')
 $script:ExplicitBindAddress = $PSBoundParameters.ContainsKey('BindAddress')
 $script:ExplicitPort = $PSBoundParameters.ContainsKey('Port')
 $script:ExplicitRootPassword = -not [string]::IsNullOrEmpty($RootPassword)
+$script:AllowExistingDataDir = [bool]$AllowExistingDataDir
+$script:ApprovedExistingDataDir = ''
 
 function Get-Instance {
     Get-CimInstance -ClassName Win32_Service -Filter "Name='$Name'"
@@ -74,6 +77,32 @@ function Assert-ManagedPath([string]$Path, [bool]$Directory) {
     if ($owner -notin @('S-1-5-18','S-1-5-32-544',[Security.Principal.WindowsIdentity]::GetCurrent().User.Value)) {
         throw "Unexpected owner at $Path"
     }
+}
+
+function Assert-DataDirectoryAvailable([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    Assert-ManagedPath $Path $true
+    if ($script:AllowExistingDataDir -or
+        ($script:ApprovedExistingDataDir -and $Path -ieq $script:ApprovedExistingDataDir)) {
+        return
+    }
+    $count = @((Get-Item -Force -LiteralPath $Path).EnumerateFileSystemInfos()).Count
+    if ($script:InteractiveMode -and $count -eq 0) {
+        Write-Host "Data directory exists and is empty: $Path (using it as-is)."
+        $script:ApprovedExistingDataDir = $Path
+        return
+    }
+    if ($script:InteractiveMode) {
+        Write-Host ''
+        Write-Host "Data directory already exists: $Path ($count entries)."
+        Write-Host 'Existing files will be preserved and used by the service; nothing will be deleted.'
+        $answer = Read-ConfirmationWithBack 'Use this existing data directory?' $false
+        if ($answer -eq 'yes') {
+            $script:ApprovedExistingDataDir = $Path
+            return
+        }
+    }
+    throw "Data directory already exists: $Path. Choose a new directory or review it manually, or pass -AllowExistingDataDir."
 }
 
 function New-PrivateDirectory([string]$Path) {
@@ -496,6 +525,7 @@ if ($existing) {
                 $step = 3
             }
             3 {
+                $script:ApprovedExistingDataDir = ''
                 $v = Read-ValidatedLine 'Data directory' $wData {
                     param($x)
                     $p = Convert-ToAbsolutePath $x 'Data directory'
@@ -506,6 +536,8 @@ if ($existing) {
                     }
                 }
                 if ($null -eq $v) { $step = 2; break }
+                try { Assert-DataDirectoryAvailable $v }
+                catch { Write-Host $_.Exception.Message; break }
                 $wData = $v
                 $step = 4
             }
@@ -703,9 +735,7 @@ if (-not $known) {
     if (Test-Path -LiteralPath $config) {
         throw 'Existing installation or data directory has no installer record. Review manually.'
     }
-    if (Test-Path -LiteralPath $data) {
-        throw "Data directory already exists: $data. Choose a new directory or review it manually."
-    }
+    Assert-DataDirectoryAvailable $data
     $defaultDataPath = Join-Path $defaultState 'data'
     if (($data -ieq $defaultDataPath) -and (Test-Path -LiteralPath $state)) {
         throw 'Existing installation or data directory has no installer record. Review manually.'
@@ -771,9 +801,7 @@ if ($known) {
             $rewriteConfig = $true
         }
     }
-    if ($rewriteConfig -and $dataChanged -and (Test-Path -LiteralPath $data)) {
-        throw "Data directory already exists: $data. Choose a new directory or review it manually."
-    }
+    if ($rewriteConfig -and $dataChanged) { Assert-DataDirectoryAvailable $data }
     if (Test-Path -LiteralPath $exe) {
         $installedExeHash = (Get-FileHash -LiteralPath $exe).Hash
         if ($installedExeHash -ne $hash) {
@@ -791,13 +819,9 @@ if ($freshConfig) {
     if (Test-Path -LiteralPath $config) {
         throw "Configuration file already exists: $config. Review it manually."
     }
-    if (Test-Path -LiteralPath $data) {
-        throw "Data directory already exists: $data. Choose a new directory or review it manually."
-    }
+    Assert-DataDirectoryAvailable $data
 }
-if ($rewriteConfig -and $dataChanged -and (Test-Path -LiteralPath $data)) {
-    throw "Data directory already exists: $data. Choose a new directory or review it manually."
-}
+if ($rewriteConfig -and $dataChanged) { Assert-DataDirectoryAvailable $data }
 if ($known -and -not $freshConfig -and -not $rewriteConfig) {
     $displayHost = $preserved.host
     $displayPort = $preserved.port

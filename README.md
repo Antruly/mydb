@@ -251,8 +251,10 @@ progress and can start the service. `uninstall-wodenbase-service.bat` guides
 instance selection and data-preserving removal. The PowerShell installer accepts
 the same custom paths and
 defaults through `-InstallDir`, `-ConfigDir`, `-DataDir`, `-BindAddress`,
-`-Port` and `-RootPassword`. Review the private configuration before starting.
-Installation creates a virtual service account and a new data directory. See
+`-Port`, `-RootPassword` and `-AllowExistingDataDir`. Review the private
+configuration before starting. Installation creates a virtual service account
+and a new data directory; an existing data directory is reused without deleting
+your files after confirmation (or with `-AllowExistingDataDir` unattended). See
 the [Windows service guide](docs/windows-service.md) for the initial password,
 boot startup, custom instances, shutdown and data-preserving uninstall. The
 1.1.1 archive predates the installer.
